@@ -515,7 +515,7 @@ describe('sessions.past', () => {
       body: { t: 'session.bound', nativeId: 'm_old/nat-missing', observe: { input: 'none', answers: 'none', interrupt: 'none', fidelity: 'transcript' } },
     });
     const placement = w.gw.placement(obsKey);
-    expect(placement.observed).toBe(true);
+    expect(placement.startedBy).toBe('person');
     expect('running' in placement).toBe(false);
 
     // sessions.past omits running on unmatched native entries from an untrusted executor.

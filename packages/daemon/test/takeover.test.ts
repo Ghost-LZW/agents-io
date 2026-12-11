@@ -82,7 +82,7 @@ describe('a harness whose terminal UI takes the session over', () => {
     const status = (r: string) => r.startsWith('session ');
     expect(await w.say('/status', status)).toContain('a terminal UI holds this session');
     // Feature `session.pane` (Placement.hosting): its terminal UI runs it now, in a person's terminal.
-    expect(w.gw.placement('main')).toMatchObject({ hosting: 'terminal', observed: false });
+    expect(w.gw.placement('main')).toMatchObject({ hosting: 'terminal', startedBy: 'host' });
     expect(await w.say('how is the build?', (r) => r.endsWith('build?'))).toBe('terminal: how is the build?');
     expect(w.rec.headless.sessions).toHaveLength(0);
 

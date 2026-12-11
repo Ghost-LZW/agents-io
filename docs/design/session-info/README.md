@@ -262,9 +262,11 @@ effort: Type.Optional(Type.String()),
 ```
 
 - **The four hosting badges** a display draws (§7) come from `hosting` and `running`:
-  - a tab agents-io opened: `pane`, with `tab` while it runs;
+  - a terminal UI in a pane, whoever started it (decision 68: a tab agents-io opened, or one a
+    person opened by hand and followed here): `pane`, with `tab` while it runs; who started it is
+    `startedBy`, said beside it, never a badge of its own;
   - headless: `headless`;
-  - a terminal opened by hand and adopted: `terminal`, with `observed: true`;
+  - a terminal UI with no pane in reach (`aio tui`, a terminal outside a multiplexer): `terminal`;
   - an earlier session that is not running: `running: false` (absent `running`: not known, the
     machine is away; a display says so instead of guessing).
 - **`AdminSession`:**
@@ -826,14 +828,14 @@ amended). The fields come from:
 |---|---|---|
 | `harness.version` | the first line's `version` | `session_meta.payload.cli_version` |
 | `harness.client` | `entrypoint` (`cli`, `sdk-ts`, `sdk-cli`, …) | `originator` and `source` |
-| `hosting` (`basis: "inferred"`) | `native.live` → `terminal`; else `cli` → `terminal`, `sdk-*` → `headless`; else `unknown` | `native.live` → `terminal`; else `source: cli` → `terminal`, `exec` → `headless`; else `unknown` |
+| `hosting` (`basis: "inferred"`) | `native.live` → `pane` in a pane, else `terminal`; else `cli` → `terminal`, `sdk-*` → `headless`; else `unknown` | `native.live` → `pane` in a pane, else `terminal`; else `source: cli` → `terminal`, `exec` → `headless`; else `unknown` |
 | `model` | the first main-thread assistant line's `message.model` in the head, skipping `<synthetic>` (as `harness/claude-code/src/session.ts:1041` does), else `unknown` | the first `turn_context` line's `model` in the head, else `unknown` |
 | `effort` | `unknown` (not in Claude transcripts) | the first `turn_context`'s reasoning effort in the head, else `unknown` |
 | `cwd` | the first line's `cwd` (already read) | `session_meta.cwd` (already read) |
 | `startedAt` | the first line's `timestamp` (already read as `createdAt`) | `session_meta.timestamp` (already read) |
 | `lastActiveAt` | the file's mtime (`PastSession.lastAt`) | the same |
 | `launchMaterial` | `none` | `none` |
-| `adopted` | false | false |
+| `startedBy` | `unknown` | `unknown` |
 
 Field names in the Codex rollout come from Codex's format (the repo has no rollout fixture). Increment
 §9 step 5 adds recorded fixtures before relying on them.

@@ -1153,8 +1153,6 @@ export const SessionCaps = Type.Object({
   input: Type.Optional(Type.Union([Type.Literal('full'), Type.Literal('limited'), Type.Literal('none')])),
   /** `input` is `none`. */
   readOnly: Type.Optional(Type.Boolean()),
-  /** A terminal agent a person started by hand, adopted through an executor (`SessionInfo.observed`). */
-  observed: Type.Optional(Type.Boolean()),
   /** `native`: into the running turn; `tool_boundary`: between its tool calls; `none`: a steer is queued instead. */
   steer: Type.Optional(Type.Union([Type.Literal('native'), Type.Literal('tool_boundary'), Type.Literal('none')])),
   /** The running turn can be stopped from here; false: an interrupt is answered `unsupported`. */
@@ -1316,28 +1314,32 @@ export const Placement = Type.Object(
     /** The terminal pane it runs in, when it runs in one. */
     pane: Type.Optional(ObservePane),
     /**
-     * What runs the harness (feature `session.pane`): `headless` (agents-io's adapter, no terminal),
-     * `pane` (agents-io started its own terminal UI in a herdr tab; `pane` only while it runs there), or
-     * `terminal` (its terminal UI in a person's terminal: started by hand, `observed`, or held by
-     * `aio tui` now). Absent on an older daemon: read `observed`.
+     * What runs the harness (feature `session.pane`, decision 68), the physical fact only, whoever
+     * started it: `headless` (agents-io's adapter, no terminal UI); `pane` (the harness's terminal UI
+     * in a multiplexer pane the executor reports: one agents-io opened in a herdr tab, one a person
+     * opened by hand, one resumed by hand in a tab agents-io opened; `pane` is said only while it runs
+     * there); `terminal` (its terminal UI with no pane anything here can reach: `aio tui` holds it now,
+     * or a terminal outside a multiplexer). A hand resume does not change it. Who started it is
+     * `startedBy`. An older daemon said `terminal` for every hand-started one and set `observed`.
      */
     hosting: Type.Optional(Type.Union([Type.Literal('headless'), Type.Literal('pane'), Type.Literal('terminal')])),
     /**
      * Feature `session.running` (INVARIANTS SI-7): a process of its harness holds the session now, so
      * a message is answered without starting one. Derived from what this host already holds, never
-     * stored and never queried from a listing (no executor call):
-     *  - headless: its lane is open and its harness is open (a lane closed by its idle timeout is `false`);
-     *  - `pane`: the same, for the lane that drives that tab;
-     *  - `terminal` (an adopted agent): its machine's latest `observed` list still has it, whatever
-     *    its `state` (an idle adopted terminal runs); one `aio tui` holds now runs.
+     * stored and never queried from a listing (no executor call), one rule per physical kind:
+     *  - a terminal UI (`pane`, `terminal`), whoever started it: its machine's latest `observed` list
+     *    (the executor's pane scan, which lists the terminals agents-io started too) still has it,
+     *    matched by session key or conversation id, whatever its `state` (an idle terminal runs); one
+     *    `aio tui` holds now runs;
+     *  - `headless`: its lane is open and its harness is open (a lane closed by its idle timeout is `false`).
      *
      * **Absent when it cannot be told** (never a string, never a guess): the machine is away, so this
      * host's binding state is stale; the machine is named by a fallback only (§1.2) so nothing of it
-     * can be read; or an adopted agent whose machine sends no `observed` list.
+     * can be read; or a terminal UI whose machine sends no `observed` list.
      */
     running: Type.Optional(Type.Boolean()),
     /**
-     * Feature `sessions.where`: the herdr tab holding a pane-hosted or observed herdr session, only
+     * Feature `sessions.where`: the herdr tab holding a session in a herdr pane, only
      * while `running` (herdr may give its ids to another tab after), with optional workspace and tab
      * labels (`workspaceId`, `workspaceLabel`, `label`) from local `herdr workspace list` / `tab list`.
      */
@@ -1361,8 +1363,13 @@ export const Placement = Type.Object(
     nativeId: Type.Optional(Type.String()),
     /** Authoritative top-level conversation id for joining this session to its terminal pane (never prefixed with `machineId/`, never `pending:*`, never a subagent id). */
     conversationId: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
-    /** A terminal agent a person started by hand (`SessionInfo.observed`). */
-    observed: Type.Boolean(),
+    /**
+     * Who started it (decision 68), for display only (`aio info`, a client's badge): `host` (agents-io
+     * started it, headless or in a tab it opened) or `person` (a terminal agent a person started by
+     * hand, followed through its executor). Derived from the session's place and launch records; no
+     * behaviour depends on it. Absent from an older daemon (which said `observed: true` for `person`).
+     */
+    startedBy: Type.Optional(Type.Union([Type.Literal('host'), Type.Literal('person')])),
     /** Feature `session.adopt` (observe-only §15.5): whether chat is available (`adopted`, `adoptable`, `not_readable`). */
     chat: Type.Optional(ChatAvailability),
     /**
@@ -1404,8 +1411,8 @@ export const PlacementObserved = Type.Object(
     pane: Type.Optional(ObservePane),
     /** Herdr tab and workspace/tab labels for a hand-opened herdr session (OV-8 metadata only). */
     tab: Type.Optional(PlacementTab),
-    /** Hand-opened terminal agent: always `terminal` (observe-only §15.5). */
-    hosting: Type.Optional(Type.Literal('terminal')),
+    /** Its terminal UI in a multiplexer pane (`pane`), else `terminal` (as `Placement.hosting`, decision 68). */
+    hosting: Type.Optional(Type.Union([Type.Literal('pane'), Type.Literal('terminal')])),
     /** Whether a chat view is available (`adopted` / `adoptable` / `not_readable` and why). */
     chat: Type.Optional(ChatAvailability),
     nativeId: Type.Optional(Type.String()),
@@ -1670,7 +1677,7 @@ export const PastSession = Type.Object(
     bytes: Type.Optional(Type.Number()),
     /**
      * Feature `sessions.where` (INVARIANTS SI-1): what ran the session, so a row is badged without a
-     * second request. hosted: its `placement.hosting`. native: `terminal` while `native.live`, else
+     * second request. hosted: its `placement.hosting`. native: while `native.live`, `pane` when it runs in one, else `terminal` (decision 68); else
      * `unknown` (what its own file says comes with `session.info`). A display badges a native entry
      * "earlier, not running" or "live terminal", never "headless": nothing read it.
      */
@@ -1905,7 +1912,8 @@ export const LaunchRecord = Type.Object(
       client: Type.Union([Type.String(), UnknownValue]),
     }),
     hosting: Type.Union([Type.Literal('headless'), Type.Literal('pane'), Type.Literal('terminal'), UnknownValue]),
-    adopted: Type.Union([Type.Boolean(), UnknownValue]),
+    /** Who started it (`Placement.startedBy`), display only; an older daemon's `adopted: true` reads as `person`. */
+    startedBy: Type.Union([Type.Literal('host'), Type.Literal('person'), UnknownValue]),
     tab: Type.Union([PlacementTab, Type.Literal('none'), UnknownValue]),
     model: Type.Optional(Type.String()),
     modelSource: Type.Optional(Type.String()),

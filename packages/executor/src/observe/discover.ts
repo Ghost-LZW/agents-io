@@ -1523,9 +1523,22 @@ export class Discovery {
         }
       }
     }
+    // A terminal UI agents-io started in a tab is listed as every terminal is (decision 68: one kind of session; the host
+    // tells it runs from this list), bound to the conversation it was launched on; it stays hidden from the binder (never a
+    // candidate, never adopted: its host session already follows it) and from process proofs (`hiddenHostedOwners`).
+    const launchedId = (p: BindProc): string | undefined => {
+      const pid = Number(p.owner.split(':')[1]);
+      const l = launchedList.find((x) => x.pid === pid && (x.startSec === undefined || Math.abs(x.startSec - p.startSec) <= 1));
+      const id = p.explicitId ?? p.argvId ?? (l?.id ? l.id.slice(l.id.indexOf(':') + 1) : undefined);
+      return id || undefined;
+    };
     const list: ObservedLocal[] = [];
     for (const p of procs) {
-      const b = bindings.get(p.owner);
+      let b = bindings.get(p.owner);
+      if (b && !b.listed && b.reason === 'agents-io started it in a pane') {
+        const nativeId = launchedId(p);
+        if (nativeId !== undefined) b = { owner: p.owner, listed: true, bound: true, kind: p.kind, nativeId, path: '' };
+      }
       if (!b || !b.listed) continue;
       const m = meta.get(p.owner)!;
       const status = m.reg?.status;
@@ -1558,7 +1571,7 @@ export class Discovery {
         ...(m.reg?.entrypoint ? { client: m.reg.entrypoint.slice(0, 64) } : {}),
         ...(!b.bound && b.candidates?.length ? { candidates: b.candidates.map((c) => ({ ...c })) } : {}),
       };
-      list.push({ entry, pid: m.row.pid, startSec: p.startSec, owner: p.owner, ...(p.blocked !== undefined ? { blocked: true } : {}), ...(p.evidenceUnavailable === true ? { evidenceUnavailable: true } : {}), ...(b.bound ? { path: b.path } : {}), ...(p.cwd ? { cwd: p.cwd } : {}), ...(m.herdr ? { herdr: m.herdr } : {}) });
+      list.push({ entry, pid: m.row.pid, startSec: p.startSec, owner: p.owner, ...(p.blocked !== undefined ? { blocked: true } : {}), ...(p.evidenceUnavailable === true ? { evidenceUnavailable: true } : {}), ...(b.bound && b.path ? { path: b.path } : {}), ...(p.cwd ? { cwd: p.cwd } : {}), ...(m.herdr ? { herdr: m.herdr } : {}) });
     }
     this.attachChildren(list, detectedChildren, openCodexSubagentPaths, now);
     list.sort((a, b) => a.startSec - b.startSec || a.pid - b.pid);

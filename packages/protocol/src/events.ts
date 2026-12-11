@@ -278,7 +278,10 @@ export type ObservePane = Static<typeof ObservePane>;
  * executor, one resumed by hand, or one agents-io started in a herdr tab; one kind, decision 68): `input` `none` |
  * `pane` | `native`; `answers` `none` | `screen` | `native`; `interrupt` `none` | `keys` | `native`;
  * `fidelity` `transcript` | `appserver`; `where` one line; `pane` when it runs in a pane; `note` the
- * line a client shows (e.g. why it is read only).
+ * line a client shows (e.g. why it is read only). It is the same for a terminal agents-io started and
+ * one a person did (decision 68). An executor still marks the binding it launched itself with
+ * `origin: "pane"` (older hosts read it); that marker is no part of this shape, and a client never
+ * branches on it.
  */
 export const ObserveDeclaration = Type.Object(
   {
@@ -289,12 +292,6 @@ export const ObserveDeclaration = Type.Object(
     where: Type.Optional(Type.String()),
     pane: Type.Optional(ObservePane),
     note: Type.Optional(Type.String()),
-    /**
-     * Provenance only: `pane`: agents-io started it in that pane (a pane-hosted session,
-     * docs/design/session-placement §5); absent: a person started it by hand. No capability goes by it
-     * (decision 68): what the session takes is `input`, `answers`, `interrupt` and `paneCaps`.
-     */
-    origin: Type.Optional(Type.String()),
     /** A pane-hosted session at a startup screen the person answers in the tab (§5.2 step 6); absent once it is up. */
     starting: Type.Optional(Type.Boolean()),
     /**
@@ -629,8 +626,8 @@ export const Body = Type.Union([
     version: Type.Optional(Type.String()),
     versionFrom: Type.Optional(Type.Union([Type.Literal('reported'), Type.Literal('probe'), Type.Literal('transcript')])),
     client: Type.Optional(Type.String()),
+    /** `Placement.hosting` when it started (decision 68: the physical fact; an older log may say `terminal` for a pane, and carry `adopted`). */
     hosting: Type.Union([Type.Literal('headless'), Type.Literal('pane'), Type.Literal('terminal')]),
-    adopted: Type.Optional(Type.Boolean()),
     tab: Type.Optional(
       Type.Object({
         mux: Type.Literal('herdr'),

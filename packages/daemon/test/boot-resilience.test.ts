@@ -385,13 +385,13 @@ describe('boot resilience, driven-vs-observed classification, and pin repair', (
     expect(logs1.some((l) => l.level === 'info' && l.msg.includes(keyDamaged) && l.msg.includes('restored missing agent pin'))).toBe(true);
     expect(logs1.some((l) => l.level === 'warn' && l.msg.includes(keyUnknown) && l.msg.includes('missing its agent pin'))).toBe(true);
 
-    // Placement: driven sessions have observed: false (even with observe_json lacking origin: 'pane').
+    // Placement: driven sessions were started by the host (even with observe_json lacking the launch marker); display only (decision 68).
     const infos = w2.gw.sessions();
-    expect(infos.find((s) => s.sessionKey === keyIntact)?.placement?.observed).toBe(false);
-    expect(infos.find((s) => s.sessionKey === keyDamaged)?.placement?.observed).toBe(false);
-    expect(infos.find((s) => s.sessionKey === keyUnknown)?.placement?.observed).toBe(false);
+    expect(infos.find((s) => s.sessionKey === keyIntact)?.placement?.startedBy).toBe('host');
+    expect(infos.find((s) => s.sessionKey === keyDamaged)?.placement?.startedBy).toBe('host');
+    expect(infos.find((s) => s.sessionKey === keyUnknown)?.placement?.startedBy).toBe('host');
     expect(infos.find((s) => s.sessionKey === keyUnknown)?.resolvedState).toMatchObject({ phase: 'failed', reason: 'agent_unavailable' });
-    expect(infos.find((s) => s.sessionKey === keyObserve)?.placement?.observed).toBe(true);
+    expect(infos.find((s) => s.sessionKey === keyObserve)?.placement?.startedBy).toBe('person');
     await w2.stop();
 
     // 3. Restart #2: repair is idempotent (no duplicate repair log for keyDamaged).

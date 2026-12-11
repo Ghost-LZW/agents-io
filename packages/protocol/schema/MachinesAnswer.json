@@ -318,8 +318,16 @@
                   }
                 },
                 "hosting": {
-                  "const": "terminal",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "const": "pane",
+                      "type": "string"
+                    },
+                    {
+                      "const": "terminal",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "chat": {
                   "additionalProperties": true,

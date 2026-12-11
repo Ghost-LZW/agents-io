@@ -1151,10 +1151,13 @@ function observedEntry(e: ObservedView): PlacementObserved {
         }
       : undefined;
   const v = adoptabilityOf(e);
+  // The session it is listed under: the one that adopted it, else the session whose conversation it holds (one agents-io
+  // started in a tab, or resumed by hand), so every terminal UI joins its session the same way (decision 68).
+  const session = e.session ?? (!v.ok && v.code === 'native_in_use' ? e.drivenSession : undefined);
   const harnessKind =
     canonicalHarnessKind(e.harnessKind, HARNESS_KIND_ALIASES) ??
     canonicalHarnessKind(e.kind, HARNESS_KIND_ALIASES);
-  const resolvedId = v.ok
+  const resolvedId = v.ok || session !== undefined
     ? (authoritativeConversationId(e.conversationId, e.machineId) ?? authoritativeConversationId(e.nativeId, e.machineId))
     : undefined;
   return {
@@ -1175,15 +1178,17 @@ function observedEntry(e: ObservedView): PlacementObserved {
     },
     ...(pane ? { pane } : {}),
     ...(tab ? { tab } : {}),
-    hosting: 'terminal',
-    chat: chatAvailabilityOf(e),
+    // Decision 68: a terminal UI in a multiplexer pane is `pane`, whoever started it.
+    hosting: pane ? 'pane' : 'terminal',
+    // A terminal agents-io started (or one holding its session's conversation) is that session's, as an adopted one is.
+    chat: session !== undefined ? { status: 'adopted' } : chatAvailabilityOf(e),
     ...(resolvedId !== undefined ? { nativeId: resolvedId, conversationId: resolvedId } : {}),
     ...(typeof modelId === 'string' && modelId ? { modelId } : {}),
     state: e.state,
     input: e.input,
-    bound: v.ok,
-    ...(e.session ? { sessionKey: e.session } : {}),
-    ...(v.ok ? (e.note !== undefined ? { note: e.note } : {}) : { note: v.displayMessage }),
+    bound: v.ok || session !== undefined,
+    ...(session !== undefined ? { sessionKey: session } : {}),
+    ...(v.ok || session !== undefined ? (e.note !== undefined ? { note: e.note } : {}) : { note: v.displayMessage }),
     ...(typeof (e as { version?: unknown }).version === 'string' ? { version: (e as { version: string }).version } : {}),
     ...(typeof (e as { client?: unknown }).client === 'string' ? { client: (e as { client: string }).client } : {}),
     ...observedChildrenMeta(e),

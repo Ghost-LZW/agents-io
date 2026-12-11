@@ -2860,7 +2860,8 @@ export class HostRuntime {
           EXEC_FEATURES.agentRpc,
           EXEC_FEATURES.update,
           EXEC_FEATURES.observeReliable,
-          ...(this.observer ? [EXEC_FEATURES.observeChoose] : []),
+          // `observe.panes`: its `observed` list has the terminals it started in tabs too (decision 68).
+          ...(this.observer ? [EXEC_FEATURES.observeChoose, EXEC_FEATURES.observePanes] : []),
           // `run.aliases`: it takes `run.aliases` (a harness's own roles' models, `runAliasEnv`) on `open` and `startTurn`.
           EXEC_FEATURES.aliases,
           // `run.settings`: it takes `run.settings` and `run.env` (a harness's own settings and variables, secrets from this machine's store).

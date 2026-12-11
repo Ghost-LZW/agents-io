@@ -17,7 +17,7 @@ import { psText } from './observe/helpers.js';
  *    `aio-exec` + real `Observer` + fake `herdr.mjs` + `claude-stub.mjs`.
  * 2. Let the real idle close rule (`closeIdleMs`) close the host-opened tab (`session.closing` why='idle').
  * 3. Resume the exact conversation (`--resume <uuid>`) by hand in another herdr pane `w1:p9`.
- *    Verify the host automatically converges to RS-10's state (`observed: false`, `hosting: "terminal"`,
+ *    Verify the host automatically converges to RS-10's state (`startedBy: "host"`, `hosting: "pane"` (decision 68),
  *    `running: true`, `pane: w1:p9`, zero duplicate `observe:` sessions) without typing into `w1:p9`.
  * 4. Plain executor restart (host stays running): verify zero stale `session.bound` / idle-close notices,
  *    zero bytes typed, still one session with `w1:p9` joined.
@@ -351,8 +351,8 @@ describe('driven pane session following a hand-resumed terminal across executor 
         const list = JSON.parse(r.out) as SessionInfo[];
         const info = list.find((s) => s.sessionKey === key);
         if (!info) return false;
-        if (info.placement?.observed !== false) return false;
-        if (info.placement?.hosting !== 'terminal') return false;
+        if (info.placement?.startedBy !== 'host') return false;
+        if (info.placement?.hosting !== 'pane') return false;
         if (info.placement?.running !== true) return false;
         if (info.placement?.pane?.id !== handPane) return false;
         return { list, info };
@@ -361,7 +361,7 @@ describe('driven pane session following a hand-resumed terminal across executor 
       logs,
     );
     expect(joinedInfo.list.filter((s) => s.sessionKey.startsWith('observe:'))).toEqual([]);
-    expect((await cli(['sessions'])).out.split('\n').find((l) => l.startsWith(key))).toContain(`· terminal herdr ${handPane}`);
+    expect((await cli(['sessions'])).out.split('\n').find((l) => l.startsWith(key))).toContain(`· pane herdr ${handPane}`);
     // Nothing was typed into `w1:p9`, and no second tab was opened.
     expect((herdr().sent ?? []).filter((s) => s.pane === handPane)).toEqual([]);
     expect(herdr().lines).toHaveLength(1);
@@ -377,8 +377,8 @@ describe('driven pane session following a hand-resumed terminal across executor 
     const afterPlainList = JSON.parse((await cli(['sessions', '--json'])).out) as SessionInfo[];
     const afterPlain = afterPlainList.find((s) => s.sessionKey === key)!;
     expect(afterPlain.placement).toMatchObject({
-      observed: false,
-      hosting: 'terminal',
+      startedBy: 'host',
+      hosting: 'pane',
       running: true,
       pane: { mux: 'herdr', server: 'default', id: handPane },
     });
@@ -443,8 +443,8 @@ describe('driven pane session following a hand-resumed terminal across executor 
     const afterCompactList = JSON.parse((await cli(['sessions', '--json'])).out) as SessionInfo[];
     const afterCompact = afterCompactList.find((s) => s.sessionKey === key)!;
     expect(afterCompact.placement).toMatchObject({
-      observed: false,
-      hosting: 'terminal',
+      startedBy: 'host',
+      hosting: 'pane',
       running: true,
       pane: { mux: 'herdr', server: 'default', id: handPane },
     });
@@ -512,8 +512,8 @@ describe('driven pane session following a hand-resumed terminal across executor 
         const list = JSON.parse(r.out) as SessionInfo[];
         const info = list.find((s) => s.sessionKey === key);
         if (!info) return false;
-        if (info.placement?.observed !== false) return false;
-        if (info.placement?.hosting !== 'terminal') return false;
+        if (info.placement?.startedBy !== 'host') return false;
+        if (info.placement?.hosting !== 'pane') return false;
         if (info.placement?.running !== true) return false;
         if (info.placement?.pane?.id !== handPane) return false;
         return { list, info };
@@ -545,14 +545,14 @@ describe('driven pane session following a hand-resumed terminal across executor 
         const r = await cli(['sessions', '--json']);
         if (r.code !== 0) return false;
         const info = (JSON.parse(r.out) as SessionInfo[]).find((s) => s.sessionKey === key);
-        return info && info.placement?.observed === false && info.placement?.hosting === 'pane' && info.placement?.running === false && info.placement?.pane === undefined
+        return info && info.placement?.startedBy === 'host' && info.placement?.hosting === 'pane' && info.placement?.running === false && info.placement?.pane === undefined
           ? info
           : false;
       },
       30_000,
       logs,
     );
-    expect(afterExit.placement).toMatchObject({ observed: false, hosting: 'pane', running: false });
+    expect(afterExit.placement).toMatchObject({ startedBy: 'host', hosting: 'pane', running: false });
     expect((await cli(['sessions'])).out.split('\n').find((l) => l.startsWith(key))).toContain('pane (not running)');
     const exitEvs = readEvents(key).filter((e) => e.seq > seqBeforeExit);
     expect(exitEvs.some((e) => e.body.t === 'notice' && e.body.message.includes(`herdr ${handPane}`) && e.body.message.includes('exited'))).toBe(true);

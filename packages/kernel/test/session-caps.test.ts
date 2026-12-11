@@ -26,7 +26,7 @@ const decl = (o: Partial<ObserveDeclaration>): ObserveDeclaration => ({ input: '
 describe('session caps derivation', () => {
   it('a session that is not observed: input full, the probed steer, interrupt, approvals, questions and resume, the queue cancellable; what the daemon honours for compact, plan and the terminal UI #CL-1', () => {
     const c = deriveSessionCaps({ probed, compact: true, plan: false, tui: 'takeover', available: 'ready' });
-    expect(c).toEqual({ input: 'full', readOnly: false, observed: false, steer: 'tool_boundary', interrupt: true, cancelQueued: true, approvals: true, questions: true, resume: true, compact: true, plan: false, tui: 'takeover', available: 'ready', modelSwitch: 'turn' });
+    expect(c).toEqual({ input: 'full', readOnly: false, steer: 'tool_boundary', interrupt: true, cancelQueued: true, approvals: true, questions: true, resume: true, compact: true, plan: false, tui: 'takeover', available: 'ready', modelSwitch: 'turn' });
     expect(errors(SessionCaps, c)).toEqual([]);
     expect(capsColumn(c)).toBe('can steer,stop,queue');
     expect(capsLine(c)).toBe('can: steer at tool boundaries, stop, approvals, questions, compact, terminal UI');
@@ -35,21 +35,21 @@ describe('session caps derivation', () => {
   it('what the daemon cannot tell is left out: no compact, plan, tui or available given, none said #CL-1', () => {
     const c = deriveSessionCaps({ probed: { ...probed, steer: 'none', interrupt: false } });
     // `modelSwitch` follows from `switchModelMidSession`, always probed; `effortSwitch` only when the harness says (feature session.config).
-    expect(Object.keys(c).sort()).toEqual(['approvals', 'cancelQueued', 'input', 'interrupt', 'modelSwitch', 'observed', 'questions', 'readOnly', 'resume', 'steer']);
+    expect(Object.keys(c).sort()).toEqual(['approvals', 'cancelQueued', 'input', 'interrupt', 'modelSwitch', 'questions', 'readOnly', 'resume', 'steer']);
     expect(capsColumn(c)).toBe('can queue');
     expect(capsLine(c)).toBe('can: approvals, questions; cannot: steer (queued instead), stop');
   });
 
   it('an observed session takes input as its declaration says: none is read only (nothing to steer, stop, compact or cancel), pane is limited, native is full; its declaration narrows interrupt and answers; an input value not known is left out #CL-1', () => {
     const none = deriveSessionCaps({ probed: observeProbe, observe: decl({ note: 'read only: a terminal; type in its terminal' }), compact: true, plan: true });
-    expect(none).toMatchObject({ input: 'none', readOnly: true, observed: true, steer: 'none', interrupt: false, cancelQueued: false, approvals: false, questions: false, compact: false, plan: false });
+    expect(none).toMatchObject({ input: 'none', readOnly: true, steer: 'none', interrupt: false, cancelQueued: false, approvals: false, questions: false, compact: false, plan: false });
     expect(capsColumn(none)).toBe('read only');
     expect(capsLine(none, 'read only: a terminal; type in its terminal')).toBe('read only: a terminal; type in its terminal');
     expect(capsLine(none)).toBe('read only: this session takes no input from here');
 
     // As an observe instance probes it: nothing to steer (the probe says so; the derivation passes it on).
     const pane = deriveSessionCaps({ probed: observeProbe, observe: decl({ input: 'pane', answers: 'none', interrupt: 'none' }) });
-    expect(pane).toMatchObject({ input: 'limited', readOnly: false, observed: true, steer: 'none', interrupt: false, approvals: false, questions: false, cancelQueued: true });
+    expect(pane).toMatchObject({ input: 'limited', readOnly: false, steer: 'none', interrupt: false, approvals: false, questions: false, cancelQueued: true });
     expect(capsColumn(pane)).toBe('can typed input');
     // Decision 68: typed input is admitted as for any session, whoever started the terminal; nothing says owner only.
     expect(capsLine(pane)).toBe('can: input typed into its terminal; cannot: steer (queued instead), stop');
@@ -58,7 +58,7 @@ describe('session caps derivation', () => {
     expect(capsColumn(hosted)).toBe(capsColumn(pane));
 
     const native = deriveSessionCaps({ probed, observe: decl({ input: 'native', answers: 'native', interrupt: 'native' }) });
-    expect(native).toMatchObject({ input: 'full', readOnly: false, observed: true, interrupt: true, approvals: true, questions: true });
+    expect(native).toMatchObject({ input: 'full', readOnly: false, interrupt: true, approvals: true, questions: true });
 
     const future = deriveSessionCaps({ probed, observe: decl({ input: 'voice' }) });
     expect(future).not.toHaveProperty('input');
@@ -128,7 +128,6 @@ describe('session caps derivation', () => {
     expect(withCaps).toMatchObject({
       input: 'limited',
       readOnly: false,
-      observed: true,
       compact: true,
       plan: true,
       modelSwitch: 'turn',
@@ -187,7 +186,7 @@ describe('session caps derivation', () => {
   it('a terminal a person opened (no origin) or resumed by hand goes by its paneCaps as one the host started does; read only stays frozen; no paneCaps (an older executor) none #CL-1 #PL-4', () => {
     const paneCaps = { modelSwitch: 'turn' as const, effortSwitch: 'turn' as const, efforts: ['low', 'medium', 'high'], compact: '/compact', plan: true };
     const observed = deriveSessionCaps({ probed: observeProbe, observe: decl({ input: 'pane', answers: 'screen', interrupt: 'keys', paneCaps }) });
-    expect(observed).toMatchObject({ input: 'limited', readOnly: false, observed: true, modelSwitch: 'turn', effortSwitch: 'turn', efforts: ['low', 'medium', 'high'], compact: true, plan: true });
+    expect(observed).toMatchObject({ input: 'limited', readOnly: false, modelSwitch: 'turn', effortSwitch: 'turn', efforts: ['low', 'medium', 'high'], compact: true, plan: true });
     expect(errors(SessionCaps, observed)).toEqual([]);
     // The same declaration with origin: pane gives the same caps (one kind of session, decision 68).
     const hosted = deriveSessionCaps({ probed: observeProbe, observe: decl({ input: 'pane', answers: 'screen', interrupt: 'keys', origin: 'pane', paneCaps }) });

@@ -37,36 +37,35 @@ export function tabPlaceText(t: Placement['tab'] | undefined): string | undefine
 
 /**
  * The `aio sessions` "where" column: `box-a:~/src/app claude-code fast/high`,
- * `local:~/repo codex (preset deep)`, `box-a:~/src/app claude-code (observed, herdr w1:p1)`, and
- * for one agents-io started in a herdr tab (feature `session.pane`)
- * `box-a:~/src/app claude-code fast · pane herdr w1:p3` while it runs there (`· pane (not running)`
- * before its first message, after it exited or when it did not start: no pane is said then, PL-1).
- * Feature `session.running` (SI-7): a headless or adopted session no harness process holds now ends
- * with `(not running)`; a pane one already says it. A session whose state cannot be told (its machine
- * away, `placement.running` left out) says nothing: `away` is the chat's line and `state`'s.
+ * `local:~/repo codex (preset deep)`, and for a terminal UI in a herdr pane (feature `session.pane`),
+ * whoever started it (decision 68), `box-a:~/src/app claude-code fast · pane herdr w1:p3` while it
+ * runs there (`· pane (not running)` when it does not: no pane is said then, PL-1); `· terminal` for
+ * one with no pane here can reach (`aio tui`, a terminal outside a multiplexer).
+ * Feature `session.running` (SI-7): a headless session no harness process holds now ends with
+ * `(not running)`. A session whose state cannot be told (its machine away, `placement.running` left
+ * out) says nothing: `away` is the chat's line and `state`'s.
  */
 export function placementColumn(p: Placement): string {
   const parts = [`${p.machine}:${p.cwd ?? '?'}`];
   const kind = p.harness?.kind ?? p.harness?.instance;
   if (kind) parts.push(kind);
   const place = tabPlaceText(p.tab);
-  if (p.observed) parts.push(`(observed${p.pane ? `, ${paneText(p.pane)}` : ''}${place ? `, ${place}` : ''})`);
-  else if (p.model && p.modelSource === 'preset') parts.push(`(preset ${p.model})${p.effort ? ` ${p.effort}` : ''}`);
+  if (p.model && p.modelSource === 'preset') parts.push(`(preset ${p.model})${p.effort ? ` ${p.effort}` : ''}`);
   else if (p.model) parts.push(`${p.model}${p.effort ? `/${p.effort}` : ''}`);
   else if (p.effort) parts.push(`effort ${p.effort}`);
-  if (p.hosting === 'pane' && !p.observed) parts.push(p.pane ? `· pane ${paneText(p.pane)}${place ? ` (${place})` : ''}` : '· pane (not running)');
-  else if (p.hosting === 'terminal' && !p.observed) parts.push(p.pane ? `· terminal ${paneText(p.pane)}${place ? ` (${place})` : ''}` : '· terminal');
+  if (p.hosting === 'pane') parts.push(p.pane ? `· pane ${paneText(p.pane)}${place ? ` (${place})` : ''}` : '· pane (not running)');
+  else if (p.hosting === 'terminal') parts.push(p.pane ? `· terminal ${paneText(p.pane)}${place ? ` (${place})` : ''}` : `· terminal${p.running === false ? ' (not running)' : ''}`);
   else if (p.running === false) parts.push('(not running)');
   return parts.join(' ');
 }
 
 /**
  * The chat `/status` line: `Where: box-a ~/src/app · claude-code (claude) · running claude-x`,
- * `· pane herdr w1:p1` for an observed one in a pane, `· in herdr w1:p3 (started by agents-io)` for
- * one agents-io started in a tab while it runs there (`· in a herdr tab (not running)` when not),
- * `· away` while its machine is. The model chosen and the
- * effort are not repeated (the line above it says them, with a preset as `preset <name>`); what the
- * harness reported running is said, being nowhere else.
+ * `· in herdr w1:p3` for a terminal UI in a herdr pane while it runs there, whoever started it
+ * (decision 68; who did is said after it, `(started by agents-io)` or `(started by hand)`, display
+ * only), `· in a herdr tab (not running)` when not, `· in a terminal` for one with no pane,
+ * `· away` while its machine is. The model chosen and the effort are not repeated (the line above it
+ * says them, with a preset as `preset <name>`); what the harness reported running is said, being nowhere else.
  */
 export function whereLine(p: Placement): string {
   const parts = [`Where: ${p.machine}${p.cwd ? ` ${p.cwd}` : ''}`];
@@ -76,10 +75,9 @@ export function whereLine(p: Placement): string {
   }
   if (p.modelId) parts.push(`running ${p.modelId}`);
   const place = tabPlaceText(p.tab);
-  if (p.observed) parts.push(p.pane ? `pane ${paneText(p.pane)}${place ? ` (${place})` : ''}` : 'observed');
-  // Feature `session.pane`: its own terminal UI in a herdr tab agents-io opened.
-  else if (p.hosting === 'pane') parts.push(p.pane ? `in ${paneText(p.pane)}${place ? ` (${place})` : ''} (started by agents-io)` : 'in a herdr tab (not running)');
-  else if (p.hosting === 'terminal') parts.push(p.pane ? `in ${paneText(p.pane)}${place ? ` (${place})` : ''} (resumed in your terminal)` : 'in your terminal');
+  const by = p.startedBy === 'host' ? ' (started by agents-io)' : p.startedBy === 'person' ? ' (started by hand)' : '';
+  if (p.hosting === 'pane') parts.push(p.pane ? `in ${paneText(p.pane)}${place ? ` (${place})` : ''}${by}` : 'in a herdr tab (not running)');
+  else if (p.hosting === 'terminal') parts.push(p.pane ? `in ${paneText(p.pane)}${place ? ` (${place})` : ''}${by}` : `in a terminal${by}`);
   if (p.state === 'away') parts.push('away');
   // Launch material (PL-12): its rev, or why the latest launch went without it.
   if (p.launchMaterial) parts.push(p.launchMaterial.state === 'applied' ? `launch ${p.launchMaterial.rev ?? '(no rev)'}` : `launch skipped (${p.launchMaterial.reason ?? 'unknown'})`);
@@ -229,7 +227,8 @@ export function resolveSessionState(input: {
     const failAt = failedReason && 'at' in failedReason && typeof failedReason.at === 'number' && failedReason.at > 0 ? failedReason.at : attSince;
     return { phase: 'failed', reason: code, ...pickAt(failAt) };
   }
-  if (input.placement?.observed && input.placement.running === undefined) {
+  // A terminal UI whose running cannot be told (decision 68: whoever started it).
+  if (input.placement !== undefined && input.placement.hosting !== undefined && input.placement.hosting !== 'headless' && input.placement.running === undefined) {
     return { phase: 'unknown', reason: 'unconfirmed', ...pickAt() };
   }
   return { phase: 'idle', reason: input.placement?.running === true ? 'process_idle' : 'no_active_turn', ...pickAt(input.attention?.state === 'idle' ? attSince : undefined) };

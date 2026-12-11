@@ -28,7 +28,7 @@ describe('session placement', () => {
     await settled(w, 's');
     const info = (await c.sessions()).find((s) => s.sessionKey === 's')!;
     expect(errors(SessionInfo, info)).toEqual([]);
-    expect(info.placement).toMatchObject({ machine: 'local', self: true, hostname: hostname(), state: 'ready', cwd: shortenHome(join(w.dir, 'work')), harness: { kind: 'claude-code' }, harnessKind: 'claude-code', observed: false });
+    expect(info.placement).toMatchObject({ machine: 'local', self: true, hostname: hostname(), state: 'ready', cwd: shortenHome(join(w.dir, 'work')), harness: { kind: 'claude-code' }, harnessKind: 'claude-code', startedBy: 'host' });
     // FakeHarness emits no session.bound nativeId; conversationId stays omitted when unbound (PL-1).
     expect(info.placement!.conversationId).toBe(info.placement!.nativeId);
     expect(info.placement!.state).toBe(info.caps!.available);
@@ -139,7 +139,7 @@ describe('session placement', () => {
     await w.chat.inject({ sender: alice, text: 'hi' });
     await until(() => w.gw.sessions().some((s) => s.state === 'idle' && s.head > 0));
     const info = w.gw.sessions()[0]!;
-    expect(info.placement).toMatchObject({ machine: 'box-a', self: false, hostname: 'box-a.example', state: 'ready', cwd: '~/src/app', harness: { kind: 'claude-code', target: 'claude' }, observed: false });
+    expect(info.placement).toMatchObject({ machine: 'box-a', self: false, hostname: 'box-a.example', state: 'ready', cwd: '~/src/app', harness: { kind: 'claude-code', target: 'claude' }, startedBy: 'host' });
     expect(info.placement!.state).toBe(info.caps!.available);
     expect(placed(w.gw.hub.log.read(info.sessionKey, 0)).map((e) => e.body)).toEqual([expect.objectContaining({ machine: 'box-a', machineId: 'm_aaaaaaaaaaaaaaaaaaaa', cwd: '~/src/app', kind: 'claude-code' })]);
     const line = (await cli(['sessions', '--socket', w.config.socketPath])).out.split('\n').find((l) => l.startsWith(`${info.sessionKey}\t`))!;

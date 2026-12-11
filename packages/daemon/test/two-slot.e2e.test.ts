@@ -2457,7 +2457,7 @@ export function createChannel(init) {
     const sessions = await c2.sessions();
     const info = sessions.find((s) => s.sessionKey === sessionKey);
     expect(info).toBeDefined();
-    expect(info?.placement?.observed).toBe(false);
+    expect(info?.placement?.startedBy).toBe('host');
 
     // A normal driven session turn runs cleanly on the new slot.
     await c2.input('local:post-handover', 'hello slot b', 'queue', 'in_hr_2');

@@ -162,7 +162,6 @@ export function candidatesOf(sessions: readonly AdminSession[], patterns: readon
     if (s.runId !== undefined || key.startsWith('run:') || key.startsWith('triage:')) continue;
     if (s.endedAt !== undefined || s.state === 'ended' || s.archivedAt !== undefined) continue;
     if (s.sessionKind === 'subagent' || s.placement?.state === 'away') continue;
-    if (s.placement?.observed === true) continue;
     if (!s.agent || !allowed(key, patterns)) continue;
     out.push({
       key,

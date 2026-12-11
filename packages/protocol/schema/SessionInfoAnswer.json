@@ -53,7 +53,7 @@
         "cwd",
         "harness",
         "hosting",
-        "adopted",
+        "startedBy",
         "tab",
         "modelId",
         "effort",
@@ -144,10 +144,15 @@
             }
           ]
         },
-        "adopted": {
+        "startedBy": {
           "anyOf": [
             {
-              "type": "boolean"
+              "const": "host",
+              "type": "string"
+            },
+            {
+              "const": "person",
+              "type": "string"
             },
             {
               "const": "unknown",
@@ -458,8 +463,7 @@
       "type": "object",
       "required": [
         "machine",
-        "self",
-        "observed"
+        "self"
       ],
       "properties": {
         "machine": {
@@ -608,8 +612,17 @@
           "maxLength": 256,
           "type": "string"
         },
-        "observed": {
-          "type": "boolean"
+        "startedBy": {
+          "anyOf": [
+            {
+              "const": "host",
+              "type": "string"
+            },
+            {
+              "const": "person",
+              "type": "string"
+            }
+          ]
         },
         "chat": {
           "additionalProperties": true,
