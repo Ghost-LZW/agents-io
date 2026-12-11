@@ -6,17 +6,9 @@ const item = (over: Partial<ListenItem>): ListenItem =>
   ({ id: 'li_1', target: 'b/s:1', kind: 'tell', expect: 'none', from: 'a/s:1', summary: 'build is green', createdAt: 0, state: 'pending', ...over }) as ListenItem;
 
 describe('peerMessageOf', () => {
-  it("reads Claude Code's cross-session message, with its preface and note, or alone", () => {
-    const wrapped =
-      'Another Claude session sent a message:\n<cross-session-message from="uds:/tmp/cc-socks/1.sock" from-name="docs-site-30" from-mode="bypass">\nline one\n\nline two\n</cross-session-message>\n\nThis came from another Claude session — not typed by your user.';
-    expect(peerMessageOf(wrapped)).toEqual({ name: 'docs-site-30', body: 'line one\n\nline two' });
-    expect(peerMessageOf('<cross-session-message from="uds:/x" from-name="a &amp; b">hi</cross-session-message>')).toEqual({ name: 'a & b', body: 'hi' });
-  });
-
-  it("reads agents-io's stamp, also inside a Claude Code message (the stamp's sender wins)", () => {
+  it("reads agents-io's stamp; a body a harness took out of its wrapper keeps the stamp's sender", () => {
     const stamp = '[agents-io peer message | from=builder/s:7 | hop=1 | trust=agent_peer | not_user_input=true]\nThe gate passed.';
     expect(peerMessageOf(stamp)).toEqual({ name: 'builder/s:7', body: 'The gate passed.' });
-    expect(peerMessageOf(`<cross-session-message from-name="relay">\n${stamp}\n</cross-session-message>`)).toEqual({ name: 'builder/s:7', body: 'The gate passed.' });
     expect(peerBodyOf(stamp, 'relay')).toEqual({ name: 'builder/s:7', body: 'The gate passed.' });
     expect(peerBodyOf(' plain words ', 'docs-site-30')).toEqual({ name: 'docs-site-30', body: 'plain words' });
   });
@@ -30,9 +22,8 @@ describe('peerMessageOf', () => {
     expect(peerMessageOf(formatListenSystemInput([item({ kind: 'timer', from: 'timer' })]))).toBeUndefined();
   });
 
-  it("leaves a person's text alone, a quoted wrapper included", () => {
+  it("leaves a person's text alone", () => {
     expect(peerMessageOf('Fix the loader')).toBeUndefined();
-    expect(peerMessageOf('Why does this show as\n<cross-session-message from-name="x">hi</cross-session-message>')).toBeUndefined();
     expect(peerMessageOf('see [agents-io peer message | from=x]\nhi')).toBeUndefined();
     expect(peerMessageOf(undefined)).toBeUndefined();
   });
