@@ -689,7 +689,7 @@ describe('Part A: IO Rules config, IoRuleStore, wire ACLs, KernelContext.rules, 
     expect(testLowJson.plan.defaultAnswer?.afterMs).toBe(600_000);
     expect(testLowJson.plan.expire?.afterMs).toBe(86_400_000);
 
-    // `--secret` and `--observed` flags work properly
+    // `--secret` and `--in-terminal` flags work properly (answered in its terminal only: no expire, default or agent)
     const testSecret = await cli([
       'rules',
       'test',
@@ -704,7 +704,7 @@ describe('Part A: IO Rules config, IoRuleStore, wire ACLs, KernelContext.rules, 
       '--risk',
       'low',
       '--secret',
-      '--observed',
+      '--in-terminal',
       '--json',
       ...sock,
     ]);

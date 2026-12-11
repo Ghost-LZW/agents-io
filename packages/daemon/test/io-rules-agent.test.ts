@@ -2382,4 +2382,190 @@ describe('IO Rules Part C: Agent target delivery, ordinary resolve/answer_reques
     }
     await until(() => decisions.has('term-hr-elev') && decisions.has('term-hr-perm'), 3000);
   });
+
+  it('A pane card is answered as any request is, in a pane the host opened and in an adopted terminal: the appointed agent\'s allow is pressed, expire and default_answer arm, answer standing needs an input path; only what nobody here can answer waits for a person (decision 68) #IR-3 #RQ-7 #RQ-8 #OV-3 #OV-5', async () => {
+    const PANE = { input: 'pane', answers: 'screen', interrupt: 'keys', fidelity: 'transcript' } as const;
+    const decisions = new Map<string, Decision>();
+    const helperPrompts: string[] = [];
+
+    const fileChange = (requestId: string, extra: Partial<BodyOf<'request.opened'>> = {}): BodyOf<'request.opened'> => ({
+      t: 'request.opened',
+      requestId,
+      kind: 'file_change',
+      title: `Terminal write (${requestId})`,
+      risk: { writes: true },
+      allowedDecisions: ['allow_once', 'deny'],
+      allowAlways: false,
+      defaultDeny: false,
+      ...extra,
+    });
+    const script: FakeTurnScript = async (t) => {
+      const sk = sessionKeyOf(t);
+      const text = promptTextOf(t);
+      if (sk === 's:helper' || sk === 's:helper2') {
+        helperPrompts.push(text);
+        await new Promise<void>((r) => t.signal.addEventListener('abort', () => r(), { once: true }));
+        return;
+      }
+      // `s:pane`: a pane the host opened (`origin: 'pane'`); `s:term`: a terminal a person opened that the host
+      // follows (no origin); `s:ro`: a terminal that takes no answers from here.
+      if (sk === 's:pane') t.emit({ t: 'session.bound', nativeId: 'nat-pane', observe: { ...PANE, origin: 'pane' } });
+      if (sk === 's:term' || sk === 's:timed') t.emit({ t: 'session.bound', nativeId: `nat-${sk}`, observe: PANE });
+      if (sk === 's:ro') t.emit({ t: 'session.bound', nativeId: 'nat-ro', observe: { input: 'none', answers: 'none', interrupt: 'none', fidelity: 'transcript' } });
+      const shapes: Array<BodyOf<'request.opened'>> = [];
+      if (sk === 's:pane' && text.includes('ask')) shapes.push(fileChange('obs-screen-1'), fileChange('pane-hr-1', { risk: { writes: true, elevated: true } }));
+      if (sk === 's:term' && text.includes('ask')) shapes.push(fileChange('term-screen-1'), fileChange('term-choiceless-1', { allowedDecisions: [] }));
+      if (sk === 's:ro' && text.includes('ask')) shapes.push(fileChange('ro-1'));
+      if (sk === 's:timed' && text.includes('expire')) shapes.push(fileChange('timed-exp-1'));
+      if (sk === 's:timed' && text.includes('default')) {
+        shapes.push({
+          t: 'request.opened',
+          requestId: 'timed-def-1',
+          kind: 'question',
+          title: 'Pick a ring',
+          risk: {},
+          questions: [{ id: 'ring', text: 'Which ring?', options: [{ label: 'canary' }, { label: 'staging' }], defaultAnswer: 'canary' }],
+          allowedDecisions: ['answer', 'deny'],
+          allowAlways: false,
+          defaultDeny: false,
+        });
+      }
+      for (const b of shapes) t.emit(b);
+      const aborted = new Promise<void>((r) => t.signal.addEventListener('abort', () => r(), { once: true }));
+      await Promise.race([Promise.all(shapes.map(async (b) => decisions.set(b.requestId, await t.waitDecision(b.requestId)))), aborted]);
+      if (!t.signal.aborted) t.emit({ t: 'text.snapshot', text: 'ok', final: true }, { audience: 'answer' });
+    };
+
+    const w = await daemon({
+      script,
+      policy: {
+        resolve: async () => ({ kind: 'human', principals: ['fake:alice', 'local:me'], routes: [] }),
+      },
+      raw: {
+        policy: { owners: ['fake:alice', 'local:me'] },
+        agents: { 'worker-agent': { harness: 'claude-code' }, 'helper-agent': { harness: 'claude-code' } },
+        defaultAgent: 'worker-agent',
+        rules: [
+          {
+            id: 'screen-helper',
+            on: ['request'],
+            when: { sessions: ['s:pane'], kinds: ['file_change', 'question'], maxRisk: 'medium' },
+            steps: [{ after: '0s', target: { kind: 'agent', sessionKey: 's:helper' }, standing: 'answer', timeout: '30s' }],
+          },
+          {
+            id: 'term-helper',
+            on: ['request'],
+            when: { sessions: ['s:term', 's:ro'], kinds: ['file_change', 'question'], maxRisk: 'medium' },
+            steps: [{ after: '0s', target: { kind: 'agent', sessionKey: 's:helper2' }, standing: 'answer', timeout: '30s' }],
+          },
+          {
+            id: 'screen-timed',
+            on: ['request'],
+            when: { sessions: ['s:timed', 's:term', 's:ro'] },
+            steps: [
+              { after: '1s', target: { kind: 'default_answer' } },
+              { after: '2s', target: { kind: 'expire' } },
+            ],
+          },
+        ],
+      },
+    });
+    const owner = await w.client();
+    for (const [sk, ag] of [
+      ['s:pane', 'worker-agent'],
+      ['s:term', 'worker-agent'],
+      ['s:ro', 'worker-agent'],
+      ['s:timed', 'worker-agent'],
+      ['s:helper', 'helper-agent'],
+      ['s:helper2', 'helper-agent'],
+    ] as const) {
+      await owner.createSession({ sessionKey: sk, agent: ag });
+    }
+    const { token: helperToken } = await connectSessionClient(w, 's:helper', 'helper-agent');
+    const { token: helper2Token } = await connectSessionClient(w, 's:helper2', 'helper-agent');
+    const socketPath = w.config.socketPath;
+    const resolvedBody = (sk: string, requestId: string) =>
+      w.gw.hub.log
+        .read(sk, 0)
+        .find((e) => e.body.t === 'request.resolved' && (e.body as BodyOf<'request.resolved'>).requestId === requestId)
+        ?.body as BodyOf<'request.resolved'> | undefined;
+    const pendingOf = (sk: string, requestId: string) => w.gw.hub.snapshot(sk).pendingRequests.find((r) => r.requestId === requestId);
+
+    // (a) A pane the host opened: the low-risk card goes to the appointed agent, whose `aio answer --allow` is
+    // pressed in the pane (the harness gets `allow_once`); the high-risk card stays with a person.
+    await owner.input('s:pane', 'ask');
+    await until(() => helperPrompts.some((p) => p.includes('obs-screen-1')), 3000);
+    expect(pendingOf('s:pane', 'obs-screen-1')?.resolver?.kind).toBe('agent');
+    expect(pendingOf('s:pane', 'pane-hr-1')?.resolver?.kind).toBe('human');
+    const paneCli = await cliAsSession(helperToken, ['answer', '--socket', socketPath, 's:pane', 'obs-screen-1', '--allow', '--json']);
+    expect(paneCli.code).toBe(0);
+    await until(() => decisions.has('obs-screen-1'), 3000);
+    expect(decisions.get('obs-screen-1')).toEqual({ kind: 'allow_once' });
+    expect(resolvedBody('s:pane', 'obs-screen-1')?.by).toMatchObject({ kind: 'agent' });
+    await owner.command({ type: 'resolve', sessionKey: 's:pane', requestId: 'pane-hr-1', decision: { kind: 'deny' } });
+    await until(() => decisions.has('pane-hr-1'), 3000);
+
+    // (b) The same for a terminal a person opened that the host follows; its choiceless card (nothing to press)
+    // is not the agent's and never takes a default or expires.
+    await owner.input('s:term', 'ask');
+    await until(() => helperPrompts.some((p) => p.includes('term-screen-1')), 3000);
+    const termCli = await cliAsSession(helper2Token, ['answer', '--socket', socketPath, 's:term', 'term-screen-1', '--allow', '--json']);
+    expect(termCli.code).toBe(0);
+    await until(() => decisions.has('term-screen-1'), 3000);
+    expect(decisions.get('term-screen-1')).toEqual({ kind: 'allow_once' });
+    expect(resolvedBody('s:term', 'term-screen-1')?.by).toMatchObject({ kind: 'agent' });
+    expect(pendingOf('s:term', 'term-choiceless-1')?.resolver).toMatchObject({ kind: 'human', principals: [] });
+
+    // (c) A terminal that takes no answers from here: its card is nobody's here, and never expires.
+    await owner.input('s:ro', 'ask');
+    await until(() => pendingOf('s:ro', 'ro-1') !== undefined, 3000);
+    expect(pendingOf('s:ro', 'ro-1')?.resolver).toMatchObject({ kind: 'human', principals: [] });
+    await expect(owner.command({ type: 'resolve', sessionKey: 's:ro', requestId: 'ro-1', decision: { kind: 'allow_once' } })).rejects.toBeTruthy();
+    expect(helperPrompts.some((p) => p.includes('ro-1'))).toBe(false);
+
+    // (d) `expire` and `default_answer` arm on a pane card as on any request: the rule's plan skips nothing for it.
+    const plan = await owner.rulesTest({ event: 'question', sessionKey: 's:timed', requestKind: 'question', riskLevel: 'low', hasDeclaredDefaults: true });
+    expect(plan.plan.skipped.some((x) => x.code === 'observed_screen_card' || x.code === 'answered_in_terminal')).toBe(false);
+    expect(plan.plan.expire?.ruleId).toBe('screen-timed');
+    expect(plan.plan.defaultAnswer?.ruleId).toBe('screen-timed');
+    await owner.input('s:timed', 'default');
+    await until(() => decisions.has('timed-def-1'), 5000);
+    expect(decisions.get('timed-def-1')).toEqual({ kind: 'answer', answers: { ring: 'canary' } });
+    expect(resolvedBody('s:timed', 'timed-def-1')?.by).toMatchObject({ kind: 'default' });
+    await until(() => w.gw.hub.snapshot('s:timed').turn === null || w.gw.hub.snapshot('s:timed').turn === undefined, 3000);
+    await owner.input('s:timed', 'expire');
+    await until(() => resolvedBody('s:timed', 'timed-exp-1') !== undefined, 5000);
+    expect(resolvedBody('s:timed', 'timed-exp-1')).toMatchObject({ decision: null, by: 'timeout' });
+    expect(resolvedBody('s:timed', 'timed-exp-1')?.reason).toMatch(/^expired_/);
+    expect(decisions.has('timed-exp-1')).toBe(false);
+
+    // What nobody here can answer stayed open past both deadlines.
+    expect(pendingOf('s:term', 'term-choiceless-1')).toBeDefined();
+    expect(pendingOf('s:ro', 'ro-1')).toBeDefined();
+
+    // (e) Answer standing: an adopted terminal with an input path (`input: 'pane'`) is appointed as a hosted session;
+    // one the host has no input path to (`input: 'none'`) is refused.
+    for (const [sk, input] of [
+      ['term-adopted:pane', 'pane'],
+      ['term-adopted:ro', 'none'],
+    ] as const) {
+      w.gw.hub.append(sk, {
+        ts: Date.now(),
+        body: { t: 'session.bound', harness: 'adopted-term', nativeId: `nat-${sk}`, observe: { input, answers: input === 'pane' ? 'screen' : 'none', interrupt: 'keys', fidelity: 'transcript' } },
+      });
+    }
+    const paneApt = await owner.rulesAdd({
+      on: ['request'],
+      when: { sessions: ['s:nobody'] },
+      steps: [{ target: { kind: 'agent', sessionKey: 'term-adopted:pane' }, standing: 'answer' }],
+    });
+    await owner.rulesRemove(paneApt.rule.id);
+    await expect(
+      owner.rulesAdd({
+        on: ['request'],
+        when: { sessions: ['s:nobody'] },
+        steps: [{ target: { kind: 'agent', sessionKey: 'term-adopted:ro' }, standing: 'answer' }],
+      }),
+    ).rejects.toMatchObject({ code: 'bad_request' });
+  }, 30_000);
 });

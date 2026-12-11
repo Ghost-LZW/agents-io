@@ -177,7 +177,7 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   rules: `usage: aio rules list [--all] [--json]
        aio rules add (--file <path|-> | --on <events> (--inbox | --channel <name> [--account <id>] [--conversation <id>] [--thread <id>] [--standing observe] [--after <dur>] | --step <spec>…)) [--id <slug>] [--label <text>] [--priority <n>] [--disabled] [--kinds <k1,k2>] [--min-risk <lvl>] [--max-risk <lvl>] [--min-duration-ms <ms>] [--watched | --unwatched] [--has-waiter | --no-waiter] [--json]
        aio rules remove <ruleId> [--json]
-       aio rules test [--event <kind>] [--req-kind <kind>] [--letter-kind problem] [--risk <lvl>] [--duration-ms <ms>] [--watched | --unwatched] [--has-waiter | --no-waiter] [--caller-waiting | --no-caller-waiting] [--secret] [--observed] [--defaults | --no-defaults] [--json]
+       aio rules test [--event <kind>] [--req-kind <kind>] [--letter-kind problem] [--risk <lvl>] [--duration-ms <ms>] [--watched | --unwatched] [--has-waiter | --no-waiter] [--caller-waiting | --no-caller-waiting] [--secret] [--in-terminal] [--defaults | --no-defaults] [--json]
   manage IO rules scoped strictly to your own session (IR-6); channel targets must match an active owner rule destination`,
   machine: `usage: aio machine down <machine> --why <text> [--until <30m | 2h | ISO time>] [--json]
        aio machine up <machine> [--json]
@@ -730,7 +730,7 @@ export const REACH_CLI_OPTIONS = {
   risk: { type: 'string' },
   'duration-ms': { type: 'string' },
   secret: { type: 'boolean' },
-  observed: { type: 'boolean' },
+  'in-terminal': { type: 'boolean' },
   defaults: { type: 'boolean' },
   'no-defaults': { type: 'boolean' },
   'non-owner': { type: 'boolean' },
@@ -1797,7 +1797,7 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
               ...(letterKind !== undefined ? { letterKind } : {}),
               ...(riskLevel !== undefined ? { riskLevel } : {}),
               ...(values.secret === true ? { hasSecretQuestion: true } : {}),
-              ...(values.observed === true ? { isObservedScreenCard: true } : {}),
+              ...(values['in-terminal'] === true ? { answeredInTerminal: true } : {}),
               ...(values.defaults === true ? { hasDeclaredDefaults: true } : {}),
               ...(values['no-defaults'] === true ? { hasDeclaredDefaults: false } : {}),
               ...(durationMs !== undefined ? { durationMs } : {}),

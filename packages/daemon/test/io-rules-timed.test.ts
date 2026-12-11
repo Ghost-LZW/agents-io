@@ -480,7 +480,7 @@ describe('IO Rules Part B: Timed-step scheduler, overdue catch-up, notices, scre
     c2.close();
   });
 
-  it('observed screen card runs timed channel notice and never expires or parks #RQ-2 #RQ-7', async () => {
+  it('a pane screen card runs its timed channel notice and expires and parks as any request does (decision 68) #RQ-2 #RQ-7', async () => {
     const chatChannel = new FakeChannel('chat-channel', CARD_CAPS);
     const script: FakeTurnScript = async (t) => {
       t.emit({
@@ -498,13 +498,15 @@ describe('IO Rules Part B: Timed-step scheduler, overdue catch-up, notices, scre
         allowAlways: false,
         defaultDeny: false,
       });
-      await t.waitDecision('obs-req-1');
+      await Promise.race([t.waitDecision('obs-req-1'), new Promise<void>((r) => t.signal.addEventListener('abort', () => r(), { once: true }))]);
     };
 
     const w = await daemon({
       script,
       harnessRegistry: coreRegistries().harnessRegistry,
       moreChannels: [chatChannel],
+      // The owner is asked (a restricted run would be the same): the card waits for a person until it expires.
+      policy: { resolve: async () => ({ kind: 'human', principals: ['chat-channel:alice', 'local:me'], routes: [] }) },
       raw: {
         policy: { owners: ['chat-channel:alice', 'local:me'] },
         agents: { 'worker-agent': { harness: EMBEDDED_HARNESS } },
@@ -531,15 +533,16 @@ describe('IO Rules Part B: Timed-step scheduler, overdue catch-up, notices, scre
     await c.command({ type: 'input', sessionKey: 's:obs-screen', input: { content: [{ type: 'text', text: 'open' }] }, mode: 'queue' });
     await until(() => chatChannel.sent.length === 1, 3000);
     expect(chatChannel.sent[0]!.msg.text).toContain('Edit file in terminal');
-    expect(chatChannel.sent[0]!.msg.text).not.toContain('Turn will park');
-
-    // Wait past the 1000ms expire step — observed screen card MUST remain open and NEVER park!
-    await new Promise((r) => setTimeout(r, 950));
-    expect(w.gw.hub.snapshot('s:obs-screen').pendingRequests).toHaveLength(1);
-    const parked = (await c.requestsList({ sessionKey: 's:obs-screen', includeParked: true })).parked ?? [];
-    expect(parked).toHaveLength(0);
-
-    await c.command({ type: 'resolve', sessionKey: 's:obs-screen', requestId: 'obs-req-1', decision: { kind: 'allow_once' } });
+    // Past the 1000ms expire step the card expires and its turn parks (through the pane's interrupt), as a headless request's does.
+    await until(() => w.gw.hub.snapshot('s:obs-screen').pendingRequests.length === 0, 3000);
+    const resolved = w.gw.hub.log
+      .read('s:obs-screen', 0)
+      .find((e) => e.body.t === 'request.resolved' && (e.body as BodyOf<'request.resolved'>).requestId === 'obs-req-1')?.body;
+    expect(resolved).toMatchObject({ decision: null, by: 'timeout' });
+    expect((resolved as BodyOf<'request.resolved'>).reason).toMatch(/^expired_/);
+    await expect(
+      c.command({ type: 'resolve', sessionKey: 's:obs-screen', requestId: 'obs-req-1', decision: { kind: 'allow_once' } }),
+    ).rejects.toMatchObject({ code: 'request_expired' });
     c.close();
   });
 

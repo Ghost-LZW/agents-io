@@ -256,7 +256,8 @@ export const IoRuleTestSample = Type.Object(
     requestKind: Type.Optional(RequestKind),
     riskLevel: Type.Optional(RequestRiskLevel),
     hasSecretQuestion: Type.Optional(Type.Boolean()),
-    isObservedScreenCard: Type.Optional(Type.Boolean()),
+    isObservedScreenCard: Type.Optional(Type.Boolean()), // accepted and ignored since decision 68
+    answeredInTerminal: Type.Optional(Type.Boolean()), // answers `none`, or a card without choices
     hasDeclaredDefaults: Type.Optional(Type.Boolean()),
     durationMs: Type.Optional(Type.Integer({ minimum: 0 })),
     delegationChain: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
@@ -359,7 +360,7 @@ There are **no** hardcoded `10m` / `2h` / `24h` timers in `Lane`, `FeedDeliverer
     - `fireAt = waitingSince + step.afterMs`
     - `effectiveExpireAt = req.expiresAt !== undefined ? Math.min(waitingSince + expireAfterMs, req.expiresAt) : waitingSince + expireAfterMs` (also capped by host `HumanResolver.timeoutMs` if present). Any step with `fireAt >= effectiveExpireAt` is skipped.
     - `default_answer` activates ONLY on eligible non-high-risk `question` requests whose questions all declare valid `defaultAnswer` (clamped by asker's `req.defaultAfterMs` if present, strictly `< effectiveExpireAt`).
-    - **Observed hand-opened screen cards (`observe.answers === 'screen'`)**: `expire` and `default_answer` steps are **never armed** (`effectiveExpireAt = undefined`), while timed `channel` notification steps may still run (displaying `"or answer it in its terminal"` with no parking countdown).
+    - **Pane cards (`observe.answers === 'screen'`)** arm `expire` and `default_answer` as any request does (decision 68); the answer, the default and the park are pressed in the pane (OV-5). Only a request **answered in its terminal only** (`answers: 'none'`, or a card without choices; sample `answeredInTerminal`, skip code `answered_in_terminal`) arms neither, nor an agent's answer, while timed `channel` notification steps may still run (no parking countdown).
 - **Per-destination rendering `stage`**:
   - For native rules, the **first** channel push delivered to a destination `(channel, account, conversationId, threadId)` for a request renders as `stage: 'initial'` (clean request card without `"Reminder #1"` prefix — so a `30s` first push looks clean, and a `2h` second push to that same destination renders as `stage: 'reminder'`, `reminderIndex: 1`).
   - For legacy lowered `feed.routes` with `push: 'on_reminder'`, timed steps preserve `stage: 'reminder'` + 1-based `reminderIndex` for 100% compatibility with existing delivery tests.

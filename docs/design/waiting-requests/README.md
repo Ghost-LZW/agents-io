@@ -489,12 +489,15 @@ Because appointed agents are forbidden from issuing `allow_session`, they can ne
 **Decision 68 (a followed terminal and a session the host started are one kind of session)**: who answers a
 card is not a physical limit of the pane; how the answer arrives is (keystrokes in the pane), and the host
 already sends those when the owner answers.
-- In `Lane.openScreenCard`, a `human`, `host` or appointed **`agent`** resolver returned by policy is kept as it is
-  (the agent under the same `Lane` guards as any request: high-risk, `permissions`, `requireHuman` and
-  self-answer escalate to `human`); an `auto` or `model` resolver is replaced with `human` (no expiry timer).
-- In `Lane.settle`, screen keystrokes are pressed when `by.kind` is `human`, `agent`, or `host` with `by.id`
-  (the agent's decision is already held to `allow_once` / `deny` / `answer`) — never for a cancelled,
-  timed-out or `default` resolution. `expire` and `default_answer` are still never armed on screen cards.
+- `Lane.openRequest` opens a pane card as any request: the policy's resolver is kept as it is (`auto`, `model`,
+  `host`, an appointed **`agent`** under the same `Lane` guards as any request, a person); only a `human`
+  resolver that names nobody gets the turn's owner and the owners (who may type there).
+- `expire` and `default_answer` arm on it as on any request. In `Lane.settle`, every settling decision is pressed
+  as keys (a person, the host with or without `onBehalfOf`, the agent, the policy's automatic or model answer, a
+  declared default; the agent's decision already held to `allow_once` / `deny` / `answer`); a cancelled card
+  presses nothing; an expiry parks the turn through the pane's interrupt (`interrupt: 'keys'`), never a fake deny.
+- The one physical limit: a request answered in its terminal only (`answers: 'none'`, or a card without
+  choices) is nobody's here, with no deadline, no default and no agent.
 - High-risk, `permissions`, `secret` and `requireHuman` requests stay human-only for every session.
 
 ### 5.7 Mandatory Refusal Rules (Enforced Server-Side)
@@ -631,7 +634,7 @@ already sends those when the owner answers.
 
 1. **Unit tests (`packages/protocol`, `packages/session`, `packages/kernel`)**:
    - Fail-closed `classifyRequestRisk` matrix: Claude Code `Bash` (`rm -rf ~`, `python3 -c ...`), ACP `execute`, ACP/bridge omitted-risk `defaultDeny: true`, `permissions`, `writes && network`, `secret` question, workspace `file_change` (`medium`), plain `question` (`low`).
-   - `RQ-6`: timeout, declared default, and policy errors can never allow a `high`-risk request; observed screen cards never arm expiry timers.
+   - `RQ-6`: timeout, declared default, and policy errors can never allow a `high`-risk request; a pane card expires and parks as any request (decision 68); only a request answered in its terminal only has no deadline.
    - `RQ-7`: milestone progression `open → reminded (1) → reminded (2) → expired_parked`; overdue catch-up precedence (past `24h` → 0 reminders + park; past both `10m` & `2h` → single Reminder 2); declared defaults validation (`multiSelect` non-empty & option-checked, short `expiresAt` skips default, `elicitation` excluded); late-answer `request_expired` + `resumeHint` across ALL 5 entry points (`resolveCommand`, `req:` click, `ask:` click, `/answer`, quoted DM reply) + reused-`requestId` Turn 2 non-collision (`RQ-1`); `run:*` settles `status: 'timeout'`.
    - `FD-1`–`FD-5`: default `push: 'immediate'` initial + follow-up reminders, `push: 'on_reminder'` quiet at `t = 0`, single `:rem:1` / `:rem:2`, `remindAfterMs: []` headless guard, buttonless DM bare `"1"` reply after 2 reminders, destination-grouped `!caps.edit` close dedup in both `onRequestResolved` and `reconcileOpenRequests`, and `request.expired_parked` / `request.default_assumed` delivery under standard `when: ['request', ...]`.
    - `TS-7`: rollback compatibility test (`SCHEMA_VERSION = 2`, `MIN_READER_VERSION = 1` opened cleanly by a `v1` reader; updated `schema-compat.test.ts`).
@@ -750,7 +753,7 @@ Any external display plugin, web console, mobile app, or northbound UI consuming
    - Query `requests.appointed.list` to render an "Answered for you" review feed with an Overturn action.
    - Display `overturnStatus` honestly (`overturned`, `overturned_interrupted`, or `post_hoc_correction_only` — clearly stating when an approved tool already executed or cannot be guaranteed unexecuted) and offer an optional "Revoke appointment" toggle.
 6. **Observed terminal screen cards**:
-   - Never display countdown-to-park or appointed-agent UI on observed screen cards (`heldOptions` present or `expiresAt === undefined` with human-only terminal note).
+   - A pane card shows the countdown-to-park and appointed-agent UI as any request (decision 68); only a request answered in its terminal only (`expiresAt === undefined` with the terminal note) shows neither.
 
 ---
 

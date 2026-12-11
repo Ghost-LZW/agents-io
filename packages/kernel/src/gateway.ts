@@ -1983,8 +1983,8 @@ export class Gateway {
         const lane = this.lanes.get(sessionKey) ?? (await this.laneAfterClose(sessionKey));
         return lane.command({ type: 'resolve', sessionKey, requestId, decision, origin });
       },
-      isOwnerObservedSession: (sessionKey) => (this.hasObservedTerminal(sessionKey) || sessionKey.startsWith('observe:')) && !this.isSharedListenSession(sessionKey),
-      isOwnerScreenSession: (sessionKey) => (this.hasObservedTerminal(sessionKey) || sessionKey.startsWith('observe:') || this.isPaneSession(sessionKey)) && !this.isSharedListenSession(sessionKey) && this.moduleSessionIsolated.get(sessionKey) !== true,
+      isOwnerObservedSession: (sessionKey) => this.ownersTakeUnnamedCards(sessionKey),
+      isOwnerScreenSession: (sessionKey) => this.ownersTakeUnnamedCards(sessionKey),
       agentOf: (sessionKey) => this.agentOfSession(sessionKey),
       channelFor: (route) => this.channelFor(route),
       configuredAccounts: (channel) => this.configuredAccounts(channel),
@@ -2041,8 +2041,8 @@ export class Gateway {
       hub: this.hub,
       dispatches: this.dispatches,
       owners: () => this.ownerPrincipals(),
-      isOwnerObservedSession: (key) => (this.hasObservedTerminal(key) || key.startsWith('observe:')) && !this.isSharedListenSession(key),
-      isOwnerScreenSession: (key) => (this.hasObservedTerminal(key) || key.startsWith('observe:') || this.isPaneSession(key)) && !this.isSharedListenSession(key) && this.moduleSessionIsolated.get(key) !== true,
+      isOwnerObservedSession: (key) => this.ownersTakeUnnamedCards(key),
+      isOwnerScreenSession: (key) => this.ownersTakeUnnamedCards(key),
       isSessionWatched: (key) => this.waits.dispatcher.registry.list({ child: key, state: 'active' }).length > 0,
       hasNonOwnerWaiter: (key) => this.hasNonOwnerWaiter(key),
       isCallerWaiting: (key) => this.isCallerWaiting(key),
@@ -4090,6 +4090,20 @@ export class Gateway {
   }
 
   /** Whether this session is hosted in a herdr pane (`origin: "pane"` or `place:<key>.pane`). */
+  /**
+   * Whether a card of `sessionKey` that names nobody is the owners' (any owner may type there): a session in a
+   * terminal, whoever started it (decision 68): it declares how it is answered (`session.bound.observe`), a pane
+   * was placed for it, or a module follows it; never a shared conversation or an isolated module session.
+   */
+  private ownersTakeUnnamedCards(sessionKey: string): boolean {
+    const inTerminal =
+      sessionKey.startsWith('observe:') ||
+      this.providedOf(sessionKey) !== undefined ||
+      this.index.get(sessionKey)?.observe !== undefined ||
+      this.placeRecord(sessionKey)?.pane !== undefined;
+    return inTerminal && !this.isSharedListenSession(sessionKey) && this.moduleSessionIsolated.get(sessionKey) !== true;
+  }
+
   private isPaneSession(sessionKey: string): boolean {
     return this.index.get(sessionKey)?.observe?.origin === 'pane' || this.placeRecord(sessionKey)?.pane !== undefined;
   }
@@ -11268,6 +11282,11 @@ ${a.summary}` }],
       }
       if (this.moduleSessionIsolated.get(key) === true) {
         return { code: 'delegate_ineligible', reason: `isolated module session ${key} cannot be granted answer standing` };
+      }
+      // The one physical limit (decision 68): the review item must reach the delegate. A session the host follows
+      // from a terminal is appointed like one it started, as long as it takes input from here (`input: "pane"`).
+      if (this.observeBound(key)?.observe.input === 'none') {
+        return { code: 'delegate_ineligible', reason: `the host has no input path to session ${key} (it takes no input from here), so it cannot be sent a review item` };
       }
     } else {
       if (this.isSharedListenSession(key)) {

@@ -1451,7 +1451,13 @@ export function planIoEvent(
     effectiveRisk = 'high';
   }
   const isHighRisk = effectiveRisk === 'high';
-  const isObservedScreenCard = sample.isObservedScreenCard === true;
+  // Answered in its terminal only (the session declares `answers: "none"`, or a pane card has no choices): the
+  // one physical limit (decision 68). Where a session was started or who started it is no reason (the old
+  // `isObservedScreenCard` is still accepted and ignored).
+  const answeredInTerminal = sample.answeredInTerminal === true;
+  if (sample.isObservedScreenCard === true) {
+    notes.push('isObservedScreenCard is ignored: a pane card is answered as any request is (decision 68); pass answeredInTerminal for one nobody here can answer');
+  }
   let effectiveUpstream: IoNoticeUpstream = sample.upstream ?? { kind: 'none', reason: 'no_upstream' };
   if (!isRequest && sample.upstream === undefined) {
     const isHostOperational =
@@ -1612,8 +1618,8 @@ export function planIoEvent(
         const afterMs = parseRuleDuration(step.after ?? 0) ?? 0;
 
         if (step.target.kind === 'expire') {
-          if (isObservedScreenCard) {
-            recordSkip(rule.id, idx, step.target, undefined, 'observed_screen_card', 'observed screen cards never arm expire');
+          if (answeredInTerminal) {
+            recordSkip(rule.id, idx, step.target, undefined, 'answered_in_terminal', 'a request answered in its terminal only never arms expire');
             continue;
           }
           if (!winningExpire) {
@@ -1636,8 +1642,8 @@ export function planIoEvent(
             );
           }
         } else if (step.target.kind === 'default_answer') {
-          if (isObservedScreenCard) {
-            recordSkip(rule.id, idx, step.target, undefined, 'observed_screen_card', 'observed screen cards never arm default_answer');
+          if (answeredInTerminal) {
+            recordSkip(rule.id, idx, step.target, undefined, 'answered_in_terminal', 'a request answered in its terminal only never arms default_answer');
             continue;
           }
           if (isHighRisk) {
@@ -1752,6 +1758,10 @@ export function planIoEvent(
         }
         if (isHighRisk) {
           recordSkip(rule.id, idx, step.target, 'answer', 'high_risk_human_only', 'high-risk requests are human-only (RQ-6)');
+          continue;
+        }
+        if (answeredInTerminal) {
+          recordSkip(rule.id, idx, step.target, 'answer', 'answered_in_terminal', 'a request answered in its terminal only cannot be answered from here');
           continue;
         }
         if (effectiveRequestKind !== undefined && !allowedKinds.includes(effectiveRequestKind)) {

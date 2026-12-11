@@ -153,7 +153,7 @@ local ends (as the local principal)
                                                                       (manage owner-only appointed-agent delegation rules for scoped low/medium-risk requests;
                                                                        aliases: ls, rm; 65 bad_request/conflict, 69 older daemon, 77 not allowed)
   aio rules     [list] [--all] [--json] | add (--file <json> | --on <events> …) [--json] | remove <id> [--json]
-  aio rules     test --event <kind> [--session <k>] [--agent <a>] [--binding <b>] [--watched | --unwatched] [--has-waiter | --no-waiter] [--caller-waiting | --no-caller-waiting] [--req-kind <k>] [--letter-kind problem] [--machine <m> [--machine-state maintenance|ready]] [--risk <lvl>] [--duration-ms <n>] [--secret] [--observed] [--defaults] [--json]
+  aio rules     test --event <kind> [--session <k>] [--agent <a>] [--binding <b>] [--watched | --unwatched] [--has-waiter | --no-waiter] [--caller-waiting | --no-caller-waiting] [--req-kind <k>] [--letter-kind problem] [--machine <m> [--machine-state maintenance|ready]] [--risk <lvl>] [--duration-ms <n>] [--secret] [--in-terminal] [--defaults] [--json]
                                                                       (manage unified IO rules and run read-only event routing dry-runs; owner has full
                                                                        control, while an agent over reach may manage additive rules for its own session only;
                                                                        aliases: ls, rm; 65 bad_request/conflict, 69 older daemon, 75 limit, 77 not allowed)
@@ -3325,7 +3325,7 @@ async function runRulesCommand(argv: string[]): Promise<number> {
         risk: { type: 'string' },
         'duration-ms': { type: 'string' },
         secret: { type: 'boolean' },
-        observed: { type: 'boolean' },
+        'in-terminal': { type: 'boolean' },
         defaults: { type: 'boolean' },
         'no-defaults': { type: 'boolean' },
         'non-owner': { type: 'boolean' },
@@ -3344,7 +3344,7 @@ async function runRulesCommand(argv: string[]): Promise<number> {
     '  aio rules add --file <json|-> [--json]\n' +
     '  aio rules add --on <events> [--id <id>] [--label <text>] [--priority <n>] [--session <k>...] [--agent <a>...] [--binding <b>...] [--watched | --unwatched] [--has-waiter | --no-waiter] [--kinds <k1,k2>] [--min-risk low|medium|high] [--max-risk low|medium|high] [--min-duration-ms <n>] (--step <json>... | --inbox | --channel <ch> [--account <a>] [--conversation <id>] [--thread <id>] | --delegate <sessionKey> [--timeout <dur>] | --default-after <dur> | --expire-after <dur>) [--after <dur>] [--standing observe|answer] [--for <dur>] [--json]\n' +
     '  aio rules remove <id> [--json]\n' +
-    '  aio rules test --event <kind> [--session <k>] [--agent <a>] [--binding <b>] [--watched | --unwatched] [--has-waiter | --no-waiter] [--caller-waiting | --no-caller-waiting] [--req-kind <k>] [--letter-kind problem] [--machine <m> [--machine-state maintenance|ready]] [--risk <lvl>] [--duration-ms <n>] [--secret] [--observed] [--defaults] [--json]';
+    '  aio rules test --event <kind> [--session <k>] [--agent <a>] [--binding <b>] [--watched | --unwatched] [--has-waiter | --no-waiter] [--caller-waiting | --no-caller-waiting] [--req-kind <k>] [--letter-kind problem] [--machine <m> [--machine-state maintenance|ready]] [--risk <lvl>] [--duration-ms <n>] [--secret] [--in-terminal] [--defaults] [--json]';
   if (values.help) {
     console.log(usage);
     return 0;
@@ -3705,7 +3705,7 @@ async function runRulesCommand(argv: string[]): Promise<number> {
           ...(machineState !== undefined ? { machineState } : evRaw === 'machine' ? { machineState: 'maintenance' as const } : {}),
           ...(riskLevel !== undefined ? { riskLevel } : {}),
           ...(values.secret === true ? { hasSecretQuestion: true } : {}),
-          ...(values.observed === true ? { isObservedScreenCard: true } : {}),
+          ...(values['in-terminal'] === true ? { answeredInTerminal: true } : {}),
           ...(values.defaults === true ? { hasDeclaredDefaults: true } : {}),
           ...(values['no-defaults'] === true ? { hasDeclaredDefaults: false } : {}),
           ...(durationMs !== undefined ? { durationMs } : {}),

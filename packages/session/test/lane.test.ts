@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { FakeHarness, assertConformingStream, fakeHarnessCaps } from '@agents-io/testkit';
-import type { BodyOf, Decision, HarnessAdapter, HarnessOpenArgs, InputRecord, RunSpec } from '@agents-io/protocol';
+import type { BodyOf, Decision, HarnessAdapter, HarnessOpenArgs, InputRecord, ResolvedBy, Resolver, RunSpec } from '@agents-io/protocol';
 import { Hub, Lane, SqliteSessionLog, settleLeftoverInputs, type CommandResult, type LaneOptions, type ModelReviewer } from '../src/index.js';
 import { STALL_REQUEUE_CODE } from '../src/lane.js';
 import { ManualHarness, ManualSession, RUN, SteerableHarness, SteerableSession, bodies, gate, input, origin, policy, route, setup, until } from './helpers.js';
@@ -2207,7 +2207,7 @@ describe('Lane: waiting lifecycle, reminders, parking, risk floor, and declared 
     await lane.close();
   });
 
-  it('RQ-6: timeout and declared defaults can never allow a high-risk or secret request; observed screen cards never arm expiry timers #RQ-6 #RQ-7', async () => {
+  it('RQ-6: timeout and declared defaults can never allow a high-risk or secret request; a pane card expires and parks as any request, and only what nobody here can answer has no deadline (decision 68) #RQ-6 #RQ-7 #OV-3 #OV-5', async () => {
     const humanPolicy = policy({
       resolve: async () => ({ kind: 'human', principals: ['fake:alice'], routes: [] }),
     });
@@ -2254,13 +2254,14 @@ describe('Lane: waiting lifecycle, reminders, parking, risk floor, and declared 
       await lane.close();
     }
 
-    // (b) Observed screen card (`observe.answers = 'screen'`): never arms expiry timer, may still fire reminders with screen: true and no expiresAt.
+    // (b) A pane card (`observe.answers = 'screen'`) waits as any request does (decision 68): its reminder carries
+    // `screen: true` and the deadline, and at the deadline it expires and its turn is parked through the pane's
+    // interrupt (keys), never answered with a fake denial.
     {
       const h = new ManualHarness();
       const log = new SqliteSessionLog();
       const hub = new Hub(log);
       const reminders: Array<{ stage: number; screen?: boolean; expiresAt?: number }> = [];
-      const updates: Array<{ state: string; expiresAt?: number; nextAction?: string }> = [];
       const lane = new Lane({
         sessionKey: 's_screen',
         harness: h,
@@ -2269,28 +2270,144 @@ describe('Lane: waiting lifecycle, reminders, parking, risk floor, and declared 
         observable: true,
         requestWaitPolicy: () => ({ remindAfterMs: [30], expireAfterMs: 70 }),
         onRequestMilestone: (ev) => void reminders.push({ stage: ev.stage, screen: ev.screen, expiresAt: ev.expiresAt }),
-        onRequestWaitState: (u) => void updates.push({ state: u.state, expiresAt: u.expiresAt, nextAction: u.nextAction }),
       });
 
       await lane.command({ type: 'input', sessionKey: 's_screen', input: input('attach', { id: 'i1' }), mode: 'queue' });
       await until(() => h.session?.starts.length === 1);
+      const t1 = h.session!.starts[0]!.turnId;
+      const origInterrupt = h.session!.interrupt.bind(h.session!);
+      h.session!.interrupt = async (turnId) => {
+        await origInterrupt(turnId);
+        h.session!.push({ t: 'turn.completed', turnId, status: 'interrupted' }, { turnId });
+      };
       h.session!.push({
         t: 'session.bound',
-        nativeSessionId: 'term-1',
-        observe: { input: 'owner', answers: 'screen', note: 'or answer it in its terminal' },
+        nativeId: 'term-1',
+        observe: { input: 'pane', answers: 'screen', interrupt: 'keys', fidelity: 'transcript', note: 'or answer it in its terminal' },
       });
-      h.session!.push(req('scr1', { title: 'Confirm in terminal', risk: { writes: true, elevated: true } }), {
+      h.session!.push(req('scr1', { title: 'Confirm in terminal', risk: { writes: true } }), { turnId: t1 });
+
+      await until(() => bodies(log.read('s_screen', 0), 'request.resolved').length === 1, 2000);
+      expect(reminders).toHaveLength(1);
+      expect(reminders[0]).toMatchObject({ stage: 1, screen: true });
+      expect(reminders[0]!.expiresAt).toBeGreaterThan(0);
+      expect(bodies(log.read('s_screen', 0), 'request.resolved')[0]).toMatchObject({
+        requestId: 'scr1',
+        decision: null,
+        by: 'timeout',
+        reason: 'expired_parked',
+      });
+      expect(h.session!.interrupts).toEqual([t1]);
+      expect(h.session!.responses).toEqual([]);
+      expect(lane.hasPendingRequest('scr1')).toBe(false);
+      await lane.close();
+    }
+
+    // (c) What nobody here can answer (decision 68's one physical limit): a pane card without choices, and any
+    // request of a terminal that takes no answers from here (`answers: 'none'`), never expire, take no default
+    // and are not interrupted; the reminder still fires.
+    for (const [answers, allowedDecisions] of [
+      ['screen', []],
+      ['none', ['allow_once', 'deny']],
+    ] as const) {
+      const h = new ManualHarness();
+      const log = new SqliteSessionLog();
+      const hub = new Hub(log);
+      const sk = `s_term_only_${answers}`;
+      const reminders: Array<{ stage: number; expiresAt?: number }> = [];
+      const lane = new Lane({
+        sessionKey: sk,
+        harness: h,
+        hub,
+        policy: humanPolicy,
+        observable: true,
+        requestWaitPolicy: () => ({ remindAfterMs: [30], expireAfterMs: 70 }),
+        onRequestMilestone: (ev) => void reminders.push({ stage: ev.stage, expiresAt: ev.expiresAt }),
+      });
+      await lane.command({ type: 'input', sessionKey: sk, input: input('attach', { id: 'i1' }), mode: 'queue' });
+      await until(() => h.session?.starts.length === 1);
+      h.session!.push({ t: 'session.bound', nativeId: 'term-2', observe: { input: 'pane', answers, interrupt: 'keys', fidelity: 'transcript' } });
+      h.session!.push(req('only1', { title: 'Waiting in its terminal', risk: {}, allowedDecisions: [...allowedDecisions] }), {
         turnId: h.session!.starts[0]!.turnId,
       });
-
-      await until(() => reminders.length === 1, 2000);
-      // Wait well past expireAfterMs (70ms) and confirm it never expires or interrupts.
-      await new Promise((r) => setTimeout(r, 110));
-      expect(reminders).toEqual([{ stage: 1, screen: true, expiresAt: undefined }]);
+      await until(() => lane.hasPendingRequest('only1'), 2000);
+      await new Promise((r) => setTimeout(r, 120));
+      expect(reminders.every((r) => r.expiresAt === undefined)).toBe(true);
       expect(h.session!.interrupts).toEqual([]);
-      expect(bodies(log.read('s_screen', 0), 'request.resolved')).toEqual([]);
-      expect(lane.hasPendingRequest('scr1')).toBe(true);
-      expect(updates.every((u) => u.expiresAt === undefined && u.nextAction !== 'expire_park')).toBe(true);
+      expect(bodies(log.read(sk, 0), 'request.resolved')).toEqual([]);
+      expect(lane.hasPendingRequest('only1')).toBe(true);
+      await lane.close();
+    }
+  });
+
+  it('a pane card is answered as any request is: an automatic answer of the policy, a declared default and the host are pressed as keys; cancelled is not (decision 68) #OV-5 #RQ-7', async () => {
+    const PANE = { input: 'pane', answers: 'screen', interrupt: 'keys', fidelity: 'transcript' } as const;
+    const open = async (sk: string, resolve: () => Promise<Resolver>, body: BodyOf<'request.opened'>, opts?: { defaultAfterMs?: number }) => {
+      const h = new ManualHarness();
+      const log = new SqliteSessionLog();
+      const hub = new Hub(log);
+      const lane = new Lane({
+        sessionKey: sk,
+        harness: h,
+        hub,
+        policy: policy({ resolve }),
+        observable: true,
+        ...(opts?.defaultAfterMs !== undefined
+          ? { requestWaitPolicy: () => ({ remindAfterMs: [], expireAfterMs: 60_000, questionDefaultAfterMs: opts.defaultAfterMs! }) }
+          : {}),
+      });
+      await lane.command({ type: 'input', sessionKey: sk, input: input('go', { id: 'i1' }), mode: 'queue' });
+      await until(() => h.session?.starts.length === 1);
+      h.session!.push({ t: 'session.bound', nativeId: `nat-${sk}`, observe: PANE });
+      h.session!.push(body, { turnId: h.session!.starts[0]!.turnId });
+      return { h, log, lane };
+    };
+
+    // The policy's automatic answer is taken, not replaced by a wait for a person, and pressed in the pane.
+    {
+      const { h, log, lane } = await open('s_pane_auto', async () => ({ kind: 'auto', decision: { kind: 'allow_once' } }), req('pa1', { risk: { writes: true } }));
+      await until(() => h.session!.responses.length === 1, 2000);
+      expect(h.session!.responses).toEqual([{ requestId: 'pa1', decision: { kind: 'allow_once' } }]);
+      expect(bodies(log.read('s_pane_auto', 0), 'request.resolved')[0]).toMatchObject({ requestId: 'pa1', by: { kind: 'auto' } });
+      await lane.close();
+    }
+
+    // A question's declared default is assumed at its time and pressed.
+    {
+      const q = req('pq1', {
+        kind: 'question',
+        title: 'Pick env',
+        risk: {},
+        defaultDeny: false,
+        allowedDecisions: ['answer', 'deny'],
+        questions: [{ id: '0', text: 'Env?', options: [{ label: 'dev' }, { label: 'prod' }], defaultAnswer: 'dev' }],
+      });
+      const { h, log, lane } = await open('s_pane_default', async () => ({ kind: 'human', principals: ['fake:alice'], routes: [] }), q, { defaultAfterMs: 40 });
+      await until(() => h.session!.responses.length === 1, 3000);
+      expect(h.session!.responses).toEqual([{ requestId: 'pq1', decision: { kind: 'answer', answers: { '0': 'dev' } } }]);
+      expect(bodies(log.read('s_pane_default', 0), 'request.resolved')[0]).toMatchObject({ requestId: 'pq1', by: { kind: 'default' } });
+      await lane.close();
+    }
+
+    // The host answers a `host` resolver's card itself (no `onBehalfOf` needed), and it is pressed.
+    {
+      const { h, log, lane } = await open('s_pane_host', async () => ({ kind: 'host' }), req('ph1', { risk: { writes: true } }));
+      await until(() => lane.hasPendingRequest('ph1'), 2000);
+      expect(await lane.command({ type: 'resolve', sessionKey: 's_pane_host', requestId: 'ph1', decision: { kind: 'deny' }, origin: origin('host', [], 'system') })).toEqual({ ok: true });
+      await until(() => h.session!.responses.length === 1, 2000);
+      expect(h.session!.responses).toEqual([{ requestId: 'ph1', decision: { kind: 'deny' } }]);
+      expect(bodies(log.read('s_pane_host', 0), 'request.resolved')[0]).toMatchObject({ requestId: 'ph1', by: { kind: 'host' } });
+      await lane.close();
+    }
+
+    // A cancelled card presses nothing in the pane.
+    {
+      const { h, log, lane } = await open('s_pane_cancel', async () => ({ kind: 'human', principals: ['fake:alice'], routes: [] }), req('pc1', { risk: { writes: true } }));
+      await until(() => lane.hasPendingRequest('pc1'), 2000);
+      lane.cancelRequest('pc1', 'held');
+      await until(() => bodies(log.read('s_pane_cancel', 0), 'request.resolved').length === 1, 2000);
+      expect(bodies(log.read('s_pane_cancel', 0), 'request.resolved')[0]).toMatchObject({ requestId: 'pc1', by: 'runtime_cancelled' });
+      expect(h.session!.responses).toEqual([]);
       await lane.close();
     }
   });
