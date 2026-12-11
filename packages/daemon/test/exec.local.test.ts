@@ -3,9 +3,10 @@ import { EventEmitter } from 'node:events';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { main } from '../src/cli.js';
-import { EXEC_INSTALL_HINT, handOver, packageExecutor, pathExecutor, type ExecTarget } from '../src/exec.js';
+import { EXEC_INSTALL_HINT, handOver, packageExecutor, pathExecutor, resolveExecutorFile, type ExecTarget } from '../src/exec.js';
 import { cli } from './cli-helpers.js';
 
 /*
@@ -20,9 +21,10 @@ vi.mock('node:module', async (importOriginal) => {
   const m = await importOriginal<typeof import('node:module')>();
   const createRequire = (from: string | URL) => {
     const r = m.createRequire(from);
+    const base = r.resolve;
     const resolve = (id: string, o?: { paths?: string[] }) => {
       if (id.startsWith('@agents-io/executor')) throw Object.assign(new Error(`Cannot find module '${id}'`), { code: 'MODULE_NOT_FOUND' });
-      return r.resolve(id, o);
+      return base(id, o);
     };
     return Object.assign(r, { resolve: Object.assign(resolve, { paths: r.resolve.paths }) });
   };
@@ -116,6 +118,26 @@ describe('aio exec: the hand-over to the executor', () => {
     expect(packageExecutor(resolveFrom, '/opt/node/bin/node.exe')).toMatchObject({ command: '/opt/node/bin/node.exe', from: 'package' });
     expect(await handOver(['observe', '--json'], { target: t!, terminal: false })).toBe(3);
     expect(JSON.parse(readFileSync(record, 'utf8'))).toEqual(['observe', '--json']);
+  });
+
+  it("the executor of the daemon's own tree when nothing links it into the daemon's modules (a release slot)", () => {
+    // (The mock above hides @agents-io/executor itself: the tree's package is given another name here.)
+    const root = tmp();
+    mkdirSync(join(root, 'packages', 'daemon', 'dist'), { recursive: true });
+    mkdirSync(join(root, 'packages', 'executor', 'dist'), { recursive: true });
+    const from = pathToFileURL(join(root, 'packages', 'daemon', 'dist', 'exec.js')).href;
+    // A tree without one: not found (another tree: Node keeps what it read of a directory's package.json).
+    const bare = tmp();
+    mkdirSync(join(bare, 'packages', 'daemon', 'dist'), { recursive: true });
+    expect(() => resolveExecutorFile('tree-exec/package.json', pathToFileURL(join(bare, 'packages', 'daemon', 'dist', 'exec.js')).href)).toThrow();
+    const manifest = { name: 'tree-exec', bin: { 'aio-exec': './dist/main.js' }, exports: { '.': './dist/main.js', './package.json': './package.json' } };
+    writeFileSync(join(root, 'packages', 'executor', 'package.json'), JSON.stringify(manifest));
+    writeFileSync(join(root, 'packages', 'executor', 'dist', 'main.js'), '');
+    const own = realpathSync(join(root, 'packages', 'executor'));
+    expect(realpathSync(resolveExecutorFile('tree-exec/package.json', from))).toBe(join(own, 'package.json'));
+    expect(() => resolveExecutorFile('other-exec/package.json', from)).toThrow();
+    const t = packageExecutor((id) => resolveExecutorFile(id.replace('@agents-io/executor', 'tree-exec'), from));
+    expect(t && { ...t, args: t.args.map((a) => realpathSync(a)) }).toEqual({ command: process.execPath, args: [join(own, 'dist', 'main.js')], from: 'package' });
   });
 
   it('PATH: the first executable aio-exec; a file that is not executable is skipped', () => {

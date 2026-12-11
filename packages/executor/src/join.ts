@@ -182,7 +182,9 @@ function writeConfig(path: string, hostId: string, url: string, harnesses: Recor
   let cfg: ExecutorConfigFile;
   if (existsSync(path)) {
     cfg = readConfigFile(path);
-    cfg.hosts[hostId] = { url };
+    // One that holds only this machine's model resolver (`aio exec models set` before any join): the starter config with it.
+    if (!Object.keys(cfg.hosts).length && !Object.keys(cfg.harnesses).length) cfg = { ...cfg, ...starterConfig(hostId, url, harnesses) };
+    else cfg.hosts[hostId] = { url };
   } else {
     cfg = starterConfig(hostId, url, harnesses);
   }

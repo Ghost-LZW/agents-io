@@ -1,7 +1,9 @@
-import { utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { writeModelsSource } from '../src/config.js';
-import { liveModels, MODELS_RECHECK_MS } from '../src/models.js';
+import { readConfigFile, writeModelsSource } from '../src/config.js';
+import { executorModels, liveModels, MODELS_RECHECK_MS } from '../src/models.js';
 import { quietLog, setup } from './helpers.js';
 
 /*
@@ -45,5 +47,34 @@ describe('the model resolver follows the config file', () => {
     // A config with no file (a test's): as set.
     const bare = { path: `${configPath}.none`, models: set };
     expect(liveModels(bare, quietLog(), () => t)()).toEqual(set);
+  });
+
+  it("an executor whose config names no resolver uses this machine's (the default config's), followed live; its own wins #PL-8", () => {
+    const { configPath } = setup('ws://127.0.0.1:1');
+    const machine = join(mkdtempSync(join(tmpdir(), 'aio-machine-models-')), 'aio-exec', 'config.json');
+    const set = { list: ['/opt/xm', 'model', 'list'], resolve: ['/opt/xm', 'model', 'env', '{name}'] };
+    // No machine config yet: clearing writes nothing; setting writes a file with the resolver alone, which reads as a config.
+    writeModelsSource(machine, undefined);
+    expect(existsSync(machine)).toBe(false);
+    writeModelsSource(machine, set);
+    expect(JSON.parse(readFileSync(machine, 'utf8'))).toEqual({ hosts: {}, harnesses: {}, models: set });
+    expect(readConfigFile(machine).models).toEqual(set);
+    let t = 2_000_000;
+    const cfg: { path: string; models?: typeof set } = { path: configPath };
+    const section = executorModels(cfg, quietLog(), machine, () => t);
+    expect(section()).toEqual(set);
+    const own = { list: ['/opt/own', 'list'], resolve: ['/opt/own', '{name}'] };
+    writeModelsSource(configPath, own);
+    utimesSync(configPath, new Date(), new Date(Date.now() + 5_000));
+    t += MODELS_RECHECK_MS;
+    expect(section()).toEqual(own);
+    writeModelsSource(configPath, undefined);
+    utimesSync(configPath, new Date(), new Date(Date.now() + 10_000));
+    writeModelsSource(machine, undefined);
+    utimesSync(machine, new Date(), new Date(Date.now() + 10_000));
+    t += MODELS_RECHECK_MS;
+    expect(section()).toBeUndefined();
+    // The machine's own executor (its config is the default one) reads it once, as its own.
+    expect(executorModels({ path: machine }, quietLog(), machine, () => t)()).toBeUndefined();
   });
 });

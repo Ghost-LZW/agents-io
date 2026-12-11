@@ -657,7 +657,7 @@ async function paneCommand(
  * changes), with no restart.
  */
 async function modelsCommand(prog: string, configPath: string, rest: string[], v: { list?: string; resolve?: string; timeout?: string; json?: boolean }): Promise<number> {
-  const { readConfigFile, splitCommand, writeModelsSource } = await import('./config.js');
+  const { configExists, readConfigFile, splitCommand, writeModelsSource } = await import('./config.js');
   const [sub, ...more] = rest;
   const json = v.json === true;
   const use = `usage: ${prog} models [set --list "<cmd>" --resolve "<cmd> {name}" [--timeout <ms>] | clear] [--json]`;
@@ -670,7 +670,8 @@ async function modelsCommand(prog: string, configPath: string, rest: string[], v
   if (sub !== 'set' && (v.list !== undefined || v.resolve !== undefined || v.timeout !== undefined)) return emitError(use, 2);
   try {
     if (sub === undefined) {
-      const m = readConfigFile(configPath).models;
+      // No config here yet: no resolver either (`set` writes one).
+      const m = configExists(configPath) ? readConfigFile(configPath).models : undefined;
       if (json) {
         process.stdout.write(
           `${JSON.stringify(

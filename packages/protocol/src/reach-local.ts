@@ -185,6 +185,17 @@ export function defaultExecStateDir(
   return defaultExecBaseStateDir(env, home);
 }
 
+/**
+ * Pure default config file of `aio-exec`: `$AIO_EXEC_CONFIG`, else
+ * `${XDG_CONFIG_HOME || <home>/.config}/aio-exec/config.json`. It is also where this machine's model
+ * resolver is kept (`aio exec models set`), for whatever on the machine has none of its own.
+ */
+export function defaultExecConfigPath(env: Readonly<Record<string, string | undefined>> = process.env, home?: string): string {
+  if (env.AIO_EXEC_CONFIG) return resolve(env.AIO_EXEC_CONFIG);
+  const resolvedHome = home ?? (env.HOME?.trim() || homedir());
+  return join(env.XDG_CONFIG_HOME || join(resolvedHome, '.config'), 'aio-exec', 'config.json');
+}
+
 function defaultExecBaseStateDir(
   env: Readonly<Record<string, string | undefined>> = process.env,
   home?: string,
