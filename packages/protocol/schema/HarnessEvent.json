@@ -1370,6 +1370,10 @@
             },
             "final": {
               "type": "boolean"
+            },
+            "model": {
+              "maxLength": 200,
+              "type": "string"
             }
           }
         },
@@ -1983,6 +1987,10 @@
                       "type": "string"
                     }
                   }
+                },
+                "model": {
+                  "maxLength": 200,
+                  "type": "string"
                 }
               }
             }
@@ -2598,6 +2606,10 @@
                       "type": "string"
                     }
                   }
+                },
+                "model": {
+                  "maxLength": 200,
+                  "type": "string"
                 }
               }
             },
@@ -3021,6 +3033,33 @@
             },
             "titleSource": {
               "type": "string"
+            },
+            "by": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "t",
+            "role",
+            "by"
+          ],
+          "properties": {
+            "t": {
+              "const": "session.role",
+              "type": "string"
+            },
+            "role": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "by": {
               "type": "string"
@@ -4615,6 +4654,10 @@
                   "type": "string"
                 },
                 {
+                  "const": "blocked",
+                  "type": "string"
+                },
+                {
                   "const": "other",
                   "type": "string"
                 }
@@ -4622,6 +4665,104 @@
             },
             "message": {
               "type": "string"
+            },
+            "blocked": {
+              "additionalProperties": true,
+              "type": "object",
+              "required": [
+                "by",
+                "what"
+              ],
+              "properties": {
+                "by": {
+                  "anyOf": [
+                    {
+                      "const": "policy",
+                      "type": "string"
+                    },
+                    {
+                      "const": "harness",
+                      "type": "string"
+                    },
+                    {
+                      "const": "hook",
+                      "type": "string"
+                    },
+                    {
+                      "const": "sandbox",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "what": {
+                  "anyOf": [
+                    {
+                      "const": "reply",
+                      "type": "string"
+                    },
+                    {
+                      "const": "tool",
+                      "type": "string"
+                    },
+                    {
+                      "const": "prompt",
+                      "type": "string"
+                    },
+                    {
+                      "const": "stop",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "itemId": {
+                  "maxLength": 256,
+                  "type": "string"
+                },
+                "title": {
+                  "maxLength": 300,
+                  "type": "string"
+                },
+                "reason": {
+                  "maxLength": 2000,
+                  "type": "string"
+                },
+                "kind": {
+                  "maxLength": 120,
+                  "type": "string"
+                },
+                "remedy": {
+                  "anyOf": [
+                    {
+                      "const": "rephrase",
+                      "type": "string"
+                    },
+                    {
+                      "const": "allow",
+                      "type": "string"
+                    },
+                    {
+                      "const": "change_hook",
+                      "type": "string"
+                    },
+                    {
+                      "const": "outside_sandbox",
+                      "type": "string"
+                    },
+                    {
+                      "const": "none",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "stopped": {
+                  "const": true,
+                  "type": "boolean"
+                },
+                "wentOn": {
+                  "const": true,
+                  "type": "boolean"
+                }
+              }
             },
             "replyRoute": {
               "type": "object",

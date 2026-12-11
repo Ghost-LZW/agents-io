@@ -88,6 +88,29 @@
             "type": "object",
             "required": [
               "kind",
+              "by",
+              "since"
+            ],
+            "properties": {
+              "kind": {
+                "const": "blocked",
+                "type": "string"
+              },
+              "by": {
+                "type": "string"
+              },
+              "turnId": {
+                "type": "string"
+              },
+              "since": {
+                "type": "number"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "kind",
               "since"
             ],
             "properties": {
