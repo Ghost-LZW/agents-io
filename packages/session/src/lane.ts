@@ -982,7 +982,8 @@ export class Lane {
     // when the transcript says so (or `process_exited` if the terminal exited). The lane holds it as
     // the turn it held before the restart, adopted: what was queued behind it waits for its end.
     const observed = snap.turn && o.observable ? this.observeDeclaration() : null;
-    if (snap.turn && observed !== null && observed.origin !== 'pane') {
+    // `origin: "pane"`: the executor's marker on a binding the host launched (no part of the declaration's shape).
+    if (snap.turn && observed !== null && (observed as { origin?: unknown }).origin !== 'pane') {
       this.turn = this.adoptedTurn(snap.turn.turnId, snap.turn.inputIds, snap.turn);
       // One typed in the terminal (no input of the lane's): a turn the agent runs by itself (IN-10).
       if (!snap.turn.inputIds.length) this.turn.unstarted = 'foreign';

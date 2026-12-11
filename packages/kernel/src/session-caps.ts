@@ -34,7 +34,17 @@ const INPUT: Record<string, SessionCaps['input']> = { none: 'none', pane: 'limit
  * (decision 68).
  */
 export function heldByTerminal(o: ObserveDeclaration | undefined): boolean {
-  return o !== undefined && o.origin !== 'pane';
+  return o !== undefined && !launchedHere(o);
+}
+
+/**
+ * Whether a binding's declaration is the host's own launch: the marker an executor puts on a terminal
+ * it started in a tab itself (`origin: "pane"`, no part of `ObserveDeclaration`'s shape; older logs and
+ * executors carry it too). It says which binding the host launched, never what kind of session it is
+ * (decision 68): `Placement.hosting` and `running` never read it.
+ */
+export function launchedHere(o: ObserveDeclaration | undefined): boolean {
+  return (o as { origin?: unknown } | undefined)?.origin === 'pane';
 }
 
 /**
@@ -72,7 +82,6 @@ export function deriveSessionCaps(s: SessionCapsSources): SessionCaps {
   const caps: SessionCaps = {
     ...(input !== undefined ? { input } : {}),
     ...(readOnly !== undefined ? { readOnly } : {}),
-    observed: o !== undefined,
     // The lane steers only on a harness that says it can (it queues instead); nothing on a read-only one.
     steer: readOnly === true ? 'none' : p.steer,
     interrupt: p.interrupt && (!o || o.interrupt !== 'none'),

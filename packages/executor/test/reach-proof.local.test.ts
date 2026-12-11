@@ -303,7 +303,9 @@ describe('Process proof (reach-proof) & proveByChild #RF-18', () => {
     expect(disc.hiddenHostedOwners().has(`pid:51:${SEC_105}`)).toBe(true);
     expect(disc.hiddenHostedOwners().has(`pid:52:${SEC_105}`)).toBe(true);
     expect(disc.liveOwners().has(`pid:50:${SEC_105}`)).toBe(true);
-    expect(disc.latestEntries()).toEqual([]);
+    // Decision 68: the terminal agents-io started in a tab is listed as every terminal is, bound to the conversation it
+    // was launched on (the host tells it runs from this list); a proof from inside it still says hosted (above).
+    expect(disc.latestEntries()).toEqual([expect.objectContaining({ owner: `pid:50:${SEC_105}`, bound: true, nativeId: paneUuid })]);
   });
 
   it('enforces the 30-hop MAX_ANCESTOR_HOPS bound above caller P #RF-18', async () => {

@@ -1323,9 +1323,12 @@ export type ExecRes = Static<typeof ExecRes>;
  * subscriptions' usage, asked here), `providers.add` `{ path, kind? }` and `providers.remove` `{ id }`
  * (a settings file the owner names). `providers.candidates`: it answers `providers.candidates` `{ kind? }`
  * (files and homes here that could be added by path, each described as it would be as a provider).
- * `run.provider`: it takes `run.provider` (a provider's id) on `open`.
+ * `run.provider`: it takes `run.provider` (a provider's id) on `open`. `observe.panes`: its `observed`
+ * list has the terminal UIs it started in tabs too, bound to their conversations (decision 68), so a
+ * host tells whether any terminal UI there runs from that list alone; an older executor's list has
+ * only the ones it did not start.
  */
-export const EXEC_FEATURES = { query: 'query', pane: 'pane', paneStartupPolicy: 'pane.startupPolicy', models: 'models', respond: 'respond', respondDriven: 'respond.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', itemFull: 'item.full', workspace: 'workspace', agentRpc: 'agent.rpc', update: 'update', observeReliable: 'observe.reliable', observeChoose: 'observe.choose', aliases: 'run.aliases', settings: 'run.settings', providers: 'providers', providerCandidates: 'providers.candidates', provider: 'run.provider' } as const;
+export const EXEC_FEATURES = { query: 'query', pane: 'pane', paneStartupPolicy: 'pane.startupPolicy', models: 'models', respond: 'respond', respondDriven: 'respond.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', itemFull: 'item.full', workspace: 'workspace', agentRpc: 'agent.rpc', update: 'update', observeReliable: 'observe.reliable', observeChoose: 'observe.choose', observePanes: 'observe.panes', aliases: 'run.aliases', settings: 'run.settings', providers: 'providers', providerCandidates: 'providers.candidates', provider: 'run.provider' } as const;
 
 /**
  * Host features (`welcome.features`) an executor checks before it declares what needs them.

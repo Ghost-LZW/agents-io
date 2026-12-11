@@ -42,7 +42,7 @@ describe('session caps', () => {
     // The fake harness says: steer none, interrupt, approvals, questions, no resume; it stands in for a claude-code
     // instance, whose kind declares /compact (the daemon honours it), no plan mode, and it has no terminal UI of its own;
     // it switches its model per turn and says nothing about effort (feature session.config).
-    expect(info.caps).toEqual({ input: 'full', readOnly: false, observed: false, steer: 'none', interrupt: true, cancelQueued: true, approvals: true, questions: true, resume: false, compact: true, plan: false, tui: 'none', available: 'ready', modelSwitch: 'turn' });
+    expect(info.caps).toEqual({ input: 'full', readOnly: false, steer: 'none', interrupt: true, cancelQueued: true, approvals: true, questions: true, resume: false, compact: true, plan: false, tui: 'none', available: 'ready', modelSwitch: 'turn' });
     const sub = await c.subscribe({ sessionKey: 's', tier: 'card' });
     expect(sub.caps).toEqual(info.caps);
     await sub.close();

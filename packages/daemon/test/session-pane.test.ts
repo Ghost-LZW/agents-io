@@ -192,7 +192,7 @@ describe('session.create with pane', () => {
     expect(a).toMatchObject({ hosting: 'pane', paneStart: { state: 'started', pane: PANE } });
     expect(a).not.toHaveProperty('paneSkipped');
     expect(box.opened.map((x) => x.pane)).toEqual([{ label: 'Fix the README' }]);
-    expect(a.placement).toMatchObject({ machine: 'box-a', pane: PANE, observed: false, model: 'claude-fast-1', modelSource: 'id' });
+    expect(a.placement).toMatchObject({ machine: 'box-a', pane: PANE, startedBy: 'host', model: 'claude-fast-1', modelSource: 'id' });
     await until(() => w.gw.hub.log.read(a.sessionKey, 0).some((e) => e.body.t === 'turn.completed'));
     const info = w.gw.sessions().find((s) => s.sessionKey === a.sessionKey)!;
     expect(info.caps).toMatchObject({ readOnly: true });
@@ -344,7 +344,7 @@ describe('session.pane step 1b: placement, the default, the grant, local, chat',
     const a = await c.createSession({ machine: 'box-a', model: 'id:claude-fast-1', pane: true, input: hi });
     await until(() => w.gw.hub.log.read(a.sessionKey, 0).some((e) => e.body.t === 'turn.completed'));
     const p = w.gw.sessions().find((s) => s.sessionKey === a.sessionKey)!.placement!;
-    expect(p).toMatchObject({ machine: 'box-a', hosting: 'pane', pane: PANE, observed: false });
+    expect(p).toMatchObject({ machine: 'box-a', hosting: 'pane', pane: PANE, startedBy: 'host' });
     // Feature `session.running` (SI-7): the lane that drives the tab holds its harness.
     expect(p.running).toBe(true);
     expect(placementColumn(p)).toBe('box-a:~/src/app claude-code claude-fast-1 · pane herdr w1:p3');
@@ -1409,5 +1409,97 @@ describe('pane-kinds part 3: event-started pane.default, paneCaps, pending senti
     await until(() => w2.gw.lanes.get(key)?.harnessOpen() === true);
     expect(w2.gw.placement(key)).toMatchObject({ hosting: 'pane', pane: PANE, running: true });
     closeStream?.();
+  });
+});
+
+describe('decision 68: one hosting and one running for every terminal UI, whoever started it', () => {
+  /** A terminal agent a person opened by hand in herdr pane w1:p4 of box-a, followed there (a module agent on its observe instance, as the executors module follows one). */
+  const personPane = { mux: 'herdr', server: 'default', id: 'w1:p4' };
+  function watched(box: ReturnType<typeof boxA>): ModuleManifest {
+    const fake = new FakeHarness(async (t) => {
+      t.emit({ t: 'session.bound', nativeId: 'native-by-hand', observe: { input: 'pane', answers: 'screen', interrupt: 'keys', fidelity: 'transcript', where: 'herdr w1:p4', pane: personPane } });
+      t.emit({ t: 'text.snapshot', text: 'ok', final: true }, { audience: 'answer' });
+    });
+    const adapter: HarnessAdapter = {
+      id: '@box-a/observe-claude',
+      probe: () => fake.probe(),
+      open: (args) => fake.open(args),
+      placeOf: (): HarnessPlace => ({ machine: 'box-a', machineId: 'm_aaaaaaaaaaaaaaaaaaaa', hostname: box.machine.hostname!, target: 'observe-claude', kind: 'claude-code', cwd: '~/src/app' }),
+    };
+    return { id: 'watched', kind: 'feature', setup: (k) => ({ start: async () => k.agents.provide('watched', adapter) }) };
+  }
+  /** The executor's pane scan (`observe.panes`): every live terminal UI, the one it started in a tab joined to its session by the host. */
+  const listed = (sessionKey: string, nativeId: string, pane: typeof PANE, ref: string) => ({ ref, kind: 'claude-code', startedAt: 1, where: { mux: 'herdr', server: 'default', pane: pane.id }, pane, hosting: 'pane' as const, nativeId, conversationId: nativeId, state: 'idle', bound: true, sessionKey });
+  const handResume = (box: ReturnType<typeof boxA>, key: string) =>
+    box.fake.sessions.find((s) => s.args.sessionKey === key)!.queue.push({
+      ts: Date.now(),
+      level: 'detail',
+      audience: 'status',
+      durability: 'durable',
+      // The binding re-declares without the launch marker: a person resumed the conversation by hand in the tab.
+      body: { t: 'session.bound', nativeId: 'uuid-on-box-a', observe: { input: 'pane', answers: 'screen', interrupt: 'keys', fidelity: 'transcript', where: 'herdr w1:p3', pane: PANE } },
+    });
+
+  it('a hand resume of a tab agents-io opened stays pane, started by the host; a terminal a person opened in herdr is pane too, started by a person, with no observed in placement or caps; aio info says the same hosting word for both with no (adopted) #PL-1 #PL-9 #SI-3', async () => {
+    const box = boxA({ features: ['query', 'pane', 'observe.panes'] });
+    const w = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module, watched(box)]) });
+    const c = await w.client();
+    // (a) agents-io's tab, then a hand resume in it: the lane is open, no `aio tui` holds it.
+    const a = await c.createSession({ machine: 'box-a', pane: true, input: hi });
+    await until(() => w.gw.hub.log.read(a.sessionKey, 0).some((e) => e.body.t === 'turn.completed'));
+    handResume(box, a.sessionKey);
+    await until(() => w.gw.hub.log.read(a.sessionKey, 0).filter((e) => e.body.t === 'session.bound').length >= 2);
+    expect(w.gw.lanes.get(a.sessionKey)?.harnessOpen()).toBe(true);
+    // (b) a terminal a person opened by hand in herdr, listed on its machine, then followed here.
+    box.machine.observed = [listed('watched:one', 'native-by-hand', personPane, 'd_bbbbbbbbbb')];
+    await c.input('watched:one', 'hi');
+    await until(() => w.gw.hub.log.read('watched:one', 0).some((e) => e.body.t === 'turn.completed'));
+    box.machine.observed = [listed(a.sessionKey, 'uuid-on-box-a', PANE, 'd_aaaaaaaaaa'), listed('watched:one', 'native-by-hand', personPane, 'd_bbbbbbbbbb')];
+
+    const host = w.gw.sessions().find((s) => s.sessionKey === a.sessionKey)!;
+    const person = w.gw.sessions().find((s) => s.sessionKey === 'watched:one')!;
+    expect(host.placement).toMatchObject({ machine: 'box-a', hosting: 'pane', startedBy: 'host', running: true, pane: PANE });
+    expect(person.placement).toMatchObject({ machine: 'box-a', hosting: 'pane', startedBy: 'person', running: true, pane: personPane });
+    for (const s of [host, person]) {
+      expect(s.placement).not.toHaveProperty('observed');
+      if (s.caps) expect(s.caps).not.toHaveProperty('observed');
+    }
+    // Who started it changes no other word: the same column for both but the pane.
+    expect(placementColumn(host.placement!)).toMatch(/^box-a:~\/src\/app claude-code.* · pane herdr w1:p3$/);
+    expect(placementColumn(person.placement!)).toMatch(/^box-a:~\/src\/app claude-code · pane herdr w1:p4$/);
+
+    // (d) `aio info`: one hosting word for both, who started it on the `started` line only.
+    const machineLine = async (key: string) => {
+      const out = (await cli(['info', key, '--socket', w.config.socketPath])).out;
+      expect(out).not.toContain('(adopted)');
+      return { machine: out.split('\n').find((l) => l.startsWith('machine '))!, started: out.split('\n').find((l) => l.startsWith('started '))! };
+    };
+    const ih = await machineLine(a.sessionKey);
+    const ip = await machineLine('watched:one');
+    expect(ih.machine).toBe('machine    box-a · pane · running');
+    expect(ip.machine).toBe(ih.machine);
+    expect(ih.started).toContain(' by agents-io');
+    expect(ip.started).toContain(' by hand');
+  });
+
+  it('a tab agents-io opened whose lane closed on its idle timeout runs while its machine still lists it; gone from the list it does not #SI-7 #PL-9', async () => {
+    const box = boxA({ features: ['query', 'pane', 'observe.panes'] });
+    const w = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
+    const c = await w.client();
+    const a = await c.createSession({ machine: 'box-a', pane: true, input: hi });
+    await until(() => w.gw.hub.log.read(a.sessionKey, 0).some((e) => e.body.t === 'turn.completed'));
+    box.machine.observed = [listed(a.sessionKey, 'uuid-on-box-a', PANE, 'd_aaaaaaaaaa')];
+    expect(w.gw.placement(a.sessionKey)).toMatchObject({ hosting: 'pane', running: true });
+    const gw = w.gw as unknown as { lanes: Map<string, { harnessOpen(): boolean }>; closeLane(key: string, lane: unknown, reason: string): Promise<void> };
+    await gw.closeLane(a.sessionKey, gw.lanes.get(a.sessionKey), 'idle');
+    expect(gw.lanes.get(a.sessionKey)?.harnessOpen() ?? false).toBe(false);
+    // The agent still runs in its tab: the executor's pane scan says so, not the lane.
+    expect(w.gw.placement(a.sessionKey)).toMatchObject({ hosting: 'pane', running: true, pane: PANE });
+    // Matched by its conversation too, before the host joined the entry to its key.
+    box.machine.observed = [{ ...listed(a.sessionKey, 'uuid-on-box-a', PANE, 'd_aaaaaaaaaa'), sessionKey: undefined }];
+    expect(w.gw.placement(a.sessionKey).running).toBe(true);
+    box.machine.observed = [];
+    expect(w.gw.placement(a.sessionKey)).toMatchObject({ hosting: 'pane', running: false });
+    expect(w.gw.placement(a.sessionKey)).not.toHaveProperty('pane');
   });
 });

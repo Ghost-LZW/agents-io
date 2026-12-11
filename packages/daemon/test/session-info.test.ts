@@ -196,10 +196,11 @@ describe('session.info, LaunchRecord and session.started (#SI-3, #SI-6)', () => 
       instance: 'cc',
       client: 'sdk-ts',
       hosting: 'headless',
-      adopted: false,
       flags: ['--permission-mode', '--setting-sources'],
       envKeys: ['DEMO_TOKEN'],
     });
+    // Decision 68: who started it is no field of the event any more (an older log's `adopted` is still read).
+    expect(startedEvents1[0]!.body).not.toHaveProperty('adopted');
     // Rogue harness-emitted session.started was dropped.
     expect(startedEvents1.some((e) => (e.body as { machine?: string }).machine === 'evil')).toBe(false);
 
@@ -219,7 +220,8 @@ describe('session.info, LaunchRecord and session.started (#SI-3, #SI-6)', () => 
     expect(info1.launch.basis.modelId).toBe('reported');
     expect(info1.launch.effort).toBe('high');
     expect(info1.launch.hosting).toBe('headless');
-    expect(info1.launch.adopted).toBe(false);
+    expect(info1.launch.startedBy).toBe('host');
+    expect(info1.launch).not.toHaveProperty('adopted');
     expect(info1.launch.tab).toBe('none');
     expect(info1.launch.flags).toEqual(['--permission-mode', '--setting-sources']);
     expect(info1.launch.envKeys).toEqual(['DEMO_TOKEN']);
@@ -335,12 +337,13 @@ describe('session.info, LaunchRecord and session.started (#SI-3, #SI-6)', () => 
     seed('observe:m1/by-agent', { observed: true, by: 'agent:s:other' });
 
     const a = await w.client.sessionInfo({ sessionKey: 'observe:m1/by-owner' });
-    expect(a.launch.adopted).toBe(true);
+    // An older log's `adopted` reads as who started it (display only).
+    expect(a.launch.startedBy).toBe('person');
     expect([a.launch.by, a.launch.basis.by]).toEqual(['owner', 'recorded']);
     const b = await w.client.sessionInfo({ sessionKey: 'observe:m1/by-none' });
     expect([b.launch.by, b.launch.basis.by]).toEqual(['owner', 'inferred']);
     const c = await w.client.sessionInfo({ sessionKey: 's:hosted-by-owner' });
-    expect(c.launch.adopted).toBe(false);
+    expect(c.launch.startedBy).toBe('host');
     expect([c.launch.by, c.launch.basis.by]).toEqual([a.launch.by, a.launch.basis.by]);
     const d = await w.client.sessionInfo({ sessionKey: 'observe:m1/by-agent' });
     expect([d.launch.by, d.launch.basis.by]).toEqual(['agent', 'recorded']);

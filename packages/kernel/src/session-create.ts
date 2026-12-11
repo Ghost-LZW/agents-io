@@ -53,6 +53,12 @@ export interface PlaceRecord {
    * `pane: true`, machine defaults, and event-started sessions so a start-time tab failure falls back to headless.
    */
   pane?: { label?: string; required?: true };
+  /**
+   * Its first open followed a conversation a module found running (`lanes.open` with `place` and
+   * `resume`: a terminal a person started, adopted). Who started it, for display only
+   * (`Placement.startedBy`, decision 68): nothing branches on it.
+   */
+  followed?: true;
 }
 
 export const placeFlag = (sessionKey: string): string => `place:${sessionKey}`;

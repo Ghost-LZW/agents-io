@@ -22,9 +22,6 @@
     "readOnly": {
       "type": "boolean"
     },
-    "observed": {
-      "type": "boolean"
-    },
     "steer": {
       "anyOf": [
         {

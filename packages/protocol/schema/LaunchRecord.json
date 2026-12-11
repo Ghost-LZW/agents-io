@@ -10,7 +10,7 @@
     "cwd",
     "harness",
     "hosting",
-    "adopted",
+    "startedBy",
     "tab",
     "modelId",
     "effort",
@@ -101,10 +101,15 @@
         }
       ]
     },
-    "adopted": {
+    "startedBy": {
       "anyOf": [
         {
-          "type": "boolean"
+          "const": "host",
+          "type": "string"
+        },
+        {
+          "const": "person",
+          "type": "string"
         },
         {
           "const": "unknown",

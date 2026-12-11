@@ -2775,9 +2775,6 @@
                 "note": {
                   "type": "string"
                 },
-                "origin": {
-                  "type": "string"
-                },
                 "starting": {
                   "type": "boolean"
                 },
@@ -3091,9 +3088,6 @@
                   "type": "string"
                 }
               ]
-            },
-            "adopted": {
-              "type": "boolean"
             },
             "tab": {
               "type": "object",

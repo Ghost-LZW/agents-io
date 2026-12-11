@@ -62,6 +62,8 @@ export type IndexedStart = Omit<BodyOf<'session.started'>, 't'> & {
   at?: number;
   /** True when synthesized from pre-feature events (without a `session.started` event). */
   synthesized?: true;
+  /** An older log's `session.started.adopted` (a terminal a person started; no part of the event's shape now, decision 68): read for display only. */
+  adopted?: boolean;
 };
 
 /**

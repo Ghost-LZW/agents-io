@@ -2269,7 +2269,8 @@ export function formatInfoLines(r: SessionInfoAnswer): string[] {
   const head = r.sessionKey ? `session    ${r.sessionKey}` : `native     ${r.machine}/${l.harness.kind}/${r.nativeId ?? 'unknown'}`;
   lines.push(head);
   const running = r.running === true ? 'running' : r.running === false ? 'not running' : 'unknown';
-  lines.push(`machine    ${r.machine} · ${l.hosting}${l.adopted === true ? ' (adopted)' : ''} · ${running}`);
+  // One hosting word whoever started it (decision 68); who did is said on the `started` line, display only.
+  lines.push(`machine    ${r.machine} · ${l.hosting} · ${running}`);
   const liveTab = r.placement?.tab;
   const fmtTab = (t: NonNullable<SessionInfoAnswer['placement']>['tab']) => {
     if (!t) return '';
@@ -2299,7 +2300,11 @@ export function formatInfoLines(r: SessionInfoAnswer): string[] {
   if (l.agent) lines.push(`agent      ${l.agent} · by ${l.by}`);
   else lines.push(`by         ${l.by}`);
   const fmtTs = (v: number | 'unknown') => (typeof v === 'number' ? new Date(v).toISOString() : v);
-  lines.push(`started    ${fmtTs(l.startedAt)} · active ${fmtTs(l.lastActiveAt)}`);
+  // An older daemon said `adopted` instead of `startedBy`.
+  const legacyAdopted = (l as { adopted?: unknown }).adopted;
+  const startedBy = l.startedBy ?? (legacyAdopted === true ? 'person' : legacyAdopted === false ? 'host' : 'unknown');
+  const startedByText = startedBy === 'host' ? ' by agents-io' : startedBy === 'person' ? ' by hand' : '';
+  lines.push(`started    ${fmtTs(l.startedAt)}${startedByText} · active ${fmtTs(l.lastActiveAt)}`);
   if (l.flags !== 'unknown') lines.push(`flags      ${l.flags.length ? l.flags.join(', ') : '(none)'}`);
   else lines.push(`flags      unknown`);
   if (l.envKeys !== 'unknown') lines.push(`env keys   ${l.envKeys.length ? l.envKeys.join(', ') : '(none)'}`);

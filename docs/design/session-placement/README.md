@@ -165,9 +165,12 @@ observe-only increments 4 and 5; nothing else here waits on another design.
   person types `/model` in the pane, the transcript records that command and the session writes
   `config.changed { model: "id:<id>", modelSource: "id", by: "terminal" }` (§5.2), so placement never
   shows a name the pane no longer runs; a fallback model or a subagent's model is not a switch.
-- **`hosting`** says what runs the harness: `headless` (agents-io's adapter, no terminal), `pane`
-  (agents-io started the harness's own terminal UI in a herdr tab, §5), `terminal` (a person started
-  it by hand; `observed: true`). Absent on an older host: read `observed`.
+- **`hosting`** says what runs the harness, the physical fact only (decision 68): `headless`
+  (agents-io's adapter, no terminal), `pane` (the harness's own terminal UI in a pane the executor
+  reports, whoever started it: in a herdr tab agents-io opened, §5, or one a person opened), `terminal`
+  (its terminal UI with no pane in reach: `aio tui`, a terminal outside a multiplexer). Who started it
+  is `startedBy` (`host` | `person`), display only. An older host said `terminal` and `observed: true`
+  for a person's.
 - **`machine`** is always a name. `self` and `hostname` let a display join its own notion of a
   computer to agents-io's without agents-io knowing the display.
 - **`cwd`** is never an absolute home path from another machine: the executor shortens it, as it does
@@ -2301,20 +2304,23 @@ differences and the choices the design left open:
   screen with `starting: true`, then again without it once ready), not at the bind; `session.ready
   { model }` whenever the transcript's main-thread model changes, so `placement.modelId` follows it.
   The first turn the transcript opens after the launch takes the host turn's id (its receipt; no
-  text comparison). A pane-hosted session has `placement.observed: false`, its model fields, the
-  pane, `caps.readOnly`, and no `SessionInfo.observed`. Its lane reads its declaration from the log
+  text comparison). A pane-hosted session has `placement.hosting: "pane"` and `startedBy: "host"`, its model
+  fields, the pane, `caps.readOnly`, as a terminal a person started has them with `startedBy:
+  "person"` (decision 68; `placement.observed` and `caps.observed` are gone). Its lane reads its declaration from the log
   after a daemon restart (`observable`, from the `place:` record's `pane`), so typed input is refused
   `read_only: type in herdr w1:p3; input from here comes next` before it reaches the machine; the
   executor answers any later `startTurn` `input_unavailable`.
-- **The observed list** does not offer the launched process while it holds the launched
-  conversation: discovery hides it (`launched`, from the journals' `launch` records: the uuid and
+- **The observed list** lists the launched process as every terminal is, bound to the conversation
+  it was launched on (decision 68: `placement.running` of every terminal UI comes from this list;
+  the host joins the entry to its session, `sessionKey`, as the session that drives that
+  conversation), and never offers it: the binder never makes it a candidate or adopts it (discovery
+  hides it from the binder (`launched`, from the journals' `launch` records: the uuid and
   the pid it runs as, the tab's shell pid, which the launcher and the terminal UI keep) when a
   process of that pid names the uuid by its argv (`--session-id`, there from the start, so also at a
   startup screen before any registry file) or by its explicit id, and while it has no explicit id
   yet. This holds across an executor restart. Once its explicit id names another conversation (a
   `/clear`, a `/resume`) it is listed as any process is (decision 68). Another process holding the uuid (a `claude --resume <uuid>` typed by hand once
-  the pane's agent exited) is the person's, as for any excluded id. It is hidden instead of listed
-  bound with its session key (that listing comes with `machines[].pane`, step 1b).
+  the pane's agent exited) is the person's, as for any excluded id.
 - **A failed start.** The first message must be text (a turn whose input has an image, a file or
   no text is refused `input_unavailable` and nothing starts: the next message starts it); a first
   message over 16 KiB or no `claude` on the PATH is `pane_start_failed` with nothing typed, and the
@@ -2431,10 +2437,15 @@ with these differences and the choices the design left open:
   tab, else `· pane (not running)` (before its first message, after it exited or did not start);
   `/status` likewise `· in herdr w1:p3 (started by agents-io)` or `· in a herdr tab (not
   running)`. `aio executor list` adds `pane: herdr ready (default headless)`.
-- **`placement.hosting`**: `pane` for a session created in a tab (its `place:` record) or whose
-  binding says `origin: "pane"`; `terminal` for an observed one and for one whose terminal UI
-  `aio tui` holds now; else `headless`. **`placement.pane`** of a pane-hosted session is said only
-  while its binding is live (its lane's harness session is open on this host, PL-1): the index's
+- **`placement.hosting`** (decision 68: the physical fact, whoever started it): `pane` for a
+  terminal UI in a pane the executor reports (a session created in a tab, its `place:` record or the
+  binding the host launched; a terminal a person opened in herdr; a hand resume in either, which
+  changes nothing); `terminal` for a terminal UI with no reachable pane (`aio tui` holds it now, a
+  terminal outside a multiplexer); else `headless`. Who started it is `placement.startedBy`
+  (`host` | `person`), for display only. **`placement.running`** of every terminal UI is its
+  machine's latest `observed` list (above), not the lane: a lane closed by its idle timeout while
+  the agent still runs in its tab is `running: true`. **`placement.pane`** is said only
+  while the terminal runs there (PL-1): the index's
   pane of one that exited or never started is not shown, as herdr may have given that id to
   another tab (step 1c's `session.placed` with `pane: null` makes the closed state durable). After
   a host restart it shows again once the lane reopens. The `terminal` case of a pane session held

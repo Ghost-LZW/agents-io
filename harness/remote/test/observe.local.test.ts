@@ -1000,14 +1000,15 @@ describe('adopting a terminal agent the host already follows (observe-only §2.3
     expect(vDup.note).toBe('the same conversation is open in another terminal');
     expect(vDriven.drivenSession).toBe('s:dev:driven1');
 
-    // Single predicate: none of these 3 can be adopted right now, so NONE may show bound=true in placementMachines or "yes" in renderObserved.
+    // Single predicate: none of these 3 can be adopted right now, so NONE may show bound=true in placementMachines or "yes" in renderObserved,
+    // except the one holding a driven session's conversation: that session's (decision 68), listed under its key, as an adopted one is.
     const pm = placementMachines(h.host).find((x) => x.name === 'box-a')!;
-    for (const pObs of pm.observed ?? []) {
+    for (const pObs of (pm.observed ?? []).filter((x) => x.ref !== 'd_pane_drv')) {
       expect(pObs.bound).toBe(false);
       expect(pObs.chat?.status).toBe('not_readable');
     }
     expect(pm.observed!.find((x) => x.ref === 'd_pane_dup')?.note).toBe('the same conversation is open in another terminal');
-    expect(pm.observed!.find((x) => x.ref === 'd_pane_drv')?.chat).toMatchObject({ status: 'not_readable', reason: 'native_in_use' });
+    expect(pm.observed!.find((x) => x.ref === 'd_pane_drv')).toMatchObject({ bound: true, sessionKey: 's:dev:driven1', nativeId: idDriven, chat: { status: 'adopted' }, hosting: 'pane' });
 
     const table = renderObserved(views);
     expect(table).not.toMatch(/d_pane_bound[^\n]*\byes\b/);

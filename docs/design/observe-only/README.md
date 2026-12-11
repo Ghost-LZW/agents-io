@@ -1716,14 +1716,21 @@ Every adopted native transcript projects into the same `SessionEvent` stream a h
 | Running state | Yes: open turn + herdr `agent_status` + registry status | Yes: open `task_started` turn + herdr `agent_status` | Yes: open turn + `RUNNING` step status + herdr `agent_status` + `session.ready` model from `PLANNER_RESPONSE.model` |
 | Terminal input / cards / stop | Yes in herdr panes (`PaneInput` OV-4, `PaneCards` OV-5, Esc stop); read-only elsewhere | Yes in herdr panes (`PaneInput` OV-4 with `readCodexScreen` / `[Pasted Content N chars]` / `codexInputLine`, `PaneCards` OV-5 with `readCodexMenu`, Esc stop); read-only elsewhere | Yes in herdr panes (`PaneInput` OV-4 with `readAgyScreen` / `agyInputLine`, `PaneCards` OV-5 with `readAgyMenu`, Esc stop); read-only elsewhere |
 
-### 15.5 Listing and placement: `hosting: "terminal"` and `chat` availability
+### 15.5 Listing and placement: `hosting` and `chat` availability
 
 Every observed list entry (`PlacementObserved` in `machines[].observed[]`), every session
 `Placement` (`sessions.list`, `session.subscribe`, `session.create`, `session.adopt`), and every
 `PastSession` (`sessions.past`) carries:
 
-- **`hosting`**: `"terminal"` on every `PlacementObserved` (hand-opened terminal agent), and
-  `"headless" | "pane" | "terminal"` on `Placement` (`"unknown"` allowed on non-live `PastSession`).
+- **`hosting`** (decision 68: the physical fact, whoever started it): `"pane"` on a
+  `PlacementObserved` in a multiplexer pane, else `"terminal"`; `"headless" | "pane" | "terminal"`
+  on `Placement`, where a terminal agent followed in a herdr pane is `"pane"` as one agents-io
+  started there is (`"unknown"` allowed on non-live `PastSession`). Who started it is
+  `Placement.startedBy` (`"person"` for one followed here), display only; `Placement.observed` and
+  `SessionCaps.observed` are gone, and `ObserveDeclaration.origin` is no part of the shape (an
+  executor still marks the binding it launched, for older hosts). The list also has the terminals
+  agents-io started in tabs, with the `sessionKey` of the session that drives them and `chat`
+  `adopted`, so `placement.running` is one rule for every terminal UI.
 - **`chat`**: `{ status: "adopted" | "adoptable" | "not_readable", reason?, message? }`:
   - `adopted`: a host session exists and projects the conversation (`sessionKey` present).
   - `adoptable`: bound to a readable transcript on a ready machine; calling `session.adopt` will

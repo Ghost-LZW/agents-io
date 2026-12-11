@@ -186,7 +186,8 @@ describe('session placement on the executors side', () => {
           modelId: 'model-x',
           state: 'idle',
           input: 'pane',
-          hosting: 'terminal',
+          // Decision 68: in a pane, whoever started it.
+          hosting: 'pane',
           bound: true,
           sessionKey: key,
           chat: { status: 'adopted' },

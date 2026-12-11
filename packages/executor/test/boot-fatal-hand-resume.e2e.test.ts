@@ -20,8 +20,8 @@ import { psText } from './observe/helpers.js';
  * 3. Send a turn so the executor's real `paneHow` + real `Discovery.heldBy` follows the hand-opened
  *    pane (`hand: true`) and writes `session.bound` with `observe` lacking `origin: "pane"` into
  *    `log.sqlite` (`session_index` now holds both `pane_json` and `observe_json` without `"origin"`).
- * 4. Restart `aio serve`: verify startup succeeds, the session stays host-driven (`observed: false`,
- *    `hosting: "terminal"`, `pane: w1:p9`) with its agent intact, no duplicate `observe:` session is
+ * 4. Restart `aio serve`: verify startup succeeds, the session stays host-driven (`startedBy: "host"`,
+ *    `hosting: "pane"`, `pane: w1:p9`) with its agent intact, no duplicate `observe:` session is
  *    created, and a new turn runs through `w1:p9`.
  * 5. Simulate an already-damaged host whose `daemon_session_agents` pin was deleted by an earlier
  *    release: restart `aio serve`, verify the pin is restored idempotently from placement history,
@@ -317,12 +317,12 @@ describe('driven pane session resumed by hand in another terminal survives daemo
     const listDuringHand = JSON.parse((await cli(['sessions', '--json'])).out) as SessionInfo[];
     const infoDuringHand = listDuringHand.find((s) => s.sessionKey === key)!;
     expect(infoDuringHand.placement).toMatchObject({
-      observed: false,
-      hosting: 'terminal',
+      startedBy: 'host',
+      hosting: 'pane',
       pane: { mux: 'herdr', server: 'default', id: handPane },
     });
     const textLine = (await cli(['sessions'])).out.split('\n').find((l) => l.startsWith(key))!;
-    expect(textLine).toContain(`· terminal herdr ${handPane}`);
+    expect(textLine).toContain(`· pane herdr ${handPane}`);
     expect(listDuringHand.filter((s) => s.sessionKey.startsWith('observe:'))).toEqual([]);
 
     // Verify `log.sqlite` literally holds the exact production row shape: pane_json + observe_json WITHOUT origin!
@@ -358,8 +358,8 @@ describe('driven pane session resumed by hand in another terminal survives daemo
       logs,
     );
     expect(afterRestart.placement).toMatchObject({
-      observed: false,
-      hosting: 'terminal',
+      startedBy: 'host',
+      hosting: 'pane',
       pane: { mux: 'herdr', server: 'default', id: handPane },
     });
 

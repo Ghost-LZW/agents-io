@@ -71,7 +71,8 @@ function boxA(o: { state?: 'ready' | 'away'; observed?: PlacementObserved[]; ado
         // A module agent is provided once the kernel is up (it cannot be during setup), as the executors module adopts terminals.
         start: async () => {
           if (o.adopt) k.agents.provide('watched', adapter('box-a', 'observe-claude', { cwdOf: () => '~/src/app' }));
-          if (o.adoptOn !== undefined) await k.lanes.open(o.adoptOn, k.agents.placed!('@box-a/observe-claude', 'claude-code'), { place: { instance: '@box-a/observe-claude' } });
+          // As the executors module adopts a terminal: placed on its observe instance, resuming the conversation it found.
+          if (o.adoptOn !== undefined) await k.lanes.open(o.adoptOn, k.agents.placed!('@box-a/observe-claude', 'claude-code'), { place: { instance: '@box-a/observe-claude' }, resume: 'native-on-box-a' });
         },
         placement: {
           machines: () => [machine],
@@ -207,7 +208,8 @@ describe('whether a harness process holds the session (session.running)', () => 
     await c.input('watched:one', 'hi');
     await settled(w, 'watched:one');
     const p = info(w, 'watched:one').placement!;
-    expect(p).toMatchObject({ machine: 'box-a', hosting: 'terminal', observed: true });
+    expect(p).toMatchObject({ machine: 'box-a', hosting: 'pane', startedBy: 'person' });
+    expect(p).not.toHaveProperty('observed');
     // Its `state` is what the agent is doing, not whether its process lives: an idle terminal runs.
     expect(p.running).toBe(true);
     box.machine.observed = [entry('running')];
@@ -226,7 +228,7 @@ describe('whether a harness process holds the session (session.running)', () => 
     const c = await w.client();
     await c.input('adopted:one', 'hi');
     await settled(w, 'adopted:one');
-    expect(info(w, 'adopted:one').placement).toMatchObject({ machine: 'box-a', hosting: 'terminal', observed: true, harness: { instance: '@box-a/observe-claude', target: 'observe-claude' } });
+    expect(info(w, 'adopted:one').placement).toMatchObject({ machine: 'box-a', hosting: 'pane', startedBy: 'person', harness: { instance: '@box-a/observe-claude', target: 'observe-claude' } });
     expect(w.gw.adminSessions().sessions.find((s) => s.sessionKey === 'adopted:one')).toMatchObject({ agent: 'coder' });
     // Its turn ran there, never on the agent's own harness.
     expect(w.gw.hub.log.read('adopted:one', 0).find((e) => e.body.t === 'turn.started')?.body).toMatchObject({ run: { harness: '@box-a/observe-claude' } });
@@ -291,7 +293,7 @@ describe('whether a harness process holds the session (session.running)', () => 
     await c.input('watched:cx', 'first');
     await settled(w, 'watched:cx');
     const p1 = info(w, 'watched:cx').placement!;
-    expect(p1.observed).toBe(true);
+    expect(p1.startedBy).toBe('person');
     expect(p1.modelId).toBeUndefined();
     const past1 = (await c.sessionsPast()).sessions.find((s) => s.hosted?.sessionKey === 'watched:cx')!;
     expect(past1.model).toBeUndefined();
@@ -394,8 +396,8 @@ describe('whether a harness process holds the session (session.running)', () => 
     const c = await w.client();
     for (const kind of kinds) {
       const key = `watched:exit-${kind}`;
-      await until(() => info(w, key)?.placement?.observed === true);
-      expect(info(w, key)).toMatchObject({ state: 'idle', live: true, placement: { running: true, observed: true } });
+      await until(() => info(w, key)?.placement?.startedBy === 'person');
+      expect(info(w, key)).toMatchObject({ state: 'idle', live: true, placement: { running: true, startedBy: 'person' } });
       expect(info(w, key).endedAt).toBeUndefined();
     }
 

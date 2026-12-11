@@ -263,7 +263,7 @@ describe('aio new --pane on another machine (session-placement §5, step 1a)', (
     expect(evs.filter((e) => e.body.t === 'input.consumed')).toHaveLength(1);
     const list = JSON.parse((await cli(['sessions', '--json'])).out) as SessionInfo[];
     const info = list.find((x) => x.sessionKey === key)!;
-    expect(info.placement).toMatchObject({ machine: 'box-a', pane: { mux: 'herdr', server: 'default', id: 'w1:p2' }, nativeId: uuid, observed: false, model: 'instance:claude', modelId: 'claude-e2e-model' });
+    expect(info.placement).toMatchObject({ machine: 'box-a', pane: { mux: 'herdr', server: 'default', id: 'w1:p2' }, nativeId: uuid, hosting: 'pane', startedBy: 'host', model: 'instance:claude', modelId: 'claude-e2e-model' });
     expect(info.caps).toMatchObject({ readOnly: false, input: 'limited' });
 
     // A model's key reached the harness's environment only: not the host's log, the executor's journal, herdr's argv.

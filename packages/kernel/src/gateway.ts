@@ -455,7 +455,7 @@ import { FeedDeliverer } from './feed-deliverer.js';
 import { KernelListen, type KernelListenDeps, type TargetInfo, type TimerResumeCheck } from './listen.js';
 import { SessionTokenStore } from './session-tokens.js';
 import { runCommand, type CommandHost, type CommandReply, type CommandTable } from './commands.js';
-import { capsLine, deriveSessionCaps, heldByTerminal } from './session-caps.js';
+import { capsLine, deriveSessionCaps, heldByTerminal, launchedHere } from './session-caps.js';
 import { LOCAL_MACHINE, formatContextUsage, readGitBranchSync, resolveSessionState, resumeCommandFor, shortenHome, whereLine } from './placement.js';
 import { SessionIndex, archiveChange, foldEventsToSessionFiles, type IndexPosition, type IndexRow, type IndexedStart } from './session-index.js';
 import { resolveSessionDiffFile, resolveSessionItemDiff } from './item-diff.js';
@@ -2879,7 +2879,7 @@ export class Gateway {
       provideAgent: (name, adapter) => gw().provideAgent(name, adapter),
       placedAgent: (instance, kind) => gw().placedAgent(instance, kind),
       openLane: async (key, agent, opts) => {
-        if (opts?.place !== undefined) gw().recordPlace(key, opts.place.instance);
+        if (opts?.place !== undefined) gw().recordPlace(key, opts.place.instance, opts.resume !== undefined);
         if (opts?.resume !== undefined) gw().moduleResume.set(key, opts.resume);
         if (opts?.cwd) gw().pinSessionCwd(key, opts.cwd);
         if (opts?.env) gw().setSessionEnv(key, opts.env);
@@ -4116,11 +4116,12 @@ export class Gateway {
    * (`@<machine>/<target>`), kept as a created session's is (`place:<key>`) when it has none, so its
    * turns run on that machine's placed adapter under its agent like any placed session's.
    */
-  private recordPlace(sessionKey: string, instance: string): void {
+  private recordPlace(sessionKey: string, instance: string, followed = false): void {
     if (this.placeRecord(sessionKey) !== undefined) return;
     const placed = parsePlacedInstance(instance);
     if (!placed) throw Object.assign(new Error(`lanes.open: place ${JSON.stringify(instance)} is not @<machine>/<target>`), { code: 'bad_request' });
-    const place: PlaceRecord = { machine: placed.machine, instance, target: placed.target };
+    // A first open onto a conversation a module found (`resume`): a terminal someone else started (display only, `startedBy`).
+    const place: PlaceRecord = { machine: placed.machine, instance, target: placed.target, ...(followed ? { followed: true as const } : {}) };
     this.records.setFlag(placeFlag(sessionKey), JSON.stringify(place));
   }
 
@@ -7529,7 +7530,7 @@ ${a.summary}` }],
       (key) => {
         if (key.startsWith('run:')) return;
         const row = this.index.get(key);
-        if (!row?.observe || row.observe.origin === 'pane') return;
+        if (!row?.observe || launchedHere(row.observe)) return;
         const bound = this.hub.snapshot(key).harness;
         if (!bound || Object.hasOwn(this.o.config.harnesses, bound) || parsePlacedInstance(bound) !== undefined) return;
         const pinned = this.records.agentOf(key);
@@ -9557,7 +9558,7 @@ ${a.summary}` }],
     } catch {
       placement = undefined;
     }
-    const observed = placement?.observed === true || this.moduleReopens(sessionKey, row);
+    const observed = this.heldByTerminal(sessionKey, row);
     const machine = placement?.machine ?? row?.machine ?? LOCAL_MACHINE;
     const place = this.placeRecord(sessionKey);
     const parsedPlaced = parsePlacedInstance(info.adapter.id);
@@ -9590,9 +9591,11 @@ ${a.summary}` }],
     }
 
     const client = started?.client ?? obsMatch?.client;
-    const hosting: 'headless' | 'pane' | 'terminal' = observed ? 'terminal' : placement?.hosting === 'pane' || place?.pane !== undefined ? 'pane' : 'headless';
-    const adopted = observed;
     const srcTab = started?.tab ?? obsMatch?.tab;
+    // `Placement.hosting`'s physical rule (decision 68): a terminal UI in a pane is `pane`, whoever started it (one followed
+    // as it opens may not have declared its pane yet: its machine's list says where it runs).
+    let hosting: 'headless' | 'pane' | 'terminal' = placement?.hosting ?? (observed ? 'terminal' : place?.pane !== undefined ? 'pane' : 'headless');
+    if (hosting !== 'pane' && this.takeovers.get(sessionKey)?.takeover.connected !== true && (srcTab !== undefined || obsMatch?.pane !== undefined)) hosting = 'pane';
     const tab = srcTab
       ? {
           mux: 'herdr' as const,
@@ -9648,7 +9651,6 @@ ${a.summary}` }],
       ...(version !== undefined ? { version, versionFrom } : {}),
       ...(client !== undefined ? { client } : {}),
       hosting,
-      adopted,
       ...(tab !== undefined ? { tab } : {}),
       ...(cwd !== undefined ? { cwd } : {}),
       ...(placement?.model !== undefined ? { modelName: placement.model } : {}),
@@ -9793,7 +9795,7 @@ ${a.summary}` }],
       );
       const transcriptPath = nativeMeta?.transcriptPath ? shortenHome(nativeMeta.transcriptPath) : undefined;
       const restoreFailure = this.activeRestoreFailure(key) ?? snapshotFailure;
-      const curState = restoreFailure ? 'error' : placement?.observed && row?.endedAt !== undefined && placement.running !== true ? 'ended' : snap.state;
+      const curState = restoreFailure ? 'error' : row?.endedAt !== undefined && placement?.running !== true ? 'ended' : snap.state;
       const resolvedState = resolveSessionState({
         state: curState,
         placement,
@@ -9872,7 +9874,7 @@ ${a.summary}` }],
       obsHit !== undefined
         ? resolveSessionState({
             state: obsHit.state === 'running' ? 'running' : obsHit.state === 'requires_action' ? 'requires_action' : 'idle',
-            placement: { machine, self: machine === LOCAL_MACHINE, hosting: 'terminal', observed: true, running: true },
+            placement: { machine, self: machine === LOCAL_MACHINE, hosting: obsHit.pane ? 'pane' : 'terminal', startedBy: 'person', running: true },
             pendingRequests: obsHit.state === 'requires_action' ? 1 : 0,
             lastAt: meta.lastAt,
           })
@@ -10310,7 +10312,7 @@ ${a.summary}` }],
   ): string | undefined {
     const place = this.placeRecord(sessionKey);
     const machine = placement?.machine ?? place?.machine ?? row?.machine ?? LOCAL_MACHINE;
-    if (machine !== LOCAL_MACHINE || placement?.observed === true) {
+    if (machine !== LOCAL_MACHINE || this.heldByTerminal(sessionKey, row)) {
       return (place && place.machine === machine ? place.cwd : undefined) ?? placement?.cwd ?? row?.cwd;
     }
     return this.laneInfo.get(sessionKey)?.cwd ?? place?.cwd ?? placement?.cwd ?? row?.cwd ?? this.indexTables(sessionKey).cwd;
@@ -15457,9 +15459,9 @@ ${a.summary}` }],
     const placement = this.placementOf(sessionKey, s.harness, row);
     const titled = this.titleOf(sessionKey, row);
     const restoreFailure = this.activeRestoreFailure(sessionKey) ?? snapshotFailure;
-    // A terminal a person opened holds it now (`placement.observed`), whoever started it (decision 68).
-    const observed = placement.observed ? bound : undefined;
-    const state = restoreFailure ? 'error' : placement.observed && row?.endedAt !== undefined && placement.running !== true ? 'ended' : s.state;
+    // A terminal agents-io did not open holds it now, whoever started it (decision 68).
+    const observed = this.heldByTerminal(sessionKey, row) ? bound : undefined;
+    const state = restoreFailure ? 'error' : row?.endedAt !== undefined && placement.running !== true ? 'ended' : s.state;
     const resolvedState = resolveSessionState({
       state,
       placement,
@@ -15512,7 +15514,7 @@ ${a.summary}` }],
    */
   private observeBound(sessionKey: string, row: IndexRow | undefined = this.index.get(sessionKey)): { nativeId: string; observe: ObserveDeclaration } | undefined {
     if (!row?.observe) return undefined;
-    if (row.observe.origin !== 'pane' && !this.moduleReopens(sessionKey, row) && this.lanes.get(sessionKey)?.harnessOpen() !== true) return undefined;
+    if (!launchedHere(row.observe) && !this.moduleReopens(sessionKey, row) && this.lanes.get(sessionKey)?.harnessOpen() !== true) return undefined;
     return { nativeId: row.observeNative ?? '', observe: row.observe };
   }
 
@@ -15547,7 +15549,7 @@ ${a.summary}` }],
     const byPrefix = [...this.moduleAgents.entries()].find(([n]) => sessionKey.startsWith(`${n}:`))?.[1];
     if (byPrefix) return byPrefix;
     const row = this.index.get(sessionKey);
-    if (row?.observe === undefined || row.observe.origin === 'pane' || this.hostOwned(sessionKey, row)) return undefined;
+    if (row?.observe === undefined || launchedHere(row.observe) || this.hostOwned(sessionKey, row)) return undefined;
     const bound = this.hub.snapshot(sessionKey).harness;
     return bound && parsePlacedInstance(bound) ? this.moduleAgent(bound) : undefined;
   }
@@ -15570,14 +15572,14 @@ ${a.summary}` }],
     if (this.records.launchOf(sessionKey) !== undefined) return true;
     if (this.records.agentOf(sessionKey) !== undefined) return true;
     if (row?.agent !== undefined) return true;
-    if (row?.observe?.origin === 'pane') return true;
+    if (launchedHere(row?.observe)) return true;
     return false;
   }
 
   /**
    * Whether a terminal agents-io did not open holds the session now: a module's agent follows it
    * (`moduleReopens`), or the declaration of the binding that holds it says so (`heldByTerminal`).
-   * `placement.observed`, `SessionInfo.observed`, `TargetInfo.observed`, how a rule item reaches it:
+   * `SessionInfo.observed`, `TargetInfo.observed`, how a rule item reaches it:
    * the same for a session the host started and one a person opened (decision 68).
    */
   private heldByTerminal(sessionKey: string, row: IndexRow | undefined = this.index.get(sessionKey)): boolean {
@@ -15649,10 +15651,8 @@ ${a.summary}` }],
     // still has a machine and a hosting kind; only `harness` is left out (it is already optional).
     const instance = provided ? provided.adapter.id : (run?.harness ?? (boundHarness || undefined));
     const place = instance !== undefined ? this.placeFor(sessionKey, instance, provided) : undefined;
-    // A module's agent runs it (its machine's observed list says whether it runs, it runs what the person chose there).
+    // A module's agent runs it (it runs what the person chose there).
     const observed = this.moduleReopens(sessionKey, row);
-    // A terminal agents-io did not open holds it now, whoever started it (decision 68).
-    const terminal = this.heldByTerminal(sessionKey, row);
     // SI-1: the machine, in order. `place` is what the session's own adapter says; after it, what the
     // session's records name, so a session that ran elsewhere is never listed as this machine's
     // because the executors module is down or its machine was un-enrolled. `local` only when nothing
@@ -15686,41 +15686,30 @@ ${a.summary}` }],
     let nativeId = (observed ? row?.observeNative : undefined) ?? (instance !== undefined ? row?.natives[instance] : undefined);
     if (nativeId !== undefined && place?.machineId !== undefined && nativeId.startsWith(`${place.machineId}/`)) nativeId = nativeId.slice(place.machineId.length + 1);
     const effort = observed ? undefined : (run?.effort ?? chosen.effort);
-    // Feature `session.pane`: what runs the harness. A pane-hosted session is one created in a tab (`place:` with `pane`), or one whose binding says agents-io started it there;
-    // a session whose terminal UI `aio tui` holds, or that a terminal a person opened holds now, runs in `'terminal'`.
-    const panePlaced = !observed && (row?.observe?.origin === 'pane' || (!taskRun && placeBox.value?.pane !== undefined));
-    const hosting: Placement['hosting'] = terminal || this.takeovers.get(sessionKey)?.takeover.connected ? 'terminal' : panePlaced ? 'pane' : 'headless';
+    // Feature `session.pane` (decision 68): what runs the harness, the physical fact only, whoever started it. A terminal UI
+    // is what the binding that holds the session declares (`observe`; a later binding without one clears it), the tab
+    // agents-io placed it in (`place:` with `pane`), or what a module's agent follows. In a pane when one is known for it;
+    // `terminal` when none is (`aio tui` holds it now, or a terminal outside a multiplexer). A hand resume changes nothing.
+    const laneOpen = this.lanes.get(sessionKey)?.harnessOpen() === true;
+    const takeover = this.takeovers.get(sessionKey)?.takeover.connected === true;
+    const placedInPane = !taskRun && placeBox.value?.pane !== undefined;
+    const tui = observed || row?.observe !== undefined || placedInPane;
     const version = row?.start?.version ?? (instance !== undefined ? this.instanceVersion.get(instance) : undefined);
-    const machinesList = observed && !fallback && state !== 'away' && row?.endedAt === undefined ? this.machineList() : undefined;
-    const running = this.runningOf(sessionKey, { observed, state, fallback, machine, observeNative: row?.observeNative, endedAt: row?.endedAt, machines: machinesList });
-    const liveMachine =
-      observed && running === true
-        ? (machinesList ?? this.machineList()).find((x) => x.name === machine && x.observeTrusted !== false)
-        : undefined;
-    const bareObserveNative = authoritativeConversationId(row?.observeNative, liveMachine?.machineId ?? place?.machineId);
-    const liveObsEntry = liveMachine?.observed?.find((e) => {
-      if (e.sessionKey === sessionKey) return true;
-      if (bareObserveNative === undefined) return false;
-      const obsId =
-        authoritativeConversationId(e.conversationId, liveMachine.machineId) ??
-        authoritativeConversationId(e.nativeId, liveMachine.machineId);
-      return obsId === bareObserveNative;
-    });
-    // PL-1: the pane agents-io started is said only while its binding is live (open on this host); one that exited or never
-    // started is not shown (herdr may have given its id to another tab since). For a live observed session, prefer the live
-    // observed pane so pane moves are reflected immediately.
-    const paneShown =
-      (liveObsEntry?.pane ? liveObsEntry.pane : undefined) ??
-      (row?.pane && (!panePlaced || this.lanes.get(sessionKey)?.harnessOpen() === true) ? row.pane : undefined);
+    // SI-7: every terminal UI runs while its machine's latest `observed` list (the executor's pane scan) has it.
+    const machinesList = tui && !fallback && state !== 'away' && !(observed && row?.endedAt !== undefined) ? this.machineList() : undefined;
+    const conversations = [row?.observeNative, nativeId];
+    const running = this.runningOf(sessionKey, { tui, observed, launched: launchedHere(row?.observe) || placedInPane, state, fallback, machine, conversations, pane: row?.pane, endedAt: row?.endedAt, machines: machinesList });
+    const liveMachine = tui && running === true ? (machinesList ?? this.machineList()).find((x) => x.name === machine && x.observeTrusted !== false) : undefined;
+    const liveObsEntry = liveMachine ? observedEntryOf(liveMachine, sessionKey, conversations, row?.pane) : undefined;
+    // PL-1: a pane is said only while the terminal runs there (herdr may have given its id to another tab since); the live
+    // entry's first, so a moved pane shows at once.
+    const paneShown = liveObsEntry?.pane ?? (row?.pane && (running === true || (running === undefined && (laneOpen || !placedInPane))) ? row.pane : undefined);
+    const hosting: Placement['hosting'] = takeover ? 'terminal' : !tui ? 'headless' : paneShown || row?.pane || placedInPane || row?.observe?.pane ? 'pane' : 'terminal';
     let tabShown: Placement['tab'];
     if (running === true) {
-      if (observed) {
-        // Live observation is authoritative (including when it has no tab: never resurrect a stale recorded tab).
-        if (liveObsEntry) {
-          if (liveObsEntry.tab) tabShown = { ...liveObsEntry.tab };
-        } else if (row?.start?.tab && (paneShown === undefined || row.start.tab.pane === undefined || row.start.tab.pane === paneShown.id)) {
-          tabShown = { ...row.start.tab };
-        }
+      // Live observation is authoritative (including when it has no tab: never resurrect a stale recorded tab).
+      if (liveObsEntry) {
+        if (liveObsEntry.tab) tabShown = { ...liveObsEntry.tab };
       } else if (hosting === 'pane' && row?.start?.tab && (paneShown === undefined || row.start.tab.pane === undefined || row.start.tab.pane === paneShown.id)) {
         tabShown = { ...row.start.tab };
       }
@@ -15755,7 +15744,8 @@ ${a.summary}` }],
       ...(chosen.mode !== undefined ? { mode: chosen.mode } : {}),
       ...(nativeId !== undefined ? { nativeId } : {}),
       ...(conversationId !== undefined ? { conversationId } : {}),
-      observed: terminal,
+      // Who started it (decision 68), display only.
+      startedBy: this.startedBy(sessionKey, row, observed),
       chat: { status: 'adopted' as const },
       // Launch material (PL-12): what its latest launch got, as its log says (the index); never the text.
       ...(row?.launch ? { launchMaterial: { ...row.launch, ...(row.launch.ignored ? { ignored: [...row.launch.ignored] } : {}) } } : {}),
@@ -15765,39 +15755,47 @@ ${a.summary}` }],
   /**
    * Feature `session.running` (SI-7): whether a process of the session's harness holds it now, from
    * what this host already holds. Synchronous and local: a listing never queries a machine for it.
-   * Undefined means "cannot be told", and is left out of `placement` rather than guessed:
+   * One rule per physical kind (decision 68): a terminal UI (`tui`), whoever started it, runs while its
+   * machine's latest `observed` list (the executor's pane scan) has it; a headless one while its lane
+   * holds its harness open. Undefined means "cannot be told", and is left out of `placement` rather
+   * than guessed:
    *  - its machine is away (this host's binding state is stale), or only a fallback names the machine
    *    (§1.2: nothing of that machine can be read now);
-   *  - an adopted terminal agent whose machine sends no `observed` list at all (no observe there).
+   *  - a terminal UI whose machine sends no `observed` list at all (no observe there).
    */
-  private runningOf(sessionKey: string, o: { observed: boolean; state: 'ready' | 'away' | undefined; fallback: boolean; machine: string; observeNative: string | undefined; endedAt?: number; machines?: PlacementMachine[] }): boolean | undefined {
-    // Once an observed session has recorded `session_ended` (and not been re-bound since), it is known not running even if its machine is now away.
+  private runningOf(sessionKey: string, o: { tui: boolean; observed: boolean; launched: boolean; state: 'ready' | 'away' | undefined; fallback: boolean; machine: string; conversations: (string | undefined)[]; pane?: ObservePane; endedAt?: number; machines?: PlacementMachine[] }): boolean | undefined {
+    // Once a followed terminal has recorded `session_ended` (and not been re-bound since), it is known not running even if its machine is now away.
     if (o.observed && o.endedAt !== undefined) return false;
     if (o.fallback || o.state === 'away') return undefined;
     // `aio tui` holds the session in a person's terminal: that terminal is the process running it.
     if (this.takeovers.get(sessionKey)?.takeover.connected) return true;
-    if (o.observed) {
-      // An adopted agent runs while its machine's latest `observed` list still has it, whatever its
-      // `state` (an idle adopted terminal runs); the executor lists only live ones. Matched by the key
-      // it was adopted under, else by the native id its binding carries.
+    if (o.tui) {
+      // It runs while its machine's latest `observed` list still has it, whatever its `state` (an idle terminal runs); the
+      // executor lists only live ones, those it started in a tab too. Matched by the key it is listed under, else by the
+      // conversation its binding carries, else by the pane its binding declared.
       const m = (o.machines ?? this.machineList()).find((x) => x.name === o.machine);
+      // An executor older than `observe.panes` lists none of the tabs it started: for one of those, its lane here says, as before.
+      if (o.launched && !((o.machine === LOCAL_MACHINE ? this.execFeaturesOf(LOCAL_MACHINE) : m?.features) ?? []).includes(EXEC_FEATURES.observePanes) && (m === undefined || !observedEntryOf(m, sessionKey, o.conversations, o.pane))) {
+        return this.lanes.get(sessionKey)?.harnessOpen() === true;
+      }
       if (m === undefined || m.state === 'away' || m.observed === undefined) return undefined;
-      const bareObserveNative = authoritativeConversationId(o.observeNative, m.machineId);
-      if (
-        m.observed.some((e) => {
-          if (e.sessionKey === sessionKey) return true;
-          if (bareObserveNative === undefined) return false;
-          const obsId =
-            authoritativeConversationId(e.conversationId, m.machineId) ??
-            authoritativeConversationId(e.nativeId, m.machineId);
-          return obsId === bareObserveNative;
-        })
-      ) return true;
+      if (observedEntryOf(m, sessionKey, o.conversations, o.pane)) return true;
       return m.observeTrusted === false ? undefined : false;
     }
-    // Headless, and a tab agents-io opened: the lane that drives it, here (a remote session's lane is
-    // this host's too: its adapter holds the binding). A lane closed by its idle timeout is false.
+    // Headless: the lane that drives it, here (a remote session's lane is this host's too: its adapter holds the binding).
+    // A lane closed by its idle timeout is false.
     return this.lanes.get(sessionKey)?.harnessOpen() === true;
+  }
+
+  /**
+   * Who started a session (decision 68), for display only (`placement.startedBy`, `aio info`): a person
+   * when a module follows a terminal for it, when its first open resumed a conversation a module found
+   * (its place record, `lanes.open` with `place` and `resume`: an adopted terminal), or as an older
+   * record said (`adopted`); else the host. Nothing branches on it.
+   */
+  private startedBy(sessionKey: string, row: IndexRow | undefined, followed: boolean): 'host' | 'person' {
+    if (followed || this.placeRecord(sessionKey)?.followed === true) return 'person';
+    return row?.origin?.adopted === true ? 'person' : 'host';
   }
 
   /** Where the session's adapter on `instance` says it runs (`HarnessAdapter.placeOf`); undefined: on this machine. */
@@ -15832,7 +15830,7 @@ ${a.summary}` }],
       const p = this.placementOf(sessionKey, this.hub.snapshot(sessionKey).harness, row);
       // PL-6: a session whose instance nothing names is not placed (as before SI-1, when it had no placement at all).
       if (!p.harness) return;
-      const place = p.self && p.machine === LOCAL_MACHINE && !p.observed ? undefined : this.placeFor(sessionKey, p.harness?.instance ?? '');
+      const place = p.self && p.machine === LOCAL_MACHINE && !this.heldByTerminal(sessionKey, row) ? undefined : this.placeFor(sessionKey, p.harness?.instance ?? '');
       this.hub.append(sessionKey, {
         ts: Date.now(),
         level: 'detail',
@@ -16042,7 +16040,7 @@ ${a.summary}` }],
       const isIsolated = this.moduleSessionIsolated.get(key) === true;
       // Whether people other than the owners write in matters only to a session that can still be reached.
       const isShared = !isRun && !isIsolated && !isEnded && this.isSharedListenSession(key);
-      const isObserved = s.placement?.observed === true;
+      const isObserved = this.heldByTerminal(key, row);
       const listening = listeningOf(key);
 
       if (caller && !isSelf) {
@@ -16344,8 +16342,8 @@ ${a.summary}` }],
   /** Whether this session has ever started a pane-hosted binding (never switch a previously-running pane session to headless). */
   private hasPaneEverStarted(sessionKey: string): boolean {
     const row = this.index.get(sessionKey);
-    if (row && (Object.keys(row.natives).length > 0 || row.observe?.origin === 'pane' || row.pane !== undefined)) return true;
-    return this.hub.log.read(sessionKey, 0).some((e) => e.body.t === 'session.bound' && e.body.observe?.origin === 'pane');
+    if (row && (Object.keys(row.natives).length > 0 || launchedHere(row.observe) || row.pane !== undefined)) return true;
+    return this.hub.log.read(sessionKey, 0).some((e) => e.body.t === 'session.bound' && launchedHere(e.body.observe));
   }
 
   /**
@@ -16483,7 +16481,7 @@ ${a.summary}` }],
       for (const e of this.hub.log.read(sessionKey, seq)) {
         seq = Math.max(seq, e.seq);
         const b = e.body;
-        if (b.t === 'session.bound' && b.observe?.origin === 'pane') return { state: b.observe.starting ? 'waiting' : 'started', ...(b.observe.pane ? { pane: b.observe.pane } : {}) };
+        if (b.t === 'session.bound' && b.observe && launchedHere(b.observe)) return { state: b.observe.starting ? 'waiting' : 'started', ...(b.observe.pane ? { pane: b.observe.pane } : {}) };
         if (b.t === 'turn.started' && b.inputIds.includes(inputId)) turnId = b.turnId;
         if (b.t === 'input.rejected' && b.inputIds.includes(inputId)) {
           const fbNow = this.paneFallbackSkipped.get(sessionKey);
@@ -17982,7 +17980,8 @@ ${a.summary}` }],
         return {
           ...e,
           native: { ...e.native, live },
-          hosting: 'terminal',
+          // Decision 68: a terminal UI in a pane is `pane`, whoever started it.
+          hosting: live.pane ? 'pane' : 'terminal',
           running: true,
           chat: { status: adopted ? 'adopted' : 'adoptable' },
           ...(runningChildren !== undefined ? { runningChildren } : {}),
@@ -18154,7 +18153,7 @@ ${a.summary}` }],
     const cwd = p?.cwd ?? row.cwd;
     const kind = p?.harness?.kind ?? row.kind;
     const snap = this.hub.snapshot(key);
-    const state = p?.observed === true && row.endedAt !== undefined && p.running !== true ? 'ended' : snap.state;
+    const state = row.endedAt !== undefined && p?.running !== true ? 'ended' : snap.state;
     const parent = childCtx.subagentParents.get(key);
     const runningChildren = parent === undefined ? this.runningChildrenCount(key, p, snap.activeItems, childCtx) : 0;
     return {
@@ -19529,6 +19528,24 @@ function principalKind(by: string | undefined, owners: readonly string[]): strin
   return 'holder';
 }
 
+/**
+ * The entry of a machine's `observed` list (the executor's pane scan) that holds a session: listed
+ * under its key, else holding one of its conversations (its binding's native id, without the machine
+ * prefix), else, bound to none, in the pane its binding declared (the `(server, id)` join key: a
+ * terminal there whose conversation the scan cannot tell yet).
+ */
+function observedEntryOf(m: PlacementMachine, sessionKey: string, conversations: readonly (string | undefined)[], pane?: ObservePane): PlacementObserved | undefined {
+  const ids = new Set(conversations.map((c) => authoritativeConversationId(c, m.machineId)).filter((c): c is string => c !== undefined));
+  const conv = (e: PlacementObserved) => authoritativeConversationId(e.conversationId, m.machineId) ?? authoritativeConversationId(e.nativeId, m.machineId);
+  const samePane = (e: PlacementObserved) => pane !== undefined && e.pane !== undefined && e.pane.id === pane.id && (e.pane.server ?? 'default') === (pane.server ?? 'default');
+  const list = m.observed ?? [];
+  return (
+    list.find((e) => e.sessionKey === sessionKey) ??
+    (ids.size > 0 ? list.find((e) => { const id = conv(e); return id !== undefined && ids.has(id); }) : undefined) ??
+    list.find((e) => e.sessionKey === undefined && conv(e) === undefined && samePane(e))
+  );
+}
+
 /** Infer `hosting` for a never-hosted native session from its live flag and `client` (`entrypoint`/`source`). */
 function inferNativeHosting(live: boolean, _kind: string, client: string | undefined): { hosting: 'headless' | 'pane' | 'terminal' | 'unknown'; basis: InfoBasis } {
   if (live) return { hosting: 'terminal', basis: 'recorded' };
@@ -19557,7 +19574,9 @@ function buildHostedLaunchRecord(args: {
   const { row, placement, place, launchEnvKeys, nativeMeta, pastInfoNotYet, owners, fallbackBy, cwdFallback } = args;
   const o = row?.origin;
   const synthesized = !o || o.synthesized === true;
-  const observed = o?.adopted === true || placement?.observed === true || (placement === undefined && row?.observe !== undefined && row.observe.origin !== 'pane' && row.agent === undefined && place === undefined);
+  // A terminal a person started (decision 68: what is not known of its launch, not a kind of session): as the
+  // placement says, as an older record said (`adopted`), else from the binding when no placement was derived.
+  const observed = placement?.startedBy === 'person' || o?.adopted === true || (placement === undefined && row?.observe !== undefined && !launchedHere(row.observe) && row.agent === undefined && place === undefined);
   const basis: Record<string, InfoBasis> = {};
   const notYetOrUnknown: InfoBasis = pastInfoNotYet ? 'not_yet' : 'unknown';
 
@@ -19590,10 +19609,12 @@ function buildHostedLaunchRecord(args: {
 
   let hosting: 'headless' | 'pane' | 'terminal' | 'unknown' = o?.hosting ?? (place?.pane ? 'pane' : placement?.hosting ?? 'unknown');
   if (synthesized && place?.pane && hosting === 'headless') hosting = 'pane';
+  // An older record said `terminal` for a terminal UI in a herdr tab a person started: by today's rule (decision 68) that is `pane`.
+  if (hosting === 'terminal' && o?.tab !== undefined) hosting = 'pane';
   basis.hosting = hosting !== 'unknown' ? 'recorded' : 'unknown';
 
-  const adopted: boolean | 'unknown' = o?.adopted !== undefined ? o.adopted : hosting !== 'unknown' ? observed : 'unknown';
-  basis.adopted = adopted !== 'unknown' ? 'recorded' : 'unknown';
+  const startedBy: LaunchRecord['startedBy'] = placement?.startedBy ?? (o?.adopted !== undefined ? (o.adopted ? 'person' : 'host') : hosting !== 'unknown' ? (observed ? 'person' : 'host') : 'unknown');
+  basis.startedBy = startedBy !== 'unknown' ? 'recorded' : 'unknown';
 
   const liveTab = o?.tab ?? (observed && placement?.tab ? placement.tab : undefined);
   const tab: LaunchRecord['tab'] = liveTab ? liveTab : hosting !== 'pane' ? 'none' : 'unknown';
@@ -19661,7 +19682,7 @@ function buildHostedLaunchRecord(args: {
       client,
     },
     hosting,
-    adopted,
+    startedBy,
     tab,
     ...(model !== undefined ? { model } : {}),
     ...(modelSource !== undefined ? { modelSource } : {}),
@@ -19682,7 +19703,10 @@ function buildHostedLaunchRecord(args: {
 
 /** Build a `LaunchRecord` for a never-hosted native session from `NativePast` (PL-10, OV-8). */
 function buildNativeLaunchRecord(machine: string, n: NativePast, live: boolean, liveTab?: Placement['tab']): LaunchRecord {
-  const { hosting, basis: hostingBasis } = inferNativeHosting(live, n.kind, n.client);
+  const inferred = inferNativeHosting(live, n.kind, n.client);
+  // Decision 68: a live terminal UI in a herdr tab is in a pane.
+  const hosting = inferred.hosting === 'terminal' && liveTab ? 'pane' : inferred.hosting;
+  const hostingBasis = inferred.basis;
   const cwd = n.cwd ? shortenHome(n.cwd) : 'unknown';
   const basis: Record<string, InfoBasis> = {
     at: n.createdAt !== undefined ? 'transcript' : 'unknown',
@@ -19693,7 +19717,7 @@ function buildNativeLaunchRecord(machine: string, n: NativePast, live: boolean, 
     'harness.version': n.version ? 'transcript' : 'unknown',
     'harness.client': n.client ? 'transcript' : 'unknown',
     hosting: hostingBasis,
-    adopted: 'recorded',
+    startedBy: 'unknown',
     tab: liveTab ? 'recorded' : 'recorded',
     modelId: n.model ? 'transcript' : 'unknown',
     effort: n.effort ? 'transcript' : 'unknown',
@@ -19717,7 +19741,7 @@ function buildNativeLaunchRecord(machine: string, n: NativePast, live: boolean, 
       client: n.client ?? 'unknown',
     },
     hosting,
-    adopted: false,
+    startedBy: 'unknown',
     tab: liveTab ? { ...liveTab } : 'none',
     modelId: n.model ?? 'unknown',
     effort: n.effort ?? 'unknown',
@@ -19755,13 +19779,12 @@ function formatStartedLine(row: IndexRow, placement: Placement | undefined): str
   parts.push(`${kind} ${ver}`);
   parts.push(`model ${o.model ?? 'unknown'}`);
   parts.push(`effort ${o.effort ?? 'unknown'}${o.effort && o.effortFrom ? ` (${o.effortFrom})` : ''}`);
-  if (o.hosting === 'pane') {
+  // One rule whoever started it (decision 68): in a tab when it ran in one (an older record said `terminal` for a person's).
+  if (o.hosting === 'pane' || (o.hosting === 'terminal' && o.tab)) {
     const place = o.tab ? [o.tab.workspaceLabel, o.tab.label].filter(Boolean).join(' › ') : '';
     parts.push(o.tab ? `in a tab (herdr ${o.tab.server}, ${o.tab.id}${place ? `, ${place}` : ''})` : 'in a tab');
-  } else if (o.hosting === 'terminal') {
-    const place = o.tab ? [o.tab.workspaceLabel, o.tab.label].filter(Boolean).join(' › ') : '';
-    parts.push(place ? `in a terminal (${place})` : 'in a terminal');
-  } else parts.push('headless');
+  } else if (o.hosting === 'terminal') parts.push('in a terminal');
+  else parts.push('headless');
   const startAt = o.nativeStartedAt ?? o.at ?? row.createdAt;
   if (startAt !== undefined) parts.push(fmtShortDateTime(startAt));
   if (row.lastAt !== undefined) parts.push(`active ${fmtShortTime(row.lastAt)}`);
