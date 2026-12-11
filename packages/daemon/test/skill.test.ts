@@ -114,7 +114,7 @@ describe('aio skill CLI consistency #SK-1', () => {
         expect(help!, `daemon help for ${inv.cmd} documents subcommand ${inv.sub}`).toContain(inv.sub);
       }
       for (const flag of inv.flags) {
-        const flagVal = flag === '--for' ? 'tell' : flag === '--ttl' ? '2h' : flag === '--timeout' ? '5m' : flag === '--waiter' ? 'me' : flag === '--kind' ? 'problem' : undefined;
+        const flagVal = flag === '--for' ? 'tell' : flag === '--ttl' ? '2h' : flag === '--timeout' ? '5m' : flag === '--waiter' ? 'me' : flag === '--kind' ? 'problem' : flag === '--why' ? 'reboot' : flag === '--until' ? '2h' : undefined;
         const argv = flagVal ? [inv.cmd, flag, flagVal] : [inv.cmd, flag];
         expect(() => parseCli(argv), `daemon parseCli accepts ${flag} on ${inv.cmd}`).not.toThrow();
         expect(help!, `daemon help for ${inv.cmd} documents ${flag}`).toContain(flag);
