@@ -700,9 +700,11 @@ export class ObserveSession implements HarnessSession {
         `the terminal left this conversation and its new conversation is not proved yet (${this.unboundNote}); nothing was typed — send a message in its terminal or reopen it with its session id`,
       );
     }
-    if (this.done || this.closing) {
+    if (this.closing) {
       throw coded('input_unavailable', "this session has ended; nothing was typed — open the pane's current conversation or type in its terminal");
     }
+    // Ended by itself and not by leaving its conversation (above): its terminal agent exited, and its binding starts again.
+    if (this.done) throw this.exitedNow();
     if (!this.input) throw this.readOnly();
     // Fresh scan before typing so an immediate `/clear` or exit cannot race ahead of the periodic scanMs poll.
     const pid = this.target?.pid ?? this.awaiting?.pid;
@@ -725,9 +727,11 @@ export class ObserveSession implements HarnessSession {
         `the terminal left this conversation and its new conversation is not proved yet (${this.unboundNote}); nothing was typed — send a message in its terminal or reopen it with its session id`,
       );
     }
-    if (this.done || this.closing) {
+    if (this.closing) {
       throw coded('input_unavailable', "this session has ended; nothing was typed — open the pane's current conversation or type in its terminal");
     }
+    // Ended by itself and not by leaving its conversation (above): its terminal agent exited, and its binding starts again.
+    if (this.done) throw this.exitedNow();
     if (this.o.observer.failed) throw this.notNow('the scan of terminal agents failed');
     const owner = this.target?.owner ?? this.awaiting?.owner;
     const now = owner !== undefined ? list.find((l) => ownersMatch(l.owner, owner)) : list.find((l) => l.entry.bound && l.entry.nativeId === this.native && l.path !== undefined);
