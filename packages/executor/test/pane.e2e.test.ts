@@ -220,7 +220,7 @@ describe('aio new --pane on another machine (session-placement §5, step 1a)', (
     const h = herdr();
     expect(h.panes).toEqual([expect.objectContaining({ pane: 'w1:p2', cwd: realpathSync(app), label: 'Fix the README' })]);
     expect(h.lines).toHaveLength(1);
-    expect(h.lines![0]!.line).toMatch(/^ exec '.+' 'pane-launch' '--socket' '[^']+' l_[a-z2-7]{26}$/);
+    expect(h.lines![0]!.line).toMatch(/^ exec \S+\/aio-launch l_[a-z2-7]{26}$/);
     expect(h.calls!.map((c) => c.filter((a) => !a.startsWith(' exec')).slice(0, 2).join(' '))).toEqual(expect.arrayContaining(['session list', 'tab create', 'pane process-info', 'pane run']));
     for (const c of h.calls!) {
       // Besides herdr's own integration in the harness homes at start (`integration status` / `install`, no tab or pane).

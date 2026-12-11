@@ -1,5 +1,6 @@
 import { closeSync, existsSync, openSync, readSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { join, sep } from 'node:path';
+import { isLauncherCommand } from './pane/launch.js';
 import { HarnessServer, type HarnessServerRequest } from '@agents-io/harness-jsonl-bridge';
 import {
   CredentialProxy,
@@ -1292,7 +1293,7 @@ export class HostRuntime {
    * started (`held`), else by what the driver proves it holds (`proveProcess`). Never a shell.
    */
   private async launchedIn(t: CloseTarget, pid: number, command: string, startSec: number): Promise<boolean> {
-    if (!t.held && /(^|\s)pane-launch(\s|$)/.test(command)) return true;
+    if (!t.held && isLauncherCommand(command)) return true;
     const b = this.journal.bindings.get(t.bid);
     const inst = b ? this.cfg.instances.get(b.harness) : undefined;
     const driver = this.driverForTab(t, inst);
@@ -1561,7 +1562,7 @@ export class HostRuntime {
   private async unfollowedRefusal(b: BindingState, t: CloseTarget, own: Extract<Own, { ours: 'live' }> | undefined, force: boolean): Promise<{ code: 'session_busy' | 'input_pending'; message: string } | undefined> {
     if (force || t.pid === undefined) return undefined;
     const stat = await this.closeDeps().proc(t.pid);
-    if (!t.held && stat && /(^|\s)pane-launch(\s|$)/.test(stat.command)) return undefined;
+    if (!t.held && stat && isLauncherCommand(stat.command)) return undefined;
     const where = HostRuntime.tabWhere(t, own?.pane ?? t.pane);
     const inst = this.cfg.instances.get(b.harness);
     const driver = this.driverForTab(t, inst);

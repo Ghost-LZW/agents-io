@@ -163,7 +163,8 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
   const witnessHosts = new Map<string, ReachServerWitnessHost>();
   let observer: Observer | undefined;
   const sock = socketPathFor(o.stateDir);
-  const launcher = new LaunchServer(sock.path, o.log);
+  const self = o.self ?? selfCommand();
+  const launcher = new LaunchServer(sock.path, o.log, { stateDir: o.stateDir, self });
   const reach = reachSocketPath(o.stateDir);
   const reachServer = new ReachServer(reach.path, dialers, o.log, {
     observeEnabled: () => observer !== undefined,
@@ -301,7 +302,6 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
         pane = {
           herdr,
           launcher,
-          self: o.self ?? selfCommand(),
           env,
           sessionFiles,
           held: o.pane?.held ?? held,

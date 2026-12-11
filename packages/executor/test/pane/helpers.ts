@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import type { PaneHerdrExec, PaneHerdrResult } from '../../src/pane/herdr.js';
@@ -154,8 +154,10 @@ export function fakeHerdr(over: Partial<FakeHerdrState> = {}): { exec: PaneHerdr
         const pane = args[2]!;
         const line = args[3]!;
         state.lines.push({ pane, line });
-        const m = /'--socket' '([^']+)' (\S+)$/.exec(line);
-        if (m) setTimeout(() => void launchHere(state, pane, m[1]!, m[2]!), 10);
+        // ` exec <state>/aio-launch <id>`: the socket is the one the script names, as the script would run it.
+        const m = /^ exec (\S+) (l_\S+)$/.exec(line);
+        const socket = m ? /'--socket' '([^']+)'/.exec(readFileSync(m[1]!.replace(/^'(.*)'$/, '$1'), 'utf8'))?.[1] : undefined;
+        if (m && socket) setTimeout(() => void launchHere(state, pane, socket, m[2]!), 10);
         return ok({ id: '1', result: {} });
       }
       case 'agent list':

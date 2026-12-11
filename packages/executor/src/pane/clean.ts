@@ -1,6 +1,7 @@
 import { existsSync, readdirSync } from 'node:fs';
 import { harnessOf, procStartMatches, procStat, procState } from '../observe/discover.js';
 import { Journal, type TabRecord } from '../journal.js';
+import { isLauncherCommand } from './launch.js';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { aliveNotZombie, closePane, ownCheck, type CloseDeps } from './close.js';
@@ -48,7 +49,7 @@ export async function cleanPanes(o: CleanOptions): Promise<CleanLine[]> {
     alive: aliveNotZombie(pidAlive, procState),
     proc: procStat,
     launched: (_t, pid, command, startSec) => {
-      if (/(^|\s)pane-launch(\s|$)/.test(command) || harnessOf(command) !== undefined) return true;
+      if (isLauncherCommand(command) || harnessOf(command) !== undefined) return true;
       if (o.executables?.some((exe) => command === exe || command.startsWith(`${exe} `))) return true;
       for (const dir of o.claudeConfigDirs ?? []) {
         try {

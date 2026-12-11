@@ -1,15 +1,20 @@
-import { chmodSync, mkdtempSync, rmSync, unlinkSync } from 'node:fs';
+import { chmodSync, mkdtempSync, renameSync, rmSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { createConnection, createServer, type Server, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 
 /*
  * The launcher and its local socket (docs/design/session-placement §5.2 step 4, #PL-2, #PL-9).
  *
- * The executor types one line into the new tab's shell: ` exec '<aio-exec>' pane-launch --socket
- * '<path>' <launch id>`. The leading space keeps it out of a shell's history where `ignorespace` is
- * on; `exec` replaces the shell, so the pane's process becomes the launcher and then the harness
- * (`process.execve` keeps the pid), and no plain shell is left behind. The launcher connects to the
+ * The executor types one line into the new tab's shell: ` exec <state>/aio-launch <launch id>`. The
+ * leading space keeps it out of a shell's history where `ignorespace` is on; `exec` replaces the
+ * shell, so the pane's process becomes the launcher and then the harness (`process.execve` keeps
+ * the pid), and no plain shell is left behind. `aio-launch` is a two-line sh script the executor
+ * writes into its state directory at each start: it `exec`s `aio-exec pane-launch --socket <path>`
+ * with the id, so the line a person sees in the tab (and the title a shell makes of it) is short and
+ * never names node or the release's paths. Right before its `exec` the launcher clears the screen
+ * and titles the terminal with the harness's name, so the tab shows the agent from its first frame,
+ * also for a terminal UI that sets no title of its own. The launcher connects to the
  * executor's socket (0600, in its state directory), presents the id, and reports its pid, parent pid
  * and `HERDR_PANE_ID`; the executor answers the argv, the environment and the directory, which the
  * launcher `exec`s. So a model's settings reach the harness through this socket only: never through
@@ -73,10 +78,52 @@ export function launchEnv(plan: Pick<LaunchPlan, 'env' | 'unset'>, pane: Readonl
 }
 
 const quote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+/** A shell word: as it is when it needs no quotes, else quoted. */
+const word = (s: string) => (/^[A-Za-z0-9_./@%+=:,-]+$/.test(s) ? s : quote(s));
 
-/** The launch line (step 4): a leading space, `exec`, this program, the socket and the id; nothing else. */
-export function launchLine(self: readonly string[], socket: string, launchId: string): string {
-  return ` exec ${[...self, 'pane-launch', '--socket', socket].map(quote).join(' ')} ${launchId}`;
+/** The launcher's script in the state directory: what the launch line runs. */
+export const LAUNCH_SCRIPT = 'aio-launch';
+
+/** A process that is agents-io's launcher (before its `exec` into the harness): `aio-exec pane-launch …`, or the `aio-launch` script that runs it. */
+export function isLauncherCommand(command: string): boolean {
+  return /(^|\s)pane-launch(\s|$)/.test(command) || /(^|[\s/])aio-launch\s+l_/.test(command);
+}
+
+/** The launch line (step 4): a leading space, `exec`, the launcher's script and the id; nothing else. */
+export function launchLine(script: string, launchId: string): string {
+  return ` exec ${word(script)} ${launchId}`;
+}
+
+/** The text of the launcher's script: `exec` this program's `pane-launch` on the socket (or say why it cannot, and wait for Enter). */
+export function launchScript(self: readonly string[], socket: string): string {
+  const prog = self[0] ?? '';
+  return [
+    '#!/bin/sh',
+    "# agents-io's launcher for a new herdr tab (written by aio-exec at each start): becomes the agent.",
+    `[ -x ${quote(prog)} ] || { printf '\\nagents-io could not start the agent in this tab: %s is gone\\nPress Enter to close this tab.\\n' ${quote(prog)}; read _; exit 127; }`,
+    `exec ${[...self, 'pane-launch', '--socket', socket].map(quote).join(' ')} "$@"`,
+    '',
+  ].join('\n');
+}
+
+/** Write the launcher's script (0700) into the state directory, in one step; its path. */
+export function writeLaunchScript(stateDir: string, self: readonly string[], socket: string): string {
+  const path = join(stateDir, LAUNCH_SCRIPT);
+  const tmp = `${path}.${process.pid}.tmp`;
+  writeFileSync(tmp, launchScript(self, socket), { mode: 0o700 });
+  chmodSync(tmp, 0o700);
+  renameSync(tmp, path);
+  return path;
+}
+
+/** The name a person knows the harness by, from its program's path (`/…/claude.exe` → `claude`, `/…/codex.js` → `codex`). */
+export function harnessTitle(program: string): string {
+  return basename(program).replace(/\.(?:[mc]?js|exe)$/, '').replace(/[\x00-\x1f\x7f]/g, '') || 'agent';
+}
+
+/** What the launcher writes to its terminal right before its `exec`: the title (OSC 2) the harness's name, the screen and its scrollback cleared (the typed line gone). */
+export function terminalStart(title: string): string {
+  return `\x1b]2;${title}\x07\x1b[H\x1b[2J\x1b[3J`;
 }
 
 /** A socket path short enough for `sun_path` (104 bytes on macOS): the state directory's, else a private temporary directory's. */
@@ -91,13 +138,20 @@ export class LaunchServer {
   private server: Server | undefined;
   private readonly expected = new Map<string, Expected>();
 
+  /** The launcher's script the launch line runs (written at `start` when the server knows its state directory and program). */
+  script: string;
+
   constructor(
     readonly path: string,
     private readonly log: (level: 'debug' | 'info' | 'warn' | 'error', msg: string) => void = () => undefined,
-  ) {}
+    private readonly launch?: { stateDir: string; self: readonly string[] },
+  ) {
+    this.script = launch ? join(launch.stateDir, LAUNCH_SCRIPT) : LAUNCH_SCRIPT;
+  }
 
   async start(): Promise<void> {
     if (this.server) return;
+    if (this.launch) this.script = writeLaunchScript(this.launch.stateDir, this.launch.self, this.path);
     try {
       unlinkSync(this.path); // a socket file an earlier process left (the state directory is locked: it is not live)
     } catch {}
@@ -285,6 +339,11 @@ export async function paneLaunch(o: LauncherOptions): Promise<number> {
   });
   if (gone) return failInTab('the executor called this launch off', sock, out, input);
   try {
+    // Written at once (the `exec` follows): to the terminal's fd itself when the stream has one.
+    const start = terminalStart(harnessTitle(plan.argv[0]));
+    const fd = (out as { fd?: unknown }).fd;
+    if (typeof fd === 'number') writeSync(fd, start);
+    else out.write(start);
     const execve = o.execve ?? ((f: string, a: string[], e: Record<string, string>) => process.execve!(f, a, e));
     execve(plan.argv[0], plan.argv, childEnv);
   } catch (e) {
