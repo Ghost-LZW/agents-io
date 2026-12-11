@@ -14,7 +14,8 @@ import type { KernelDatabase, KernelStatement } from '@agents-io/protocol';
  * Observe-only (docs/design/observe-only §2.3): `module_executors_observed` keeps each machine's last
  * list of terminal agents (shown while it is away, "last seen"), with `stale_json` while the
  * executor could not confirm it and `scanned_at`, the executor's good scan it is from; `module_executors_observe` the
- * sessions adopted from them (`observe:<machineId>/<nativeId>`): the machine, its observe instance,
+ * sessions adopted from them (keyed as any placed session of their agent, `s:<agent>:<id>`; adoptions made
+ * before keep `observe:<machineId>/<nativeId>`): the machine, its observe instance,
  * the native ids it had (a `/clear` adds one), who adopted it and when, and when it ended (its
  * terminal left the conversation, or the conversation is gone; an exit alone leaves it startable
  * again, decision 68) or was forgotten.

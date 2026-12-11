@@ -9,6 +9,7 @@ import type { ExecPaneTab } from '@agents-io/protocol';
 import { ExecutorHost, UNTRUSTED_OBSERVE_WARNING, type LinkHandle } from '../src/host.js';
 import { AUTO_ADOPT_MAX_CONCURRENT, reconcileAutoAdopt } from '../src/observe.js';
 import { ask, executorsInstance, executorsModule, listMachines, panesClean, placementMachines } from '../src/feature.js';
+import { adoptedSessionKey } from '../src/ids.js';
 import { enrolled, FakeLink, FakeLog, hello, joinReq, newHost, tmp } from './helpers.js';
 
 /*
@@ -555,7 +556,7 @@ describe('feature module executors (host-executor §4.1)', () => {
       }),
     );
     host.observed(relLink, { t: 'observed', rev: 2, list: [relEntry] });
-    await vi.waitFor(() => expect(opened).toEqual([`observe:${relId}/nat-rel-1`]));
+    await vi.waitFor(() => expect(opened).toEqual([adoptedSessionKey(undefined, relId, 'nat-rel-1')]));
   });
 
   it('auto-adopt converges at start over stored lists of live machines without any new frame', async () => {
@@ -614,7 +615,7 @@ describe('feature module executors (host-executor §4.1)', () => {
     cleanup.push(() => inst.stop());
 
     // Without any new observed frame, every bound entry converges, in a multiplexer or not (decision 68); away machine, forgotten, and unbound stay skipped.
-    await vi.waitFor(() => expect([...opened].sort()).toEqual([`observe:${machineId}/nat-herdr-1`, `observe:${machineId}/nat-none-1`, `observe:${machineId}/nat-tmux-1`].sort()));
+    await vi.waitFor(() => expect([...opened].sort()).toEqual([adoptedSessionKey(undefined, machineId, 'nat-herdr-1'), adoptedSessionKey(undefined, machineId, 'nat-none-1'), adoptedSessionKey(undefined, machineId, 'nat-tmux-1')].sort()));
     await new Promise((r) => setTimeout(r, 20));
     expect(opened).toHaveLength(3);
   });
@@ -735,7 +736,7 @@ describe('feature module executors (host-executor §4.1)', () => {
     const ws2 = await connectWs((inst2.status() as { wsUrl: string }).wsUrl, token, 0);
     cleanup.push(() => ws2.close());
 
-    const both = [`observe:${machineId}/nat-handover-mux-1`, `observe:${machineId}/nat-handover-none-1`].sort();
+    const both = [adoptedSessionKey(undefined, machineId, 'nat-handover-mux-1'), adoptedSessionKey(undefined, machineId, 'nat-handover-none-1')].sort();
     await vi.waitFor(() => expect([...opened2].sort()).toEqual(both));
     await new Promise((r) => setTimeout(r, 30));
     expect([...opened2].sort()).toEqual(both);
@@ -867,8 +868,8 @@ describe('feature module executors (host-executor §4.1)', () => {
     link.connect(hello({ exec: { impl: 'aio-exec', version: '0.1.0', features: [EXEC_FEATURES.observeReliable] }, observed: list, observedRev: 1 }));
     host.observed(link, { t: 'observed', rev: 2, list });
 
-    const herdrKey = `observe:${machineId}/nat-fol-herdr`;
-    const plainKey = `observe:${machineId}/nat-fol-plain`;
+    const herdrKey = adoptedSessionKey(undefined, machineId, 'nat-fol-herdr');
+    const plainKey = adoptedSessionKey(undefined, machineId, 'nat-fol-plain');
     await vi.waitFor(() => expect([...opened].sort()).toEqual([herdrKey, plainKey].sort()));
     await new Promise((r) => setTimeout(r, 20));
     expect([...opened].sort()).toEqual([herdrKey, plainKey].sort());
@@ -936,7 +937,7 @@ describe('feature module executors (host-executor §4.1)', () => {
     // Reconnect clears machine adoptErrors and retries cleanly once.
     fail = false;
     host.becameLive(link);
-    await vi.waitFor(() => expect(opened).toEqual([`observe:${machineId}/nat-retry-1`]));
+    await vi.waitFor(() => expect(opened).toEqual([adoptedSessionKey(undefined, machineId, 'nat-retry-1')]));
     expect(attempts).toBe(2);
     expect(host.observedLists('box-retry')[0]?.adoptError).toBeUndefined();
   });
@@ -988,7 +989,7 @@ describe('feature module executors (host-executor §4.1)', () => {
     host.becameLive(link);
     releaseFirst();
 
-    await vi.waitFor(() => expect(opened).toEqual([`observe:${machineId}/nat-gen-1`]));
+    await vi.waitFor(() => expect(opened).toEqual([adoptedSessionKey(undefined, machineId, 'nat-gen-1')]));
     expect(calls).toBe(2);
     expect(host.observedLists('box-gen')[0]?.adoptError).toBeUndefined();
   });
@@ -1111,7 +1112,7 @@ describe('feature module executors (host-executor §4.1)', () => {
     );
     host.becameLive(link);
 
-    const newKey = `observe:${machineId}/nat-new-3`;
+    const newKey = adoptedSessionKey(undefined, machineId, 'nat-new-3');
     await vi.waitFor(() => expect([...opened].sort()).toEqual([endedKey, newKey].sort()));
     expect(host.observeRow(endedKey)?.ended_at ?? null).toBeNull();
     expect(host.observeRow(endedKey)?.adopted_by).toBe('auto (re-follow)');

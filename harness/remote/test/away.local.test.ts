@@ -2,10 +2,10 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { EXEC_CLOSE, execCid, type HarnessEvent, type HarnessSession, type InputRecord } from '@agents-io/protocol';
 import type { KernelContext } from '@agents-io/protocol';
-import { AWAY_GRACE_LINK_MS, AWAY_GRACE_START_MS, observeSessionKey } from '../src/host.js';
+import { AWAY_GRACE_LINK_MS, AWAY_GRACE_START_MS } from '../src/host.js';
 import { placedAdapter } from '../src/feature.js';
 import { RemoteHarness } from '../src/session.js';
-import { enrolled, FakeLink, FakeLog, hello, newHost, tmp } from './helpers.js';
+import { enrolled, FakeLink, FakeLog, hello, newHost, tmp, observeSessionKey } from './helpers.js';
 
 /*
  * A remote instance while its machine is away and across a host restart (docs/design/host-executor

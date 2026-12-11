@@ -124,9 +124,6 @@ export interface ObservedView extends ExecObserved {
   choose?: boolean;
 }
 
-/** The host session key of an observed terminal agent (waited-on §3.2's key). */
-export const observeSessionKey = (machineId: string, nativeId: string): string => `observe:${machineId}/${nativeId}`;
-
 /** Defense-in-depth (EX-9): subagents are never standalone observed agents, never auto-adopted, and never take a binding. */
 export function isObservedSubagent(e: unknown): boolean {
   if (!e || typeof e !== 'object') return false;
@@ -525,11 +522,11 @@ export class ExecutorHost {
           retryable: false,
         };
       }
-      const prefix = `observe:${link.machineId}/`;
-      const session =
-        entry.session && entry.session.startsWith(prefix) && entry.session.length > prefix.length
-          ? entry.session
-          : observeSessionKey(link.machineId, rpc.as.nativeId);
+      // The session that follows it (its adoption on this machine: `entry` is this machine's list); none before it is adopted.
+      const session = entry.session;
+      if (session === undefined) {
+        return { ok: false, code: 'forbidden', message: 'this terminal agent is not followed by the host: adopt it first (aio observe adopt)', retryable: false };
+      }
       try {
         return await this.agentRpcHandler({
           as: { session, harness: entry.kind },
@@ -2159,9 +2156,14 @@ export class ExecutorHost {
     return false;
   }
 
-  /** Any non-forgotten observed session (active or ended) that owns `nativeId` on `machineId`, so re-follows reuse it. */
-  observeSessionForNative(machineId: string, nativeId: string): string | undefined {
-    const rows = this.db.prepare('SELECT session_key, native_ids FROM module_executors_observe WHERE tenant = ? AND machine_id = ? AND forgotten_at IS NULL').all(TENANT, machineId) as { session_key: string; native_ids: string }[];
+  /**
+   * Any non-forgotten observed session (active or ended) that owns `nativeId` on `machineId`, so re-follows reuse it;
+   * with `forgotten`, one the owner forgot (adopting it again starts a new life of that session).
+   */
+  observeSessionForNative(machineId: string, nativeId: string, o?: { forgotten?: boolean }): string | undefined {
+    const rows = this.db
+      .prepare(`SELECT session_key, native_ids FROM module_executors_observe WHERE tenant = ? AND machine_id = ? AND forgotten_at IS ${o?.forgotten ? 'NOT NULL ORDER BY forgotten_at DESC' : 'NULL'}`)
+      .all(TENANT, machineId) as { session_key: string; native_ids: string }[];
     for (const r of rows) {
       try {
         if ((JSON.parse(r.native_ids) as string[]).includes(nativeId)) return r.session_key;

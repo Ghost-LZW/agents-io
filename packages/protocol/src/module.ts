@@ -1513,10 +1513,19 @@ export interface KernelContext {
      * Provide an agent that is not in the config: sessions opened with its name, and those whose key
      * starts with `<name>:`, run on `adapter` whatever a turn's run names, with the deployment's
      * policy, no profile, no instructions and no tools. Refused (a throw) when the config has an agent
-     * of that name. It is not offered to chats (`names()`). A placed instance needs none:
-     * `lanes.open(key, '@<machine>/<target>')` runs the session on it the same way.
+     * of that name. It is not offered to chats (`names()`). It says nothing of who started a session's
+     * process: a session follows a terminal a person opened by its binding's `observe` declaration
+     * alone (decision 68). A placed instance needs none: `lanes.open(key, '@<machine>/<target>')` runs
+     * the session on it the same way.
      */
     provide?(name: string, adapter: HarnessAdapter): void;
+    /**
+     * The agent of a session placed on `instance` (`@<machine>/<target>`, feature
+     * `session.create.place`) whose harness is of `kind`: the configured interactive agent that runs
+     * that kind on that machine (the default agent first, then in config order), else the default
+     * agent. What a module that places a session itself (`lanes.open` with `place`) opens it with.
+     */
+    placed?(instance: string, kind: string | undefined): string | undefined;
     /**
      * Reachable agent sessions (`agents.list`, feature `agents.list`, INVARIANTS RF-21):
      * strictly owner-only (`ID-10`, `origin.kind === 'human'` and owner principal).
@@ -1547,7 +1556,7 @@ export interface KernelContext {
      * native disallowed tool rules, loop-guard principal exemptions, reset, or eager harness open).
      * `agent` may name a placed instance, `@<machine>/<target>` (the placement provider's adapter):
      * the session then runs on that instance with no profile, instructions or tools, as on a
-     * provided agent (an adopted terminal agent on its machine's observe instance, observe-only §2.3).
+     * provided agent.
      */
     open(
       sessionKey: string,
@@ -1562,10 +1571,18 @@ export interface KernelContext {
         eager?: boolean;
         reset?: boolean;
         /**
-         * The native session to resume at the lane's first harness open, when its log names none yet
-         * (an adoption: an observed terminal agent's `<machineId>/<nativeId>`, observe-only §2.3).
+         * The native session the lane's harness opens resume, over what its log names (an adoption: a
+         * terminal agent's `<machineId>/<nativeId>`, observe-only §2.3); a later bind replaces it.
          */
         resume?: string;
+        /**
+         * Where the session runs, kept as a created session's place (`place:<key>`, feature
+         * `session.create.place`) when it has none: a placed instance `@<machine>/<target>`. With a
+         * configured `agent` (`agents.placed`), the session is then any placed session of that agent:
+         * recorded, listed, routed and run the same way (an adopted terminal agent on its machine's
+         * observe instance, observe-only §2.3; decision 68).
+         */
+        place?: { instance: string };
       },
     ): Promise<{ workerPid?: number } | void>;
     /** OS PID of the live harness child process backing this session's lane, when available. */

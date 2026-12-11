@@ -69,9 +69,9 @@ import { LOCAL_MACHINE_NAME, RemoteHarness } from './session.js';
  *
  * Terminal agents (docs/design/observe-only §2.3, §8.1): it keeps the machines' `observed` lists,
  * answers `aio observe [follow|adopt|forget]`, and reopens the adopted sessions at start
- * (`observe.ts`). An adopted terminal runs on the placed adapter of its machine's observe instance
- * (`@<machine>/observe-claude`), as a created session runs on its target's: the adoption record says
- * it follows a terminal, nothing else is its own.
+ * (`observe.ts`). An adopted terminal is a placed session (decision 68): its place is its machine's
+ * observe instance (`@<machine>/observe-claude`), its agent the configured one that runs that harness
+ * there, else the default agent; the adoption record says it follows a terminal, nothing else is its own.
  *
  * Session placement (docs/design/session-placement §1.2.3): it says which machines there are
  * (`ModuleInstance.placement`, the `machines` frame), from their rows, their last `hello` and their
@@ -735,7 +735,7 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
           }
         }
       }
-      // Terminal agents adopted from the machines' lists run on their machine's observe instance, `@<machine>/<observe-instance>` (observe-only §2.3).
+      // Terminal agents adopted from the machines' lists are placed sessions on their machine's observe instance, `@<machine>/<observe-instance>` (observe-only §2.3).
       if (observeReady && !kernel.stopping()) {
         reopenAdopted(kernel, h);
         reconcile();

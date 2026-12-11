@@ -4,20 +4,25 @@ import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { restoreDetached, restoreEach, type ChatAvailability, type KernelContext, type ModuleCliArgs, type SessionAdoptAnswer, type SessionAdoptArgs } from '@agents-io/protocol';
 import { EnrollError } from './enroll.js';
-import { isObservedSubagent, observeSessionKey, UNTRUSTED_OBSERVE_WARNING, type ExecutorHost, type ObservedView } from './host.js';
-import { placedAdapterId } from './ids.js';
+import { isObservedSubagent, UNTRUSTED_OBSERVE_WARNING, type ExecutorHost, type ObservedView } from './host.js';
+import { adoptedSessionKey, placedAdapterId } from './ids.js';
 import type { ObserveRow } from './tables.js';
 
 /*
  * Terminal agents a person started by hand on an executor's machine, on the host (docs/design/
  * observe-only §2.3, §8.1, increment 1b): the `executors` feature keeps each machine's last
  * `observed` list, follows every bound terminal as soon as it is listed (decision 68), reopens the
- * adopted sessions at start, and forgets one on the owner's word. Adopting records the adoption (who, which machine and observe instance, the
- * native ids) and opens (idempotently) the session `observe:<machineId>/<nativeId>` through
- * `lanes.open` with `resume`, eagerly, on the placed adapter of its machine's observe instance
- * (`@<machine>/observe-claude`, the adapter a session created on that target would have): the
- * executor serves it with its observe harness. The adoption record is what makes it a session that
- * follows a terminal (typed through its pane); everything else is any remote session's.
+ * adopted sessions at start, and forgets one on the owner's word. Adopting records the adoption
+ * (who, which machine and observe instance, the native ids) and opens (idempotently) the session
+ * through `lanes.open` with `resume`, eagerly, as a placed session (decision 68): its place is its
+ * machine's observe instance (`@<machine>/observe-claude`, kept as a created session's
+ * `place:<key>`), its agent the configured one that runs that harness on that machine, else the
+ * default agent (`agents.placed`), and its key one of that agent's (`s:<agent>:<id>`,
+ * `adoptedSessionKey`). The executor serves it with its observe harness. It is then recorded,
+ * listed, routed and run like any placed session of that agent; what its binding declares (typed
+ * through its pane, a person's screen) is the one physical difference. Sessions adopted before keep
+ * their keys (`observe:<machineId>/<nativeId>`, opaque ids): reopening them at start records their
+ * place and agent the same way.
  *
  *   aio observe [--machine <m>]          the terminal agents of every machine, numbered
  *   aio observe follow <n|ref>           adopt, then attach to it
@@ -38,12 +43,22 @@ export type ObserveCommand =
   | { op: 'forget'; session: string };
 
 /**
- * The agent an adopted session's lane opens with: the placed adapter of its machine's observe
- * instance, `@<machine>/<observe-instance>`; undefined while its machine is not enrolled.
+ * Where an adopted session runs and the agent its lane opens with: the placed instance of its
+ * machine's observe instance, `@<machine>/<observe-instance>`, and the configured agent that runs
+ * that harness kind on that machine, else the default agent (`agents.placed`; a session that has
+ * an agent recorded keeps it). Undefined while its machine is not enrolled.
  */
-export function adoptedAgent(host: ExecutorHost, row: Pick<ObserveRow, 'machine_id' | 'harness'>): string | undefined {
+export function adoptedPlace(kernel: KernelContext, host: ExecutorHost, row: Pick<ObserveRow, 'machine_id' | 'harness'>): { instance: string; agent: string | undefined } | undefined {
   const m = host.enroll.machineById(row.machine_id);
-  return m ? placedAdapterId(m.name, row.harness) : undefined;
+  if (!m) return undefined;
+  const instance = placedAdapterId(m.name, row.harness);
+  const kind = host.inventoryOf(row.machine_id).find((i) => i.name === row.harness)?.kind;
+  return { instance, agent: kernel.agents?.placed?.(instance, kind) };
+}
+
+/** Open an adopted session's lane as a placed session's (`adoptedPlace`), eagerly, resuming `resume`. */
+function openAdopted(kernel: KernelContext, sessionKey: string, placed: { instance: string; agent: string | undefined }, resume: string | undefined): Promise<unknown> {
+  return kernel.lanes.open(sessionKey, placed.agent ?? placed.instance, { eager: true, ...(resume ? { resume } : {}), place: { instance: placed.instance } });
 }
 
 /** Reopen the adopted sessions' lanes (eagerly: their events flow without a turn), at start or on machine reconnect. */
@@ -54,8 +69,8 @@ export function reopenAdopted(kernel: KernelContext, host: ExecutorHost, machine
     (row) => {
       if (machineId !== undefined && row.machine_id !== machineId) return;
       if (host.hasLiveBinding(row.session_key)) return;
-      const agent = adoptedAgent(host, row);
-      if (agent === undefined) throw new Error(`machine ${row.machine_id} is not enrolled`);
+      const placed = adoptedPlace(kernel, host, row);
+      if (placed === undefined) throw new Error(`machine ${row.machine_id} is not enrolled`);
       if (inFlight?.has(row.session_key)) return;
       let lastNative: string | undefined;
       try {
@@ -76,7 +91,7 @@ export function reopenAdopted(kernel: KernelContext, host: ExecutorHost, machine
       restoreDetached(
         'observed_session',
         row.session_key,
-        () => kernel.lanes.open(row.session_key, agent, { eager: true, ...(resume ? { resume } : {}) }),
+        () => openAdopted(kernel, row.session_key, placed, resume),
         {
           sessionKey: row.session_key,
           log: (l, m) => kernel.log(l, m),
@@ -558,8 +573,12 @@ export async function adoptObservedSession(
   // Prefer the durable adoption row that already owns this native id. `e.session` is derived from
   // the same native-id map and can be ambiguous if stale rows cross-contain ids; the ownership
   // lookup is the authoritative key (and is unique once the write guard keeps ids exclusive).
-  const ownedKey = host.observeSessionForNative(e.machineId, nativeId);
-  const sessionKey = ownedKey ?? e.session ?? observeSessionKey(e.machineId, nativeId);
+  // A conversation adopted before (forgotten since too: a re-follow starts a new life of the same session) keeps its key.
+  const known = host.observeSessionForNative(e.machineId, nativeId) ?? e.session ?? host.observeSessionForNative(e.machineId, nativeId, { forgotten: true });
+  // Its machine's observe instance, as the adoption recorded it (an earlier adoption of the session keeps its own).
+  const placed = adoptedPlace(kernel, host, { machine_id: e.machineId, harness: (known !== undefined ? host.observeRow(known)?.harness : undefined) ?? e.harness });
+  if (!placed) return { ok: false, code: 'machine_unknown', message: `${e.machine} is not an enrolled machine` };
+  const sessionKey = known ?? adoptedSessionKey(placed.agent, e.machineId, nativeId);
   const alreadyLive = e.session !== undefined && kernel.lanes?.has?.(sessionKey) === true;
   if (alreadyLive) {
     const placement = kernel.placement?.of?.(sessionKey);
@@ -583,9 +602,7 @@ export async function adoptObservedSession(
     const alreadyAdopted = e.session !== undefined;
     host.adoptObserved({ sessionKey, machineId: e.machineId, harness: e.harness, nativeId: e.nativeId!, by: args.by ?? 'owner (adopt)' });
     try {
-      // Its machine's observe instance, as the adoption recorded it (an earlier adoption of the session keeps its own).
-      const agent = placedAdapterId(e.machine, host.observeRow(sessionKey)?.harness ?? e.harness);
-      await kernel.lanes.open(sessionKey, agent, { eager: true, resume: `${e.machineId}/${e.nativeId}` });
+      await openAdopted(kernel, sessionKey, placed, `${e.machineId}/${e.nativeId}`);
     } catch (err) {
       if (!priorRow) host.unadoptObserved(sessionKey);
       else if (!alreadyAdopted) host.observeEnded(sessionKey, 'ended');

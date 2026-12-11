@@ -35,6 +35,18 @@ export const newInviteCode = () => `aioi_${randomB32(26)}`;
  * a placed (created) session's and an adopted terminal agent's (on the machine's observe instance) alike.
  */
 export const placedAdapterId = (machine: string, target: string): string => `@${machine}/${target}`;
+/**
+ * The key of a session adopted from a machine's list of terminal agents: `s:<agent>:<12 base32>`, the
+ * scheme of a created session's key, from the machine and the conversation, so adopting that
+ * conversation again finds the same session. Keys of adoptions made before (`observe:<machineId>/<nativeId>`)
+ * stay as they are: a key is an opaque id.
+ */
+export function adoptedSessionKey(agent: string | undefined, machineId: string, nativeId: string): string {
+  const h = createHash('sha256').update(`adopt\u0000${machineId}\u0000${nativeId}`).digest();
+  let out = '';
+  for (let i = 0; i < 12; i++) out += B32[h[i]! & 31];
+  return agent !== undefined ? `s:${agent}:${out}` : `s:${out}`;
+}
 /** 256 random bits in base64url: a machine token's secret, or a dial token's. */
 export const newSecret = () => randomBytes(32).toString('base64url');
 

@@ -63,7 +63,7 @@ For any session-scoped notice (`turn.failed`, `turn.completed`, `stalled`, `sess
      - Else if `row.waiter` is `{ session }` (`!== sessionKey`): `{ kind: 'agent', sessionKey: row.waiter.session, basis: 'dispatch' }`.
      - Else if `row.waiter` is `{ person }`: owner → `{ kind: 'owner', principal: row.waiter.person, basis: 'dispatch' }`; non-owner → `{ kind: 'none', reason: 'non_owner_starter' }`.
      - Else if `row.by.principal` is set: owner → `{ kind: 'owner', principal: row.by.principal, basis: 'dispatch' }`; non-owner → `{ kind: 'none', reason: 'non_owner_starter' }`.
-4. **Starter (not subagent, not agent-dispatched, nobody waiting)**: a session the host started and a terminal it follows (`observe:*` or `observe.origin !== 'pane'`) resolve through one path (decision 68). Nobody dispatched or waits on it, so whoever started it is upstream; for a terminal that is the person at it.
+4. **Starter (not subagent, not agent-dispatched, nobody waiting)**: a session the host started and a terminal it follows (`observe.origin !== 'pane'`) resolve through one path (decision 68). Nobody dispatched or waits on it, so whoever started it is upstream; for a terminal that is the person at it.
    - If `sessionKey.startsWith('run:')` with no active wait/dispatch: `{ kind: 'none', reason: 'no_upstream' }` (a task run is not started by a person).
    - If `PlaceRecord.creator` exists: owner → `{ kind: 'owner', principal: creator, basis: 'starter' }`; non-owner → `{ kind: 'none', reason: 'non_owner_starter' }`.
    - Else (session opened by channel binding / local CLI / host input / a person at a followed terminal):
@@ -146,7 +146,7 @@ Core (`protocol`, `session`, `kernel`) never names any harness. `ObserveDeclarat
 ### 3.6 Migration Matrix (Item 5)
 
 - **Unchanged**: requests & request lifecycle notices (`default:request-lifecycle`), `tell` letters to `'owner'`, watched completions/failures/stalls/ends (`wait.add` for owner), failures/cuts of owner-started hosted sessions (including hosted panes `observe.origin === 'pane'`), host operational notices (`delivery_uncertain`, `schedule.undeliverable`, `timer.undeliverable`, `timer.self_wake_limit`, `listen.consent.*`), and anything matched by an operator-authored rule targeting `{ kind: 'inbox' }`.
-- **Arrives like a hosted session's (decision 68)**: `turn.failed`, `turn_cut`, `stalled`, notices and (`turnNoticeAfterMs > 0`) `turn.completed` of terminal sessions the owner opened and the host follows (`observe:*`, `observe.origin !== 'pane'`) that nobody dispatched, parented or waits on: owner inbox and the same channel steps.
+- **Arrives like a hosted session's (decision 68)**: `turn.failed`, `turn_cut`, `stalled`, notices and (`turnNoticeAfterMs > 0`) `turn.completed` of terminal sessions the owner opened and the host follows (`observe.origin !== 'pane'`) that nobody dispatched, parented or waits on: owner inbox and the same channel steps.
 - **Stops arriving in owner's inbox (and legacy `feed.routes` channels)**:
   1. `turn.failed`, `stalled`, `session_ended`, and `turn_cut` of harness-spawned subagent / side-chain / workflow worker conversations (routed strictly to their parent conversation or nobody).
   2. `turn.failed`, `turn_cut`, and (`turnNoticeAfterMs > 0`) `turn.completed` of sessions/runs dispatched by an agent session (`dispatches.by_session` set, no owner wait — routed to the dispatching agent session).
