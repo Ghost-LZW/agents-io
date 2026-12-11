@@ -19,6 +19,7 @@ import {
 import { AgyTranscriptParser, agyInputLine, agyKey, agyOpensTurn } from '../observe/parse-agy.js';
 import { ClaudeTranscriptParser, claudeInputLine, claudeOpensTurn, type ClaudeInputLine } from '../observe/parse-claude.js';
 import { CodexTranscriptParser, codexInputLine, codexKey, codexOpensTurn } from '../observe/parse-codex.js';
+import type { ObservedKind } from '../observe/bind.js';
 import type { ScreenKind } from '../observe/screen.js';
 import { CLAUDE_SKIP_PREFIXES, claudeKey } from '../observe/tail.js';
 import { acpPaneCommand, claudePaneCommand, codexPaneCommand, resolveAcpFlavor, type PaneCommand, type PaneCommandArgs } from './command.js';
@@ -62,11 +63,13 @@ export interface PaneControlCommands {
 
 export interface PaneDriver {
   readonly kind: string;
+  /** The format of the transcript this harness writes (the `kind` a session observed from it has). */
+  readonly transcriptKind: ObservedKind;
   screenKind(inst?: Instance): ScreenKind;
   readonly preassignsId: boolean;
   supports(inst: Instance): { ok: true } | { ok: false; reason: string };
   buildCommand(inst: Instance, args: PaneCommandArgs, baseEnv: Readonly<Record<string, string | undefined>>): PaneCommand;
-  dataDirs(inst: Instance | undefined, env: Readonly<Record<string, string | undefined>>, settings: PaneSettings): string[];
+  dataDirs(inst: Instance | undefined, env: Readonly<Record<string, string | undefined>>, settings: Pick<PaneSettings, 'claudeConfigDirs' | 'codexHomes' | 'agyHomes'>): string[];
   legacyStartSec?(pid: number, dirs: readonly string[]): number | undefined;
   executablePath(inst: Instance): string | undefined;
   /** Verify the harness binary exists and is executable before opening a new tab. */
@@ -160,6 +163,7 @@ function mapHerdrStatus(s: string | undefined): 'busy' | 'idle' | undefined {
 
 const claudeDriver: PaneDriver = {
   kind: 'claude-code',
+  transcriptKind: 'claude-code',
   screenKind: () => 'claude-code',
   preassignsId: true,
   supports: () => ({ ok: true }),
@@ -238,6 +242,7 @@ const claudeDriver: PaneDriver = {
 
 const codexDriver: PaneDriver = {
   kind: 'codex',
+  transcriptKind: 'codex',
   screenKind: () => 'codex',
   preassignsId: false,
   supports: () => ({ ok: true }),
@@ -326,6 +331,7 @@ const codexDriver: PaneDriver = {
 
 const acpDriver: PaneDriver = {
   kind: 'acp',
+  transcriptKind: 'agy',
   screenKind: () => 'agy',
   preassignsId: false,
   supports(inst) {

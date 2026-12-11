@@ -5,6 +5,7 @@ import { basename, dirname, join, resolve, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import { authoritativeConversationId, canonicalHarnessKind, type ExecObservedChild } from '@agents-io/protocol';
 import { base32 } from '../ids.js';
+import { transcriptKinds, transcriptLocator, type TranscriptLocator } from '../transcripts.js';
 import { Binder, WINDOW_SEC, type BindCandidate, type BindChoice, type BindFiles, type BindProc, type Binding, type LaunchedPane, type ObservedKind } from './bind.js';
 import { HerdrClient, type HerdrExec, type HerdrMatch } from './herdr.js';
 import { hookReporter, pruneHookRecords, readHookRecords, type HookRecord } from './hook-records.js';
@@ -701,6 +702,8 @@ export class Discovery {
   private readonly dirs: string[];
   private resolvedCodexDirs: string[] | undefined;
   private resolvedAgyDirs: string[] | undefined;
+  /** Transcripts by id in this discovery's dirs (the executor's one locator, `transcripts.ts`). */
+  private locate: TranscriptLocator | undefined;
   private readonly home: string;
   private readonly roots: string[];
   private readonly registryCache = new Map<string, { mtimeMs: number; size: number; reg: ClaudeRegistry | undefined }>();
@@ -772,17 +775,10 @@ export class Discovery {
    */
   findTranscript(nativeId: string, kind?: ObservedKind): string | undefined {
     if (!SESSION_ID.test(nativeId)) return undefined;
-    if (!kind || kind === 'claude-code') {
-      const f = findClaudeTranscriptInDirs(this.dirs, nativeId);
-      if (f) return f;
-    }
-    if (!kind || kind === 'codex') {
-      const f = this.findCodexRollout(nativeId);
-      if (f) return f;
-    }
-    if (!kind || kind === 'agy') {
-      const f = this.findAgyTranscript(nativeId);
-      if (f) return f;
+    this.locate ??= transcriptLocator({ claudeConfigDirs: this.dirs, codexHomes: this.getCodexDirs(), agyHomes: this.getAgyDirs() }, {});
+    for (const k of kind ? [kind] : transcriptKinds()) {
+      const hit = this.locate(nativeId, k);
+      if (hit) return hit.path;
     }
     return undefined;
   }
