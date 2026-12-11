@@ -301,8 +301,9 @@ export class RemoteHarness implements HarnessAdapter {
       if (obs?.forgotten_at !== null && obs?.forgotten_at !== undefined) {
         throw new RemoteError('observe_gone', 'this session was forgotten and no longer follows its terminal; nothing was typed — adopt it again from aio observe or type in its terminal');
       }
+      // Ended only when it left its conversation or its conversation is gone: one whose terminal agent exited is opened again (decision 68).
       if (obs?.ended_at !== null && obs?.ended_at !== undefined) {
-        throw new RemoteError('observe_gone', "this conversation ended (the terminal exited, cleared, or started a new conversation); nothing was typed — open the pane's new conversation or type in its terminal");
+        throw new RemoteError('observe_gone', "this conversation ended (the terminal cleared it or started a new conversation, or it is gone); nothing was typed — open the pane's new conversation or type in its terminal");
       }
     }
     const launch = this.launchOf(args.sessionKey);
@@ -830,11 +831,16 @@ export class RemoteSession implements HarnessSession, BindingSession {
       if (observeCloseNotice && !ev.closed && (observeCloseNotice.kind === 'switched' || observeCloseNotice.kind === 'unbound')) {
         this.observeEndCause = observeCloseNotice;
       }
+      // What ends an observed session for good (decision 68): it left its conversation (switched, unbound), or its
+      // conversation is gone. Any other end (its terminal agent exited, the tab it was started again in closed) leaves
+      // it startable again, as a pane session whose terminal UI exited: the next message opens it again.
+      const endCause = ev.closed && this.observe ? (observeCloseNotice && observeCloseNotice.kind !== 'exited' ? observeCloseNotice : (this.observeEndCause ?? observeCloseNotice)) : undefined;
+      const endsObserved = endCause !== undefined && endCause.kind !== 'exited';
       const redundantObserveExit =
         this.observe &&
         out.event?.body.t === 'notice' &&
         out.event.body.code === 'other' &&
-        (ev.closed ? observeCloseNotice !== undefined : observeCloseNotice?.kind === 'switched' || observeCloseNotice?.kind === 'unbound');
+        (ev.closed ? endsObserved && observeCloseNotice !== undefined : observeCloseNotice?.kind === 'switched' || observeCloseNotice?.kind === 'unbound');
       if (!out.event || redundantObserveExit) {
         this.host.droppedX(this.bid, ev.x);
       } else {
@@ -852,8 +858,8 @@ export class RemoteSession implements HarnessSession, BindingSession {
         if (reofferedOpen) this.host.droppedX(this.bid, ev.x);
         else this.host.handled(this.bid);
       }
-      if (ev.closed && this.observe) {
-        const cause = observeCloseNotice && observeCloseNotice.kind !== 'exited' ? observeCloseNotice : (this.observeEndCause ?? observeCloseNotice);
+      if (endsObserved) {
+        const cause = endCause;
         this.host.observeEnded(this.sessionKey, 'ended');
         if (cause?.kind === 'switched') {
           const newSessionKey = VALID_NATIVE_ID.test(cause.newNativeId) ? observeSessionKey(this.machine.machine_id, cause.newNativeId) : undefined;
@@ -872,7 +878,7 @@ export class RemoteSession implements HarnessSession, BindingSession {
               : `the terminal on ${this.machine.name} left this conversation and its new conversation is not proved yet; this session ended and its history is kept. Send a message in the terminal or reopen it with its session id to follow the new conversation`,
           );
         } else {
-          yield this.hostNotice('session_ended', `the terminal agent on ${this.machine.name} exited`);
+          yield this.hostNotice('session_ended', `the terminal agent on ${this.machine.name} exited and its conversation is gone; this session ended and its history is kept`);
         }
       }
       if (ev.closed) {
@@ -884,7 +890,7 @@ export class RemoteSession implements HarnessSession, BindingSession {
   }
 }
 
-type ObserveCloseCause = { kind: 'exited' } | { kind: 'switched'; newNativeId: string } | { kind: 'unbound'; note: string };
+type ObserveCloseCause = { kind: 'exited' } | { kind: 'gone' } | { kind: 'switched'; newNativeId: string } | { kind: 'unbound'; note: string };
 
 const VALID_NATIVE_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const UNSAFE_NOTE_CHARS = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\u200e\u200f]/g;
@@ -895,6 +901,7 @@ function sanitizeObserveNote(note: string): string {
 
 function parseObserveCloseNotice(message: string): ObserveCloseCause | undefined {
   if (message === 'the terminal agent exited') return { kind: 'exited' };
+  if (message.startsWith('the terminal agent exited and its conversation is gone')) return { kind: 'gone' };
   const sw = /^switched to conversation ([^:]+):/.exec(message);
   if (sw) return { kind: 'switched', newNativeId: sw[1]! };
   const unb = /^left conversation without proving a new one \((.+)\): this session ended/s.exec(message);

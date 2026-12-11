@@ -2177,7 +2177,7 @@ export class ExecutorHost {
     this.invalidateObserved();
   }
 
-  /** The terminal agent exited (`closed`), or the owner forgot it. */
+  /** It left its conversation or its conversation is gone (`closed`; an exit alone leaves it startable again, decision 68), or the owner forgot it. */
   observeEnded(sessionKey: string, how: 'ended' | 'forgotten'): void {
     this.db.prepare(`UPDATE module_executors_observe SET ${how === 'ended' ? 'ended_at' : 'forgotten_at'} = ? WHERE tenant = ? AND session_key = ?`).run(Date.now(), TENANT, sessionKey);
     this.invalidateObserved();

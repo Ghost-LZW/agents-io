@@ -49,12 +49,17 @@ import { SubagentWatch } from './subagents.js';
  * rewritten, or `starting:`) waits while that process lives. A proved conversation switch or
  * confirmed unbind (including a `/clear` across a restart) drains the old transcript and ends the
  * old session cleanly with `conversation_cleared` (keeping its history and never following the new
- * conversation in the old session); process exit ends with `process_exited`.
+ * conversation in the old session); process exit ends this harness session with `process_exited`,
+ * and the binding stays startable again (decision 68: the executor makes it a pane binding of the
+ * same kind, whose next message resumes the conversation in a new herdr tab, as for a pane session
+ * whose terminal UI exited). The cursor also carries where the agent ran (`cwd`, its herdr `pane`),
+ * which that start again needs once the process is gone.
  *
  * The session's `session.bound` carries its `observe` declaration (where, the herdr pane, read only)
  * and is sent again when it changes (a pane move). In a herdr pane, herdr's `blocked` opens a
  * choiceless request ("answer in the terminal", §6) and its end resolves it. The terminal agent's
- * exit drains the transcript, ends a still open turn `ambiguous process_exited`, and ends the session.
+ * exit drains the transcript, ends a still open turn `ambiguous process_exited`, and ends this
+ * harness session; the session itself is startable again (above).
  *
  * Typed input (increment 4, §5.3): in a herdr pane herdr answered for, with `observe.input: "pane"`,
  * the declaration says `input: "pane"` and `startTurn` types the host's input into the pane under the
@@ -63,9 +68,10 @@ import { SubagentWatch } from './subagents.js';
  * Attachments go the way they go for a pane-hosted session (one input path): staged into the
  * binding's `<sessionFiles>/attachments/<bid>/` and typed as `[Attached image (mime): path]`; that
  * directory is removed when the terminal agent exits. A refusal is final (`input_unavailable`) only
- * for a fact: the session ended, the agent exited or left this conversation, or it is not in a pane
- * this executor types into. What can pass (the scan failed, herdr did not answer, the agent could not
- * be verified just now) is `agent_blocked`, retryable, with the readiness watch armed.
+ * for a fact: the session ended, the agent left this conversation, or it is not in a pane this
+ * executor types into. What can pass (the scan failed, herdr did not answer, the agent could not be
+ * verified just now, or it exited just now and its binding is about to start again) is
+ * `agent_blocked`, retryable, with the readiness watch armed.
  *
  * Cards and stop (increment 5, §6 and §5.7; `cards.ts`): where typed input goes into the pane, the
  * declaration also says `answers: "screen"` and `interrupt: "keys"`. While herdr says `blocked`, a
@@ -94,6 +100,10 @@ export interface ObsCursor {
   card?: OpenCard;
   /** The model last reported via `session.ready`: a reopen whose transcript has another (or an older cursor without one) reports it once. */
   model?: string;
+  /** The directory the terminal agent runs in (absolute): where its conversation starts again after it exits (decision 68). */
+  cwd?: string;
+  /** Its herdr pane, when herdr answered for it: the pane a start again after its exit names and checks first. */
+  pane?: { server: string; id: string; terminal?: string };
 }
 
 /** The executor-internal open option a reopen passes (the host cannot send `options`). */
@@ -133,6 +143,9 @@ export const isObsCursor = (v: unknown): v is ObsCursor => {
   if (b !== undefined && !(!!b && typeof b === 'object' && typeof b.requestId === 'string' && (b.turnId === undefined || typeof b.turnId === 'string'))) return false;
   const k = c.card;
   if (c.model !== undefined && typeof c.model !== 'string') return false;
+  if (c.cwd !== undefined && typeof c.cwd !== 'string') return false;
+  const p = c.pane;
+  if (p !== undefined && !(!!p && typeof p === 'object' && typeof p.server === 'string' && typeof p.id === 'string' && (p.terminal === undefined || typeof p.terminal === 'string'))) return false;
   return k === undefined || (!!k && typeof k === 'object' && typeof k.requestId === 'string' && typeof k.fp === 'string' && (k.turnId === undefined || typeof k.turnId === 'string'));
 };
 
@@ -687,9 +700,11 @@ export class ObserveSession implements HarnessSession {
         `the terminal left this conversation and its new conversation is not proved yet (${this.unboundNote}); nothing was typed — send a message in its terminal or reopen it with its session id`,
       );
     }
-    if (this.done || this.closing) {
+    if (this.closing) {
       throw coded('input_unavailable', "this session has ended; nothing was typed — open the pane's current conversation or type in its terminal");
     }
+    // Ended by itself and not by leaving its conversation (above): its terminal agent exited, and its binding starts again.
+    if (this.done) throw this.exitedNow();
     if (!this.input) throw this.readOnly();
     // Fresh scan before typing so an immediate `/clear` or exit cannot race ahead of the periodic scanMs poll.
     const pid = this.target?.pid ?? this.awaiting?.pid;
@@ -697,7 +712,7 @@ export class ObserveSession implements HarnessSession {
     if (dead && (this.target || this.awaiting)) {
       this.forceScan = true;
       this.wake?.();
-      throw coded('input_unavailable', 'the terminal agent exited; nothing was typed — open a new session or start the agent again');
+      throw this.exitedNow();
     }
     const list = await this.o.observer.scan();
     if (this.switchedTo !== undefined) {
@@ -712,9 +727,11 @@ export class ObserveSession implements HarnessSession {
         `the terminal left this conversation and its new conversation is not proved yet (${this.unboundNote}); nothing was typed — send a message in its terminal or reopen it with its session id`,
       );
     }
-    if (this.done || this.closing) {
+    if (this.closing) {
       throw coded('input_unavailable', "this session has ended; nothing was typed — open the pane's current conversation or type in its terminal");
     }
+    // Ended by itself and not by leaving its conversation (above): its terminal agent exited, and its binding starts again.
+    if (this.done) throw this.exitedNow();
     if (this.o.observer.failed) throw this.notNow('the scan of terminal agents failed');
     const owner = this.target?.owner ?? this.awaiting?.owner;
     const now = owner !== undefined ? list.find((l) => ownersMatch(l.owner, owner)) : list.find((l) => l.entry.bound && l.entry.nativeId === this.native && l.path !== undefined);
@@ -722,7 +739,7 @@ export class ObserveSession implements HarnessSession {
       if (owner !== undefined && pid !== undefined && this.o.observer.ownerAlive(owner) && this.o.alive(pid)) throw this.notNow('the scan does not list it');
       this.forceScan = true;
       this.wake?.();
-      throw coded('input_unavailable', 'the terminal agent exited; nothing was typed — open a new session or start the agent again');
+      throw this.exitedNow();
     }
     if (now.entry.nativeId && now.entry.nativeId !== this.native && (now.entry.bound || now.entry.note?.startsWith('starting:'))) {
       this.target = now;
@@ -761,6 +778,15 @@ export class ObserveSession implements HarnessSession {
     if (this.tail) this.drain();
     await this.input.start(turnId, inputs, this.tail?.offset ?? 0);
     this.wake?.();
+  }
+
+  /**
+   * The terminal agent exited just now (this session has not ended yet): nothing was typed, and the
+   * host tries again (`agent_blocked`, retryable) once the binding is startable again (decision 68:
+   * the next try starts its conversation again in a new herdr tab).
+   */
+  private exitedNow(): Error {
+    return coded('agent_blocked', 'the terminal agent exited just now; nothing was typed — it starts again in a new herdr tab when the message is sent again');
   }
 
   /** A proved fact: this agent is not in a pane this executor types into (the declaration's note says where to type). */
@@ -865,6 +891,7 @@ export class ObserveSession implements HarnessSession {
     }
     if (e.body.t === 'session.ready' && e.body.model) this.emittedModel = e.body.model;
     const owner = this.target?.owner ?? this.awaiting?.owner;
+    const place = this.placeNow();
     const prior = e.native as Record<string, unknown> | undefined;
     const obs: ObsCursor = {
       nativeId: this.native,
@@ -876,8 +903,20 @@ export class ObserveSession implements HarnessSession {
       ...(this.watch.blocked ? { blocked: { requestId: this.watch.blocked.requestId, ...(this.watch.blocked.turnId ? { turnId: this.watch.blocked.turnId } : {}) } } : {}),
       ...(this.cards?.card ? { card: this.cards.card } : {}),
       ...(this.emittedModel ? { model: this.emittedModel } : {}),
+      ...place,
     };
     this.push({ ...e, native: { ...(prior && typeof prior === 'object' ? prior : {}), obs } });
+  }
+
+  /** Where the terminal agent runs (its directory, its herdr pane), as listed now, else as the reopen's cursor said. */
+  private placeNow(): Pick<ObsCursor, 'cwd' | 'pane'> {
+    const t = this.target;
+    const c = this.o.cursor?.nativeId === this.native ? this.o.cursor : undefined;
+    const listed = t?.cwd ?? t?.entry.cwd;
+    const cwd = listed !== undefined && listed.startsWith('/') ? listed : c?.cwd;
+    const w = t?.entry.where;
+    const pane = w?.mux === 'herdr' && w.pane ? { server: w.server ?? 'default', id: w.pane, ...(t?.herdr?.terminal ? { terminal: t.herdr.terminal } : {}) } : c?.pane;
+    return { ...(cwd !== undefined ? { cwd } : {}), ...(pane ? { pane } : {}) };
   }
 
   /** Events of one transcript line: the cursor restarts at a line read between turns and at the line that opens a turn. */

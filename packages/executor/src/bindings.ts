@@ -1,5 +1,5 @@
-import { existsSync, rmSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { closeSync, existsSync, openSync, readSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { join, sep } from 'node:path';
 import { HarnessServer, type HarnessServerRequest } from '@agents-io/harness-jsonl-bridge';
 import {
   CredentialProxy,
@@ -85,13 +85,14 @@ import { instanceOf, openBodyOf, planOpen, refusedField, runFor, withProvider, t
 import { readExecutorVersion, sessionTokenPath, sessionTokensDir } from './paths.js';
 import { answerQuery, paneInfo, shortenHome, type QueryModels } from './query.js';
 import { pastInfoGet, pastList, shortenMessage } from './past.js';
-import { providerContextOf, providerLaunch, providerServiceFor, type ProviderService } from './providers.js';
+import { findProviders, providerContextOf, providerLaunch, providerServiceFor, type ProviderService } from './providers.js';
 import { hasProcessSettings, ModelSource, type Resolution } from './models.js';
 import { cleanMuxLabel } from './observe/herdr.js';
 import type { Observer } from './observe/observer.js';
 import type { InputRes, InputState } from './observe/input.js';
 import { INPUT_OPTION, isObsCursor, OBSERVE_CURSOR_OPTION, OBSERVE_REOPEN_OPTION, type InputOption } from './observe/session.js';
 import { harnessOf, procStat, procState } from './observe/discover.js';
+import type { ObservedKind } from './observe/bind.js';
 import { paneDriverFor, type PaneDriver } from './pane/drivers.js';
 import { alive as pidAlive, PANE_OPTION, PaneHarness, type PaneDeps, type PaneFollow, type PaneHolder, type PaneOpenOption, type PaneSession } from './pane/session.js';
 import { aliveNotZombie, closePane, endProcess, launcherRuns, liveOurs, ownCheck, type CloseDeps, type Own } from './pane/close.js';
@@ -318,6 +319,11 @@ export class HostRuntime {
   private readonly paneShown = new Map<string, string>();
   /** Pane bindings whose start again asked herdr for a tab since their last open (PL-9: at most one per open; step 1c). */
   private readonly paneTabbed = new Set<string>();
+  /**
+   * Observed bindings whose terminal agent exited and which could not become startable again then
+   * (decision 68; `observedAgain`): why, said once; tried again at their next `startTurn` or `open`.
+   */
+  private readonly observeExited = new Map<string, string>();
   /** Bindings whose last `session.bound` declared `observe.input: "pane"`: a turn is typed into a terminal pane (hosted or observed). */
   private readonly paneTyped = new Set<string>();
   /** Bindings whose last `session.bound` declared `observe.typeAhead`: a turn may be typed while another runs (IN-11). */
@@ -1777,6 +1783,87 @@ export class HostRuntime {
     return this.cfg.instances.get(harness)?.mode === 'observe';
   }
 
+  /**
+   * An observed terminal agent exited (decision 68: a session the host started and one it follows
+   * from a terminal a person opened are one kind): its binding becomes a pane binding of the same
+   * kind that starts again, exactly as a pane binding whose terminal UI exited is opened to start
+   * again (`reopenPane`'s `defer`): `bind` with `paneAgain` on a pane-capable instance of that kind,
+   * its bid, gen and esid kept, with the directory it ran in, the home its conversation is kept in
+   * (an instance that starts from there, else that home's provider as `run.provider`) and the herdr
+   * pane it ran in (`hand`). Its next `startTurn` resumes the conversation in one new herdr tab
+   * (`startTurn` → `reopenPane`); from then on it is a pane binding like any other. Refused only for
+   * what this machine cannot do (`why`, actionable); `gone`: there is no conversation to start again.
+   */
+  private observedAgain(b: BindingState): { ok: true; hint: string } | { ok: false; why: string; gone?: true } {
+    const native = b.nativeId;
+    const kind = this.cfg.instances.get(b.harness)?.kind as ObservedKind | undefined;
+    if (native === undefined || kind === undefined) return { ok: false, gone: true, why: 'its conversation is not known' };
+    const transcript = this.observer?.discovery.findTranscript(native, kind);
+    if (transcript === undefined) return { ok: false, gone: true, why: `its conversation ${native} is gone from this machine` };
+    const d = this.paneDeps;
+    if (!d) return { ok: false, why: `this executor opens no herdr tabs (its config ${this.cfg.path} has no pane section, or the launcher cannot run here): add one, then send again` };
+    const driverKind = kind === 'agy' ? 'acp' : kind;
+    const driver = paneDriverFor(driverKind);
+    const insts = driver ? [...this.cfg.instances.values()].filter((i) => i.mode !== 'observe' && !i.unavailable && i.kind === driverKind && (d.settings.kinds as string[]).includes(i.kind) && driver.supports(i).ok) : [];
+    if (!driver || !insts.length) return { ok: false, why: `no ${kind} harness in ${this.cfg.path} runs in a herdr tab (pane.kinds: ${d.settings.kinds.join(', ') || 'none'}): add one, then send again` };
+    // The home its conversation is kept in: an instance that starts from that home, else that home's provider.
+    const real = realOr(transcript);
+    const holds = (dir: string | undefined) => dir !== undefined && real.startsWith(`${realOr(dir)}${sep}`);
+    const own = (i: Instance) => driver.dataDirs(i, d.env, { ...d.settings, claudeConfigDirs: [], codexHomes: [], agyHomes: [] })[0];
+    const homes = findProviders(providerContextOf(this.cfg, this.stateDir, this.env))
+      .filter((p) => p.report.kind === kind && holds(p.homeAbs))
+      .sort((x, y) => x.report.id.length - y.report.id.length);
+    let inst = insts.find((i) => {
+      const o = own(i);
+      return o !== undefined ? holds(o) : homes.some((p) => p.defaultHome);
+    });
+    let provider: string | undefined;
+    if (!inst && homes[0]) {
+      inst = insts[0]!;
+      provider = homes[0].report.id;
+    }
+    if (!inst) return { ok: false, why: `its conversation (${transcript}) is kept in a home no ${kind} harness here starts from: add that home as a provider (aio providers add <home>), then send again` };
+    const cwd = b.obs?.cwd ?? transcriptCwd(transcript);
+    if (cwd === undefined) return { ok: false, why: `the directory it ran in is not known: run ${driver.resumeHint(native)} there in a terminal` };
+    const { provider: _p, ...run } = b.open.run;
+    const body: OpenBody = { harness: inst.name, cwd, run: { ...run, ...(provider !== undefined ? { provider } : {}) }, pane: { start: 'turn' } };
+    const plan = this.planOpen(body);
+    if (!plan.ok) return { ok: false, why: plan.error.message };
+    if (driver.findTranscript(this.paneDirs(plan.value.instance, driver), native, plan.value.args.cwd) === undefined)
+      return { ok: false, why: `${inst.name} does not find conversation ${native} where it starts from: add its home as a provider (aio providers add <home>), then send again` };
+    const owner = /^pid:(\d+):(\d+)$/.exec(b.obs?.owner ?? '');
+    const at = b.obs?.pane;
+    const hand: HandPaneRecord | undefined = at && owner ? { server: at.server, pane: at.id, ...(at.terminal ? { terminal: at.terminal } : {}), pid: Number(owner[1]), start: Number(owner[2]) } : undefined;
+    this.journal.append({ k: 'bind', bid: b.bid, esid: b.esid, gen: b.gen, he: b.he, harness: inst.name, open: body, nativeId: native, paneAgain: true, ...(hand ? { hand } : {}) });
+    this.observeExited.delete(b.bid);
+    this.paneShown.delete(b.bid);
+    this.panePlaced.delete(b.bid);
+    this.paneTabbed.delete(b.bid);
+    this.paneTyped.delete(b.bid);
+    this.typedAhead.delete(b.bid);
+    return { ok: true, hint: driver.resumeHint(native) };
+  }
+
+  /**
+   * After an observed terminal agent exited (its harness session closed, or found gone at a reopen):
+   * startable again (`observedAgain`), said by a notice and `session.state idle` (a message the host
+   * holds for the terminal is sent again), never `closed`; not yet, why, once, the binding kept for
+   * its next try; no conversation to start again: false (the caller ends it).
+   */
+  private observeExitedNow(b: BindingState): boolean {
+    const again = this.observedAgain(b);
+    if (!again.ok && again.gone) return false;
+    const note = (message: string) => this.emit(b, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message } });
+    if (again.ok) {
+      note(`the terminal agent exited; the next message starts it again in a new herdr tab (${again.hint})`);
+      this.emit(b, { ts: Date.now(), level: 'debug', audience: 'status', durability: 'durable', body: { t: 'session.state', state: 'idle' } });
+    } else if (this.observeExited.get(b.bid) !== again.why) {
+      this.observeExited.set(b.bid, again.why);
+      note(`the terminal agent exited; it cannot start again here yet: ${again.why}`);
+    }
+    return true;
+  }
+
   /** True when the current host link advertised `feature` in `welcome.features`. */
   hasHostFeature(feature: string): boolean {
     return this.hostFeatures.has(feature);
@@ -1874,7 +1961,7 @@ export class HostRuntime {
       if (this.draining || this.stopped) break;
       if (!this.isObserve(b.harness) || b.ended || this.live.has(b.bid) || this.opening.has(b.bid)) continue;
       if (b.nativeId === undefined) {
-        this.emit(b, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: 'the terminal agent exited' } }, { reason: 'the terminal agent exited' });
+        this.emit(b, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: GONE_EXIT } }, { reason: GONE_EXIT });
         continue;
       }
       const drivenOwner = this.liveNonObserveForNative(b.nativeId, b.bid);
@@ -1907,7 +1994,9 @@ export class HostRuntime {
       // Its typed inputs' turns (left open by `settleOrphans` for this reopen) end here: never typed again.
       for (const x of pending)
         this.emit(b, { ts: Date.now(), turnId: x.turnId, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'turn.completed', turnId: x.turnId, status: 'ambiguous', error: { code: 'delivery_unconfirmed', retryable: false, message: 'the executor restarted while this message was typed into the terminal, and the terminal agent is gone; it is not typed again' } } });
-      this.emit(b, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: 'the terminal agent exited' } }, { reason: 'the terminal agent exited' });
+      // Gone meanwhile: startable again where its conversation is (decision 68), else ended.
+      if (this.observeExitedNow(b)) continue;
+      this.emit(b, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: GONE_EXIT } }, { reason: GONE_EXIT });
     }
     this.observeReopenPending = pendingRetry;
     this.pruneEndedBindings();
@@ -2912,9 +3001,22 @@ export class HostRuntime {
     return this.result(b, c, { ok: true, value: { state: 'applied' } });
   }
 
-  private async open(c: ExecOpenCmd, b: BindingState | undefined): Promise<ExecRes> {
+  private async open(cmd: ExecOpenCmd, b: BindingState | undefined): Promise<ExecRes> {
+    let c = cmd;
     const fail = (error: ExecError) => (b ? this.result(b, c, { ok: false, error }) : ({ t: 'res', cid: c.cid, ok: false, error } as ExecRes));
     if (b && c.gen < b.gen) return fail(execError('stale_gen', `generation ${c.gen} is older than ${b.gen}`));
+    // A binding is one kind of session (decision 68): an observed terminal agent that exited is a pane binding here
+    // (`observedAgain`), whose host still names the observe instance it adopted it on: opened as the pane binding it is.
+    if (b && !b.ended && c.pane === undefined && this.isObserve(c.harness)) {
+      if (this.observeExited.has(b.bid) && this.isObserve(b.harness) && !this.live.has(b.bid)) {
+        const again = this.observedAgain(b);
+        if (!again.ok) return fail(execError('input_unavailable', `the terminal agent exited and cannot start again here: ${again.why}`));
+      }
+      if (b.open.pane !== undefined && !this.isObserve(b.harness) && this.journal.panes.has(b.bid)) {
+        const { harness: _h, cwd: _c, resume: _r, run: _run, instructions: _i, disallowedTools: _d, isolatedPosture: _p, options: _o, pane: _pn, namedModel: _n, ...envelope } = c;
+        c = { ...envelope, ...b.open };
+      }
+    }
     const plan = this.planOpen(c);
     if (!plan.ok) return fail(plan.error);
     const live = b && this.live.get(b.bid);
@@ -3280,6 +3382,11 @@ export class HostRuntime {
     if (!b) return { t: 'res', cid: c.cid, ok: false, error: execError('stale_binding', `no binding ${c.bid} on this machine; open it first`) };
     if (c.esid !== undefined && c.esid !== b.esid) return this.result(b, c, { ok: false, error: execError('stale_binding', `the binding's harness session is ${b.esid}, not ${c.esid}`) });
     if (c.gen < b.gen) return this.result(b, c, { ok: false, error: execError('stale_gen', `generation ${c.gen} is older than ${b.gen}`) });
+    // An observed terminal agent that exited and could not start again then (decision 68): tried again now.
+    if (this.observeExited.has(b.bid) && this.isObserve(b.harness) && !b.ended && !this.live.has(b.bid)) {
+      const again = this.observedAgain(b);
+      if (!again.ok) return this.result(b, c, { ok: false, error: execError('input_unavailable', `the terminal agent exited and cannot start again here: ${again.why}; nothing was typed`) });
+    }
     const inst = instanceOf(this.cfg, b.harness);
     if (!inst.ok) return this.result(b, c, { ok: false, error: inst.error });
     const refused = refusedField(c, inst.value);
@@ -3710,7 +3817,10 @@ export class HostRuntime {
         body: { t: 'turn.completed', turnId: t.turnId, status: 'ambiguous', error: { code: 'harness_closed', retryable: false, message: 'the harness on this machine exited while this turn ran; it may have done part of the work; it is not rerun' } },
       });
     }
-    this.emit(b, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: reason ?? 'the harness session on this machine ended' } }, { reason: reason ?? 'harness exited' });
+    // An observed terminal agent that exited (not one that left its conversation): startable again (decision 68), never closed.
+    if (this.isObserve(instance) && live.observeCloseMessage === undefined && this.observeExitedNow(b)) return void this.wake(bid);
+    const ending = this.isObserve(instance) && live.observeCloseMessage === undefined ? GONE_EXIT : reason;
+    this.emit(b, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: ending ?? 'the harness session on this machine ended' } }, { reason: ending ?? 'harness exited' });
     this.wake(bid);
   }
 
@@ -4204,4 +4314,46 @@ function forHost(e: HarnessEvent, hostFeatures: ReadonlySet<string>): HarnessEve
     return { ...e, level: 'debug', audience: 'internal', body: { t: 'notice', code: 'other', message: `launch material ${body.state === 'applied' ? `applied${body.rev ? ` (rev ${body.rev})` : ''}` : `skipped (${body.reason ?? 'invalid'})`}` } };
   if (body.t === 'notice' && body.code === 'launch_material') return { ...e, body: { ...(e.body as { t: 'notice'; message: string }), code: 'other' } };
   return e;
+}
+
+/**
+ * The closing notice of an observed terminal agent that exited with no conversation to start again
+ * (decision 68: one that has one stays startable); the host ends the session on it.
+ */
+const GONE_EXIT = 'the terminal agent exited and its conversation is gone from this machine';
+
+/** A path's real path, or the path as it is when it cannot be resolved. */
+function realOr(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    return p;
+  }
+}
+
+/** The directory a transcript's own lines say its conversation ran in (Claude Code's `cwd`, Codex's `payload.cwd`), from its first 256 KiB. */
+function transcriptCwd(path: string): string | undefined {
+  let text: string;
+  try {
+    const fd = openSync(path, 'r');
+    try {
+      const buf = Buffer.allocUnsafe(256 * 1024);
+      text = buf.subarray(0, readSync(fd, buf, 0, buf.length, 0)).toString('utf8');
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return undefined;
+  }
+  for (const line of text.split('\n')) {
+    if (!line.includes('"cwd"')) continue;
+    try {
+      const v = JSON.parse(line) as { cwd?: unknown; payload?: { cwd?: unknown } };
+      const cwd = typeof v.cwd === 'string' ? v.cwd : typeof v.payload?.cwd === 'string' ? v.payload.cwd : undefined;
+      if (cwd !== undefined && cwd.startsWith('/')) return cwd;
+    } catch {
+      // a partial last line
+    }
+  }
+  return undefined;
 }
