@@ -416,6 +416,10 @@ For a remote executor running under `aio exec keep`, the same command applies ex
 aio exec reload --wait
 ```
 
+### Updating During a Probation
+
+A release does not wait for a probation. `aio host update` with a newer release while the previous one is on probation is taken at once: the keeper ends that probation as **superseded** (not failed, nothing quarantined), `slots/current` moves to the version on probation, and the newer release is staged into the other slot (the one before's), checked, preflighted and handed over as from `steady`, with its own probation. If the newer release fails, the keeper steps back to the superseded version: the slot of the one before it holds the newer release by then. `aio host status` says `superseded: …` and, on the probation, that it steps back to the superseded version. The same release again during its own probation is refused as already active (`same_version`, exit `65`), and nothing changes; a caller waiting on the superseded probation (`--wait-probation`) is answered `0`.
+
 ### Manual Rollback
 
 Abort an active probation immediately or roll back from `steady` to the standby slot:

@@ -21,7 +21,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import type { FailedVersion, HandoverMetrics, SlotId } from '@agents-io/protocol';
+import type { FailedVersion, HandoverMetrics, SlotId, SupersededProbation } from '@agents-io/protocol';
 
 export const KEEPER_STATE_VERSION = 1;
 export const DEFAULT_LOCK_STALE_MS = 30_000;
@@ -84,6 +84,7 @@ export interface KeeperState {
   served: Record<string, number>;
   failed: FailedVersion[];
   lastHandover?: HandoverMetrics;
+  superseded?: SupersededProbation;
   [extra: string]: unknown;
 }
 
@@ -97,6 +98,7 @@ const KNOWN_KEEPER_KEYS = new Set<string>([
   'served',
   'failed',
   'lastHandover',
+  'superseded',
 ]);
 
 export function otherSlot(slot: SlotId): SlotId {
@@ -445,7 +447,7 @@ function parseServed(raw: unknown): Record<string, number> {
 
 function parseLastHandover(raw: unknown): HandoverMetrics | undefined {
   if (!isPlainObject(raw)) return undefined;
-  const outcomes = new Set(['probation', 'confirmed', 'stepped_back', 'rescued', 'failed', 'degraded']);
+  const outcomes = new Set(['probation', 'confirmed', 'stepped_back', 'rescued', 'failed', 'degraded', 'superseded']);
   if (
     typeof raw.at !== 'number' ||
     !Number.isFinite(raw.at) ||
@@ -471,6 +473,14 @@ function parseLastHandover(raw: unknown): HandoverMetrics | undefined {
   }
   if (typeof raw.reason === 'string') out.reason = raw.reason;
   return out;
+}
+
+function parseSuperseded(raw: unknown): SupersededProbation | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const str = (v: unknown): v is string => typeof v === 'string' && v.length > 0;
+  const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+  if (!str(raw.version) || !str(raw.fromVersion) || !str(raw.by) || !num(raw.startedAt) || !num(raw.at)) return undefined;
+  return { version: raw.version, fromVersion: raw.fromVersion, by: raw.by, startedAt: raw.startedAt, at: raw.at };
 }
 
 /**
@@ -502,6 +512,8 @@ export function readKeeperState(slotsDir: string): KeeperState {
   if (adopt) state.adopt = adopt;
   const lastHandover = parseLastHandover(raw.lastHandover);
   if (lastHandover) state.lastHandover = lastHandover;
+  const superseded = parseSuperseded(raw.superseded);
+  if (superseded) state.superseded = superseded;
 
   return state;
 }
@@ -536,6 +548,7 @@ export function writeKeeperState(slotsDir: string, state: KeeperState): void {
   merged.served = state.served ?? {};
   merged.failed = state.failed ?? [];
   if (state.lastHandover) merged.lastHandover = state.lastHandover;
+  if (state.superseded) merged.superseded = state.superseded;
 
   const target = keeperStatePath(slotsDir);
   const tmp = join(slotsDir, `.keeper.json.tmp.${process.pid}.${randomBytes(4).toString('hex')}`);

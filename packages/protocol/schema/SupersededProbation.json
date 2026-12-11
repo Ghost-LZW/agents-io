@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/SupersededProbation",
+  "type": "object",
+  "required": [
+    "version",
+    "fromVersion",
+    "by",
+    "startedAt",
+    "at"
+  ],
+  "properties": {
+    "version": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "fromVersion": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "by": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "startedAt": {
+      "type": "number"
+    },
+    "at": {
+      "type": "number"
+    }
+  }
+}

@@ -44,6 +44,10 @@
     },
     "unresponsiveSince": {
       "type": "number"
+    },
+    "supersedes": {
+      "minLength": 1,
+      "type": "string"
     }
   }
 }

@@ -44,6 +44,10 @@
         {
           "const": "degraded",
           "type": "string"
+        },
+        {
+          "const": "superseded",
+          "type": "string"
         }
       ]
     },

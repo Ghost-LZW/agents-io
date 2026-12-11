@@ -200,7 +200,14 @@ function formatHumanStatus(s: HostSlotsStatus): string {
         ? `, unresponsive ${formatDurationShort(Math.max(0, Date.now() - s.probation.unresponsiveSince))}`
         : '';
     lines.push(
-      `probation: v${s.probation.version} from v${s.probation.fromVersion} (${formatDurationShort(s.probation.remainingMs)} left, probes ok=${s.probation.healthyProbes} misses=${s.probation.consecutiveMisses}${unresp}${s.probation.irreversible ? ', irreversible' : ''})`,
+      `probation: v${s.probation.version} from v${s.probation.fromVersion} (${formatDurationShort(s.probation.remainingMs)} left, probes ok=${s.probation.healthyProbes} misses=${s.probation.consecutiveMisses}${unresp}${s.probation.irreversible ? ', irreversible' : ''}${s.probation.supersedes ? `; it superseded v${s.probation.supersedes}'s probation, and steps back to it if it fails` : ''})`,
+    );
+  }
+  if (s.superseded) {
+    const sp = s.superseded;
+    const by = /^\d/.test(sp.by) ? `v${sp.by}` : sp.by;
+    lines.push(
+      `superseded: v${sp.version} (from v${sp.fromVersion}) was on probation for ${formatDurationShort(Math.max(0, sp.at - sp.startedAt))} when ${by} was asked for, at ${new Date(sp.at).toISOString()}; not failed`,
     );
   }
   if (s.health) {

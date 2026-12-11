@@ -2215,3 +2215,91 @@ describe('KeeperSupervisor stages a release ahead of an update (EU-7)', () => {
     expect(bad).toMatchObject({ ok: false, code: 'invalid_request' });
   }, 30_000);
 });
+
+describe('KeeperSupervisor takes a newer update during a probation (supersede)', () => {
+  it('ends the probation as superseded, hands over to the newer release on its own probation, and steps back to the superseded one when the newer fails; the same release again is already there #TS-6', async () => {
+    const base = makeShortTempDir();
+    const slotsDir = join(base, 's');
+    const dataDir = join(base, 'd');
+    const srcP = makeFakeDaemonRelease(join(base, 'src-p'), { version: '0.1.0', dataDir });
+    const srcA = makeFakeDaemonRelease(join(base, 'src-a'), { version: '0.2.0', dataDir });
+    const srcB = makeFakeDaemonRelease(join(base, 'src-b'), { version: '0.3.0', dataDir, crashAfterServingMs: 1_500 });
+
+    const keeper = new KeeperSupervisor({ slotsDir, dataDir, seedDir: srcP, ...fastTimings({ probationMs: 20_000 }) });
+    activeKeepers.push(keeper);
+    await keeper.start();
+    const client = new KeeperControlClient(keeper.socketPath);
+
+    const rA = await client.update({ source: srcA, wait: true });
+    expect(rA.ok).toBe(true);
+    expect(rA.status?.state).toBe('probation');
+    expect(rA.status?.activeSlot).toBe('b');
+
+    // The same release again on its own probation: already there, and nothing changes (slot a still holds 0.1.0).
+    const rSame = await client.update({ source: srcA });
+    expect(rSame.ok).toBe(false);
+    expect(rSame.code).toBe('same_version');
+    expect(rSame.exitCode).toBe(65);
+    expect(rSame.error).toContain('on probation');
+    expect(keeper.getStatus().state).toBe('probation');
+    expect(keeper.getStatus().probation?.version).toBe('0.2.0');
+    expect(readSlotMeta(slotsDir, 'a')?.version).toBe('0.1.0');
+
+    // A newer release during the probation is taken at once.
+    const events: string[] = [];
+    const rB = await client.update({ source: srcB, wait: true }, { onProgress: (e) => events.push(e.event) });
+    expect(rB.ok).toBe(true);
+    expect(events[0]).toBe('superseding');
+    const st = rB.status!;
+    expect(errors(HostSlotsStatusSchema, st)).toEqual([]);
+    expect(st.state).toBe('probation');
+    expect(st.activeSlot).toBe('a');
+    expect(st.slots.a?.version).toBe('0.3.0');
+    expect(st.slots.b?.version).toBe('0.2.0');
+    expect(st.probation).toMatchObject({ version: '0.3.0', fromVersion: '0.2.0', supersedes: '0.2.0' });
+    expect(st.superseded).toMatchObject({ version: '0.2.0', fromVersion: '0.1.0', by: '0.3.0' });
+    expect(st.failed.map((f) => f.version)).toEqual([]);
+    // `slots/current` names the superseded release: a keeper started again meanwhile runs it, not 0.3.0.
+    expect(readCurrentSlot(slotsDir)).toBe('b');
+    expect(readKeeperState(slotsDir).superseded).toMatchObject({ version: '0.2.0', by: '0.3.0' });
+
+    // 0.3.0 fails its probation: the keeper steps back to the superseded 0.2.0, which is not marked failed.
+    expect(await keeper.waitForProbation()).toBe('stepped_back');
+    const after = keeper.getStatus();
+    expect(after.state).toBe('steady');
+    expect(after.activeSlot).toBe('b');
+    expect(after.slots.b?.version).toBe('0.2.0');
+    expect(after.failed.map((f) => f.version)).toEqual(['0.3.0']);
+    expect(readCurrentSlot(slotsDir)).toBe('b');
+  });
+
+  it('a caller waiting on the superseded probation is answered ok, and the newer release passes its own #TS-6', async () => {
+    const base = makeShortTempDir();
+    const slotsDir = join(base, 's');
+    const dataDir = join(base, 'd');
+    const srcP = makeFakeDaemonRelease(join(base, 'src-p'), { version: '0.1.0', dataDir });
+    const srcA = makeFakeDaemonRelease(join(base, 'src-a'), { version: '0.2.0', dataDir });
+    const srcB = makeFakeDaemonRelease(join(base, 'src-b'), { version: '0.3.0', dataDir });
+
+    const keeper = new KeeperSupervisor({ slotsDir, dataDir, seedDir: srcP, ...fastTimings({ probationMs: 20_000 }) });
+    activeKeepers.push(keeper);
+    await keeper.start();
+    const client = new KeeperControlClient(keeper.socketPath);
+
+    const pA = client.update({ source: srcA, waitProbation: true });
+    await waitFor(() => keeper.getStatus().state === 'probation');
+    const rB = await client.update({ source: srcB, waitProbation: true, probationMs: 200 });
+    expect(rB.ok).toBe(true);
+    const rA = await pA;
+    expect(rA.ok).toBe(true);
+    expect(rA.exitCode).toBe(0);
+
+    const st = keeper.getStatus();
+    expect(st.state).toBe('steady');
+    expect(st.activeSlot).toBe('a');
+    expect(st.slots.a?.version).toBe('0.3.0');
+    expect(readCurrentSlot(slotsDir)).toBe('a');
+    expect(st.failed).toEqual([]);
+    expect(st.lastHandover).toMatchObject({ from: '0.2.0', to: '0.3.0', outcome: 'confirmed' });
+  });
+});

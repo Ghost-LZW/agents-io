@@ -1771,6 +1771,49 @@ export async function stageSlot(
 }
 
 /**
+ * What a release source is, told without staging it (nothing in the slots is touched): its SHA-256 (what `--sha256`
+ * or its manifest says, or a local tarball's own) and its version (a manifest's, or what a source directory's entry
+ * reports). A field is absent when it cannot be told without fetching or unpacking the release (a remote tarball
+ * without `--sha256`), or when the source cannot be read: staging says why then.
+ */
+export async function identifySource(
+  source: string,
+  opts: StageSlotOptions = {},
+): Promise<{ sha256?: string; version?: string }> {
+  const profile = opts.profile ?? HOST_SLOT_PROFILE;
+  let sha = opts.sha256 ? opts.sha256.toLowerCase() : undefined;
+  let version: string | undefined;
+  let effective = source;
+  try {
+    if (isManifestPath(source)) {
+      const manifest = await loadManifest(
+        source,
+        opts.allowInsecureHttp === true,
+        opts.fetch ?? defaultFetch,
+        opts.idleTimeoutMs ?? DEFAULT_DOWNLOAD_IDLE_TIMEOUT_MS,
+      );
+      version = manifest.version;
+      effective = manifest.url;
+      sha = manifest.sha256 ?? sha;
+    }
+    if (isRemoteUrl(effective) || isTarballPath(effective)) {
+      const path = resolve(effective);
+      if (!sha && !isRemoteUrl(effective) && existsSync(path) && statSync(path).isFile()) sha = sha256File(path);
+    } else if (!version) {
+      const dir = resolve(effective);
+      if (existsSync(dir) && statSync(dir).isDirectory()) {
+        const entry = resolveSlotEntry(dir, profile.entryCandidates);
+        version = (await probeSlotVersion(dir, entry, { runCommand: opts.runCommand, timeoutMs: opts.probeTimeoutMs, profile }))
+          .version;
+      }
+    }
+  } catch {
+    // Not told here: staging reads the source again, and says what is wrong with it.
+  }
+  return { ...(sha ? { sha256: sha } : {}), ...(version ? { version } : {}) };
+}
+
+/**
  * Seed `<slotsDir>` from `<seedDir>` into slot `a` + `slots/current -> a` ONLY when:
  * - `slots/current` is absent, OR
  * - `<seedDir>` reports a SemVer strictly newer than the current active slot's version.

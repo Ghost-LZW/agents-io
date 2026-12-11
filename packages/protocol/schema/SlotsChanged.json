@@ -284,6 +284,10 @@
             },
             "unresponsiveSince": {
               "type": "number"
+            },
+            "supersedes": {
+              "minLength": 1,
+              "type": "string"
             }
           }
         },
@@ -527,6 +531,10 @@
                 {
                   "const": "degraded",
                   "type": "string"
+                },
+                {
+                  "const": "superseded",
+                  "type": "string"
                 }
               ]
             },
@@ -540,6 +548,36 @@
             },
             "reason": {
               "type": "string"
+            }
+          }
+        },
+        "superseded": {
+          "type": "object",
+          "required": [
+            "version",
+            "fromVersion",
+            "by",
+            "startedAt",
+            "at"
+          ],
+          "properties": {
+            "version": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "fromVersion": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "by": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "startedAt": {
+              "type": "number"
+            },
+            "at": {
+              "type": "number"
             }
           }
         },

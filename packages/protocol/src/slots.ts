@@ -87,6 +87,8 @@ export const HandoverOutcome = Type.Union([
   Type.Literal('rescued'),
   Type.Literal('failed'),
   Type.Literal('degraded'),
+  /** On probation, an update to a newer release was asked for, which took over from it: not failed. */
+  Type.Literal('superseded'),
 ]);
 export type HandoverOutcome = Static<typeof HandoverOutcome>;
 
@@ -132,7 +134,25 @@ export const ProbationState = Type.Object({
   healthyProbes: NonNegInt,
   consecutiveMisses: NonNegInt,
   unresponsiveSince: Type.Optional(Type.Number()),
+  /** The version whose probation this update ended (`SupersededProbation`): the one it steps back to. */
+  supersedes: Type.Optional(Type.String({ minLength: 1 })),
 });
+
+/**
+ * A probation that ended as superseded: an update to a newer release was asked for while it ran, and was taken at
+ * once (a release does not wait for a probation). Not failed: nothing is quarantined. The newer release steps back
+ * to this version if it fails its own probation.
+ */
+export const SupersededProbation = Type.Object({
+  version: Type.String({ minLength: 1 }),
+  fromVersion: Type.String({ minLength: 1 }),
+  /** The newer release: its version once staged, the source asked for until then. */
+  by: Type.String({ minLength: 1 }),
+  startedAt: Type.Number(),
+  /** When it was superseded. */
+  at: Type.Number(),
+});
+export type SupersededProbation = Static<typeof SupersededProbation>;
 export type ProbationState = Static<typeof ProbationState>;
 
 /**
@@ -198,6 +218,8 @@ export const HostSlotsStatus = Type.Object({
   configFollow: Type.Optional(ConfigFollowStatus),
   failed: Type.Array(FailedVersion),
   lastHandover: Type.Optional(HandoverMetrics),
+  /** The probation the last handover superseded; absent once a later handover superseded none. */
+  superseded: Type.Optional(SupersededProbation),
   startup: Type.Optional(StartupProgress),
   degradedReason: Type.Optional(Type.String()),
   backupPath: Type.Optional(Type.String()),

@@ -94,6 +94,7 @@ import {
   runPreflightCheck,
   seedSlot,
   StageError,
+  identifySource,
   stageSlot,
   type CommandRunner,
   type FetchFn,
@@ -696,6 +697,8 @@ interface ActiveProbation {
   fromRescue: boolean;
   rescueReason?: string;
   isReload?: boolean;
+  /** The version whose probation this update ended (supersedeProbation): the one it steps back to. */
+  supersedes?: string;
   startedAt: number;
   endsAt: number;
   healthyProbes: number;
@@ -708,8 +711,8 @@ interface ActiveProbation {
   wakeSleep?: () => void;
   cancelled: boolean;
   cancelReason?: string;
-  donePromise: Promise<'confirmed' | 'stepped_back' | 'degraded' | 'cancelled'>;
-  resolveDone: (outcome: 'confirmed' | 'stepped_back' | 'degraded' | 'cancelled') => void;
+  donePromise: Promise<'confirmed' | 'stepped_back' | 'degraded' | 'cancelled' | 'superseded'>;
+  resolveDone: (outcome: 'confirmed' | 'stepped_back' | 'degraded' | 'cancelled' | 'superseded') => void;
 }
 
 // ---- KeeperSupervisor -----------------------------------------------------
@@ -1015,6 +1018,7 @@ export class KeeperSupervisor {
         healthyProbes: p.healthyProbes,
         consecutiveMisses: p.consecutiveMisses,
         ...(p.unresponsiveSince !== null ? { unresponsiveSince: p.unresponsiveSince } : {}),
+        ...(p.supersedes ? { supersedes: p.supersedes } : {}),
       };
     }
 
@@ -1051,13 +1055,14 @@ export class KeeperSupervisor {
     if (this.lastConfigFollow) status.configFollow = this.lastConfigFollow;
     if (this.startup) status.startup = { ...this.startup };
     if (this.keeperState.lastHandover) status.lastHandover = this.keeperState.lastHandover;
+    if (this.keeperState.superseded) status.superseded = this.keeperState.superseded;
     if (this.degradedReason) status.degradedReason = this.degradedReason;
     if (this.backupPath) status.backupPath = this.backupPath;
     return status;
   }
 
   /** Wait until current probation completes (returns immediately if not in probation). */
-  async waitForProbation(): Promise<'confirmed' | 'stepped_back' | 'degraded' | 'cancelled' | 'none'> {
+  async waitForProbation(): Promise<'confirmed' | 'stepped_back' | 'degraded' | 'cancelled' | 'superseded' | 'none'> {
     if (!this.probation) return 'none';
     return this.probation.donePromise;
   }
@@ -1992,14 +1997,15 @@ export class KeeperSupervisor {
     fromRescue: boolean;
     rescueReason?: string;
     isReload?: boolean;
+    supersedes?: string;
     probationMs: number;
     prevConnectedChannels: Set<string>;
     hadConnectedChannels: boolean;
     initialConnectedChannelKeys?: string[];
   }): ActiveProbation {
     const now = Date.now();
-    let resolveDone!: (outcome: 'confirmed' | 'stepped_back' | 'degraded' | 'cancelled') => void;
-    const donePromise = new Promise<'confirmed' | 'stepped_back' | 'degraded' | 'cancelled'>((r) => {
+    let resolveDone!: (outcome: 'confirmed' | 'stepped_back' | 'degraded' | 'cancelled' | 'superseded') => void;
+    const donePromise = new Promise<'confirmed' | 'stepped_back' | 'degraded' | 'cancelled' | 'superseded'>((r) => {
       resolveDone = r;
     });
 
@@ -2037,6 +2043,7 @@ export class KeeperSupervisor {
       fromRescue: params.fromRescue,
       rescueReason: params.rescueReason,
       ...(params.isReload ? { isReload: true } : {}),
+      ...(params.supersedes ? { supersedes: params.supersedes } : {}),
       startedAt: now,
       endsAt: now + Math.max(0, params.probationMs),
       healthyProbes: 1,
@@ -2318,6 +2325,48 @@ export class KeeperSupervisor {
         this.mutatingOp = null;
       }
     }
+  }
+
+  /**
+   * End `prob` as superseded: an update to a newer release (`by`) was asked for while it ran, and is taken at once (a
+   * release does not wait for a probation). Not failed: nothing is quarantined. The version on probation becomes the
+   * active, steady one the update hands over from, and the one it steps back to: the newer release is staged into the
+   * other slot, the one before's, so `slots/current` names the version on probation from now on.
+   */
+  private supersedeProbation(prob: ActiveProbation, by: string): void {
+    const child = this.activeChild;
+    const now = Date.now();
+    prob.cancelled = true;
+    prob.cancelReason = 'superseded';
+    prob.wakeSleep?.();
+    this.probation = null;
+
+    if (readCurrentSlot(this.slotsDir) !== prob.slot) {
+      setCurrentSlot(this.slotsDir, prob.slot);
+    }
+    this.keeperState.active = prob.slot;
+    if (child && child.pid > 0) this.keeperState.activePid = child.pid;
+    delete this.keeperState.pending;
+    this.keeperState.superseded = {
+      version: prob.version,
+      fromVersion: prob.fromVersion,
+      by,
+      startedAt: prob.startedAt,
+      at: now,
+    };
+    if (this.keeperState.lastHandover) {
+      this.keeperState.lastHandover = { ...this.keeperState.lastHandover, outcome: 'superseded' };
+    }
+    this.persistKeeperState();
+
+    this.clearBootingState();
+    this.steadyUnhealthySince = null;
+    this.setState('steady');
+    if (child && !child.exited) {
+      this.watchSteadyChildExit(child);
+      this.startSteadyHealthLoop();
+    }
+    prob.resolveDone('superseded');
   }
 
   private async failProbation(prob: ActiveProbation, child: ManagedChild, reason: string): Promise<void> {
@@ -2645,6 +2694,40 @@ export class KeeperSupervisor {
     ctx: KeeperCommandContext,
     releaseOp: () => void,
   ): Promise<Omit<KeeperControlResponse, 't' | 'id'>> {
+    // An update asked for on probation supersedes it: a release does not wait for a probation. The same release again
+    // on its own probation is already there. Told without staging, so that the slot to step back to stays untouched.
+    let superseded: ActiveProbation | null = null;
+    if (req.mode === 'update' && this.state === 'probation' && this.probation && this.activeSlot && this.activeMeta) {
+      const prob = this.probation;
+      const id = await identifySource(req.source, {
+        sha256: req.sha256,
+        runCommand: this.opts.runCommand,
+        fetch: this.opts.fetch,
+        profile: this.profile,
+      });
+      const meta = this.activeMeta;
+      if (this.probation === prob && this.state === 'probation' && meta) {
+        const same = (id.sha256 !== undefined && id.sha256 === meta.sha256) || (id.version !== undefined && id.version === meta.version);
+        if (same && !req.retry && !req.force) {
+          return {
+            ok: false,
+            code: 'same_version',
+            error: `version ${meta.version} is already active in slot ${this.activeSlot}, on probation until ${new Date(prob.endsAt).toISOString()}`,
+            exitCode: 65,
+            hint: `inspect with: ${this.hintCmd} status`,
+            status: this.getStatus(),
+          };
+        }
+        ctx.emit({
+          event: 'superseding',
+          state: this.state,
+          message: `ending the probation of slot ${prob.slot} (${prob.version}) as superseded by ${id.version ?? req.source}; it is the slot to step back to`,
+        });
+        this.supersedeProbation(prob, id.version ?? req.source);
+        superseded = prob;
+      }
+    }
+
     if (this.state !== 'steady' && this.state !== 'degraded') {
       return {
         ok: false,
@@ -3190,6 +3273,11 @@ export class KeeperSupervisor {
           handoverMs,
           consumerGapMs,
         };
+        if (superseded && this.keeperState.superseded?.version === superseded.version) {
+          this.keeperState.superseded = { ...this.keeperState.superseded, by: targetMeta.version };
+        } else if (!superseded) {
+          delete this.keeperState.superseded;
+        }
         this.persistKeeperState();
         this.recordConnectedChannelsFromServing(serving);
         this.lastConfigFollow = serving.configFollow;
@@ -3220,6 +3308,7 @@ export class KeeperSupervisor {
           backupPath,
           fromRescue: false,
           ...(isReload ? { isReload: true } : {}),
+          ...(superseded ? { supersedes: superseded.version } : {}),
           probationMs: req.probationMs ?? this.config.probationMs,
           prevConnectedChannels: expectedPrevChannels,
           hadConnectedChannels: expectedHadConnected,
@@ -3263,7 +3352,8 @@ export class KeeperSupervisor {
     if (lockResult.ok && req.waitProbation && pendingProbation) {
       const prob = pendingProbation as ActiveProbation;
       const outcome = await prob.donePromise;
-      if (outcome === 'confirmed') {
+      // Superseded is not failed: a newer release took over during the probation, and is on its own now.
+      if (outcome === 'confirmed' || outcome === 'superseded') {
         return {
           ok: true,
           exitCode: 0,
