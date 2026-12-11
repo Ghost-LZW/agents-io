@@ -686,7 +686,7 @@ export class RemoteSession implements HarnessSession, BindingSession {
         const e = filterExecutorEph(item.eph, {
           turns: refreshTurnView(this.turns),
           dispatched: (turnId) => this.host.hasCommand(this.bid, execCid.startTurn(turnId)),
-          ...(this.observe ? { observe: true } : {}),
+          ...(this.adopted ? { observe: true } : {}),
           ...(this.pane ? { pane: true } : {}),
         });
         if (e) yield e;
