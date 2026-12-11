@@ -51,9 +51,9 @@ This setup keeps every request quiet in the owner's inbox at `0s`, pushes to `ch
     },
     {
       "id": "owner-notices",
-      "label": "Hosted failed turns (unhandled), letters, and long finished turns",
+      "label": "Failed turns (unhandled), letters, and long finished turns",
       "on": ["failed", "letter", "finished"],
-      "when": { "origin": ["hosted"], "hasWaiter": false, "minDurationMs": 300000 },
+      "when": { "hasWaiter": false, "minDurationMs": 300000 },
       "steps": [
         { "after": "0s", "target": { "kind": "inbox" }, "standing": "observe" },
         {
@@ -184,6 +184,6 @@ Existing `feed.routes`, `policy.requests` (`agents.*.requests`, `bindings[].requ
 - **No silent answers on failure**: timeout, pass-on, turn failure, rule removal, daemon restart, or handover always passes the request on — never synthesizes `allow` or `deny`.
 - **Single-request, non-persistent standing**: agent callers cannot issue `allow_session` or `native` (`decision_not_allowed`, exit `65`), cannot use `onBehalfOf`, and lose standing the moment the request settles or is preempted by the owner.
 - **Direct-upstream addressing & notice burst folding**:
-  - Under `default:notice-upstream`, session notices (`failed`, `stalled`, `notice`, `turn_cut`) go only to their direct upstream: the dispatching/parent agent session (including harness-spawned subagents), an active `Wait` waiter, or the owner when the owner started or watches the session. A terminal the owner opened and the host follows (`origin: "observed"`) is addressed exactly like a session the host started: its failures, stalls and notices reach the owner and the same channels. A session with no upstream goes to nobody (recorded in `aio items --nobody`). Use `when.origin` (`["hosted"]` / `["observed"]`), `when.watched` (`true` / `false`), and `when.hasWaiter` (`false` to skip paging the owner while another agent or non-owner caller is actively waiting and will handle retries; the owner's own waiting does not count as `hasWaiter: true`) to scope rules.
+  - Under `default:notice-upstream`, session notices (`failed`, `stalled`, `notice`, `turn_cut`) go only to their direct upstream: the dispatching/parent agent session (including harness-spawned subagents), an active `Wait` waiter, or the owner when the owner started or watches the session. A terminal the owner opened and the host follows (`origin: "observed"`) is addressed exactly like a session the host started: its failures, stalls and notices reach the owner and the same channels. A session with no upstream goes to nobody (recorded in `aio items --nobody`). Rules do not select by origin (`when.origin` is accepted and dropped). Use `when.watched` (`true` / `false`), and `when.hasWaiter` (`false` to skip paging the owner while another agent or non-owner caller is actively waiting and will handle retries; the owner's own waiting does not count as `hasWaiter: true`) to scope rules.
   - Non-critical notice bursts sent to any channel are automatically folded per `(destination, category)` window (default `3` individual messages per `5m`, configurable per channel step via `burst: { maxPerWindow, window }`). Excess notices remain durable in the owner's inbox and emit one `"+N more"` summary message when the window closes; critical recovery notices and requests are never folded.
 - **Secret redaction**: `secret: true` questions are blocked from `standing: "answer"` and redacted (`[redacted secret question]`) on `standing: "observe"`.

@@ -280,7 +280,7 @@ describe('notice-addressee (Items 1-4 & 6)', () => {
     await c.rulesAdd({
       id: 'watch-observed-failures',
       on: ['failed'],
-      when: { origin: ['observed'], sessions: ['observe:explicit-optin'] },
+      when: { sessions: ['observe:explicit-optin'] },
       steps: [{ after: '0s', target: { kind: 'inbox' }, standing: 'observe' }],
     });
     appendObservedTurnFailure(w, 'observe:explicit-optin', 't-obs-optin');

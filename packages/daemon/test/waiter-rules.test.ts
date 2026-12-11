@@ -52,9 +52,9 @@ describe('Waiter-aware IO rules (when.hasWaiter) and machines capacity CLI', () 
         rules: [
           {
             id: 'owner-hosted-failed',
-            label: 'Hosted failures with no non-owner waiter',
+            label: 'Failures with no non-owner waiter',
             on: ['failed'],
-            when: { origin: ['hosted'], hasWaiter: false },
+            when: { hasWaiter: false },
             steps: [
               { after: '0s', target: { kind: 'inbox' }, standing: 'observe' },
               {
@@ -230,15 +230,16 @@ describe('Waiter-aware IO rules (when.hasWaiter) and machines capacity CLI', () 
       'rt-no-waiter',
       '--on',
       'failed',
-      '--origin',
-      'hosted',
       '--no-waiter',
       '--inbox',
       '--json',
     ]);
     expect(added.code).toBe(0);
     const addedJson = JSON.parse(added.out) as RulesAddResult;
-    expect(addedJson.rule.when).toEqual({ origin: ['hosted'], hasWaiter: false });
+    expect(addedJson.rule.when).toEqual({ hasWaiter: false });
+    // `--origin` is not an option of `rules add`: rules match hosted and followed sessions alike.
+    const withOrigin = await cli(['--socket', w.config.socketPath, 'rules', 'add', '--on', 'failed', '--origin', 'hosted', '--inbox']);
+    expect(withOrigin.code).not.toBe(0);
 
     const listedText = await cli(['--socket', w.config.socketPath, 'rules', 'list']);
     expect(listedText.code).toBe(0);
@@ -246,7 +247,6 @@ describe('Waiter-aware IO rules (when.hasWaiter) and machines capacity CLI', () 
     const listedJson = await cli(['--socket', w.config.socketPath, 'rules', 'list', '--json']);
     expect(listedJson.code).toBe(0);
     expect((JSON.parse(listedJson.out) as RulesListResult).rules.find((r) => r.id === 'rt-no-waiter')?.when).toEqual({
-      origin: ['hosted'],
       hasWaiter: false,
     });
   });

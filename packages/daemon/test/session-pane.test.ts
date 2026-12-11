@@ -1094,7 +1094,6 @@ describe('pane-kinds part 3: event-started pane.default, paneCaps, pending senti
           {
             id: 'hosted-requests-to-channel',
             on: ['request'],
-            when: { origin: ['hosted'] },
             steps: [{ after: '0s', target: { kind: 'channel', channel: 'notify-ch', account: 'default', conversationId: 'owner-dm' }, standing: 'answer' }],
           },
         ],

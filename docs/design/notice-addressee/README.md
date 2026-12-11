@@ -101,7 +101,7 @@ Non-session notices:
      - `upstream.kind === 'none'`: skips with `code: 'no_upstream'` (`plan.inbox` stays `false`).
    - Also enforce `self_target` guard on explicit `agent` `observe` steps.
    - **Legacy `feed.routes` (`source: 'legacy'`)**: on notice events where `upstream.kind !== 'owner'`, skipped with `code: 'not_owner_upstream'`.
-   - **No origin-keyed default**: a `failed` event of a followed (`observed`) session gets the same channel steps as a hosted session's (decision 68). `when.origin` stays a condition the owner can put on a rule; no built-in default branches on it. The skip code `observed_failure_no_channel_push` is no longer emitted.
+   - **No origin-keyed default**: a `failed` event of a followed (`observed`) session gets the same channel steps as a hosted session's (decision 68). Rules do not select by origin: `when.origin` is accepted and dropped when a rule is validated or loaded. The skip code `observed_failure_no_channel_push` is no longer emitted.
    - **Dry-run inference**: when a sample omits `upstream`, an observed session is inferred exactly like a hosted one (`ownerEligible` → `{ kind: 'owner', basis: 'starter' }`, else `non_owner_starter`).
    - **`resolveSessionUpstream` injected into `IoRuleStore` & `IoRuleEngine`**: used consistently by `rules.test`, `planNotice`, `planFinishedTurn`, `planNoticeSteps` (including `FeedDeliverer.backfillCriticalNotices` and `drainStartupBuffer`), and `dispatchAgentObserveForNotice`.
 4. **Runtime notice dispatch (`Gateway.dispatchSessionNotice`)**:

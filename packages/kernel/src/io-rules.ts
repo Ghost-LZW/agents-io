@@ -213,10 +213,17 @@ function stripInternalRuleFields(rule: LegacyLoweredIoRule): IoRule {
   };
 }
 
+/** A stored `when` loads without the fields that are no longer conditions (`origin`, decision 68). */
+function dropIgnoredWhen(when: IoRuleCondition): IoRuleCondition | undefined {
+  if (when === null || typeof when !== 'object' || !('origin' in when)) return when;
+  const { origin: _ignored, ...rest } = when;
+  return Object.keys(rest).length > 0 ? rest : undefined;
+}
+
 function rowToIoRule(row: StoredIoRuleRow): LegacyLoweredIoRule | undefined {
   try {
     const on = JSON.parse(row.on_json) as IoEventKind[];
-    const when = row.when_json !== null ? (JSON.parse(row.when_json) as IoRuleCondition) : undefined;
+    const when = row.when_json !== null ? dropIgnoredWhen(JSON.parse(row.when_json) as IoRuleCondition) : undefined;
     const steps = JSON.parse(row.steps_json) as IoRuleStep[];
     if (!Array.isArray(on) || on.length === 0 || !Array.isArray(steps) || steps.length === 0) return undefined;
     return {
@@ -2321,7 +2328,6 @@ export class IoRuleEngine implements RequestScheduleDriver {
     const activeRules = this.d.store.getPlanningRules({ includeAll: false, now });
     const agent = args.sessionKey ? this.d.agentOfSession(args.sessionKey) : undefined;
     const bindingId = args.sessionKey ? this.d.bindingOfSession(args.sessionKey) : undefined;
-    const origin = this.sessionOriginOf(args.sessionKey);
     // Final notices from one-shot/completing waits (`--until turn`, `--for`, `--until end`) arrive
     // after `WaitRegistry.deliver()` transitions the wait to `'done'`; treat `notice.wait !== null`
     // as watched so `when: { watched: true }` matches them reliably.
@@ -2356,7 +2362,6 @@ export class IoRuleEngine implements RequestScheduleDriver {
           if (w.sessions !== undefined && !matchSessionPatternSimple(w.sessions, args.sessionKey || undefined)) continue;
           if (w.agents !== undefined && (!agent || !w.agents.includes(agent))) continue;
           if (w.bindings !== undefined && (!bindingId || !w.bindings.includes(bindingId))) continue;
-          if (w.origin !== undefined && (!origin || !w.origin.includes(origin))) continue;
           if (w.watched !== undefined && Boolean(watched) !== w.watched) continue;
           if (w.hasWaiter !== undefined && Boolean(hasWaiter) !== w.hasWaiter) continue;
           const reqKinds = w.kinds !== undefined ? requestKindsOf(w.kinds) : [];

@@ -82,7 +82,11 @@ export const IoRuleCondition = Type.Object(
     agents: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { minItems: 1 })),
     /** Binding IDs matched via `router.explain(firstInputId)` (supports static and host bindings). */
     bindings: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { minItems: 1 })),
-    /** Session origin filter (`'hosted'` started by host vs `'observed'` merely followed). */
+    /**
+     * Deprecated and ignored: a session the host started and one it follows are one kind of session, so rules no
+     * longer select by origin. Still accepted so stored rules and older clients that send it keep working; the host
+     * drops it when it validates or loads a rule.
+     */
     origin: Type.Optional(Type.Array(IoSessionOrigin, { minItems: 1 })),
     /** Whether the session has an active wait/watch (`true`) or is unwatched (`false`). */
     watched: Type.Optional(Type.Boolean()),
