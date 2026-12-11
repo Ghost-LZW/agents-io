@@ -318,6 +318,9 @@
         },
         "by": {
           "type": "string"
+        },
+        "note": {
+          "type": "string"
         }
       }
     },

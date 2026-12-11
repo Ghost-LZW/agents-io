@@ -90,6 +90,9 @@
           "you": {
             "const": true,
             "type": "boolean"
+          },
+          "title": {
+            "type": "string"
           }
         }
       }

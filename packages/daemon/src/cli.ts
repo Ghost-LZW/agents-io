@@ -8,7 +8,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import type { HarnessSettingsSchema, MachineProvider, ProviderCandidate, SettingUse } from '@agents-io/protocol';
-import type { AppointedDecision, AppointedDecisionsListAnswer, AppointedDecisionsListQuery, AppointedReplyArgs, AppointedReplyResult, Appointment, AppointmentDraft, AppointmentMaxRisk, AppointmentRequestKind, AppointmentsListAnswer, Attention, BodyOf, ClientKeyBounds, ClientKeyScope, Decision, DeliveriesListAnswer, DeliveriesListQuery, DiffFilePatch, DispatchRecord, DispatchedQuery, FeedDelivery, ExplainResult, GitDiffScope, InputSource, IoEventKind, IoItemKind, IoRule, IoRuleCondition, IoRuleDraft, IoRuleKind, LetterKind, IoRuleStanding, IoRuleStep, IoRuleTarget, IoRuleTestSample, ItemsListAnswer, ItemsListQuery, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PaneStartupPolicy, PlacementMachine, RenderedMessage, ReplyRoute, RequestKind, RequestOverturnArgs, RequestOverturnResult, RequestRiskLevel, RequestsListAnswer, RouteExplanation, RulesListResult, RulesTestResult, RunEnded, RunStart, Preset, PresetsAnswer, RefTarget, SessionArchiveAnswer, SessionRetireAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView } from '@agents-io/protocol';
+import type { AppointedDecision, AppointedDecisionsListAnswer, AppointedDecisionsListQuery, AppointedReplyArgs, AppointedReplyResult, Appointment, AppointmentDraft, AppointmentMaxRisk, AppointmentRequestKind, AppointmentsListAnswer, Attention, BodyOf, ClientKeyBounds, ClientKeyScope, Decision, DeliveriesListAnswer, DeliveriesListQuery, DiffFilePatch, DispatchRecord, DispatchedQuery, FeedDelivery, ExplainResult, GitDiffScope, InputSource, IoEventKind, IoItemKind, IoRule, IoRuleCondition, IoRuleDraft, IoRuleKind, LetterKind, IoRuleStanding, IoRuleStep, IoRuleTarget, IoRuleTestSample, ItemsListAnswer, ItemsListQuery, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PaneStartupPolicy, PlacementMachine, RenderedMessage, ReplyRoute, RequestKind, RequestOverturnArgs, RequestOverturnResult, RequestRiskLevel, RequestsListAnswer, RouteExplanation, RulesListResult, RulesTestResult, RunEnded, RunStart, Preset, PresetsAnswer, RefTarget, SessionArchiveAnswer, SessionRetireAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView, SessionRenameAnswer } from '@agents-io/protocol';
 // A command loads only what it uses: the static imports below are the light entries (`…/lite`: no
 // schemas, no gateway, no module), and a command that needs the config, the host, the tenants or the
 // built-in modules imports them when it runs (`await import`). `aio whoami`, `aio tell`, `aio --version`
@@ -307,7 +307,7 @@ local ends (as the local principal)
                                                                        a session agents-io started in a herdr tab: its agent ends and that tab
                                                                        closes too, unless --keep-open; --force: also over a running turn or typing;
                                                                        --dry-run: each session as it is now, nothing changed; --json: the answers)
-  aio rename    <session key> (<title…> | --clear) [--op-id <id>] [--json]
+  aio rename    <session key | me> (<title…> | --clear) [--op-id <id>] [--json]
                                                                        (set a session's title, or --clear to fall back to its topic / first message;
                                                                         kept in its log, shown in aio sessions, --past, /status and cards;
                                                                         65 not_found, unsupported, invalid_frame; 69 older daemon; 77 not allowed)
@@ -498,7 +498,7 @@ const EXAMPLES: Record<string, string[]> = {
   retire: ['aio retire "README switched to pnpm; nothing left"', 'aio retire "tests green; release notes left" --to s:lead:k3q --json', 'aio retire "round done" --handoff handoffs:app.md@e594b28'],
   archive: ['aio archive s:coder:abc123 s:coder:def456 --dry-run', 'aio archive s:coder:abc123 --json'],
   unarchive: ['aio unarchive s:coder:abc123'],
-  rename: ['aio rename s:coder:abc123 "release prep"', 'aio rename s:coder:abc123 --clear --json'],
+  rename: ['aio rename s:coder:abc123 "release prep"', 'aio rename s:coder:abc123 --clear --json', 'aio rename me "triage of the home mail inbox"   # from inside a session: its own'],
   info: ['aio info s:coder:abc123', 'aio info --native local claude-code abc123 --json'],
   files: ['aio files s:coder:abc123', 'aio files s:coder:abc123 --turn t_1 --json'],
   item: ['aio item s:coder:abc123 toolu_01 (the whole output)', 'aio item s:coder:abc123 toolu_01 --part input', 'aio item s:coder:abc123 toolu_02 --steps --json (a subagent\'s own steps)'],
@@ -2214,10 +2214,12 @@ async function renameCmd(a: CliArgs): Promise<number> {
   if (!clear && words.length === 0) throw new ConfigError('usage: aio rename <session key> (<title…> | --clear) [--op-id <id>] [--json]');
   const title = clear ? null : words.join(' ');
   const opId = str(a, 'op-id');
-  const client = await LocalClient.connect(await socketOf(a));
+  // `me`: the session this command runs in names its own work (SI-2), over reach.
+  const self = key === 'me';
+  const client = self ? await connectReach(a) : await LocalClient.connect(await socketOf(a));
   try {
     try {
-      const r = await client.renameSession(key, title, opId);
+      const r = self ? await client.call<SessionRenameAnswer>('session.rename', { title }) : await client.renameSession(key, title, opId);
       if (a.values.json) {
         console.log(JSON.stringify(r, null, 2));
       } else if (r.title !== undefined) {

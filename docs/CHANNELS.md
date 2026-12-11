@@ -92,6 +92,7 @@ dev-gateway 没有宿主，用由 `policy.owners` 生成的默认表（`ownersTa
 - 审批、停止和原生问题的提交按钮（`req:…`、`turn:…`、`ask:…`）不走表，直接找到所属的 session，由那里再检查谁能点。其他按钮 id 作为普通输入走表（规则可用 `actionPrefix` 匹配）。
 - 身份：`policy.owners` 就是最简的身份映射（`通道:用户 id` → 主体，标签 `owner`），证据默认要求 `platform_signed` 或 `dkim_pass`。宿主推送的身份映射对同一个渠道身份优先；同一张表里一个渠道身份出现两次，整张表被拒绝。
 - 每条输入的路由解释（命中了哪些规则、表版本、回调结果、主体、证据，没投递时还有原因）写进日志所在的 SQLite，重启后仍能用 `Router.explain(inputId)` 查到。
+- **规则管不了的，交给一个 agent 判断**（内建模块 `triage`，配置段 `triage`，缺省关；HOSTS §4.56）：一条输入没有规则派发、也没进宿主队列，是对本部署说的，又在 `triage.match` 列出的对话里时，由配置的 agent 跑一轮，在在线的会话（它们的标题，会话可以用 `aio rename me` 自己说是做什么的）与主人之间挑一个；挑中的会话按这条输入到达时的样子收到它（`redispatch`，原发送者、回复路由不变），它直接回答发送者；`owner`、答非所列、判断失败或超时、会话收不下或起不来，都转给主人（主人的对话里一条引用原文、说明原因的消息）。`aio explain` 在新输入的 `redispatchOf.note` 里写着为什么。
 - 宿主应用自己实现的 `Policy.admit` 只在没有任何表时生效（dev-gateway 传入 `policy.admit` 时不再生成默认表，监听照常生效）。这是兼容旧接口，新代码请写 Binding 规则。
 
 **来源标记**（决定 4、5：只标记，不拦截，不降档）：每一轮都算出 `TurnProvenance`：触发这一轮的输入的主体；上下文里有没有被监听、汇总或只记录的输入；有没有来自外部（没有主体）的输入；有没有群聊输入。用 `Lane.provenance(turnId)` 读取。来源标记不进 harness 子进程的环境变量（子进程跨多轮复用；任务运行的 `AGENTS_IO_TURN_PROVENANCE` 值恒定、没有信息，已删除，决定 13；任务运行只保留 `AGENTS_IO_RUN_ID`），而是附在输出工具的每次写入上：`agents-io.output` 记录的 `provenance` 字段，以及进程内嵌入时宿主 MCP `onCall` 事件的 `provenance`；交互 session 与任务运行都是如此。标记按这一轮**实际交给 harness 的内容**算（见 §1b）：只记录的输入交给了哪一轮，那一轮和这个 session 之后的每一轮都标 `watched`（来自陌生人的再标 `external`，来自群聊的再标 `group`），因为它们留在 harness 的对话里了；被监听开的轮次（digest、trigger）的输入同样延续到之后的轮次。某一轮运行期间才记下的输入不在这一轮里，从下一轮起才算。

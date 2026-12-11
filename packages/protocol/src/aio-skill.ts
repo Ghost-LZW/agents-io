@@ -21,7 +21,7 @@ description: The aio CLI: learn who you are, find, tell or ask this person's oth
 In your shell; \`--json\` for JSON. \`aio --help\` lists everything else.
 
 - \`aio whoami\`: which session you are.
-- \`aio agents\`: the sessions you can reach; \`you\` marks yours.
+- \`aio agents\`: the sessions you can reach; \`you\` marks yours; \`aio rename me <purpose>\` titles it.
 - \`aio tell <session> <line>\`: one line, no answer expected.
 - \`aio tell owner <line>\`: a one-line letter to the owner (<=200 chars).
 - \`aio tell owner --kind problem <line>\`: tell the owner what is wrong with your task or environment.

@@ -1692,7 +1692,7 @@ export interface KernelContext {
    * `<input>~r<item.cursor>`, so the same item placed again is the lane's duplicate (IN-5).
    * Refused when it cannot be placed, or by the session's lane (`code: "refused"`, its reason).
    */
-  redispatch(item: InboundItem, o: { by: string; session?: SessionScope; agent?: string; on?: 'dispatch' | 'context' }): Promise<{ ok: true; sessionKey: string; inputId: string } | { ok: false; code: string; message: string }>;
+  redispatch(item: InboundItem, o: { by: string; session?: SessionScope; agent?: string; on?: 'dispatch' | 'context'; note?: string }): Promise<{ ok: true; sessionKey: string; inputId: string } | { ok: false; code: string; message: string }>;
   /**
    * The cause an agent-authored send of the turn `turnId` of a session carries (`SendOp.cause`):
    * the turn's hop + 1 and its chain as an opaque id, the same value the outbox gives that turn's

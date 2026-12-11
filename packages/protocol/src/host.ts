@@ -309,7 +309,8 @@ export const RouteExplanation = Type.Object({
   /** Unix ms of the routing decision. */
   at: Type.Optional(Type.Number()),
   /** This input is a host-inbound item redispatched by the host (`inbound.redispatch`): the original input and queue cursor. */
-  redispatchOf: Type.Optional(Type.Object({ inputId: Type.String(), cursor: Type.Number(), by: Type.String() })),
+  /** The input this one was redispatched from; `note`: why, in the redispatcher's words (the triage module's decision). */
+  redispatchOf: Type.Optional(Type.Object({ inputId: Type.String(), cursor: Type.Number(), by: Type.String(), note: Type.Optional(Type.String()) })),
   /** The host redispatched this (queued) input later: where each redispatch went. */
   redispatched: Type.Optional(
     Type.Array(Type.Object({ cursor: Type.Number(), inputId: Type.String(), sessionKey: Type.String(), agent: Type.Optional(Type.String()), by: Type.String(), at: Type.Number() })),

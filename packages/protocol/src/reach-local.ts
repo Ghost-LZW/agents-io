@@ -492,6 +492,7 @@ export function formatAgentsListLines(ans: AgentsListAnswer): string[] {
       a.listening.length ? `listen=${a.listening.join(',')}` : 'listen=-',
       a.can.length ? `can=${a.can.join(',')}` : 'can=-',
     ];
+    if (a.title) parts.push(`title=${JSON.stringify(cleanOneLine(a.title, 200))}`);
     if (a.you) parts.push('you');
     return parts.join('\t');
   });

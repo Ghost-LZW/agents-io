@@ -1382,7 +1382,7 @@ export interface KernelBackend {
   /** All principals with owner standing (effective configured/active-host owner identities plus local owner principal when labelled `owner`). */
   allOwners?(): string[];
   ownerRoute(): ReplyRoute | null;
-  redispatch(item: InboundItem, o: { by: string; session?: SessionScope; agent?: string; on?: 'dispatch' | 'context' }): Promise<{ ok: true; sessionKey: string; inputId: string } | { ok: false; code: string; message: string }>;
+  redispatch(item: InboundItem, o: { by: string; session?: SessionScope; agent?: string; on?: 'dispatch' | 'context'; note?: string }): Promise<{ ok: true; sessionKey: string; inputId: string } | { ok: false; code: string; message: string }>;
   /** `KernelContext.causeOf`: the cause the outbox gives a send of that turn; undefined for a turn the session's lane does not know. */
   causeOf(sessionKey: string, turnId: string): { hop: number; chain: string } | undefined;
   explain(inputId: string, chain: boolean): KernelOutcome;

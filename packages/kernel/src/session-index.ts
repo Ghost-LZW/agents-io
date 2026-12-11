@@ -110,6 +110,8 @@ export interface IndexRow {
   /** Feature `session.rename` (SI-2): the person's title from the latest `session.titled`, and its event seq. */
   renamedTitle?: string;
   renamedSeq?: number;
+  /** Who set it (`session.titled.by`): `session:<key>` when the session named its own work (`aio rename me`). */
+  renamedBy?: string;
   /** Latest non-local reply route from `turn.started.replyRoute` (for `AdminSession.conversation`, no whole-log read). */
   lastRoute?: string;
   /** Launch material (PL-12): what the latest `launch.material` said (never the text); `at` its time. */
@@ -160,7 +162,7 @@ const ARCHIVE_COLUMNS = ['archived_at INTEGER', 'archived_seq INTEGER'] as const
 const LAUNCH_COLUMNS = ['launch_json TEXT'] as const;
 
 /** Columns added for session rename (feature `session.rename`, SI-2): added to an older table at open, empty (no older log has the event). */
-const RENAME_COLUMNS = ['renamed_title TEXT', 'renamed_seq INTEGER'] as const;
+const RENAME_COLUMNS = ['renamed_title TEXT', 'renamed_seq INTEGER', 'renamed_by TEXT'] as const;
 
 /** Columns added for `AdminSession.conversation` (SI-1): folded from `turn.started.replyRoute`, caught up on older tables at open. */
 const ROUTE_COLUMNS = ['last_route TEXT', 'route_seq INTEGER'] as const;
@@ -1158,6 +1160,7 @@ export class SessionIndex {
     if (typeof old.renamed_title === 'string' && now.renamed_title === null && !retained.some((e) => e.body.t === 'session.titled')) {
       sets.renamed_title = old.renamed_title;
       if (typeof old.renamed_seq === 'number') sets.renamed_seq = old.renamed_seq;
+      if (typeof old.renamed_by === 'string') sets.renamed_by = old.renamed_by;
     }
     // Original launch & cumulative counts (SI-3): when the log was trimmed before seq 1, never let the retained
     // suffix overwrite an earlier `origin_json` or undercount `counts_json`.
@@ -1274,7 +1277,7 @@ export class SessionIndex {
         this.update(key, { placed: 1, ...(b.cwd !== undefined ? { cwd: b.cwd } : {}) });
         break;
       case 'session.titled':
-        this.update(key, { renamed_title: b.title, renamed_seq: b.title !== null ? e.seq : null });
+        this.update(key, { renamed_title: b.title, renamed_seq: b.title !== null ? e.seq : null, renamed_by: b.title !== null ? (b.by ?? null) : null });
         break;
       case 'session.bound': {
         const row = this.raw(key);
@@ -2015,6 +2018,7 @@ export class SessionIndex {
     put('endedAt', typeof r.ended_at === 'number' ? r.ended_at : undefined);
     put('renamedTitle', s('renamed_title'));
     put('renamedSeq', typeof r.renamed_seq === 'number' ? r.renamed_seq : undefined);
+    put('renamedBy', s('renamed_by'));
     put('lastRoute', s('last_route'));
     put('launch', parse<NonNullable<IndexRow['launch']>>(r.launch_json));
     put('origin', parse<IndexedStart>(r.origin_json));

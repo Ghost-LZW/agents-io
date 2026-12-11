@@ -1825,6 +1825,44 @@ A subagent the agent launched is one item of `type: "subagent"` with `detail.kin
 - **CLI**: `aio retire <line…> [--to <session|owner>] [--handoff <pointer>] [--timeout <dur>] [--session <key>] [--json]`, the same on an executor's reach socket (without `--session`). Exit 0 retired or handing off, 65 refused, 77 forbidden. The aio skill lists it.
 - **In memory only**: a pending handoff and a close deferred to the turn's end are forgotten by a daemon restart (the session stays open; nothing is lost).
 
+### 4.56 Agent triage: a model picks the session (built-in module `triage`; INVARIANTS TR-1 to TR-3)
+
+Binding rules route on fixed fields. When where a message should go depends on what it says, the
+module `triage` decides with one turn of an agent the deployment configures, among the sessions
+online, or the owner. Design: `docs/design/triage/`.
+
+```jsonc
+"triage": {
+  "agent": "judge",                                   // an interactive agent; a cheap model is enough
+  "match": [{ "channel": "open-wechat", "account": "primary", "conversation": "<id>" }],
+  "sessions": ["s:xm:*"],                             // optional: which sessions may be picked (exact or prefix*)
+  "timeoutMs": 120000                                 // optional: then the owner
+}
+```
+
+- **What it takes**: a message no rule dispatched and no host took (`onUndispatched`), addressed to
+  the deployment, on a `match` entry (all given fields equal). Rules come first: a conversation a
+  binding dispatches is never triaged; to triage one, take it out of the table.
+- **The decision**: one turn of `agent` in the module's session `triage:judge`, reset before each
+  decision, no MCP tools, input from the peer `module:triage`. The prompt lists the candidates
+  (key, title, agent, machine, directory, state) and the message as data; the first line of the
+  answer is `<session key | owner> — <why>`.
+- **Where it goes**: a candidate gets it by `redispatch` (`by: "triage"`, `note`: the why): the
+  message as it arrived, so that session answers the sender and runs the sender's profile.
+  `owner`, an answer that names no candidate, a judge that fails or does not answer in
+  `timeoutMs`, a refused delivery and a delivered turn that cannot start (`start_failed`) all go
+  to the owner: one message in the owner's chat quoting it and why. Every decision is a row of
+  `daemon_triage` (candidates offered, answer, outcome).
+- **What the candidates say about themselves**: their title. A session sets it with
+  `aio rename me <title…>` (`session.rename` over reach, own session only, SI-2); the module (owner
+  view) also sees a person's title, a topic's and a first line.
+- **A Claude Code session fixes its permissions at launch**: a session opened for the owner
+  (`bypass`) cannot run a non-owner's `restricted` turn. Such a pick goes to the owner (and the
+  sender is told the message failed, as for any turn that cannot start). For messages from people
+  other than the owner, offer sessions that run restricted, or Codex sessions.
+- **With `strangers` on**, a stranger's chat message is that module's (the owner decides who is
+  let in); triage takes it only after the owner allows the sender.
+
 ## 5. 命令行（给不想写 socket 客户端的宿主）
 
 | 命令 | 等价于 |
@@ -1870,6 +1908,7 @@ A subagent the agent launched is one item of `type: "subagent"` with `detail.kin
 | `aio overview` / `aio scopes [<scope>]` | `overview.read` / `scopes.list`、`scopes.channels` |
 | `aio tail --consumer <name>` / `aio ack --consumer <name> <cursor>` | §2.1 拉取 |
 | `aio bindings put < table.json` | `bindings.put` |
+| `aio rename me (<title…> \| --clear)` (in a session) | `session.rename` over reach: the session names its own work (§4.56, SI-2) |
 | `aio explain <inputId>` | 路由解释（agent 输入另有 `cause`，被截停的有 `loopGuard`） |
 | `aio explain <operationId>` | 某次投递（`delivery.settled` 里的 operationId）：会话、轮次与该轮的触发输入；系统回复给出它回应的输入，宿主 `deliver` 给出宿主 |
 | `aio explain --chain <inputId>` | 一条 agent 输入沿 cause 链走回根：每一级的 inputId、跳数、会话地址、主体、触发的轮次、是否截停；链断（另一部署、不认识的机器人）处注明 |

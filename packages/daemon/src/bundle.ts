@@ -22,6 +22,7 @@ import { externalMcpModule, type ExternalMcpSection } from './external-mcp.js';
 import { ownerCommandsModule, type OwnerCommandsSection } from './owner-commands.js';
 import { presetsModule, type PresetsSection } from './presets.js';
 import { strangersModule, type StrangersSection } from './strangers.js';
+import { triageModule, type TriageSection } from './triage.js';
 import { liveToolsModule, scheduleToolsModule, timerToolsModule, topicToolsModule, watchToolsModule, type ToolModuleSection } from './tool-modules.js';
 import { topicTitleModule, type TopicTitleSection } from './topic-title.js';
 
@@ -110,7 +111,7 @@ export const builtinChannels = new ChannelRegistry(
  * kind's adapter does (`HarnessAdapter.takeover`, with the `tui-bridge` command its kind adds to the
  * CLI), and the gateway's part of it names no harness.
  */
-export const builtinModules = new ModuleRegistry([topicTitleModule, watchToolsModule, scheduleToolsModule, timerToolsModule, liveToolsModule, topicToolsModule, strangersModule, presetsModule, ownerCommandsModule, acpServerModule, agUiModule, nativeDispatchModule, personaRuntimeModule, executorsModuleWith({ program: localExecutorProgram }), mailboxModule, externalMcpModule, alertmanagerModule], {
+export const builtinModules = new ModuleRegistry([topicTitleModule, watchToolsModule, scheduleToolsModule, timerToolsModule, liveToolsModule, topicToolsModule, strangersModule, triageModule, presetsModule, ownerCommandsModule, acpServerModule, agUiModule, nativeDispatchModule, personaRuntimeModule, executorsModuleWith({ program: localExecutorProgram }), mailboxModule, externalMcpModule, alertmanagerModule], {
   origin: 'builtin',
   fields: {
     [strangersModule.id]: { switch: { path: 'policy.strangers', on: 'ask', off: 'drop' } },
@@ -129,6 +130,7 @@ export interface BuiltinModuleSections {
   liveTools?: ToolModuleSection;
   topicTools?: ToolModuleSection;
   strangers?: StrangersSection;
+  triage?: TriageSection;
   presets?: PresetsSection;
   ownerCommands?: OwnerCommandsSection;
   acpServer?: AcpServerSection;
@@ -147,6 +149,9 @@ export type { ToolModuleSection } from './tool-modules.js';
 
 /** The stranger approval's section (`strangers`: only `enabled`; `policy.strangers` is its older place). */
 export type { StrangersSection } from './strangers.js';
+
+/** Agent triage's section (`triage`: `agent`, `match`, `sessions?`, `timeoutMs?`; off unless written). */
+export type { TriageSection } from './triage.js';
 
 /** The presets' section (`presets`: harness instance + model + effort, by name), a preset as resolved (`Config.presets`, deprecated: `Config.modules`), and the reserved name. */
 export { DEFAULT_PRESET, type PresetConfig, type PresetsConfig, type PresetsSection } from './presets.js';
