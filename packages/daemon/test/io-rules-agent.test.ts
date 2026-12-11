@@ -2402,7 +2402,7 @@ describe('IO Rules Part C: Agent target delivery, ordinary resolve/answer_reques
     const script: FakeTurnScript = async (t) => {
       const sk = sessionKeyOf(t);
       const text = promptTextOf(t);
-      if (sk === 's:helper') {
+      if (sk === 's:helper' || sk === 's:helper2') {
         helperPrompts.push(text);
         await new Promise<void>((r) => t.signal.addEventListener('abort', () => r(), { once: true }));
         return;
@@ -2449,8 +2449,14 @@ describe('IO Rules Part C: Agent target delivery, ordinary resolve/answer_reques
           {
             id: 'screen-helper',
             on: ['request'],
-            when: { sessions: ['s:pane', 's:term', 's:ro'], kinds: ['file_change', 'question'], maxRisk: 'medium' },
+            when: { sessions: ['s:pane'], kinds: ['file_change', 'question'], maxRisk: 'medium' },
             steps: [{ after: '0s', target: { kind: 'agent', sessionKey: 's:helper' }, standing: 'answer', timeout: '30s' }],
+          },
+          {
+            id: 'term-helper',
+            on: ['request'],
+            when: { sessions: ['s:term', 's:ro'], kinds: ['file_change', 'question'], maxRisk: 'medium' },
+            steps: [{ after: '0s', target: { kind: 'agent', sessionKey: 's:helper2' }, standing: 'answer', timeout: '30s' }],
           },
           {
             id: 'screen-timed',
@@ -2471,10 +2477,12 @@ describe('IO Rules Part C: Agent target delivery, ordinary resolve/answer_reques
       ['s:ro', 'worker-agent'],
       ['s:timed', 'worker-agent'],
       ['s:helper', 'helper-agent'],
+      ['s:helper2', 'helper-agent'],
     ] as const) {
       await owner.createSession({ sessionKey: sk, agent: ag });
     }
     const { token: helperToken } = await connectSessionClient(w, 's:helper', 'helper-agent');
+    const { token: helper2Token } = await connectSessionClient(w, 's:helper2', 'helper-agent');
     const socketPath = w.config.socketPath;
     const resolvedBody = (sk: string, requestId: string) =>
       w.gw.hub.log
@@ -2501,7 +2509,7 @@ describe('IO Rules Part C: Agent target delivery, ordinary resolve/answer_reques
     // is not the agent's and never takes a default or expires.
     await owner.input('s:term', 'ask');
     await until(() => helperPrompts.some((p) => p.includes('term-screen-1')), 3000);
-    const termCli = await cliAsSession(helperToken, ['answer', '--socket', socketPath, 's:term', 'term-screen-1', '--allow', '--json']);
+    const termCli = await cliAsSession(helper2Token, ['answer', '--socket', socketPath, 's:term', 'term-screen-1', '--allow', '--json']);
     expect(termCli.code).toBe(0);
     await until(() => decisions.has('term-screen-1'), 3000);
     expect(decisions.get('term-screen-1')).toEqual({ kind: 'allow_once' });
