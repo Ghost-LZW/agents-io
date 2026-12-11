@@ -265,8 +265,8 @@ export const ObservePane = Type.Object({ mux: Type.String(), server: Type.Option
 export type ObservePane = Static<typeof ObservePane>;
 
 /**
- * What an observed or pane-hosted session (a terminal agent adopted through an executor, or one
- * agents-io started in a herdr tab) offers: `input` `none` |
+ * What a session in a terminal offers, whoever started it (a terminal agent adopted through an
+ * executor, one resumed by hand, or one agents-io started in a herdr tab; one kind, decision 68): `input` `none` |
  * `pane` | `native`; `answers` `none` | `screen` | `native`; `interrupt` `none` | `keys` | `native`;
  * `fidelity` `transcript` | `appserver`; `where` one line; `pane` when it runs in a pane; `note` the
  * line a client shows (e.g. why it is read only).
@@ -281,8 +281,9 @@ export const ObserveDeclaration = Type.Object(
     pane: Type.Optional(ObservePane),
     note: Type.Optional(Type.String()),
     /**
-     * `pane`: agents-io started it in that pane (a pane-hosted session, docs/design/session-placement
-     * §5); absent: a person started it by hand.
+     * Provenance only: `pane`: agents-io started it in that pane (a pane-hosted session,
+     * docs/design/session-placement §5); absent: a person started it by hand. No capability goes by it
+     * (decision 68): what the session takes is `input`, `answers`, `interrupt` and `paneCaps`.
      */
     origin: Type.Optional(Type.String()),
     /** A pane-hosted session at a startup screen the person answers in the tab (§5.2 step 6); absent once it is up. */
@@ -305,7 +306,11 @@ export const ObserveDeclaration = Type.Object(
      * typed input). Absent: an older executor that does not say (`SessionCaps.attachments` is then left out).
      */
     attachments: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
-    /** Capabilities of a pane-hosted session (e.g. mid-session model/effort switch, compact, plan). */
+    /**
+     * What the terminal in this pane takes when typed into (model and effort switch, compact, plan),
+     * whoever started it: declared with `input: "pane"`; with `input: "none"` only its `efforts`.
+     * Absent: an older executor (no model or effort change from here).
+     */
     paneCaps: Type.Optional(
       Type.Object(
         {

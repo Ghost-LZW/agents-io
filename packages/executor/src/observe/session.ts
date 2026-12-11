@@ -67,8 +67,8 @@ import { SubagentWatch } from './subagents.js';
  * the declaration says `input: "pane"` and `startTurn` types the host's input into the pane under the
  * exact-box rule (`input.ts`): the native turn its receipt finds is the host's turn. Elsewhere read
  * only, as before. A changed model, effort or plan mode of the host's run goes first as the terminal
- * UI's own slash command (`PaneInput.applyRun`, as for a pane session; the first run is taken as it
- * is). Nothing else is ever typed (OV-3, OV-4): no key but the paste and its Enter.
+ * UI's own slash command (`PaneInput.applyRun`, as for a pane session; the run it was opened with is
+ * taken as it is). Nothing else is ever typed (OV-3, OV-4): no key but the paste and its Enter.
  * Attachments go the way they go for a pane-hosted session (one input path): staged into the
  * binding's `<sessionFiles>/attachments/<bid>/` and typed as `[Attached image (mime): path]`; that
  * directory is removed when the terminal agent exits. A refusal is final (`input_unavailable`) only
@@ -250,7 +250,7 @@ export class ObserveHarness implements HarnessAdapter {
     const live = (await this.o.observer.snapshot(1000)).find((l) => l.entry.kind === kind && l.entry.bound && l.entry.nativeId === id && l.path !== undefined);
     let s: ObserveSession;
     if (live) {
-      s = new ObserveSession({ ...this.sessionOptions(kind), target: live, nativeId: id, path: live.path!, ...(cursor ? { cursor } : {}), ...(reopen ? { reopen: true } : {}), ...(input ? { input } : {}), ...attachments });
+      s = new ObserveSession({ ...this.sessionOptions(kind), target: live, nativeId: id, path: live.path!, ...(cursor ? { cursor } : {}), ...(reopen ? { reopen: true } : {}), ...(input ? { input } : {}), ...attachments, run: args.run });
     } else {
       // A reopen: its terminal agent is not listed and bound now. If discovery itself failed, ask the
       // caller to retry on the next scan instead of ending the session; otherwise drain what it wrote
@@ -261,7 +261,7 @@ export class ObserveHarness implements HarnessAdapter {
         throw coded('observe_unavailable', 'could not verify terminal agents right now (scan failed)');
       }
       if (!reopen || !path) throw coded('observe_gone', `no terminal agent holds conversation ${id} on this machine now (it exited, or it is not bound: aio exec observe)`);
-      s = new ObserveSession({ ...this.sessionOptions(kind), nativeId, path, ...(cursor ? { cursor } : {}), reopen: true, ...(input ? { input } : {}), ...attachments });
+      s = new ObserveSession({ ...this.sessionOptions(kind), nativeId, path, ...(cursor ? { cursor } : {}), reopen: true, ...(input ? { input } : {}), ...attachments, run: args.run });
     }
     this.sessions.add(s);
     this.o.observer.adopted.add(id);
@@ -311,6 +311,8 @@ interface SessionOptions {
   cardsPace?: Partial<CardsPace>;
   /** Where this binding's attachments are staged (created at first use), and by what. Absent: attachments are refused. */
   attachments?: { store: AttachmentStore; dir: string };
+  /** The session's run when the host opened it: what its terminal runs is taken as it is, a change from it is typed (`PaneInput.followed`). */
+  run?: Pick<RunSpec, 'model' | 'effort'>;
 }
 
 /** Common interface of passive transcript parsers (`ClaudeTranscriptParser`, `CodexTranscriptParser`, `AgyTranscriptParser`). */
@@ -609,6 +611,8 @@ export class ObserveSession implements HarnessSession {
           if (this.tail) this.drain();
         },
       });
+    // A person's terminal runs what that person chose: taken as it is; a model or effort chosen from here after is typed, the first one too.
+    this.input?.followed(o.run);
     if (port)
       this.cards = new PaneCards({
         kind: interactiveKind,

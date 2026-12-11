@@ -1277,8 +1277,9 @@ answer below carries them only inside `caps`):
   the same machine, with a new native session (the host session and its log continue; the harness
   starts without the earlier context), `applies: "next_turn_new_context"`. This is today's `/preset`
   behaviour across kinds, made explicit.
-- Errors: `unsupported` (caps `none`, with the reason: "an observed terminal agent: change the model
-  in its terminal"), `model_unknown`, `model_unavailable`, `model_source_failed`,
+- Errors: `unsupported` (caps `none`, with one reason from what the session declares, whoever
+  started its terminal (decision 68): "it is read only: change it in its terminal", or a terminal
+  whose older executor declares no `paneCaps`), `model_unknown`, `model_unavailable`, `model_source_failed`,
   `model_other_harness`, `machine_mismatch` (`instance:` on another machine), `effort_unknown` (not
   in `efforts`, when declared), `forbidden` (`Policy.control`, op `set_model` / `set_effort`),
   `machine_away` (only for a catalog name, which must be checked there; `id:` and presets need no
