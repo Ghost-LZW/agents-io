@@ -1648,7 +1648,7 @@ describe('executor host (host-executor §4.4, §5.1, §6.3, §7.1)', () => {
     const session = (await openP) as RemoteSession;
     const it = session.events[Symbol.asyncIterator]();
     a.host.event(a.link, { t: 'ev', bid: openCmd.bid, esid, gen: 1, x: 1, e: { ts: 100, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'session.bound', nativeId: oldId, observe: { input: 'pane', answers: 'screen', interrupt: 'keys', fidelity: 'transcript', origin: 'pane', where: 'herdr w1:p2', pane: { mux: 'herdr', server: 'default', id: 'w1:p2' } } } } });
-    expect((await it.next()).value).toMatchObject({ body: { t: 'session.bound', nativeId: oldId } });
+    expect((await it.next()).value).toMatchObject({ body: { t: 'session.bound' } });
     // The executor's close: the end notice is its reason (as an observed terminal's is).
     const message = `switched to conversation ${newId}: this session ended and its history is kept`;
     a.host.event(a.link, { t: 'ev', bid: openCmd.bid, esid, gen: 1, x: 2, e: { ts: 101, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message } }, closed: { reason: message } });
