@@ -22,7 +22,7 @@ description: The aio CLI: learn who you are, find, tell or ask this person's oth
 
 - \`aio whoami\`: which session you are.
 - \`aio agents\`: sessions you can reach (\`you\`: yours); \`aio rename me <purpose>\` titles it.
-- \`aio tell <session> <line>\`: one line, no answer; session \`role:<label>\`: that role's holder.
+- \`aio tell <session> <line>\`: one line, no answer; \`role:<label>\`: its holder; \`<session>@<link>\`: another deployment's.
 - \`aio tell owner <line>\`: a letter to the owner (<=200 chars); \`--kind problem\`: what is wrong with your task.
 - \`aio ask <session> <line> --waiter me\`: a question.
 - \`aio session read <session>\`: its turns.

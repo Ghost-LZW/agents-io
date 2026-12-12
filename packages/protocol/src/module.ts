@@ -1045,6 +1045,43 @@ export type KernelMethodOutcome =
   | { ok: true; value: unknown; opId?: string; seq?: number; replayed?: true }
   | { ok: false; code: string; message: string; retryable?: boolean; detail?: Record<string, unknown>; opId?: string; replayed?: true };
 
+/**
+ * Reach across deployments (feature `reach.far`, INVARIANTS RF-25, docs/HOSTS.md §4.57): a tell, an ask, or the answer
+ * to an ask, between a session of this deployment and one of another deployment that a module links this one to (xm's
+ * owner-trusted link). `target` is a session key or a `role:<label>` address as the side it goes to names it, without
+ * the link's name; `from` is the sending session's key as its own side names it: the receiving side shows it as
+ * `<from>@<link>`, `<link>` being what the receiving side calls the link back. `hop` carries the loop guard across.
+ * `answer` is an asked session's turn (its event and one line), sent back to the asking session (`target`).
+ */
+export type FarCall =
+  | { kind: 'tell'; target: string; from: string; line: string; body?: string; hop?: number; clientId?: string }
+  | { kind: 'ask'; target: string; from: string; line: string; body?: string; hop?: number; clientId?: string; requestId: string }
+  | { kind: 'answer'; target: string; from: string; event: 'needs_you' | 'turn' | 'finished' | 'failed'; line: string; clientId: string };
+
+/** What the far side answered a `FarCall`: the `session.tell` / `session.ask` result there, or why not. */
+export type FarOutcome =
+  | { ok: true; value: Record<string, unknown> }
+  | { ok: false; code: string; message: string; retryable?: boolean; detail?: Record<string, unknown> };
+
+/** A module's way to another deployment: it carries a `FarCall` over the link named `link` and gives the far side's answer. */
+export interface FarRelay {
+  send(link: string, call: FarCall): Promise<FarOutcome>;
+}
+
+/**
+ * `KernelContext.far` (feature `reach.far`): the module that links deployments relays `<target>@<link>` addresses
+ * out (`relay`), and hands in what a session of a linked deployment sent here (`receive`). The kernel trusts the
+ * module to call `receive` only for what came over a link the owner trusts as the owner (xm: `by.link.owner`) from an
+ * agent of that deployment, never for a person's or another tenant's request: what it receives goes in with the
+ * owner's standing, from `<from>@<link>`, never as the owner.
+ */
+export interface KernelFar {
+  /** Set the relay (one at a time: a later one replaces it). The returned function takes it away again. */
+  relay(r: FarRelay): () => void;
+  /** Deliver a call that came from deployment `link` (what this side calls the link back to it). */
+  receive(link: string, call: FarCall): Promise<FarOutcome>;
+}
+
 /** Read-only host release metadata exposed on `KernelContext.release`. */
 export interface KernelReleaseInfo {
   readonly version: string;
@@ -1494,6 +1531,8 @@ export interface KernelContext {
    * Exposed to modules declaring `needs: ['kernel:timers']`.
    */
   readonly timers?: KernelTimers;
+  /** Reach across deployments (feature `reach.far`): see `KernelFar`. Absent from a daemon before it. */
+  readonly far?: KernelFar;
   /**
    * Read-only two-slot keeper status and change notifications (feature `host.slots`, TS-10).
    * Always exposed on `KernelContext` so modules can subscribe before the first `slots.sync` arrives.

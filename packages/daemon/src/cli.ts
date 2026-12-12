@@ -176,6 +176,8 @@ local ends (as the local principal)
                                                                        to write a one-line letter (<=200 chars) delivered by the owner's rules;
                                                                        --kind problem: the letter reports what is wrong with your task or environment;
                                                                        never requires a waiter; reports delivered, queued, or unknown_recipient;
+                                                                       <session|role:label>@<link>: a session of another deployment an
+                                                                       owner-trusted link joins (it sees you as <you>@<its name for the link>);
                                                                        exit 0 delivered/queued, 65 unknown_recipient/self/bad_request, 75 rate/loop, 77 shared_session/forbidden)
   aio ask       <target> <line…> [--body <text>] [--from <session>] [--waiter <person|session>] [--id <id>] [--json]
                                                                       (send a REQUEST (expect: reply) to another session; requires a waiter or

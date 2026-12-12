@@ -2042,6 +2042,20 @@ online, or the owner. Design: `docs/design/triage/`.
 - **With `strangers` on**, a stranger's chat message is that module's (the owner decides who is
   let in); triage takes it only after the owner allows the sender.
 
+### 4.57 Reach across deployments (feature `reach.far`; INVARIANTS RF-25)
+
+A session tells or asks a session of another deployment of the same owner as it tells one here: `aio tell
+'role:xm 负责人@home' "<line>"`, `aio ask s:assistant:abc@company "<line>" --waiter me`. `<target>@<link>` splits at
+the last `@`; `<link>` is the name of a link this deployment asks through; a name that is a session here, or a role a
+session here holds now, stays local.
+
+- **Who carries it**: a module that links deployments (xm's `plugins/agents-io`) sets `KernelContext.far.relay({ send(link, call) })` and hands what came over a link to `KernelContext.far.receive(link, call)`. `FarCall` is `tell {target, from, line, body?, hop?, clientId?}`, `ask {…, requestId}` or `answer {target, from, event, line, clientId}`; the answer is the far side's `SessionTellResult` / `SessionAskResult` (its `to` gets `@<link>` here; an ask's `waitId` is dropped: the wait is the far side's).
+- **Who may send**: an agent session with owner standing, as itself (RF-25). The owner's own connection, a host connection and `--from` are `forbidden`: there is no session to show there.
+- **There**: the item is from `<from>@<link>` (`<link>` what that side calls the link back; xm pairs an asking and an answering link by giving them the same name on each side, `xm link list` shows the `PAIR`), with owner standing, never the owner; it wakes a session that does not listen (RF-24), and the wake says to answer with `aio tell <from>@<link>`, which goes back the same way. An ask's turn goes back as its answer, a `session` item for the asker from `<asked>@<link>`.
+- **Loop guard**: hops travel with the call (a tell from a woken turn carries the wake's hop), and each side applies its own pair window and rates to what it sends and takes: `loop_guard`, `rate_limited` as for a local tell.
+- **Refusals**: `forbidden` (not an agent session with owner standing; `owner` as a far target), `unavailable` (no relay; the link is not up; xm: the link does not trust the other side's owner, or the far io lists no `reach.*`), `unknown_recipient` (no such session or role there; links do not chain), `loop_guard`, `rate_limited`, `shared_session`, `not_answerable`, `no_waiter`.
+- **Live check**: the company lead runs `aio tell 'role:xm 负责人@home' "test from the company lead"`; it reports `delivered` with `to: <holder>@home`, the home lead's next input says `from=<company lead's key>@company`, and its `aio tell <that key>@company "seen"` reaches the company lead.
+
 ## 5. 命令行（给不想写 socket 客户端的宿主）
 
 | 命令 | 等价于 |

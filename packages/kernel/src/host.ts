@@ -1194,6 +1194,7 @@ export const FEATURES = [
   'reach.listen',
   'reach.listen.line',
   'reach.wake',
+  'reach.far',
   'reach.rules',
   'session.diff',
   'session.files',

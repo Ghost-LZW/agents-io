@@ -1,6 +1,9 @@
 import { isInternalStreamKey } from './stream-keys.js';
 import { METHODS, WaitAddRequest, methodEntry, parseInputSource, SESSION_BLOB_CHUNK_MAX, SESSION_HISTORY_LIMIT_MAX } from '@agents-io/protocol';
 import type {
+  FarCall,
+  FarOutcome,
+  FarRelay,
   KernelMethodOutcome,
   SessionDiffFileAnswer,
   SessionDiffFileQuery,
@@ -1279,6 +1282,10 @@ export interface KernelBackend {
   onItemChange?(origin: Origin, fn: (item: IoItemRecord) => void): () => void;
   /** `KernelContext.agents.list`: reachable agent sessions (owner-only, feature `agents.list`). */
   agentsList?(origin: Origin): Promise<{ ok: true; value: AgentsListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  /** `KernelContext.far.relay` (feature `reach.far`, RF-25): set the module's relay to linked deployments. */
+  farRelay?(r: FarRelay): () => void;
+  /** `KernelContext.far.receive` (feature `reach.far`, RF-25): a call that came from a linked deployment. */
+  farReceive?(link: string, call: FarCall): Promise<FarOutcome>;
   /** `KernelContext.waits.turnNoticeAfterMs`: configured automatic completed-turn notice threshold (0 by default). */
   turnNoticeAfterMs(): number;
   /** `KernelContext.waits.add`: register a durable wait (feature `waits`). */
@@ -2228,6 +2235,19 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         },
       };
     })(),
+    far: {
+      relay: (r) => {
+        if (!r || typeof r.send !== 'function') throw new Error(`module ${id}: far.relay takes { send(link, call) }`);
+        const set = live().farRelay;
+        if (!set) throw Object.assign(new Error(`module ${id}: far.relay is not supported by this kernel`), { code: 'unsupported' });
+        return set(r);
+      },
+      receive: async (link, call) => {
+        const recv = live().farReceive;
+        if (!recv) return { ok: false, code: 'unsupported', message: 'this daemon does not take calls from other deployments' };
+        return recv(link, call);
+      },
+    },
     slots: {
       status: () => {
         const s = live().slots?.status();

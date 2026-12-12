@@ -27,6 +27,9 @@ import {
   type ListenTimerListRequest,
   type ListenTimerPauseRequest,
   type ListenTimerResumeRequest,
+  type FarCall,
+  type FarOutcome,
+  type FarRelay,
   type Listener,
   type ObservePane,
   type Origin,
@@ -223,10 +226,34 @@ function madeBySelf(target: string, by: string | undefined): boolean {
   return by === `session:${target}`;
 }
 
+/**
+ * A link's name as xm takes one (1 to 64 bytes of UTF-8; no control or format character, no line or paragraph
+ * separator, no `/` or `:`, no space at either end): what may follow the last `@` of a far address (RF-25).
+ */
+function linkName(s: string): boolean {
+  return s.length > 0 && Buffer.byteLength(s, 'utf8') <= 64 && s.trim() === s && !/[/:\p{Cc}\p{Cf}\u2028\u2029]/u.test(s);
+}
+
+/** `<target>@<link>` split at its last `@`, when what follows is a link's name and something precedes it. */
+export function splitFarAddress(address: string): { target: string; link: string } | undefined {
+  const at = address.lastIndexOf('@');
+  if (at <= 0 || at === address.length - 1) return undefined;
+  const link = address.slice(at + 1);
+  const target = address.slice(0, at);
+  if (!linkName(link) || !target.trim()) return undefined;
+  return { target, link };
+}
+
+const FAR_EVENTS = new Set(['needs_you', 'turn', 'finished', 'failed']);
+/** How long an ask's answer is tried again while the link back is down (RF-25): 5 tries over about four minutes. */
+const FAR_ANSWER_RETRY_MS = [2_000, 10_000, 30_000, 60_000, 120_000];
+
 export class KernelListen {
   readonly manager: ListenManager;
   /** Backing waits created for listener-only `session.ask` calls, keyed by asking session. */
   private readonly listenerAskWaits = new Map<string, Set<string>>();
+  /** The module's way to linked deployments (feature `reach.far`, RF-25); none: `<target>@<link>` is a local name. */
+  private farRelay: FarRelay | undefined;
 
   constructor(private readonly d: KernelListenDeps) {
     this.manager = new ListenManager({
@@ -373,6 +400,9 @@ export class KernelListen {
    * Targeting `"owner"` writes a wait-free notice (`code: "tell"`, WN-9) directly to the owner's feed.
    */
   async tell(origin: Origin, f: SessionTellRequest): Promise<Outcome> {
+    // `<target>@<link>` (RF-25): a session or role of a deployment a module links this one to.
+    const far = this.farOf(f.target);
+    if (far) return this.tellFar(origin, f, far);
     // A role address (SI-12): the session holding the role now; none: held for the role until one does.
     const label = f.target !== 'owner' ? roleOfAddress(f.target) : undefined;
     if (label === undefined && f.target.startsWith(ROLE_ADDRESS_PREFIX)) return ok({ delivery: 'unknown_recipient', reason: `target ${JSON.stringify(f.target)} names no role (write role:<label>)` } satisfies SessionTellResult);
@@ -595,6 +625,8 @@ export class KernelListen {
    * holding the role now; nobody holding it is `unknown_recipient` (an ask needs a session to wait on: a tell is held).
    */
   async ask(origin: Origin, f: SessionAskRequest): Promise<Outcome> {
+    const far = this.farOf(f.target);
+    if (far) return this.askFar(origin, f, far);
     const label = roleOfAddress(f.target);
     if (label === undefined && f.target.startsWith(ROLE_ADDRESS_PREFIX)) {
       return ok({ delivery: 'unknown_recipient', requestId: f.clientId ? `ask_${f.clientId}` : `ask_${randomUUID().replace(/-/g, '').slice(0, 12)}`, reason: `target ${JSON.stringify(f.target)} names no role (write role:<label>)` } satisfies SessionAskResult);
@@ -730,6 +762,290 @@ export class KernelListen {
       ...(status.reason ? { reason: status.reason } : {}),
     };
     return ok(res);
+  }
+
+  // ---- Across deployments (feature `reach.far`, RF-25) --------------------
+
+  /** Set the module's relay to linked deployments (`KernelContext.far.relay`); the returned function takes it away. */
+  setFarRelay(r: FarRelay): () => void {
+    this.farRelay = r;
+    return () => {
+      if (this.farRelay === r) this.farRelay = undefined;
+    };
+  }
+
+  /** Whether a relay to linked deployments is set (a module links this deployment to others). */
+  hasFarRelay(): boolean {
+    return this.farRelay !== undefined;
+  }
+
+  /**
+   * `<target>@<link>` names a session or a role of another deployment when a relay is set and the whole name is no
+   * session here, nor a role a session here holds now: a local name always wins.
+   */
+  farOf(address: string): { target: string; link: string } | undefined {
+    if (!this.farRelay || address === 'owner') return undefined;
+    const far = splitFarAddress(address);
+    if (!far) return undefined;
+    if (this.d.knownTarget(address)) return undefined;
+    const label = roleOfAddress(address);
+    if (label !== undefined && this.d.resolveRole?.(label)?.holder !== undefined) return undefined;
+    return far;
+  }
+
+  /** Whether a waiter session key is a session of a linked deployment (an ask that came from there waits for it). */
+  isFarSession(sessionKey: string): boolean {
+    return this.farOf(sessionKey) !== undefined;
+  }
+
+  /**
+   * Who may send to another deployment: an agent session of this one that acts for the owner (owner standing: not a
+   * guest's, a stranger's, a restricted or another tenant's session), as itself. It shows there as `<session>@<link>`.
+   */
+  private farSender(origin: Origin, f: { from?: string | undefined; target: string }, what: 'tell' | 'ask'): { ok: true; self: string } | { ok: false; out: Outcome } {
+    const self = agentSessionOf(origin);
+    if (self === undefined) {
+      return { ok: false, out: fail('forbidden', `${f.target} is on another deployment: only an agent session sends a ${what} there (it shows there as <session>@<link>)`) };
+    }
+    if (f.from !== undefined && f.from !== self) return { ok: false, out: fail('forbidden', `session ${self} may not send ${what} as ${f.from}`) };
+    if (this.standingOf(origin) !== 'owner') {
+      return { ok: false, out: fail('forbidden', `session ${self} does not act for the owner here (a guest's, a stranger's, a restricted or another tenant's session): it may not reach another deployment`) };
+    }
+    return { ok: true, self };
+  }
+
+  /** The far side's answer as this side's: its `to` (a role's holder there) carries the link's name. */
+  private farAnswer(out: FarOutcome, link: string, drop: readonly string[] = []): Outcome {
+    if (!out.ok) return out;
+    const v: Record<string, unknown> = { ...out.value };
+    for (const k of drop) delete v[k];
+    if (typeof v.to === 'string') v.to = `${v.to}@${link}`;
+    return ok(v);
+  }
+
+  private async tellFar(origin: Origin, f: SessionTellRequest, far: { target: string; link: string }): Promise<Outcome> {
+    if (f.kind !== undefined) return fail('bad_request', `kind ${JSON.stringify(f.kind)} is for a letter to the owner (target "owner"), not a tell to ${f.target}`);
+    const who = this.farSender(origin, f, 'tell');
+    if (!who.ok) return who.out;
+    const lim = this.manager.consumeSendLimit({ from: who.self, to: f.target, ...(f.hop !== undefined ? { hop: f.hop } : {}) });
+    if (!lim.ok) return this.refused(lim);
+    const call: FarCall = {
+      kind: 'tell',
+      target: far.target,
+      from: who.self,
+      line: f.line,
+      ...(f.body !== undefined ? { body: f.body } : {}),
+      ...(f.hop !== undefined ? { hop: f.hop } : {}),
+      ...(f.clientId !== undefined ? { clientId: f.clientId } : {}),
+    };
+    return this.farAnswer(await this.farSend(far.link, call), far.link);
+  }
+
+  private async askFar(origin: Origin, f: SessionAskRequest, far: { target: string; link: string }): Promise<Outcome> {
+    const who = this.farSender(origin, f, 'ask');
+    if (!who.ok) return who.out;
+    // The answer comes back as a session event for the asking session (a wait there cannot name a waiter here).
+    if (f.waiter !== undefined && (!('session' in f.waiter) || f.waiter.session !== who.self)) {
+      return fail('forbidden', `session ${who.self} may only use { session: ${who.self} } as ask waiter`);
+    }
+    if (f.waiter === undefined && this.manager.activeListeners(who.self, 'answer').length === 0) {
+      return fail(
+        'no_waiter',
+        'session.ask requires a waiter (pass `waiter`, or attach an active listener for `session,answer` on the asking session); use session.tell for a fire-and-forget notice',
+      );
+    }
+    const lim = this.manager.consumeSendLimit({ from: who.self, to: f.target, ...(f.hop !== undefined ? { hop: f.hop } : {}) });
+    if (!lim.ok) return this.refused(lim);
+    const requestId = f.clientId ? `ask_${f.clientId}` : `ask_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const call: FarCall = {
+      kind: 'ask',
+      target: far.target,
+      from: who.self,
+      line: f.line,
+      requestId,
+      ...(f.body !== undefined ? { body: f.body } : {}),
+      ...(f.hop !== undefined ? { hop: f.hop } : {}),
+      ...(f.clientId !== undefined ? { clientId: f.clientId } : {}),
+    };
+    // The far side's wait is its own: nothing here can stop it by that id.
+    return this.farAnswer(await this.farSend(far.link, call), far.link, ['waitId']);
+  }
+
+  private async farSend(link: string, call: FarCall): Promise<FarOutcome> {
+    const r = this.farRelay;
+    if (!r) return { ok: false, code: 'unavailable', message: 'no link to other deployments is set up here', retryable: true };
+    try {
+      return await r.send(link, call);
+    } catch (err) {
+      return { ok: false, code: 'unavailable', message: `link ${link}: ${(err as Error).message}`, retryable: true };
+    }
+  }
+
+  /**
+   * A tell, an ask or an ask's answer that came from deployment `link` (`KernelContext.far.receive`). It is from
+   * `<from>@<link>`, with the owner's standing (the module hands in only what an owner-trusted link carried from an
+   * agent of the owner's deployment there), and with the same loop guard as a local one; links do not chain: a target
+   * that is no session or role here is `unknown_recipient`, never sent on.
+   */
+  async receiveFar(link: string, call: FarCall): Promise<FarOutcome> {
+    const bad = (m: string): FarOutcome => ({ ok: false, code: 'bad_request', message: m });
+    if (typeof link !== 'string' || !linkName(link)) return bad('a link\'s name is 1 to 64 bytes, without "/", ":" or control characters');
+    if (!call || typeof call !== 'object') return bad('a far call is an object');
+    const str = (x: unknown, max: number) => typeof x === 'string' && x.trim().length > 0 && x.length <= max;
+    if (!str(call.target, 512) || !str(call.from, 400) || !str(call.line, 20_000)) return bad('a far call names target, from and line');
+    if (call.target === 'owner') return { ok: false, code: 'forbidden', message: 'a letter to the owner is sent on the sender\'s own deployment' };
+    const from = `${call.from}@${link}`;
+    const out = await this.receiveFarCall(from, call);
+    return out.ok ? { ok: true, value: (out.value ?? {}) as Record<string, unknown> } : out;
+  }
+
+  private async receiveFarCall(from: string, call: FarCall): Promise<Outcome> {
+    if (call.kind === 'answer') {
+      if (!FAR_EVENTS.has(call.event)) return fail('bad_request', `an answer's event is needs_you, turn, finished or failed`);
+      if (typeof call.clientId !== 'string' || !call.clientId) return fail('bad_request', 'an answer names its clientId');
+      if (!this.d.knownTarget(call.target)) return ok({ delivery: 'unknown_recipient', reason: `unknown target ${call.target}` });
+      const res = this.manager.enqueue({
+        target: call.target,
+        kind: 'session',
+        expect: 'none',
+        from,
+        standing: 'owner',
+        child: from,
+        event: call.event,
+        summary: cleanOneLine(call.line, 200) || call.event,
+        clientId: `far:${call.clientId}`,
+        skipRateCheck: true,
+      });
+      if (!res.ok) return this.refused(res);
+      return ok({ delivery: 'queued', itemId: res.item.id });
+    }
+    if (call.kind !== 'tell' && call.kind !== 'ask') return fail('bad_request', 'a far call is a tell, an ask or an answer');
+    if (call.hop !== undefined && (!Number.isInteger(call.hop) || call.hop < 0 || call.hop > 64)) return fail('bad_request', 'hop is an integer from 0 to 64');
+    if (call.body !== undefined && (typeof call.body !== 'string' || call.body.length > LISTEN_LIMITS.bodyMaxChars)) return fail('bad_request', 'body is too long');
+    if (call.line.length > LISTEN_LIMITS.lineMaxChars) return fail('bad_request', 'line is too long');
+    let target = call.target;
+    let role: string | undefined;
+    const label = roleOfAddress(target);
+    if (label === undefined && target.startsWith(ROLE_ADDRESS_PREFIX)) return ok({ delivery: 'unknown_recipient', reason: `target ${JSON.stringify(target)} names no role (write role:<label>)` });
+    if (label !== undefined) {
+      const r = this.d.resolveRole?.(label);
+      if (!r) return ok({ delivery: 'unknown_recipient', reason: `${target} names no role (a role is a label of 1 to 40 characters)` });
+      role = r.role;
+      if (r.holder === undefined) {
+        if (call.kind === 'ask') return ok({ delivery: 'unknown_recipient', role, reason: `no live session holds the role "${role}" to ask` });
+        // Held for the role, as a local tell to a role nobody holds (SI-12).
+        const held = roleAddress(role);
+        const enq = this.manager.enqueue({
+          target: held,
+          kind: 'tell',
+          expect: 'none',
+          from,
+          standing: 'owner',
+          summary: call.line,
+          ...(call.body !== undefined ? { body: call.body } : {}),
+          ...(call.clientId !== undefined ? { clientId: call.clientId } : {}),
+          ...(call.hop !== undefined ? { hop: call.hop } : {}),
+        });
+        if (!enq.ok) return this.refused(enq);
+        return ok({ delivery: 'queued', itemId: enq.item.id, queued: this.manager.pendingCount(held), role, reason: `no live session holds the role "${role}": held until one is given it` } satisfies SessionTellResult);
+      }
+      target = r.holder;
+    }
+    const roleOf = role !== undefined ? { role, to: target } : {};
+    if (!this.d.knownTarget(target)) return ok({ delivery: 'unknown_recipient', reason: `unknown target ${target}`, ...roleOf });
+    if (this.d.isSharedSession(target)) return fail('shared_session', `${target} is a shared conversation; agent ${call.kind}s are refused (RF-16)`);
+    if (call.kind === 'tell') {
+      const enq = this.manager.enqueue({
+        target,
+        kind: 'tell',
+        expect: 'none',
+        from,
+        standing: 'owner',
+        summary: call.line,
+        ...(call.body !== undefined ? { body: call.body } : {}),
+        ...(call.clientId !== undefined ? { clientId: call.clientId } : {}),
+        ...(call.hop !== undefined ? { hop: call.hop } : {}),
+      });
+      if (!enq.ok) return this.refused(enq);
+      const status = await this.observeDelivery(target, enq.item.id, 'tell');
+      return ok({
+        delivery: status.delivered ? 'delivered' : 'queued',
+        itemId: enq.item.id,
+        ...(status.listenerId ? { listenerId: status.listenerId } : {}),
+        ...(status.channel ? { channel: status.channel } : {}),
+        ...(!status.delivered ? { queued: this.manager.pendingCount(target) } : {}),
+        ...(status.reason ? { reason: status.reason } : {}),
+        ...roleOf,
+      } satisfies SessionTellResult);
+    }
+    // An ask: its answer is the asked session's turn, sent back to the asking session through the link (onSessionWait).
+    if (typeof call.requestId !== 'string' || !/^[A-Za-z0-9_.:-]{1,300}$/.test(call.requestId)) return fail('bad_request', 'an ask names its requestId');
+    const info = this.d.targetInfo(target);
+    if (info && (info.projected ?? !info.observed) === false) {
+      return fail('not_answerable', `session ${target} does not project turns; use aio tell; it can answer with aio tell <you>`);
+    }
+    const existing = call.clientId !== undefined ? this.manager.findByClientId(target, from, call.clientId) : undefined;
+    if (existing) {
+      const status = await this.observeDelivery(target, existing.id, 'ask');
+      return ok({ delivery: status.delivered ? 'delivered' : 'queued', requestId: existing.requestId ?? call.requestId, itemId: existing.id, ...roleOf } satisfies SessionAskResult);
+    }
+    const wr = await this.d.waits.add(
+      { kind: 'system', principal: null, evidence: 'daemon', via: `far:${from}`, adapter: 'host' },
+      { child: { sessionKey: target }, waiter: { session: from }, events: ['needs_you', 'turn', 'finished'], until: 'turn' },
+      { internal: true },
+    );
+    if (!wr.ok) return wr;
+    const waitId = (wr.value as Wait).id;
+    const enq = this.manager.enqueue({
+      target,
+      kind: 'ask',
+      expect: 'reply',
+      from,
+      standing: 'owner',
+      summary: call.line,
+      requestId: call.requestId,
+      ...(call.body !== undefined ? { body: call.body } : {}),
+      ...(call.clientId !== undefined ? { clientId: call.clientId } : {}),
+      ...(call.hop !== undefined ? { hop: call.hop } : {}),
+    });
+    if (!enq.ok) {
+      this.d.waits.drop(waitId);
+      return this.refused(enq);
+    }
+    const status = await this.observeDelivery(target, enq.item.id, 'ask');
+    return ok({
+      delivery: status.delivered ? 'delivered' : 'queued',
+      requestId: call.requestId,
+      itemId: enq.item.id,
+      ...(status.listenerId ? { listenerId: status.listenerId } : {}),
+      waitId,
+      ...(status.channel ? { channel: status.channel } : {}),
+      ...(!status.delivered ? { queued: this.manager.pendingCount(target) } : {}),
+      ...(status.reason ? { reason: status.reason } : {}),
+      ...roleOf,
+    } satisfies SessionAskResult);
+  }
+
+  /** An asked session's turn, for an asker on another deployment: sent back through the link, tried again while it is down. */
+  private sendAnswerFar(w: Wait, d: WaitDelivery, far: { target: string; link: string }, event: 'needs_you' | 'turn' | 'finished' | 'failed', summary: string): void {
+    const call: FarCall = { kind: 'answer', target: far.target, from: w.child.sessionKey, event, line: summary, clientId: `wait:${w.id}:${d.eventId}` };
+    const attempt = (i: number): void => {
+      void this.farSend(far.link, call).then((out) => {
+        const retry = !out.ok && out.retryable === true && i < FAR_ANSWER_RETRY_MS.length;
+        if (out.ok || !retry) {
+          try {
+            this.d.onSessionWaitDelivered?.(w, d, summary, out.ok ? 'queued' : 'dropped', out.ok ? undefined : out.code);
+          } catch {
+            // best effort
+          }
+          if (!out.ok) this.d.log('warn', `listen: the answer of ${w.child.sessionKey} to ${far.target}@${far.link} was not delivered (${out.code}: ${out.message})`);
+          return;
+        }
+        const t = setTimeout(() => attempt(i + 1), FAR_ANSWER_RETRY_MS[i]);
+        t.unref?.();
+      });
+    };
+    attempt(0);
   }
 
   // ---- Listeners ----------------------------------------------------------
@@ -1403,6 +1719,13 @@ export class KernelListen {
             ? 'finished'
             : 'turn';
     const summary = waitNoticeLine({ event: d.event, block: d.block }, 200);
+    // An ask that came from another deployment (RF-25): its answer goes back through the link (tried again while no
+    // relay is set: after a restart, until the module that links deployments is up).
+    const far = this.d.knownTarget(target) ? undefined : splitFarAddress(target);
+    if (far) {
+      this.sendAnswerFar(w, d, far, event, summary);
+      return;
+    }
     const res = this.manager.enqueue({
       target,
       kind: 'session',

@@ -1273,8 +1273,22 @@ export class ListenManager {
     from: string;
     hop?: number;
   }): { ok: true } | { ok: false; code: 'bad_request' | 'loop_guard' | 'rate_limited'; message: string; retryAt?: number } {
+    return this.consumeSendLimit({ ...input, to: 'owner' });
+  }
+
+  /**
+   * The loop guard and rates of a send that is not queued here (a letter to the owner; a tell or ask to another
+   * deployment, RF-25): hops, the pair window `from -> to`, and the sender's per-minute and per-hour rates, as `enqueue`
+   * applies them to an item.
+   */
+  consumeSendLimit(input: {
+    from: string;
+    to: string;
+    hop?: number;
+  }): { ok: true } | { ok: false; code: 'bad_request' | 'loop_guard' | 'rate_limited'; message: string; retryAt?: number } {
     this.sweepExpired();
     const from = input.from.trim();
+    const to = input.to;
     if (!from) return { ok: false, code: 'bad_request', message: 'from is required' };
     const hop = input.hop ?? 0;
     if (hop > this.limits.maxHops) {
@@ -1285,7 +1299,7 @@ export class ListenManager {
       };
     }
 
-    const pairKey = JSON.stringify(['pair', from, 'owner']);
+    const pairKey = JSON.stringify(['pair', from, to]);
     const minKey = JSON.stringify(['min', from]);
     const hrKey = JSON.stringify(['hr', from]);
 
@@ -1293,7 +1307,7 @@ export class ListenManager {
       [
         {
           code: 'loop_guard',
-          message: `pair ${from} -> owner reached ${this.limits.pairCount} messages in ${Math.round(this.limits.pairWindowMs / 60_000)} min`,
+          message: `pair ${from} -> ${to} reached ${this.limits.pairCount} messages in ${Math.round(this.limits.pairWindowMs / 60_000)} min`,
           key: pairKey,
           max: this.limits.pairCount,
           windowMs: this.limits.pairWindowMs,

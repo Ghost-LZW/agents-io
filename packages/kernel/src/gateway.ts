@@ -1886,7 +1886,10 @@ export class Gateway {
       agentOf: (key) => this.agentOfSession(key),
       sessionExists: (key) => this.isOurSession(key) && this.sessionExists(key),
       knownSessionWaiter: (sessionKey, self) =>
-        this.knownListenTarget(sessionKey) || (self === sessionKey && this.providedOf(sessionKey) !== undefined),
+        this.knownListenTarget(sessionKey) ||
+        (self === sessionKey && this.providedOf(sessionKey) !== undefined) ||
+        // An asking session of a linked deployment (RF-25): its ask's answer goes back through the link.
+        (self === undefined && this.listen.isFarSession(sessionKey)),
       isSharedSession: (key) => this.isSharedListenSession(key),
       runSettled: (runId) => this.runs.settled(runId),
       // Told on a channel (docs/design/waited-on §6.1): the owner's DM by default, the child's turn
@@ -2707,6 +2710,8 @@ export class Gateway {
       },
       subscribe: (key, fromSeq) => moduleSubscription(gw().hub.subscribe({ sessionKey: key, tier: 'full', ...(fromSeq !== undefined ? { fromSeq } : {}) })),
       historyExternal: (key, o) => gw().sessionHistoryExternal(key, o),
+      farRelay: (r) => gw().listen.setFarRelay(r),
+      farReceive: (link, call) => gw().listen.receiveFar(link, call),
       putBlob: (bytes, meta) => gw().blobs.put(bytes, meta),
       statBlob: async (ref) => {
         const s = await gw().blobs.stat(ref);
