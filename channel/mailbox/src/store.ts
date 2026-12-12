@@ -89,7 +89,7 @@ export interface ApprovalRow {
 type Q =
   | 'meGet' | 'meSet'
   | 'palGet' | 'palByToken' | 'palByMailbox' | 'palByRequest' | 'palAll' | 'palPut'
-  | 'letterGet' | 'letterById' | 'letterPut' | 'letterByPhase' | 'letterBySession' | 'letterAll' | 'letterByInput' | 'letterPrune'
+  | 'letterGet' | 'letterById' | 'letterPut' | 'letterByPhase' | 'letterBySession' | 'letterAll' | 'letterByInput' | 'letterPrune' | 'draftsFor'
   | 'outAdd' | 'outFor' | 'outDel' | 'outDelPal' | 'outCount' | 'outTotal' | 'outOld'
   | 'apAdd' | 'apAll' | 'apDel';
 
@@ -143,7 +143,8 @@ export class MailboxStore {
       letterBySession: p('SELECT * FROM module_mailbox_letters WHERE session = ? AND state = ? ORDER BY at'),
       letterAll: p('SELECT * FROM module_mailbox_letters ORDER BY at, id'),
       letterByInput: p('SELECT * FROM module_mailbox_letters WHERE input_id = ?'),
-      letterPrune: p("DELETE FROM module_mailbox_letters WHERE at < ? AND state NOT IN ('draft', 'held', 'answering')"),
+      draftsFor: p("SELECT * FROM module_mailbox_letters WHERE pal = ? AND dir = 'in' AND state IN ('draft', 'failed') AND draft IS NOT NULL"),
+      letterPrune: p("DELETE FROM module_mailbox_letters WHERE at < ? AND draft IS NULL AND state NOT IN ('draft', 'held', 'answering')"),
       outAdd: p('INSERT INTO module_mailbox_outbox (pal, event, bytes, at) VALUES (?, ?, ?, ?)'),
       outFor: p('SELECT * FROM module_mailbox_outbox WHERE pal = ? ORDER BY seq LIMIT ?'),
       outDel: p('DELETE FROM module_mailbox_outbox WHERE pal = ? AND seq = ?'),
@@ -225,6 +226,10 @@ export class MailboxStore {
 
   letters(): LetterRow[] {
     return this.q.letterAll.all().map((r) => letterRow(r)!);
+  }
+
+  draftsFor(pal: string): LetterRow[] {
+    return this.q.draftsFor.all(pal).map((row) => letterRow(row)!);
   }
 
   pruneLetters(before: number): void {

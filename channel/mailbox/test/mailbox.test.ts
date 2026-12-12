@@ -140,8 +140,8 @@ describe('kinds and modes', () => {
 });
 
 describe('the reply, chosen at the end of the turn', () => {
-  async function asked(mode?: string) {
-    const a = await side();
+  async function asked(mode?: string, db?: DatabaseSync) {
+    const a = await side({}, db ? { db } : {});
     const b = await side();
     await paired(a, b, mode);
     const token = tokenOf(b, 'alice');
@@ -152,6 +152,58 @@ describe('the reply, chosen at the end of the turn', () => {
     };
     return { a, b, send };
   }
+
+  it('removal discards every waiting reply, reports each decision and preserves correspondence #MB-3', async () => {
+    const { a, b, send } = await asked();
+    const sent = await send({ thread: 'sent' });
+    a.turn('mailbox:bob', [sent.p.inputId], { text: 'Already sent.' });
+    a.box.decide(sent.l.id, 'send');
+    await until(() => b.box.store.letters().some((row) => row.body === 'Already sent.'));
+    const first = await send();
+    const second = await send({ thread: 'other' });
+    const late = await send({ thread: 'late' });
+    a.turn('mailbox:bob', [first.p.inputId, second.p.inputId], { text: 'Unsent.' });
+    expect(a.box.waiting().items).toHaveLength(2);
+    const discarded: string[] = [];
+    a.box.watch(undefined, (event) => {
+      if (event.type === 'letter' && event.letter.state === 'ignored' && !event.waits && !event.letter.draft) discarded.push(event.letter.id);
+    });
+    a.box.remove('bob', false);
+    expect(discarded.sort()).toEqual([first.l.id, second.l.id].sort());
+    a.turn('mailbox:bob', [late.p.inputId], { text: 'Too late.' });
+    expect(a.box.waiting().items).toEqual([]);
+    expect(a.box.threads({}).threads.every((thread) => !thread.waits)).toBe(true);
+    for (const { l } of [first, second, late]) {
+      expect(a.box.history({ thread: l.id }).letters).toMatchObject([{ id: l.id, body: l.body, state: 'ignored' }]);
+    }
+    expect(a.box.history({ thread: 'sent' }).letters).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: sent.l.id, state: 'answered' }), expect.objectContaining({ body: 'Already sent.' }),
+    ]));
+    expect(a.box.store.letters().filter((row) => row.dir === 'out')).toHaveLength(1);
+  });
+
+  it('startup discards old orphan drafts including failed replies, but not active drafts #MB-3', async () => {
+    const db = new DatabaseSync(':memory:');
+    const { a, send } = await asked(undefined, db);
+    const { l, p } = await send();
+    a.turn('mailbox:bob', [p.inputId], { text: 'Pending.' });
+    await a.stop();
+    const row = a.box.store.letter('bob', l.id, 'in')!;
+    a.box.store.putPal({ ...a.box.store.pal('bob')!, id: 'former', state: 'removed', tokenHash: null });
+    for (const state of ['draft', 'failed'] as const) {
+      a.box.store.putLetter({ ...row, pal: 'former', id: mintLetterId(), state, at: 1 });
+    }
+    const restarted = await side({}, { db, dir: a.dir });
+    const decisions: string[] = [];
+    restarted.box.watch('w_0', (event) => {
+      if (event.type === 'letter' && event.letter.pal === 'former') decisions.push(event.letter.state);
+    });
+    expect(decisions).toEqual(['ignored', 'ignored']);
+    expect(restarted.box.waiting().items).toMatchObject([{ pal: 'bob', id: l.id }]);
+    expect(restarted.box.store.letters().filter((item) => item.pal === 'former')).toMatchObject([
+      { state: 'ignored', draft: null }, { state: 'ignored', draft: null },
+    ]);
+  });
 
   it('a failed or interrupted turn sends nothing and marks the letter failed; a completed turn with no answer text sends nothing #MB-2', async () => {
     const { a, b, send } = await asked('answer');

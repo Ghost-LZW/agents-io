@@ -138,6 +138,7 @@ export class Mailbox implements MailboxCore {
   async start(): Promise<void> {
     this.adapter.bind(this);
     this.store.pruneLetters(this.now() - this.settings.keepDays * 86_400_000);
+    for (const pal of this.store.pals()) this.discardOrphans(pal);
     if (this.isOn()) await this.on();
     restoreEach(
       this.store.lettersInPhase('received'),
@@ -392,6 +393,7 @@ export class Mailbox implements MailboxCore {
     this.stopPoller(pal.id);
     this.waiters.get(pal.id)?.();
     this.tokens.set(pal.id, undefined);
+    this.discardOrphans(next);
     // Best effort: a later 401 tells them anyway (§3.3).
     if (token && base) void httpClient.push(base, token, [{ type: 'pal', state: 'removed', me: this.card(), addrs: this.addrs() }]).catch(() => undefined);
     this.notifyPal(next);
@@ -506,7 +508,7 @@ export class Mailbox implements MailboxCore {
       }
       case 'discard': {
         if (!drafted) throw new MailError('already_decided', `${id} has no draft waiting (${row.state})`);
-        this.setLetter(row, { state: 'ignored', draft: null });
+        this.discardDraft(row);
         return { state: 'ignored' };
       }
       case 'answer':
@@ -638,6 +640,10 @@ export class Mailbox implements MailboxCore {
     const text = a.status === 'completed' ? (finalText(evs, a.turnId) ?? newestCandidate(cands)) : undefined;
     const cause = cands.find((c) => c.cause)?.cause ?? this.kernel.causeOf(a.sessionKey, a.turnId) ?? { hop: 1, chain: mintChain() };
     for (const l of taken) {
+      if (this.store.pal(l.pal)?.state !== 'approved') {
+        this.discardDraft(l);
+        continue;
+      }
       if (!text) {
         this.setLetter(l, { state: 'failed' });
         this.tellState(l.pal, l.id, 'failed');
@@ -647,7 +653,6 @@ export class Mailbox implements MailboxCore {
         try {
           this.sendReply(l, text, cause, this.agentName(a.sessionKey));
         } catch (e) {
-          // The pal went away, or its outbox is full: nothing goes out; the owner reads it with aio mail read.
           this.kernel.log('warn', `mailbox: the reply to ${l.pal}'s letter ${l.id} was not sent: ${(e as Error).message}`);
           // It waits for the owner like a draft: aio mail wait lists it, aio mail reply --send tries again.
           this.setLetter(l, { state: 'failed', draft: { text, hop: cause.hop, chain: cause.chain } }, true);
@@ -933,6 +938,7 @@ export class Mailbox implements MailboxCore {
         else if (ev.state === 'removed') next = { ...base, state: 'removed' };
         this.store.putPal(next);
         if (next.state === 'declined' || next.state === 'removed') {
+          this.discardOrphans(next);
           this.stopPoller(pal.id);
           this.store.dropOutbox(pal.id);
           this.tokens.set(pal.id, undefined);
@@ -1153,9 +1159,11 @@ export class Mailbox implements MailboxCore {
       let results: unknown[];
       try {
         results = (await httpClient.push(base, token, rows.map((r) => r.event))).results ?? [];
+        if (this.tokens.get(palId) !== token) return;
         if (!pal.reachable) this.store.putPal({ ...pal, reachable: true });
         s.delay = this.backoff.firstMs;
       } catch (e) {
+        if (this.tokens.get(palId) !== token) return;
         if (e instanceof PeerError && e.status === 401) {
           this.theyLeft(pal);
           return;
@@ -1199,6 +1207,7 @@ export class Mailbox implements MailboxCore {
     this.store.dropOutbox(pal.id);
     this.stopPoller(pal.id);
     this.tokens.set(pal.id, undefined);
+    this.discardOrphans(next);
     this.notifyPal(next);
   }
 
@@ -1320,6 +1329,15 @@ export class Mailbox implements MailboxCore {
     const p = this.store.pal(id);
     if (!p || p.state === 'removed' || p.state === 'blocked' || p.state === 'declined') throw new MailError('unknown_pal', `no pal ${id} (aio mail pals)`);
     return p;
+  }
+
+  private discardOrphans(pal: PalRow): void {
+    if (pal.state !== 'removed' && pal.state !== 'blocked') return;
+    for (const row of this.store.draftsFor(pal.id)) this.discardDraft(row);
+  }
+
+  private discardDraft(row: LetterRow): void {
+    this.setLetter(row, { state: 'ignored', draft: null });
   }
 
   private setLetter(l: LetterRow, change: Partial<LetterRow>, waits = false): void {
