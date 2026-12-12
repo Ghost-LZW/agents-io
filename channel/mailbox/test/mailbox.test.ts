@@ -1,12 +1,9 @@
-import { readFileSync } from 'node:fs';
-import { hostname } from 'node:os';
-import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { routeKey } from '@agents-io/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { letterIdOf, mintLetterId } from '../src/ids.js';
-import { agentName, readCard, readEvent } from '../src/wire.js';
-import { paired, runCleanups, side, tmp, until, type Side } from './helpers.js';
+import { agentName, readEvent } from '../src/wire.js';
+import { paired, push, runCleanups, side, tmp, tokenOf, until, type Side } from './helpers.js';
 
 /*
  * The agent mailbox, increment 2 (docs/design/agent-mailbox §14.2), over a fake kernel: pairing,
@@ -16,15 +13,7 @@ import { paired, runCleanups, side, tmp, until, type Side } from './helpers.js';
 
 afterEach(runCleanups);
 
-/** The token `s` presents to its pal `pal` (`<stateDir>/tokens.json`). */
-const tokenOf = (s: Side, pal: string): string => (JSON.parse(readFileSync(join(s.dir, 'state', 'tokens.json'), 'utf8')) as Record<string, string>)[pal]!;
-
 const letter = (o: Record<string, unknown> = {}) => ({ v: 1, id: mintLetterId(), thread: 'release-date', kind: 'ask', inReplyTo: null, subject: 'When does 2.4 ship?', body: 'Our docs freeze depends on it.', hop: 1, chain: 'c_x', sentAt: Date.now(), ...o });
-
-async function push(s: Side, token: string, events: unknown[]) {
-  const r = await fetch(`${s.url()}/mailbox/v1/events`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` }, body: JSON.stringify({ events }) });
-  return { status: r.status, body: (await r.json()) as { results?: { state?: string; error?: { code: string; status: number } }[]; error?: { code: string } } };
-}
 
 async function poll(s: Side, token: string, q = 'wait=0') {
   const r = await fetch(`${s.url()}/mailbox/v1/poll?${q}`, { headers: { authorization: `Bearer ${token}` } });
@@ -33,68 +22,6 @@ async function poll(s: Side, token: string, q = 'wait=0') {
 
 /** `b`'s letter id `id` as `a` placed it. */
 const placedOf = (a: Side, id: string) => a.placed.find((p) => p.env.id.endsWith(`/${id}`));
-
-describe('person cards', () => {
-  it('refreshes legacy host defaults on upgrade without replacing an ambiguous local name', async () => {
-    const host = await side();
-    const peer = await side();
-    const { aSeesB, bSeesA } = await paired(host, peer);
-    await host.stop();
-    host.db.exec('ALTER TABLE module_mailbox_pals DROP COLUMN machine; ALTER TABLE module_mailbox_pals DROP COLUMN local_name');
-    host.db.prepare('UPDATE module_mailbox_pals SET name = ?').run('old-host');
-    const upgraded = await side({}, { db: host.db, dir: host.dir });
-    const update = async (name: string) => push(upgraded, tokenOf(peer, bSeesA), [{
-      type: 'pal', state: 'updated', me: { ...peer.box.card(), name, machine: 'old-host.local' }, addrs: [],
-    }]);
-    await update('Taylor');
-    expect(upgraded.box.store.pal(aSeesB)).toMatchObject({ name: 'Taylor', machine: 'old-host.local' });
-    host.db.prepare('UPDATE module_mailbox_pals SET name = ?, local_name = NULL, machine = NULL').run('Teammate');
-    await update('New name');
-    expect(upgraded.box.store.pal(aSeesB)).toMatchObject({ name: 'Teammate', machine: 'old-host.local' });
-  });
-
-  it('keeps setup and configuration ahead of the owner fallback across restarts', async () => {
-    const host = await side();
-    expect(host.box.card()).toMatchObject({ name: hostname().split('.')[0]?.slice(0, 40), machine: hostname() });
-    host.box.setOwnerName('  Taylor  ');
-    host.box.setOwnerName(' ');
-    expect(host.box.card().name).toBe('Taylor');
-    host.box.name('Chosen');
-    host.box.setOwnerName('Changed');
-    expect(host.box.card().name).toBe('Chosen');
-    await host.stop();
-    const configured = await side({ name: 'Configured' }, { db: host.db, dir: host.dir });
-    configured.box.setOwnerName('Another');
-    expect(configured.box.card().name).toBe('Configured');
-  });
-
-  it('pairs both ways, updates names and preserves local aliases and machine across old events and restart', async () => {
-    const host = await side();
-    const peer = await side();
-    host.box.setOwnerName('Taylor');
-    peer.box.setOwnerName('Sam');
-    const joined = await peer.box.join((await host.box.invite(false)).link);
-    expect(joined.pal).toMatchObject({ name: 'Taylor', machine: hostname() });
-    expect(host.box.store.pals()[0]).toMatchObject({ name: 'Sam', machine: hostname() });
-    const { pal } = await host.box.approve(joined.request, { name: 'Friend' });
-    await until(() => peer.box.pals().pals[0]?.state === 'approved');
-    host.box.setOwnerName('Alex');
-    await until(() => peer.box.store.pals()[0]?.name === 'Alex');
-    expect(peer.box.set(joined.pal.id, { name: 'Teammate' }).pal.name).toBe('Teammate');
-    peer.box.name('Sam II', 'New bio');
-    await until(() => host.box.store.pal(pal.id)?.bio === 'New bio');
-    expect(host.box.store.pal(pal.id)?.name).toBe('Friend');
-    const legacy = { id: host.box.card().id, name: 'Old client', bio: 'Legacy' };
-    expect(readCard(legacy)).toEqual(legacy);
-    await push(peer, tokenOf(host, pal.id), [{ type: 'pal', state: 'updated', me: legacy, addrs: [] }]);
-    await peer.stop();
-    const restarted = await side({}, { db: peer.db, dir: peer.dir });
-    expect(restarted.box.store.pals()[0]).toMatchObject({ name: 'Teammate', machine: hostname(), bio: 'Legacy' });
-    host.box.name('Updated', 'Current');
-    await until(() => restarted.box.store.pals()[0]?.bio === 'Current');
-    expect(restarted.box.pals().pals[0]).toMatchObject({ name: 'Teammate', machine: hostname() });
-  });
-});
 
 describe('group relay', () => {
   it('keeps configured names strict and accepts only canonical role keys on the wire #MB-8', () => {
