@@ -1227,6 +1227,7 @@ export interface KernelBackend {
   archiveSession(sessionKey: string, archived: boolean, origin: Origin, opts?: { close?: boolean; force?: boolean }): Promise<{ ok: true; value: SessionArchiveAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.sessions.rename`: the `session.rename` frame, as `origin`. */
   renameSession(sessionKey: string, title: string | null, origin: Origin, opts?: { opId?: string }): Promise<{ ok: true; value: SessionRenameAnswer; seq?: number; replayed?: true } | { ok: false; code: string; message: string; detail?: Record<string, unknown>; replayed?: true }>;
+  setSessionUpstream?(sessionKey: string, role: string | null, origin: Origin): KernelOutcome;
   /** `KernelContext.sessions.setRole`: the `session.role.set` frame, as `origin` (feature `session.role`). */
   setSessionRole?(sessionKey: string, role: string | null, origin: Origin, opts?: { opId?: string }): Promise<{ ok: true; value: SessionRoleAnswer; seq?: number; replayed?: true } | { ok: false; code: string; message: string; detail?: Record<string, unknown>; replayed?: true }>;
   /** `KernelContext.sessions.info`: the `session.info` frame, as `origin`. */
@@ -1589,6 +1590,14 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         }
         const o = isObject(opts) ? opts : {};
         return live().renameSession(text(sessionKey, 'sessions.rename: sessionKey'), title, origin, { ...(typeof o.opId === 'string' ? { opId: o.opId } : {}) });
+      },
+      setUpstream: async (sessionKey, role, origin) => {
+        if (!isObject(origin) || (role !== null && typeof role !== 'string')) throw new Error(`module ${id}: invalid sessions.setUpstream arguments`);
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
+          if (refused) throw new Error(`module ${id}: sessions.setUpstream refused origin (${refused})`);
+        }
+        return live().setSessionUpstream?.(text(sessionKey, 'sessions.setUpstream: sessionKey'), role, origin) ?? { ok: false, code: 'unsupported', message: 'cannot set upstream' };
       },
       setRole: async (sessionKey, role, origin, opts) => {
         if (role !== null && typeof role !== 'string') throw new Error(`module ${id}: sessions.setRole takes (sessionKey, role: string | null, origin)`);

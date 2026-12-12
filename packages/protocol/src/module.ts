@@ -1239,6 +1239,7 @@ export interface KernelContext {
      * `session.role` once per change; moves no time. Who may: the owner or a host only.
      */
     setRole?(sessionKey: string, role: string | null, origin: Origin, opts?: { opId?: string }): Promise<{ ok: true; value: SessionRoleAnswer; seq?: number; replayed?: true } | { ok: false; code: string; message: string; detail?: Record<string, unknown>; replayed?: true }>;
+    setUpstream?(sessionKey: string, role: string | null, origin: Origin): Promise<KernelOutcome>;
     /**
      * `session.info` (feature `session.info`, docs/HOSTS.md §4.33; INVARIANTS SI-3, SI-6): what a
      * hosted or native session was started with (`launch`), what differs now (`now`), counts, git

@@ -460,6 +460,7 @@ const RETIRED_FLAG = 'retired:';
 const PARKED_FLAG = 'parked:';
 /** `records` flag of a session that handed its role over (`session.role.handover`, SI-12): `{ to, role, at, handoff? }`. */
 const HANDOVER_FLAG = 'handover:';
+const UPSTREAM_FLAG = 'upstream:';
 /** How long a model listing waits for a machine's providers it never heard (decision 84). */
 const PROVIDERS_FIRST_WAIT_MS = 3_000;
 /** `records` flag of a session that continues another (`sessions.continue`): the session it continues, whose upstream it answers to. */
@@ -2763,6 +2764,7 @@ export class Gateway {
       },
       renameSession: (key, title, origin, opts) =>
         gw().sessionRename({ sessionKey: key, title, ...(opts?.opId !== undefined ? { opId: opts.opId } : {}) }, origin) as ReturnType<KernelBackend['renameSession']>,
+      setSessionUpstream: (key, role, origin) => gw().setSessionUpstream(key, role, origin),
       setSessionRole: (key, role, origin, opts) =>
         gw().sessionSetRole({ sessionKey: key, role, ...(opts?.opId !== undefined ? { opId: opts.opId } : {}) }, origin) as ReturnType<NonNullable<KernelBackend['setSessionRole']>>,
       sessionInfoQuery: (q, origin) => gw().sessionInfoQuery(q, origin) as ReturnType<KernelBackend['sessionInfoQuery']>,
@@ -10328,6 +10330,12 @@ ${a.summary}` }],
       listeners = moved.listeners;
       items += moved.items;
       // 4. The sessions it dispatched answer to the successor (followed in `resolveSessionUpstream`).
+      for (const { name, value } of this.records.flagsWith(UPSTREAM_FLAG)) {
+        if (value === 'owner') continue;
+        const child = name.slice(UPSTREAM_FLAG.length);
+        const upstream = this.resolveSessionUpstream(child, { ignoreCallerWaiting: true });
+        if (upstream.kind === 'agent' && upstream.sessionKey === from) candidates.add(child);
+      }
       this.records.setFlag(`${HANDOVER_FLAG}${from}`, JSON.stringify({ to, role, at: Date.now(), ...(pointer !== undefined ? { handoff: pointer } : {}) }));
       for (const d of this.dispatches.list({ by: from, limit: 500 }, undefined, undefined, (x) => x.kind !== 'request')) if (d.target.sessionKey) candidates.add(d.target.sessionKey);
     }
@@ -11916,6 +11924,25 @@ ${a.summary}` }],
     return key === up.sessionKey ? up : { ...up, sessionKey: key };
   }
 
+  setSessionUpstream(key: string, role: string | null, origin: Origin): Outcome {
+    if (!this.ownerOrHost(origin, this.ownerPrincipals())) return fail('forbidden');
+    const row = this.index.get(key);
+    if (!row || row.archivedAt !== undefined || key.startsWith('run:') || !this.isOurSession(key)) return fail('not_found');
+    const holder = role === null ? '' : this.roleHolder(role);
+    if (holder === undefined) return fail('not_found', 'no live role holder');
+    const seen = new Set([key]);
+    let parent = holder;
+    while (parent) {
+      if (seen.has(parent)) return fail('invalid', 'upstream cycle');
+      seen.add(parent);
+      const next = this.resolveSessionUpstream(parent, { ignoreCallerWaiting: true });
+      if (next.kind !== 'agent') break;
+      parent = next.sessionKey;
+    }
+    this.records.setFlag(`${UPSTREAM_FLAG}${key}`, holder ? `session:${holder}` : 'owner');
+    return { ok: true, value: { sessionKey: key, upstream: holder || null } };
+  }
+
   /** `resolveSessionUpstream` before a handover is followed: who waits on it, its parent, who dispatched it, who started it. */
   private resolveDirectUpstream(sessionKey: string, opts?: { ignoreCallerWaiting?: boolean; liveOnly?: boolean; listing?: { observedChildIds: ReadonlySet<string> } }): IoNoticeUpstream {
     const owners = new Set(this.ownerPrincipals());
@@ -11947,6 +11974,10 @@ ${a.summary}` }],
       }
       return { kind: 'none', reason: 'untracked_parent' };
     }
+
+    const assigned = this.records.flag(`${UPSTREAM_FLAG}${sessionKey}`);
+    if (assigned === 'owner') return { kind: 'owner', basis: 'starter' };
+    if (assigned?.startsWith('session:')) return { kind: 'agent', sessionKey: assigned.slice(8), basis: 'dispatch' };
 
     // 3. Durable dispatch records (excluding `kind === 'request'`, which is an ask/review turn)
     const isWaitAlive = (waitId: string) => {
@@ -17515,6 +17546,10 @@ ${a.summary}` }],
     const creator = origin.principal?.id;
     const creatorGen = clientId !== undefined ? this.clientKeys.generationOf(clientId) : undefined;
     if (created) {
+      const label = explicitBy === undefined ? undefined : roleOfAddress(explicitBy);
+      if (label !== undefined && !this.ownerOrHost(origin, this.ownerPrincipals())) return fail('forbidden');
+      const bySession = label === undefined ? explicitBy ?? hintedBy ?? agentBy : this.roleHolder(label);
+      if (label !== undefined && !bySession) return fail('not_found', 'no live role holder');
       this.applyPlace(
         sessionKey,
         {
@@ -17529,7 +17564,6 @@ ${a.summary}` }],
         args.title,
         principal,
       );
-      const bySession = explicitBy ?? hintedBy ?? agentBy;
       if (bySession !== undefined || origin.kind === 'agent') {
         const byPrincipal = origin.principal?.id;
         const waiter: DispatchWaiter | null = bySession !== undefined ? { session: bySession } : null;

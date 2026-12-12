@@ -1185,6 +1185,7 @@ export const FEATURES = [
   'session.role.handover',
   'session.role.card',
   'session.upstream',
+  'session.upstream.set',
   'host.status',
   'session.info',
   'session.compacted',
