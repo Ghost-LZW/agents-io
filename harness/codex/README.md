@@ -7,7 +7,7 @@ process on stdio or as WebSocket frames over a Unix socket to a server that outl
 
 ## Supported codex-cli versions
 
-`SUPPORTED_CODEX_LINES` in `src/version.ts`: **0.160.x, 0.171.x, 0.174.x and 0.175.x** are verified. The version comes
+`SUPPORTED_CODEX_LINES` in `src/version.ts`: **0.160.x, 0.171.x, 0.174.x, 0.175.x and 0.177.x** are verified. The version comes
 from the `userAgent` of the `initialize` answer. Codex updates itself, so the adapter does not stop
 working when it does (decision 17, HC-1):
 
@@ -87,8 +87,28 @@ renamed:
 - 0.175 changes only documentation of fields the adapter sets (`approvalsReviewer`, `environments`).
   It still sends `approvalsReviewer` explicitly.
 
+0.177 was checked on 2026-12-12 (`generate-ts` stable and `--experimental` of 0.175.0 and 0.177.3, an
+`app-server` handshake and `thread/start` on 0.177.3; types are generated from 0.177.3). Nothing the adapter
+sends or reads was removed or renamed:
+
+- Stable types only grew: `Turn` adds `clientTurnId`; `thread/turns/list` answers with its own
+  `ThreadTurnsListTurn` (the same fields as `Turn`); an image generation input's path is a
+  `LegacyAppPathString`. No notification or server request was added, removed or renamed.
+- Experimental: `thread/start`, `thread/resume` and `thread/fork` add an optional `useSearchMcp`; new
+  requests `fs/createUniqueDirectory`, `thread/environment/attach` and `thread/metadata/list`. The adapter
+  sends none of them.
+- Rollouts add `ordinal`, `world_state`, `token_usage_record` and `thread_settings_applied` lines; the
+  executor's transcript parser reads a 0.177.3 rollout (`packages/executor/test/fixtures/observe/codex`).
+- The terminal UI: a 0.177 TUI attaches to its home's shared `codex app-server --managed-daemon` (a 0.175
+  TUI next to the same running daemon still ran its own server). The daemon then holds the rollout and runs
+  the SessionStart hooks in its own environment, so neither the TUI's open files nor herdr's hook says
+  which conversation a TUI in a pane holds. The executor starts a Codex TUI in a pane with `--no-daemon`
+  when its `--help` offers the flag (0.174 and later; `codexTakesNoDaemon` in
+  `packages/executor/src/pane/command.ts`). A TUI someone started by hand still binds through the
+  daemon's socket (`readCodexServerLinks`).
+
 The experimental schema of 0.171 against 0.172 was never diffed, so 0.172, between the verified lines,
-still runs with the warning.
+still runs with the warning. 0.176 was not checked and runs with the warning too.
 
 ## Switching a deployment's codex version
 

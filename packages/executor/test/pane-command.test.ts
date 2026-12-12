@@ -319,6 +319,43 @@ describe('pane: Codex and ACP/agy command lines & drivers', () => {
     expect(planCmd.note).toMatch(/native plan flag/i);
   });
 
+  it('a codex that has the shared app-server daemon (0.174+, its --help names --no-daemon) runs its own server in a pane: started and resumed; one without it, or a launch naming its server, is not told; --help is asked once per binary #PL-9', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aio-codex-nodaemon-'));
+    try {
+      const stub = (name: string, help: string) => {
+        const file = join(dir, name);
+        // Each run of `--help` leaves a line, so the test counts how often the binary was asked.
+        writeFileSync(file, `#!/bin/sh\necho x >> '${file}.asked'\n[ "$1" = --help ] && printf '%s\\n' '${help}' && exit 0\nexit 3\n`, { mode: 0o755 });
+        return file;
+      };
+      const daemon = stub('codex-0177', 'Usage: codex [OPTIONS] [PROMPT]\n      --no-alt-screen\n      --no-daemon\n  -h, --help');
+      const old = stub('codex-0171', 'Usage: codex [OPTIONS] [PROMPT]\n      --no-alt-screen\n  -h, --help');
+      const asked = (file: string) => (readFileSync(`${file}.asked`, 'utf8').match(/x/g) ?? []).length;
+      const withBin = (bin: string) => ({ ...codexInst, launch: { ...(codexInst.launch as object), bin } }) as unknown as Instance;
+
+      const init = codexPaneCommand(withBin(daemon), { run: run({ profile: 'bypass', model: 'gpt-x' }), prompt: 'hi' }, { PATH: '/usr/bin:/bin' });
+      expect(init.argv.slice(0, 2)).toEqual([daemon, '--no-daemon']);
+      expect(init.argv.slice(-2)).toEqual(['--', 'hi']);
+      const res = codexPaneCommand(withBin(daemon), { resume: true, uuid: 'th_1', run: run({ profile: 'bypass' }) }, { PATH: '/usr/bin:/bin' });
+      expect(res.argv.slice(0, 3)).toEqual([daemon, 'resume', '--no-daemon']);
+      expect(res.argv.slice(-2)).toEqual(['--', 'th_1']);
+      expect(asked(daemon)).toBe(1);
+
+      // A launch that names its own server keeps it (the flag would contradict it); one that already says it is not told twice.
+      const remote = codexPaneCommand(withBin(daemon), { run: run({ profile: 'bypass' }), modelLaunchArgs: ['--remote', 'unix:///tmp/s.sock'] }, { PATH: '/usr/bin:/bin' });
+      expect(remote.argv).not.toContain('--no-daemon');
+      const said = codexPaneCommand(withBin(daemon), { run: run({ profile: 'bypass' }), modelLaunchArgs: ['--no-daemon'] }, { PATH: '/usr/bin:/bin' });
+      expect(said.argv.filter((a) => a === '--no-daemon')).toHaveLength(1);
+
+      const before = codexPaneCommand(withBin(old), { run: run({ profile: 'bypass' }) }, { PATH: '/usr/bin:/bin' });
+      expect(before.argv).not.toContain('--no-daemon');
+      // A binary that is missing or cannot be asked is not given the flag.
+      expect(codexPaneCommand(codexInst, { run: run({ profile: 'bypass' }) }, {}).argv).not.toContain('--no-daemon');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('builds agy-flavored ACP invocations and rejects generic stdio ACP servers #PL-9 #PL-8', () => {
     const agyInst = {
       name: 'agy-main',

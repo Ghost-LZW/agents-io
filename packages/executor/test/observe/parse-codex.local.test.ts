@@ -1,6 +1,10 @@
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import type { HarnessEvent, ItemSummary } from '@agents-io/protocol';
 import { CodexTranscriptParser, codexInputLine, codexOpensTurn } from '../../src/observe/parse-codex.js';
+import { codexRolloutMeta } from '../../src/observe/discover.js';
 
 function parseLines(lines: unknown[], after?: (p: CodexTranscriptParser) => HarnessEvent[]): HarnessEvent[] {
   const p = new CodexTranscriptParser({ fileKey: 'cx123456', cwd: '/home/dev/src/app', now: () => 0 });
@@ -596,5 +600,37 @@ describe('Codex passive rollout parser (observe-only §15)', () => {
     const resDup = evsDup.filter((e) => e.body.t === 'request.resolved');
     expect(resDup).toHaveLength(1);
     expect(resDup[0]!.body).toMatchObject({ decision: { kind: 'answer', answers: { q1: 'Alpha', q2: 'Beta' } } });
+  });
+
+  it('reads a codex-cli 0.177.3 rollout (ordinal, world_state, thread_settings_applied, item_completed, token_usage_record): one turn, its message, the answer, completed; its session_meta names the conversation, whether a TUI or the shared app-server daemon wrote it', () => {
+    const file = join(dirname(fileURLToPath(import.meta.url)), '..', 'fixtures', 'observe', 'codex', 'rollout-0177.jsonl');
+    const lines = readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as unknown);
+    const events = parseLines(lines);
+    const ts = events.map((e) => e.body.t);
+    expect(ts[0]).toBe('turn.started');
+    expect(ts.at(-1)).toBe('turn.completed');
+    expect(ts.filter((t) => t === 'turn.started')).toHaveLength(1);
+    const user = events.find((e) => e.body.t === 'item.completed' && (e.body as { item: ItemSummary }).item.type === 'user_message');
+    expect((user?.body as { item: ItemSummary }).item.title).toBe('reply with the single word: pong');
+    const answer = events.filter((e) => e.body.t === 'text.snapshot').at(-1)?.body as { text: string; final?: boolean; model?: string };
+    expect(answer).toMatchObject({ text: 'pong', final: true, model: 'gpt-6.3-astra' });
+    expect(events.at(-1)?.body).toMatchObject({ t: 'turn.completed', status: 'completed' });
+    // The instructions and environment context Codex adds as user messages are never the person's message.
+    expect(JSON.stringify(events)).not.toContain('AGENTS.md instructions');
+
+    expect(codexRolloutMeta(file)).toMatchObject({ id: '01a20000-0000-7000-8000-00000000a001', cwd: '/home/dev/src/app' });
+    expect(codexRolloutMeta(file)?.notOurs).toBeFalsy();
+    // The same conversation as the shared daemon writes it for a TUI that attached to it (originator persona, source vscode).
+    const daemonForm = join(dirname(file), `.daemon-form-${process.pid}.jsonl`);
+    try {
+      const [meta, ...rest] = readFileSync(file, 'utf8').split('\n');
+      const m = JSON.parse(meta!) as { payload: Record<string, unknown> };
+      writeFileSync(daemonForm, [JSON.stringify({ ...m, payload: { ...m.payload, originator: 'persona', source: 'vscode' } }), ...rest].join('\n'));
+      expect(codexRolloutMeta(daemonForm)).toMatchObject({ id: '01a20000-0000-7000-8000-00000000a001' });
+      expect(codexRolloutMeta(daemonForm)?.notOurs).toBeFalsy();
+      expect(codexRolloutMeta(daemonForm)?.subagent).toBeFalsy();
+    } finally {
+      rmSync(daemonForm, { force: true });
+    }
   });
 });
