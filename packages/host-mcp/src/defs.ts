@@ -77,7 +77,7 @@ export const TOOL_DEFS = {
             .object({
               event: z.enum(['agent.finished', 'agent.needs_you', 'turn.completed', 'attention.changed']).optional(),
               agent: z.string().optional(),
-              sessionKey: z.string().optional(),
+              sessionKey: z.string().regex(/\S/).optional(),
               machineId: z.string().optional(),
             })
             .optional()

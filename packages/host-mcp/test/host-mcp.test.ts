@@ -320,9 +320,6 @@ describe('watch tools', () => {
 
   it('forbids a target argument #CF-7', async () => {
     const w = watchWorld();
-    for (const sessionKey of ['', '  ']) {
-      await expect(w.run(SK, 'watch_add', { source: { agent_event: { sessionKey } }, mode: 'context' })).rejects.toThrow(/sessionKey must not be empty or blank/);
-    }
     await expect(w.run(SK, 'watch_add', { source: { channel: 'lark-bot', conversation: 'oc_team' }, mode: 'context', target: { sessionKey: 'main' } })).rejects.toThrow(/always delivers to your own session/);
   });
 

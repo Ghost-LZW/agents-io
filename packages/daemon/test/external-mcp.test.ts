@@ -220,10 +220,6 @@ describe('external MCP endpoint: scopes', () => {
     expect((await call(narrow, 'session_events', { session: 'S1' })).isError).toBe(false);
     expect((await call(narrow, 'session_events', { session: 'T9' })).text).toMatch(/not in your read scope/);
     const ops0 = await mcp(url, TOKENS.ops);
-    for (const session of ['', '\t ']) {
-      expect((await call(ops0, 'session_input', { session, text: 'hi' })).text).toMatch(/session must not be empty or blank/);
-      expect((await call(ops0, 'session_events', { session })).text).toMatch(/session must not be empty or blank/);
-    }
     await session(w, 'S2');
     const other = await call(ops0, 'session_input', { session: 'S2', text: 'x' });
     expect((await call(narrow, 'explain', { id: other.value.inputId })).text).toMatch(/outside your read scope/);

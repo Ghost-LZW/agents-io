@@ -1264,9 +1264,7 @@ async function watchTool(w: SessionWatches | undefined, sessionKey: string, name
       throw new ToolError(`source.agent_event.event must be one of ${WATCH_AGENT_EVENT_TYPES.join(', ')}`);
     }
     const agent = str(ae.agent, 'source.agent_event.agent', true);
-    const sessionKey = ae.sessionKey ?? ae.session_key;
-    if (typeof sessionKey === 'string' && !sessionKey.trim()) throw new ToolError('source.agent_event.sessionKey must not be empty or blank');
-    const sk = str(sessionKey, 'source.agent_event.sessionKey', true);
+    const sk = str(ae.sessionKey ?? ae.session_key, 'source.agent_event.sessionKey', true);
     const machineId = str(ae.machineId ?? ae.machine_id, 'source.agent_event.machineId', true);
     agentEvent = {
       ...(ev !== undefined ? { event: ev as WatchAgentEventType } : {}),

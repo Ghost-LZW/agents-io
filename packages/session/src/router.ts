@@ -474,10 +474,10 @@ export class Router {
       ids.add(b.id);
       const actions = [b.on, ...(b.callout?.onFailure ? [b.callout.onFailure] : [])];
       if (actions.some(targets) || b.agent !== undefined) this.target(b.agent ?? this.o.defaultAgent, where);
-      if (typeof b.session === 'object' && 'role' in b.session ? !b.session.role.trim() : typeof b.session === 'object' && !b.session.key.trim())
+      if (typeof b.session === 'object' && 'role' in b.session ? !b.session.role.trim() : typeof b.session === 'object' && !b.session.key)
         throw new RouterError('invalid', `${where}: session.${typeof b.session === 'object' && 'role' in b.session ? 'role' : 'key'} is empty`);
       if (b.fallbackSession === 'front') throw new RouterError('invalid', `${where}: fallbackSession cannot be "front"`);
-      if (typeof b.fallbackSession === 'object' && 'role' in b.fallbackSession ? !b.fallbackSession.role.trim() : typeof b.fallbackSession === 'object' && !b.fallbackSession.key.trim())
+      if (typeof b.fallbackSession === 'object' && 'role' in b.fallbackSession ? !b.fallbackSession.role.trim() : typeof b.fallbackSession === 'object' && !b.fallbackSession.key)
         throw new RouterError('invalid', `${where}: fallbackSession.${typeof b.fallbackSession === 'object' && 'role' in b.fallbackSession ? 'role' : 'key'} is empty`);
       if (actions.includes('digest') && !(b.digest && b.digest.everyMs > 0)) throw new RouterError('invalid', `${where}: digest needs digest.everyMs > 0`);
       if (b.digest?.maxItems !== undefined && !(b.digest.maxItems >= 1)) throw new RouterError('invalid', `${where}: digest.maxItems must be >= 1`);
@@ -966,10 +966,7 @@ export class Router {
     // A role (feature `session.role.address`, SI-12): the live session holding it now; none: the role's address, where
     // the input is held for the role until a session is given it.
     if (typeof s === 'object' && 'role' in s) return { sessionKey: this.o.resolveRole?.(s.role) ?? `role:${s.role.trim()}` };
-    if (typeof s === 'object') {
-      if (!s.key.trim()) throw new RouterError('invalid', 'session.key must not be empty or blank');
-      return { sessionKey: s.key };
-    }
+    if (typeof s === 'object') return { sessionKey: s.key };
     const name = agent?.name ?? this.o.defaultAgent ?? 'default';
     if (s === 'main') return { sessionKey: agent?.mainSession ?? `${name}:main` };
     if (s === 'front') return { sessionKey: this.o.defaultFrontSession ?? agent?.mainSession ?? `${name}:main` };
