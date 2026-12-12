@@ -829,3 +829,30 @@ describe('notice-addressee (Items 1-4 & 6)', () => {
     expect(afterRestart.items.some((i) => i.kind === 'timer' && i.from.timerId === timer.id)).toBe(true);
   });
 });
+
+describe('a failed turn nobody upstream can be told of (IR-8)', () => {
+  it("reaches the owner when someone other than the owner started the session: its code only, never its answer #IR-8", async () => {
+    const w = await daemon({ raw: { agents: { chat: { harness: 'claude-code' } }, defaultAgent: 'chat' } });
+    const c = await w.client();
+    // A module-isolated session (a hub's, a shared chat's) has no owner starter.
+    (w.gw as unknown as { setSessionIsolatedPosture(key: string, isolated: boolean): void }).setSessionIsolatedPosture('observe:hub-term', true);
+    const turnId = 't-hub-1';
+    w.gw.hub.append('observe:hub-term', { ts: Date.now(), level: 'headline', audience: 'status', durability: 'durable', visibility: 'participants', body: { t: 'session.bound', nativeId: 'local/hub-term', observe: { input: 'none', answers: 'none', interrupt: 'keys', fidelity: 'transcript', where: 'terminal' } } });
+    w.gw.hub.append('observe:hub-term', { ts: Date.now() + 1, turnId, level: 'headline', audience: 'status', durability: 'durable', visibility: 'participants', body: { t: 'turn.started', turnId, inputIds: [`in:${turnId}`] } });
+    w.gw.hub.append('observe:hub-term', { ts: Date.now() + 2, turnId, level: 'headline', audience: 'answer', durability: 'durable', visibility: 'participants', body: { t: 'text.snapshot', text: 'PRIVATE-ANSWER of a guest', final: true } });
+    w.gw.hub.append('observe:hub-term', { ts: Date.now() + 3, turnId, level: 'headline', audience: 'status', durability: 'durable', visibility: 'participants', body: { t: 'turn.completed', turnId, status: 'failed', error: { code: 'start_failed', message: 'profile "restricted" changes tool permissions' } } });
+    expect(w.gw.resolveSessionUpstream('observe:hub-term')).toEqual({ kind: 'none', reason: 'non_owner_starter' });
+    const mine = await asyncUntil(async () => {
+      const r = await c.noticesRead({ all: true });
+      const got = r.notices.filter((n) => n.child === 'observe:hub-term');
+      return got.length ? got : undefined;
+    });
+    expect(mine.map((n) => (n.block.event === 'notice' ? n.block.code : n.block.event))).toEqual(['turn.failed']);
+    const said = JSON.stringify(mine);
+    expect(said).toContain('Turn failed (start_failed).');
+    expect(said).toContain('was started by someone other than the owner');
+    expect(said).not.toContain('PRIVATE-ANSWER');
+    const items = await c.itemsList({ sessionKey: 'observe:hub-term', kind: 'notice' });
+    expect(items.items.some((i) => i.wentToNobody)).toBe(false);
+  });
+});

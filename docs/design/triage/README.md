@@ -1,7 +1,8 @@
 # Agent triage: a model picks the session (`triage`)
 
-Status: built (2026-12-11). Operator surface: `docs/HOSTS.md` §4.56. Promises: INVARIANTS TR-1 to
-TR-5, SI-2 and RF-21 amendments.
+Status: built (2026-12-11; group traffic and roles 2026-12-12, §3b). Operator surface: `docs/HOSTS.md`
+§4.56; an example a fresh deployment starts from: `examples/triage/`. Promises: INVARIANTS TR-1 to
+TR-9, IR-8, SI-2 and RF-21 amendments.
 
 ## 1. The problem
 
@@ -65,6 +66,40 @@ pushed. So the judge gets three layers.
 Each decision records what it had (sizes and sources, never content) on its row; `aio explain`'s
 `redispatchOf.note` carries a summary and the row id.
 
+## 3b. Group traffic and roles (2026-12-12, TR-6 to TR-9, IR-8)
+
+A deployment that ran an external triage router (a pull consumer on a host queue, `aio tail` / `aio
+ack` / `aio tell role:<label>`) on one busy chat account, with a few headless lead sessions,
+measured that almost everything in its groups (about 95 %) is noise, that the valuable messages
+mostly mention nobody, and that short follow-ups cannot be placed alone. Its RFC named four gaps;
+each is now native, in the one routing path (no plugin):
+
+| Gap | Native answer |
+|---|---|
+| Triage never saw observe-only traffic | `includeObserve` (TR-7): observed messages are judged; `drop` is an answer and their fallback, so the owner is never flooded; delivery is a notice with no reply route, so nothing goes back into the group |
+| Targets were static session globs | `sessions: ["role:*"]` / `role:<label>` (TR-6): the judge sees each live role once with its card's scope, answers `role:<label>`, delivery resolves the holder like `aio tell role:<label>`; followed terminals a key pattern names are offered too |
+| No drop, no window, no folding | `drop` (TR-7); `window` (the chat's last messages the module saw, dropped ones included, no channel call); `escalate` (`need_context` → the thread read from the channel, read-only, and a stronger agent); `fold` (one delivery per window per target and chat); `maxAgeMs` (a backlog is recorded, not delivered) (TR-8) |
+| A non-owner's notice could not wake a headless lead opened for the owner (`start_failed: profile "restricted" changes tool permissions`) | TR-9: a headless session whose harness fixes permissions at launch but resumes is opened again on the same conversation under the turn's profile, and back for the owner's next turn. Nothing runs with more than its inputs allow, so no per-agent `wakeOn` grant (the RFC's proposal) and no `profile: "bypass"` workaround is needed |
+
+And one thing the same deployment saw: a failed turn of a session someone other than the owner
+started (an observed or a hub's session) was told to nobody (`non_owner_starter`). IR-8: the owner
+gets it, with the failure code only.
+
+Not taken from the RFC: a per-target cap (`max` per window) and a global pacer under the owner rate
+limit (folding already makes a burst one delivery per window per chat); high-urgency bypass of
+folding; replaying the router's `eval-cases.jsonl` (the fixtures in `triage.test.ts` are modelled on
+its cases, without real chat content).
+
+**Moving a deployment from an external router to this module**: (1) give the leads roles with a
+scope (`aio role set <session> <label> --scope "…"`); (2) copy the router's guide to `triage.guide`
+and turn on `triage` with `includeObserve: true`, `sessions: ["role:*"]`, `window`, `escalate`,
+`fold`, `maxAgeMs` (`examples/triage/aio.config.json`), on the conversations the router consumed;
+(3) take those conversations out of the binding that queued them for the router (`on: "host"`, `to:
+"triage"`): rules come first, so while that binding takes a message, native triage never sees it;
+(4) stop the router's consumer; (5) drop any `profile: "bypass"` given to leads only so triage could
+wake them. To compare first, leave the binding and run the module on another conversation, or
+compare `daemon_triage` rows with the router's decision log for the same hours.
+
 ## 4. What the live test showed (2026-12-11)
 
 A throwaway host with a JSONL bridge channel, a judge agent on local Claude Code (haiku) and a
@@ -97,16 +132,15 @@ judge (with the two lookups in its `tools`) and two worker sessions with roles `
 
 ## 5. Not done
 
-- **Candidates are not filtered by whether they can run the sender's turn.** A Claude Code session
-  opened under the owner's profile refuses a non-owner's restricted turn; the module learns that
-  only after the pick (and the sender sees "Failed" as for any turn that cannot start). Offering
-  only compatible sessions for non-owner senders would need the session's opened profile in
-  `AdminSession`.
+- **Candidates are not filtered by whether they can run the sender's turn.** A headless Claude Code
+  session now reopens under the turn's profile (TR-9); one in a terminal tab still refuses a
+  non-owner's restricted turn, and the module learns that only after the pick.
 - **No buttons on the owner's message** to forward it to a session afterwards.
 - **No `aio triage` command**: decisions are rows of `daemon_triage` and log lines; a delivery's
   `aio explain` names its row.
 - **The module's own record of a conversation is in memory**: after a restart, a channel with no
-  `history` starts with no earlier messages.
+  `history` starts with no earlier messages, `window` starts empty, and messages held in a fold are
+  lost (their rows say `folded`).
 - **Lookups on a remote judge** (an instance on an executor) go through the host's MCP the same
   way as any module tool; not yet run live with the judge on an executor.
 - **A second executor on one machine replaces the first's session hooks** (found while testing:
