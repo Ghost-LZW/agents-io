@@ -454,6 +454,8 @@ import { MAINTENANCE_FLAG, cleanWhy, maintenanceText, parseMaintenance, readyTex
 const RETIRED_FLAG = 'retired:';
 /** `records` flag of a session that handed its role over (`session.role.handover`, SI-12): `{ to, role, at, handoff? }`. */
 const HANDOVER_FLAG = 'handover:';
+/** How long a model listing waits for a machine's providers it never heard (decision 84). */
+const PROVIDERS_FIRST_WAIT_MS = 3_000;
 /** `records` flag of a session that continues another (`sessions.continue`): the session it continues, whose upstream it answers to. */
 const CONTINUES_FLAG = 'continues:';
 /** `records` flag of a role's card (`session.role.card`, SI-12): `{ scope?, handoff?, by, at }`, keyed by the cleaned label. */
@@ -18474,9 +18476,13 @@ ${a.summary}` }],
       if (cat.state === 'ok') models.push(...catalogEntries(cat.entries, kinds, configBare(names)));
       sources.push({ source: 'catalog', state: cat.state, ...(cat.state === 'failed' ? { message: cat.error.message } : {}) });
     }
-    // Feature `providers` (decision 84): the machine's providers as its executor's current run reported them; asked in the background when not yet (a listing never waits on them).
-    const seen = this.seenProviders(machine);
-    if ((!seen || Date.now() - seen.at > 5 * 60_000) && m.state !== 'away') void this.providersOf(machine, 0).catch(() => undefined);
+    // Feature `providers` (decision 84): the machine's providers as its executor's current run reported them.
+    let seen = this.seenProviders(machine);
+    // Never heard yet: asked now, a listing waiting at most a few seconds for them (the list of a machine without them reads as empty); else refreshed in the background.
+    if (!seen && m.state !== 'away') {
+      await this.providersOf(machine, PROVIDERS_FIRST_WAIT_MS).catch(() => undefined);
+      seen = this.seenProviders(machine);
+    } else if (seen && Date.now() - seen.at > 5 * 60_000 && m.state !== 'away') void this.providersOf(machine, 0).catch(() => undefined);
     // Their details (contents, values, home, usedBy, account) for the owner alone (`providerDetail`).
     const detail = this.providerDetail(origin);
     // Of a kind: its own, and those of the flavors its module names (an ACP kind's agents, `SkillDirSpec.flavor`), as an executor tells a provider's kind.

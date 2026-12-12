@@ -2141,6 +2141,27 @@ async function providersCmd(a: CliArgs): Promise<number> {
   }
 }
 
+/**
+ * `aio models`' part for a machine's providers (decision 84): a heading line per provider (its kind, id, how it reaches
+ * models, the default one marked), then its model ids, a few to a line, or why it lists none.
+ */
+export function providerLines(providers: readonly MachineProvider[]): string[] {
+  const out: string[] = [];
+  for (const p of providers) {
+    const how = [p.access, p.baseUrl, p.default ? 'default' : undefined, p.broken ? `broken: ${p.broken}` : undefined].filter(Boolean).join(', ');
+    out.push(`provider ${p.id} (${p.kind}${how ? `; ${how}` : ''})`);
+    const m = p.models;
+    if (!m || m.state === 'none') out.push('  no model list');
+    else if (m.state === 'failed') out.push(`  models not listed: ${m.message ?? 'failed'}`);
+    else {
+      const ids = (m.ids ?? []).map((x) => x.id);
+      if (!ids.length) out.push('  no models');
+      for (let i = 0; i < ids.length; i += 6) out.push(`  ${ids.slice(i, i + 6).join('  ')}`);
+    }
+  }
+  return out;
+}
+
 /** `aio models` (feature `models`): the model names a machine knows, one line each (`--json`: the answer as is). */
 async function models(a: CliArgs): Promise<number> {
   const client = await LocalClient.connect(await socketOf(a));
@@ -2157,8 +2178,11 @@ async function models(a: CliArgs): Promise<number> {
       return 0;
     }
     if (r.stale) console.error(`${r.machine} is away: its names as it said last`);
-    if (!r.models.length) console.error(`no model names on ${r.machine} in this config; --model id:<model id> passes a model id`);
+    const providers = (r as { providers?: MachineProvider[] }).providers ?? [];
+    if (!r.models.length && !providers.length) console.error(`no model names on ${r.machine} in this config; --model id:<model id> passes a model id`);
     for (const l of modelLines(r.models)) console.log(`  ${l}`);
+    // Decision 84: the machine's own providers and the models each lists (asked there with its own key): --provider <id> --model id:<model> starts on one.
+    for (const l of providerLines(providers)) console.log(l);
     return 0;
   } finally {
     client.close();
