@@ -51,6 +51,7 @@
 1. 改之前：`pnpm invariants:affected <要改的文件>`，读命中的那几节 INVARIANTS。
 2. 迭代中：跑受影响编号的 core 测试（`affected` 打印的命令），以及 `pnpm test`（core + local）和 `pnpm boundaries:check`。
 3. **合并之前**：`pnpm typecheck`（或 `pnpm build`）和改动碰到的测试。**总门禁 `pnpm gate` 在合并之后对 `main` 跑**：按顺序以受限 worker 数和超时上限跑完 `pnpm build`、schema 漂移检查（`pnpm schema:check`）、`pnpm invariants:check`、`pnpm boundaries:check`、全量 `core` / `local` / `e2e` 测试套件（以及 PATH 上有 `go` 时 `persona-plugin` 的 `gofmt` / `go vet` / `go test`）。schema 漂移与不变量只报告（汇总里是 `REPORT`），不算失败；别的红了，`main` 红了就立刻修（往前修或回退）。
+   默认串行。专用构建机可设 `AIO_GATE_PARALLEL=1`，在构建和静态检查后并行跑三个测试层和 Go 检查，全部结束后再验 canary。`AIO_GATE_WORKERS`、`AIO_GATE_LOCAL_WORKERS` 和 `AIO_GATE_E2E_WORKERS` 分别限制三个测试层的并发；`AIO_GATE_GO_CACHE` 可指定可信的 Go 构建缓存绝对路径，不复用测试结果。两槽更新的多进程场景分文件隔离，单独运行整组用 `pnpm test:e2e two-slot`。
    文档不挡合并（决定 18）：变更记录就是 git，不往 HOSTS、INVARIANTS 的带日期条目里追加；设计文档在设计变了时才改。
 4. **core 红了 = 可能打破了一条承诺。** 先读那条不变量。是有意改变承诺的，先改 INVARIANTS（和相关决定），再改测试；不允许只改断言让它变绿。确实是测试写错了的，要能说清为什么。
 5. **local 红了 = 一个细节变了。** 确认是有意改的，就删掉或重写这个测试；它不是信任的来源。

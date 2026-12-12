@@ -1,5 +1,5 @@
 import { mkdirSync, readlinkSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { isAlive, privateHomesEnv, spawnTracked } from '@agents-io/testkit';
 import { LocalClient } from '@agents-io/kernel';

@@ -2,7 +2,6 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { isAlive, privateHomesEnv, spawnTracked } from '@agents-io/testkit';
-import { LocalClient } from '@agents-io/kernel';
 import type { HostSlotsStatus, SessionEvent } from '@agents-io/protocol';
 import { SOURCE_LOADER } from './helpers.js';
 import {

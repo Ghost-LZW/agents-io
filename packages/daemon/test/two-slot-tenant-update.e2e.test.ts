@@ -1,7 +1,7 @@
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { LocalClient, readTokenFile, tokenPath } from '@agents-io/kernel';
+import { readTokenFile, tokenPath } from '@agents-io/kernel';
 import type { HostSlotsStatus, SlotsChanged } from '@agents-io/protocol';
 import { MIN_READER_VERSION, SCHEMA_VERSION } from '@agents-io/session';
 import {
