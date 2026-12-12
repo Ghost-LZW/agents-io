@@ -36,7 +36,7 @@ async function sessionClient(w: World, sessionKey: string, agent: string): Promi
 }
 
 describe('a request goes to the agent above it first (default:request-lifecycle upstream step) #IR-1 #RQ-8', () => {
-  it("the dispatcher is asked, the inbox holds it as pending_agent, the dispatcher's answer reaches the worker; an owner-started session asks the person", async () => {
+  it.each(['s:lead', 'role:review', 'reassigned'])("%s: the dispatcher is asked, the inbox holds it as pending_agent, the dispatcher's answer reaches the worker; an owner-started session asks the person", async (target) => {
     const decisions: Array<{ id: string; decision: Decision }> = [];
     const leadPrompts: string[] = [];
     let lead!: LocalClient;
@@ -82,7 +82,11 @@ describe('a request goes to the agent above it first (default:request-lifecycle 
     });
     const owner = await w.client();
     await owner.createSession({ sessionKey: 's:lead', agent: 'lead' });
-    await owner.createSession({ sessionKey: 's:worker', agent: 'worker', dispatchedBy: 's:lead' });
+    if (target !== 's:lead') await owner.setSessionRole('s:lead', 'review');
+    await owner.createSession({ sessionKey: 's:worker', agent: 'worker', ...(target === 'reassigned' ? {} : { dispatchedBy: target }) });
+    if (target === 'reassigned') {
+      expect(w.gw.setSessionUpstream('s:worker', 'review', { kind: 'system', principal: { id: 'host', labels: ['host'] }, evidence: 'device_only', via: 'host', adapter: 'host' }).ok).toBe(true);
+    }
     await owner.createSession({ sessionKey: 's:solo', agent: 'worker' });
     lead = await sessionClient(w, 's:lead', 'lead');
 

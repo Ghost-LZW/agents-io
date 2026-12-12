@@ -1375,6 +1375,11 @@ The owner gives any session a role: a free label ("coordinator", "homelab", "rev
 
 ### 4.32b Roles as addresses, handover and the role's card (features `session.role.address`, `session.role.handover`, `session.role.card`; INVARIANTS SI-12)
 
+With `session.upstream.set`, an owner or host can create with `dispatchedBy: "role:<label>"` or use
+`KernelContext.sessions.setUpstream(sessionKey, label, origin)` to replace the durable upstream (`null` chooses
+the owner). Both resolve the holder immediately, fail if absent and follow subsequent handovers. Active waits,
+blocking callers and subagent parents retain precedence. Reassignment does not rewrite dispatch history.
+
 A lead must be replaceable: its state is in files, and a fresh session takes its role from its handoff. So a role is an address, and handing it on is one step.
 
 - **Address**: `role:<label>` is whichever live session holds the role when something is delivered (the label cleaned as `session.role.set` cleans it). Where: `session.tell` / `session.ask` `target` (`aio tell "role:xm lead" …`; the answer says `role` and `to`, the session it went to), a rule's agent target `{ "kind": "agent", "role": "xm lead" }` (or `"sessionKey": "role:xm lead"`; listed as written), a binding's `"session": { "role": "xm lead" }` with `on: "dispatch"` (the holder keeps its own agent; a binding's `to` stays a backend id). Live: ours, not a run, not put away. Several holders: one whose agent has not ended first, then the most recently active (`lastAt`), then the lowest key; only that one gets it (a notice is not fanned out to every holder).

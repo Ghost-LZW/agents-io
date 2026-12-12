@@ -129,6 +129,32 @@ describe('a role is an address (session.role.address) #SI-12', () => {
 });
 
 describe('aio role handover (session.role.handover) #SI-12', () => {
+  it('resolves a role on creation and reassignment, rejects cycles and follows handover #SI-12', async () => {
+    const world = await daemon({ script });
+    const owner = await world.client();
+    const host: Origin = { kind: 'system', principal: { id: 'host', labels: ['host'] }, evidence: 'device_only', via: 'host', adapter: 'host' };
+    for (const key of ['lead', 'next', 'existing']) await owner.createSession({ sessionKey: key });
+    await owner.setSessionRole('lead', 'team');
+    await owner.setSessionRole('existing', 'review');
+    await expect(owner.createSession({ sessionKey: 'missing', dispatchedBy: 'role:absent' })).rejects.toMatchObject({ code: 'not_found' });
+    expect(listed(world, 'missing')).toBeUndefined();
+    await owner.createSession({ sessionKey: 'child', dispatchedBy: 'role:team' });
+    expect(world.gw.setSessionUpstream('existing', 'team', DISPLAY)).toMatchObject({ code: 'forbidden' });
+    expect(world.gw.setSessionUpstream('existing', 'team', host).ok).toBe(true);
+    expect(world.gw.setSessionUpstream('lead', 'review', host)).toMatchObject({ code: 'invalid' });
+    for (const key of ['child', 'existing']) expect(listed(world, key)?.upstream).toMatchObject({ sessionKey: 'lead' });
+    const moved = await owner.roleHandover({ role: 'team', to: 'next' });
+    expect(moved.moved.children).toEqual(['child', 'existing']);
+    for (const key of ['child', 'existing']) {
+      expect(world.gw.resolveSessionUpstream(key, { liveOnly: true })).toMatchObject({ sessionKey: 'next' });
+      expect(world.gw.setSessionUpstream(key, null, host).ok).toBe(true);
+      expect(world.gw.resolveSessionUpstream(key).kind).toBe('owner');
+    }
+    expect(world.gw.setSessionUpstream('child', 'team', host).ok).toBe(true);
+    const child = await connectSession(world, 'child');
+    expect(await child.retire({ line: 'review complete', done: true })).toMatchObject({ handoff: { to: 'next', basis: 'upstream' } });
+  });
+
   it('the holder hands over in one step: the role, its waits, listeners, queued items and dispatched sessions follow; the successor gets the card; the old holder retires #SI-12 #PL-13', async () => {
     const w = await daemon({ script });
     const owner = await w.client();
