@@ -39,6 +39,7 @@ describe('an empty or blank session key is refused (bad_request, named field)', 
       for (const args of [
         ['input', '--session', key, '--mode', 'steer', 'hello'], ['attach', `--session=${key}`], ['stop', '--session', key],
         ['new', '--by', key], ['tell', key, 'hello'], ['ask', 'valid', '--from', key, 'hello'], ['wait', '--child', key, 'list'],
+        ['listen', 'next', key], ['listen', 'add', key], ['listen', 'ls', key], ['acp', '--session', key],
         ['rules', 'test', '--session', key], ['role', 'clear', key], ['session', 'read', key], ['archive', 'valid', key], ['close', key],
       ]) {
         await expect(cli([...args, '--socket', '/no/such/socket']), args.join(' ')).rejects.toSatisfy((error: unknown) => exitCodeFor(error) === 2 && /blank/.test(String(error)));

@@ -1453,6 +1453,10 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
     if (!key.trim()) throw Object.assign(new Error(`module ${id}: ${what} must not be empty or blank`), { code: 'bad_request' });
     return key;
   };
+  const checkKeys = (operation: string, args: unknown): void => {
+    const blank = blankSessionKeyField(args, operation);
+    if (blank) throw Object.assign(new Error(`module ${id}: ${operation}: ${blank} must not be empty or blank`), { code: 'bad_request' });
+  };
   return {
     ...(k.hasChecked ? { [EXTERNAL_HAS_CHECKED]: (sessionKey: string) => live().hasChecked!(keyOf(sessionKey)) } : {}),
     id,
@@ -1730,7 +1734,10 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
     },
     models: {
       // A provider's details only as an owner's origin this module may give (`moduleOriginRefusal`); any other: without them.
-      list: (q, origin) => live().models(isObject(q) ? q : {}, isObject(origin) && (builtin || !moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.())) ? origin : undefined),
+      list: (q, origin) => {
+        checkKeys('models', q);
+        return live().models(isObject(q) ? q : {}, isObject(origin) && (builtin || !moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.())) ? origin : undefined);
+      },
     },
     placement: {
       of: (sessionKey) => live().placementOf(keyOf(sessionKey, 'placement.of: sessionKey')),
@@ -1765,6 +1772,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
           if (refused) throw new Error(`module ${id}: requests.appointedList refused origin (${refused})`);
           if (origin.kind !== 'human') throw new Error(`module ${id}: requests.appointedList requires an owner origin`);
         }
+        checkKeys('requests.appointed.list', query);
         const fn = live().requestsAppointedList;
         if (!fn) return { ok: false, code: 'unsupported', message: 'requests.appointedList is not supported' };
         return fn(origin, isObject(query) ? (query as AppointedDecisionsListQuery) : undefined);
@@ -1777,6 +1785,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
           if (refused) throw new Error(`module ${id}: requests.overturn refused origin (${refused})`);
           if (origin.kind !== 'human') throw new Error(`module ${id}: requests.overturn requires an owner origin`);
         }
+        checkKeys('requests.overturn', args);
         const fn = live().requestsOverturn;
         if (!fn) return { ok: false, code: 'unsupported', message: 'requests.overturn is not supported' };
         return fn(origin, args as RequestOverturnArgs);
@@ -1804,6 +1813,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         }
         const fn = live().appointmentsAdd;
         if (!fn) return { ok: false, code: 'unsupported', message: 'appointments.add is not supported' };
+        checkKeys('appointments.add', { appointment: draft });
         return fn(origin, draft as AppointmentDraft);
       },
       remove: async (origin, appointmentId) => {
@@ -1841,6 +1851,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         }
         const fn = live().rulesAdd;
         if (!fn) return { ok: false, code: 'unsupported', message: 'rules.add is not supported' };
+        checkKeys('rules.add', { rule: draft });
         return fn(origin, draft as IoRuleDraft);
       },
       remove: async (origin, ruleId) => {
@@ -1865,6 +1876,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         }
         const fn = live().rulesTest;
         if (!fn) return { ok: false, code: 'unsupported', message: 'rules.test is not supported' };
+        checkKeys('rules.test', { sample });
         return fn(origin, sample as IoRuleTestSample);
       },
       setEnabled: async (origin, ruleId, enabled) => {
@@ -1997,6 +2009,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         if (o.limit !== undefined && (typeof o.limit !== 'number' || !Number.isInteger(o.limit) || o.limit < 1)) {
           throw new Error(`module ${id}: deliveries.list: limit must be a positive integer`);
         }
+        checkKeys('deliveries.list', o);
         return live().deliveriesList(origin, o as DeliveriesListQuery);
       },
       onChange: (origin, fn) => {
@@ -2028,6 +2041,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         if (o.until !== undefined && (typeof o.until !== 'number' || !Number.isInteger(o.until) || o.until < 0)) {
           throw new Error(`module ${id}: items.list: until must be a non-negative integer`);
         }
+        checkKeys('items.list', o);
         const fn = live().itemsList;
         if (!fn) return { ok: false, code: 'unsupported', message: 'items.list is not supported' };
         return fn(origin, o as ItemsListQuery);
@@ -2051,6 +2065,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
       },
       add: async (origin, req) => {
         if (!isObject(origin)) throw new Error(`module ${id}: waits.add takes the caller's origin`);
+        checkKeys('wait.add', req);
         if (!Value.Check(WaitAddRequest, req)) {
           throw new Error(`module ${id}: waits.add takes a valid WaitAddRequest`);
         }
@@ -2144,6 +2159,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
       addAs: async (origin, draft) => {
         const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
         if (refused) throw new Error(`module ${id}: schedules.addAs takes a peer's origin (${refused})`);
+        checkKeys('schedule.put', { schedule: draft });
         return live().addScheduleAs(origin, draft, id);
       },
       removeAs: async (origin, sid) => {
@@ -2420,6 +2436,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
     ownerRoute: () => live().ownerRoute(),
     redispatch: (item, o) => {
       if (o?.on !== undefined && o.on !== 'dispatch' && o.on !== 'context') throw new Error(`module ${id}: redispatch: on must be "dispatch" or "context"`);
+      checkKeys('inbound.redispatch', o);
       return live().redispatch(item, o);
     },
     causeOf: (sessionKey, turnId) => {
@@ -2443,13 +2460,13 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
       isToken: (token) => live().isHostToken(token),
     },
     ...(k.agentRpc ? { agentRpc: (req) => live().agentRpc!(req) } : {}),
-    ...(k.mintSessionToken ? { mintSessionToken: (args) => live().mintSessionToken!(args) } : {}),
+    ...(k.mintSessionToken ? { mintSessionToken: (args) => live().mintSessionToken!({ ...args, sessionKey: keyOf(args.sessionKey) }) } : {}),
     ...(k.bindSessionTokenEsid ? { bindSessionTokenEsid: (tokenHash, esid) => live().bindSessionTokenEsid!(tokenHash, esid) } : {}),
     ...(k.hasActiveSessionToken ? { hasActiveSessionToken: (sessionKey, bid) => live().hasActiveSessionToken!(keyOf(sessionKey), bid) } : {}),
     ...(k.revokeMachineTokens ? { revokeMachineTokens: (machineId) => live().revokeMachineTokens!(machineId) } : {}),
     ...(k.revokeBindingTokens ? { revokeBindingTokens: (bid) => live().revokeBindingTokens!(bid) } : {}),
     ...(k.retryDeferredListen ? { retryDeferredListen: () => live().retryDeferredListen!() } : {}),
-    ...(k.reopenDrivenPane ? { reopenDrivenPane: (sessionKey) => live().reopenDrivenPane!(sessionKey) } : {}),
+    ...(k.reopenDrivenPane ? { reopenDrivenPane: (sessionKey) => live().reopenDrivenPane!(keyOf(sessionKey)) } : {}),
     ...(k.http
       ? {
           http: {

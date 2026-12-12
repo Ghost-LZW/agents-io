@@ -248,6 +248,8 @@ describe('Router validate / validateTable for routing extensions', () => {
       [{ id: 'empty-fallback-key', match: {}, on: 'dispatch', session: 'front', fallbackSession: { key: '' } }],
       /fallbackSession\.key is empty/,
     );
+    checkBad([{ id: 'blank-key', match: {}, on: 'dispatch', session: { key: ' \t' } }], /session\.key is empty/);
+    checkBad([{ id: 'blank-fallback', match: {}, on: 'dispatch', session: 'front', fallbackSession: { key: '  ' } }], /fallbackSession\.key is empty/);
 
     // Valid table passes
     expect(() =>
