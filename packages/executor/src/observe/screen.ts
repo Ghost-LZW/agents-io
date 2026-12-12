@@ -820,9 +820,29 @@ function extractTitleHeaderPreview(
   }
   let qIdx = above.findLastIndex((l) => /\?\s*$/.test(l) || (l.includes('?') && !/^https?:\/\//i.test(l)));
   if (qIdx < 0) qIdx = above.length - 1;
+  // A question longer than the terminal is wide wraps: the lines of its paragraph after the one with the "?" are the
+  // rest of it, not something said under it (#OV-5).
+  const end = wrappedEnd(above, qIdx);
   const before = above.slice(0, qIdx).filter((l) => l !== '');
-  const after = above.slice(qIdx + 1).filter((l) => l !== '');
-  return { header: before[0] || undefined, title: above[qIdx]!, preview: [...before.slice(1), ...after].join('\n').replace(/\n{3,}/g, '\n\n').trim() || undefined };
+  const after = above.slice(end + 1).filter((l) => l !== '');
+  const title = above.slice(qIdx, end + 1).join(' ').replace(/\s+/g, ' ').trim();
+  return { header: before[0] || undefined, title, preview: [...before.slice(1), ...after].join('\n').replace(/\n{3,}/g, '\n\n').trim() || undefined };
+}
+
+/** The last line of the paragraph a question starts on, when the question wraps: while a line does not end a sentence
+ *  and the next is not blank, the next goes on with it. At most four lines more, and never a table or list row. */
+function wrappedEnd(above: readonly string[], q: number): number {
+  let end = q;
+  while (
+    end + 1 < above.length &&
+    end - q < 4 &&
+    !/[?？.。!！:：]\s*$/.test(above[end]!) &&
+    above[end + 1]!.trim() !== '' &&
+    !/^\s*(?:[|│]|[-*•]\s|\d+[.)]\s)/.test(above[end + 1]!)
+  ) {
+    end += 1;
+  }
+  return end;
 }
 
 function readNumberedMenu(raw: string[], lines: string[], grammar: ScreenGrammar, opts?: ReadMenuOptions): PaneMenu | undefined {

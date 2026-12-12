@@ -62,6 +62,39 @@ describe('menus as cards: reading the screen (observe-only §6) #OV-5', () => {
     expect(readClaudeMenu(menuScreen('yes-no'))!.options.map((o) => o.role)).toEqual(['allow_once', 'deny']);
   });
 
+  it('a question that wraps is its whole paragraph, not its first line with the rest as a preview; a table above stays out of it #OV-5', () => {
+    const rule = '─'.repeat(100);
+    const screen = [
+      '⏺ Two things are left:',
+      '',
+      '  | what           | to check first      |',
+      '  |----------------|---------------------|',
+      '  | settings text  | the zh-Hans wording |',
+      '',
+      rule,
+      ' ☐ Next step',
+      '',
+      'Which should I do next? The table above says what each one needs',
+      'to check first.',
+      '',
+      '❯ 1. Fix the settings text',
+      '     Smaller',
+      '  2. Change the Keep rule',
+      '  3. Type something.',
+      rule,
+      '  4. Chat about this',
+      '',
+      'Enter to select · ↑/↓ to navigate · Esc to cancel',
+      '',
+    ].join('\n');
+    const q = readClaudeMenu(screen)!;
+    expect(q).toMatchObject({ kind: 'question', header: '☐ Next step', title: 'Which should I do next? The table above says what each one needs to check first.' });
+    expect(q.preview ?? '').not.toContain('to check first');
+    // A question on one line keeps the lines under it as they were.
+    const one = readClaudeMenu(screen.replace('Which should I do next? The table above says what each one needs\nto check first.', 'Which should I do next?\nThe table says why.'))!;
+    expect(one.title).toBe('Which should I do next?');
+  });
+
   it('never a menu: an answer’s numbered list above the idle box, a box holding a list, a working screen, no cursor, a multi-select #OV-5', () => {
     const list = ['⏺ Steps:', '  1. Build', '  2. Test', '  3. Ship', ''].join('\n');
     expect(readClaudeMenu(`${list}\n${idleScreen()}`)).toBeUndefined();
