@@ -93,6 +93,8 @@ describe('aio retire: a session retires only when its work is done or handed off
     const owner = await w.client();
     await owner.createSession({ sessionKey: 's:worker' });
     await owner.createSession({ sessionKey: 's:busy' });
+    // It keeps what is sent to it for a pull it does not make (RF-24: else it is woken with the handoff and takes it).
+    await owner.listenHold({ target: 's:busy', hold: true });
     const worker = await connectSession(w, 's:worker');
 
     const r = await worker.retire({ line: 'half done; parser left', to: 's:busy', timeoutMs: 5_000 });

@@ -10,8 +10,11 @@ import {
   type CallerLimits,
   formatListenLine,
   formatListenSystemInput,
+  formatWakeInput,
   type ListenAddRequest,
   type ListenConsentRequest,
+  type ListenHoldRequest,
+  type ListenHoldResult,
   type ListenItem,
   type ListenKind,
   type ListenListRequest,
@@ -124,7 +127,7 @@ export interface KernelListenDeps {
    * Call `markDelivered` inside `CommandHooks.decided` (`Hub.batch`) so `input.admitted` and
    * `listen_items.state = 'delivered'` commit atomically on the shared SQLite DB.
    */
-  deliverSystemInput(target: string, text: string, items: ListenItem[], markDelivered?: () => void): Promise<PushDeliveryOutcome>;
+  deliverSystemInput(target: string, text: string, items: ListenItem[], markDelivered?: () => void, o?: { owner?: boolean }): Promise<PushDeliveryOutcome>;
   /**
    * Deliver ONE direct follow-up timer wake as a queued `system` input (`wake:timer:<timerId>`)
    * with atomic `CommandHooks.decided` (`markDelivered` + streak increment).
@@ -151,6 +154,20 @@ export interface KernelListenDeps {
   deliverPaneLine(target: string, line: string, items: ListenItem[], markDelivered?: () => void): Promise<PushDeliveryOutcome>;
   /** Optional hook for `exit` channel wake on harnesses that support exit-and-relaunch. */
   deliverExit?(target: string, items: ListenItem[]): Promise<PushDeliveryOutcome>;
+  /**
+   * RF-24: whether `target` is a session what is addressed to it may wake as input when it does not listen (ours, live,
+   * not put away, not a task run, not a shared conversation, not isolated). Absent: nothing wakes a session (only
+   * listeners, pulls and the direct timer and rule paths deliver).
+   */
+  wakeable?(target: string): boolean;
+  /** Whether `target` has a turn running or input queued (a session event then waits for its pull: `aio wait` reads it in that turn). */
+  isBusy?(target: string): boolean;
+  /**
+   * RF-24: whether an item `from` (its sender as written: a session key, `role:<label>`, a principal) wakes its session on
+   * the owner's behalf (the owner, a host, a role's card, an owner's agent session with owner standing: decision 85)
+   * or as anyone else's (`other`: a restricted turn, as a `via: "input"` listener's wake). Absent: `other`.
+   */
+  wakeStanding?(from: string): 'owner' | 'other';
   /** Read-only check whether `code` was echoed on `target`'s terminal pane screen (`pane.screen.check`). */
   checkPaneEcho(target: string, code: string): Promise<boolean>;
   mayOperate?(target: string, origin: Origin): Promise<boolean>;
@@ -220,6 +237,12 @@ export class KernelListen {
       ...(d.deliverRuleItem
         ? {
             onDeliverRuleItem: (item, meta, markDelivered) => this.handleDeliverRuleItem(item, meta, markDelivered),
+          }
+        : {}),
+      ...(d.wakeable
+        ? {
+            mayWake: (target: string, item: ListenItem) => this.mayWake(target, item),
+            onWake: (target: string, items: ListenItem[], markDelivered: (itemIds?: readonly string[]) => number) => this.handleWake(target, items, markDelivered),
           }
         : {}),
       onTimerFired: (item, timer) => this.handleTimerFired(item, timer),
@@ -1041,7 +1064,65 @@ export class KernelListen {
     return ok(this.manager.resumeTimer(f.timerId, { resetStreak: ownerOrHost }));
   }
 
+  /**
+   * `listen.hold` (feature `reach.wake`, RF-24): read, or set, whether `f.target` holds what is addressed to it for a
+   * pull (`hold: true`) instead of being woken with it as input while it does not listen (`false`, the default; what
+   * waits is delivered now). A session for itself, the owner, a host, or whoever may operate it.
+   */
+  async hold(origin: Origin, f: ListenHoldRequest): Promise<Outcome> {
+    if (f.target.startsWith(ROLE_ADDRESS_PREFIX)) return fail('bad_request', `${f.target} is a role: a hold is a session's own (name the session)`);
+    const authErr = await this.checkAccess(origin, f.target);
+    if (authErr) return authErr;
+    const h = f.hold === undefined ? this.manager.getHold(f.target) : this.manager.setHold(f.target, f.hold, madeBy(origin));
+    const res: ListenHoldResult = {
+      target: f.target,
+      hold: h !== undefined,
+      ...(h ? { since: h.since, madeBy: h.madeBy } : {}),
+      pending: this.manager.pendingCount(f.target),
+    };
+    return ok(res);
+  }
+
   // ---- Internal delivery & wait integration -------------------------------
+
+  /**
+   * RF-24: whether an addressed `item` (a tell, an ask, a session event) may wake `target`, which does not listen for
+   * it and does not hold (`ListenManager` asked that first): a session `wakeable` says may be, whose machine is live
+   * when it is a terminal the host follows; a session event only while it is idle (in a turn, `aio wait` pulls it).
+   */
+  private mayWake(target: string, item: ListenItem): boolean {
+    if (target.startsWith(ROLE_ADDRESS_PREFIX)) return false;
+    if (!this.d.wakeable?.(target)) return false;
+    if (this.d.isSharedSession(target)) return false;
+    const info = this.d.targetInfo(target);
+    if (info?.ended) return false;
+    if (info?.observed && this.d.isMachineLive && !this.d.isMachineLive(info.machine)) return false;
+    if (item.kind === 'session' && this.d.isBusy?.(target)) return false;
+    return true;
+  }
+
+  /**
+   * RF-24: what is addressed to a session that does not listen goes in as its input, as for a `via: "input"` listener:
+   * one framed input (who it is from, untrusted), queued, so an idle session starts a turn with it, a busy one takes it
+   * at its next input point (typed ahead where its terminal takes that, else queued with `queuedWhy`). The loop guard
+   * ran when each item was accepted (hops, pair window, rates).
+   */
+  private async handleWake(target: string, items: ListenItem[], markDelivered: (itemIds?: readonly string[]) => number): Promise<PushDeliveryOutcome> {
+    if (this.d.isSharedSession(target)) return 'deferred';
+    // What the owner's side sent goes in on the owner's behalf (the session keeps its owner standing); the rest as a
+    // restricted wake, each its own input, the owner's first.
+    const standing = (i: ListenItem) => this.d.wakeStanding?.(i.from) ?? 'other';
+    const groups = [items.filter((i) => standing(i) === 'owner'), items.filter((i) => standing(i) !== 'owner')];
+    for (const [n, group] of groups.entries()) {
+      if (!group.length) continue;
+      const ids = group.map((i) => i.id);
+      const out = await this.d.deliverSystemInput(target, formatWakeInput(group), group, () => {
+        markDelivered(ids);
+      }, { owner: n === 0 });
+      if (out !== 'delivered') return out;
+    }
+    return 'delivered';
+  }
 
   /**
    * Decision 68 + 85: whether `item` may be handed to `target` now without a push listener. Every
@@ -1345,10 +1426,12 @@ export class KernelListen {
     await this.manager.idleTarget(target);
     const row = this.manager.db.prepare('SELECT state FROM listen_items WHERE id = ?').get(itemId) as { state: string } | undefined;
     const delivered = row?.state === 'delivered';
+    // RF-24: delivered with no listener is a wake, as the session's input; not delivered with none, held or not wakeable now.
+    const held = !delivered && !primary && this.manager.getHold(target) !== undefined;
     return {
       delivered,
-      ...(primary ? { listenerId: primary.id, channel: primary.channel.via } : {}),
-      ...(!delivered && !primary ? { reason: 'no_active_listener' } : {}),
+      ...(primary ? { listenerId: primary.id, channel: primary.channel.via } : delivered ? { channel: 'input' as const } : {}),
+      ...(!delivered && !primary ? { reason: held ? 'held_for_pull' : 'no_active_listener' } : {}),
     };
   }
 

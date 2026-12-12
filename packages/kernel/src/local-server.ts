@@ -4,7 +4,7 @@ import { createConnection, createServer, type Server, type Socket } from 'node:n
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { FrameDecoder, HOST_REQUEST_FRAME_TYPES, HostBlobPut, HostRequestFrame, PROTOCOL_VERSION, check, encodeFrame, errors, type AgentsListAnswer, type AppointedDecisionsListQuery, type AppointmentDraft, type BackendAccess, type DeliveriesListQuery,
-  type DispatchedQuery, type IoRuleDraft, type IoRuleTestSample, type MachineStateSetRequest, type ItemsListQuery, type ListenTimerPauseRequest, type ListenTimerResumeRequest, type ModuleConnection, type ModelsQuery, type Origin, type Placement, type PlacementMachine, type RequestOverturnArgs, type ResultFrame, type RulesListArgs, type SettingsDefaultsSetArgs, type PresetsSaveArgs, type PresetsRemoveArgs, type SessionAdoptArgs, type SessionConfigSet, type SessionCreateArgs, type SessionDiffFileQuery, type SessionFsFindQuery, type SessionFsListQuery, type SessionFsReadQuery, type SessionGitDiffQuery, type SessionGitStatusQuery, type SessionInfoQuery, type SessionItemDiffQuery, type SessionItemFullQuery, type SessionItemChildrenQuery, type SessionsPastQuery, type SessionReadQuery, type SessionRetireRequest, type SessionRoleHandoverRequest, type ArchivedFilter, type SessionCaps, type Tier, type Topic, type TopicSwitchFrame, type Watch, type WatchDraft, type WatchListFilter } from '@agents-io/protocol';
+  type DispatchedQuery, type IoRuleDraft, type IoRuleTestSample, type MachineStateSetRequest, type ItemsListQuery, type ListenHoldRequest, type ListenTimerPauseRequest, type ListenTimerResumeRequest, type ModuleConnection, type ModelsQuery, type Origin, type Placement, type PlacementMachine, type RequestOverturnArgs, type ResultFrame, type RulesListArgs, type SettingsDefaultsSetArgs, type PresetsSaveArgs, type PresetsRemoveArgs, type SessionAdoptArgs, type SessionConfigSet, type SessionCreateArgs, type SessionDiffFileQuery, type SessionFsFindQuery, type SessionFsListQuery, type SessionFsReadQuery, type SessionGitDiffQuery, type SessionGitStatusQuery, type SessionInfoQuery, type SessionItemDiffQuery, type SessionItemFullQuery, type SessionItemChildrenQuery, type SessionsPastQuery, type SessionReadQuery, type SessionRetireRequest, type SessionRoleHandoverRequest, type ArchivedFilter, type SessionCaps, type Tier, type Topic, type TopicSwitchFrame, type Watch, type WatchDraft, type WatchListFilter } from '@agents-io/protocol';
 import type { AddWatchResult, RemoveWatchResult } from '@agents-io/session';
 import type { Hub, Subscription } from '@agents-io/session';
 import { classifyClientKeyFrame } from './client-key-gate.js';
@@ -190,6 +190,8 @@ export interface LocalHost {
   readonly listenFrames?: Pick<KernelListen, 'tell' | 'ask' | 'add' | 'list' | 'stopListener' | 'next' | 'consent' | 'addTimer' | 'listTimers' | 'cancelTimer'> & {
     pauseTimer?(origin: Origin, f: ListenTimerPauseRequest): Promise<Outcome>;
     resumeTimer?(origin: Origin, f: ListenTimerResumeRequest): Promise<Outcome>;
+    /** `listen.hold` (feature `reach.wake`, RF-24). */
+    hold?(origin: Origin, f: ListenHoldRequest): Promise<Outcome>;
   };
   /** Feature `dispatches` (EX-9): the `dispatched.list` frame; without it answered `unsupported`. */
   dispatchedList?(q: DispatchedQuery, origin: Origin): Outcome;

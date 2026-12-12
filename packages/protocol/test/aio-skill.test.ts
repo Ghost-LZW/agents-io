@@ -25,7 +25,7 @@ function parseFrontmatter(md: string): { name?: string; description?: string; bo
 }
 
 describe('aio skill specification #SK-1', () => {
-  it('stays within the 1536-byte UTF-8 budget, 200-char description, includes when-not-to-use, and matches sha256 #SK-1', () => {
+  it('stays within the 1536-byte UTF-8 budget, 200-char description, includes when-not-to-use, and matches sha256 #SK-1 #RF-24', () => {
     expect(AIO_SKILL_NAME).toBe('aio');
     expect(AIO_SKILL_OLD_NAMES).toEqual(['aio-reach']);
     expect(AIO_SKILL_MAX_BYTES).toBe(1536);
@@ -50,6 +50,8 @@ describe('aio skill specification #SK-1', () => {
     expect(AIO_SKILL_TEXT).toContain('(`you`: yours)');
     expect(AIO_SKILL_TEXT).toContain('role:<label>');
     expect(AIO_SKILL_TEXT).toContain('aio role handover');
+    // RF-24: what is sent to a session that does not listen reaches it as input; it may hold it for a pull.
+    expect(AIO_SKILL_TEXT).toContain('Tells and asks come to you as input; `aio listen hold on`');
     // What #205 gave agents: rules scoped to their own session and a one-way letter to the owner.
     expect(AIO_SKILL_TEXT).toContain('`aio rules list`, `aio rules add`, `aio rules remove <id>`, `aio rules test`: your session\'s rules.');
     expect(AIO_SKILL_TEXT).toContain('- `aio tell owner <line>`: a letter to the owner (<=200 chars)');

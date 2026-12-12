@@ -64,6 +64,8 @@ describe('session.role', () => {
     await settled(w, 's-lead');
     await settled(w, 's-other');
     const lastAt = listed(w, 's-lead')?.lastAt;
+    // Its card is kept for a pull here, so no turn runs (RF-24: else the card wakes it, and the turn moves its time).
+    for (const k of ['s-lead', 's-other']) await c.listenHold({ target: k, hold: true });
 
     const r = await c.setSessionRole('s-lead', '  coordinator ');
     expect(errors(SessionRoleAnswer, r)).toEqual([]);

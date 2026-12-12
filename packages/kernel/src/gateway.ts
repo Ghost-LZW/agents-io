@@ -46,6 +46,7 @@ import {
   ListenListRequest,
   ListenNextRequest,
   ListenStopRequest,
+  ListenHoldRequest,
   ListenTimerAddRequest,
   ListenTimerCancelRequest,
   ListenTimerListRequest,
@@ -598,7 +599,7 @@ export interface GatewayOptions {
   /** Serve the local client socket (default true). */
   listen?: boolean;
   /** Optional overrides/hooks for `KernelListen` (limits, clock, pane echo/typing test doubles). */
-  reachListen?: Partial<Pick<KernelListenDeps, 'limits' | 'now' | 'checkPaneEcho' | 'deliverPaneLine' | 'deliverExit' | 'isSharedSession' | 'targetInfo' | 'isMachineLive' | 'canResumeForTimer'>>;
+  reachListen?: Partial<Pick<KernelListenDeps, 'limits' | 'now' | 'checkPaneEcho' | 'deliverPaneLine' | 'deliverExit' | 'isSharedSession' | 'targetInfo' | 'isMachineLive' | 'canResumeForTimer' | 'wakeable'>>;
   /** Every host output-tool call (debugging; e2e checks what harnesses send in `_meta`). */
   onToolCall?: (e: { sessionKey: string; tool: string; meta: Record<string, unknown> | undefined; ok: boolean; error?: string; provenance?: TurnProvenance }) => void;
   /** Tee of raw harness events per session (conformance checks). */
@@ -1958,7 +1959,7 @@ export class Gateway {
       resolveTimerStanding: (target, origin) => this.resolveTimerStanding(target, origin),
       checkTimerDeliveryProfile: (target, timer) => this.checkTimerDeliveryProfile(target, timer),
       isMachineLive: (machine) => (rl?.isMachineLive ? rl.isMachineLive(machine) : this.isMachineLive(machine)),
-      deliverSystemInput: (target, text, items, markDelivered) => this.deliverListenSystemInput(target, text, items, markDelivered),
+      deliverSystemInput: (target, text, items, markDelivered, opts) => this.deliverListenSystemInput(target, text, items, markDelivered, opts),
       deliverTimerInput: (target, text, item, timer, channelContext, markDelivered) =>
         this.deliverListenTimerInput(target, text, item, timer, channelContext, markDelivered),
       deliverRuleItem: (target, item, meta, markDelivered) =>
@@ -1966,6 +1967,9 @@ export class Gateway {
       deliverPaneLine: (target, line, items, markDelivered) =>
         rl?.deliverPaneLine ? rl.deliverPaneLine(target, line, items, markDelivered) : this.deliverListenPaneLine(target, line, items, markDelivered),
       checkPaneEcho: (target, code) => (rl?.checkPaneEcho ? rl.checkPaneEcho(target, code) : this.checkListenPaneEcho(target, code)),
+      wakeable: (target) => (rl?.wakeable ? rl.wakeable(target) : this.wakeableListenTarget(target)),
+      wakeStanding: (from) => this.listenWakeStanding(from),
+      isBusy: (target) => this.listenTargetBusy(target),
       mayOperate: async (target, origin) => (await this.policy.control({ sessionKey: target, op: 'interrupt', origin })) === 'allow',
       onSelfWakeLimit: (target) => this.schedules.pauseAgentTurnSchedulesForSession(target, 'self_wake_limit').length,
       onTimerChange: (ev) =>
@@ -9912,9 +9916,10 @@ ${a.summary}` }],
       return { ...out, seq: e.seq };
     });
     if (cleaned !== null) {
-      // Given the role: what was held for it now goes to its holder, and this session is sent the card once.
-      this.flushHeldForRole(cleaned);
+      // Given the role: what was held for it now goes to its holder, and this session is sent the card once (together).
+      this.flushHeldForRole(cleaned, { kick: false });
       this.tellRoleCard(key, cleaned);
+      for (const k of new Set([key, this.roleHolder(cleaned) ?? key])) this.listen.manager.triggerDelivery(k);
       if (cardChanged) for (const h of this.roleHolders(cleaned)) if (h !== key) this.tellRoleCard(h, cleaned, { changed: true });
     }
     return r;
@@ -10019,10 +10024,10 @@ ${a.summary}` }],
    * What was held for role `role` while nobody held it (tells, rule notices, routed inputs on `role:<label>`) goes
    * to its holder now, if it has one (SI-12). Returns how many items moved.
    */
-  private flushHeldForRole(role: string): number {
+  private flushHeldForRole(role: string, o: { kick?: boolean } = {}): number {
     const holder = this.roleHolder(role);
     if (holder === undefined) return 0;
-    return this.listen.manager.retarget(roleAddress(role), holder).items;
+    return this.listen.manager.retarget(roleAddress(role), holder, o).items;
   }
 
   /**
@@ -10289,8 +10294,8 @@ ${a.summary}` }],
         candidates.add(w.child.sessionKey);
         waits++;
       }
-      // 3. Its listeners and the items queued for it.
-      const moved = this.listen.manager.retarget(from, to, { listeners: true, dropFrom: [roleAddress(role)] });
+      // 3. Its listeners and the items queued for it (delivered with the card, below, in one go).
+      const moved = this.listen.manager.retarget(from, to, { listeners: true, dropFrom: [roleAddress(role)], kick: false });
       listeners = moved.listeners;
       items += moved.items;
       // 4. The sessions it dispatched answer to the successor (followed in `resolveSessionUpstream`).
@@ -10298,7 +10303,7 @@ ${a.summary}` }],
       for (const d of this.dispatches.list({ by: from, limit: 500 }, undefined, undefined, (x) => x.kind !== 'request')) if (d.target.sessionKey) candidates.add(d.target.sessionKey);
     }
     // What was held for the role while nobody held it.
-    items += this.listen.manager.retarget(roleAddress(role), to).items;
+    items += this.listen.manager.retarget(roleAddress(role), to, { kick: false }).items;
     const children = [...candidates].filter((k) => k !== to && k !== from && this.index.archivedAt(k) === undefined && (() => {
       const up = this.resolveSessionUpstream(k, { ignoreCallerWaiting: true });
       return up.kind === 'agent' && up.sessionKey === to;
@@ -10307,6 +10312,13 @@ ${a.summary}` }],
     // 5. One notice to the successor: the role's card (a handover's pointer is the role's handoff from now on).
     if (pointer !== undefined) this.setRoleCard(role, { handoff: pointer }, by);
     const sent = this.tellRoleCard(to, role, { ...(from !== undefined ? { from } : {}), ...(given ? { line: given } : {}), children });
+    // The card and what moved go to the successor together: pushed to its listener, or, when it does not listen, as its
+    // input (RF-24): a terminal a person opened, idle at its prompt, is woken by it.
+    this.listen.manager.triggerDelivery(to);
+    if (sent) {
+      await this.listen.manager.idleTarget(to);
+      if (this.listen.itemState(sent.itemId) === 'delivered') sent.delivery = 'delivered';
+    }
     const notice: SessionRoleHandoverAnswer['notice'] = sent ?? { delivery: 'unknown_recipient' };
 
     // 6. The old holder retires.
@@ -14308,6 +14320,10 @@ ${a.summary}` }],
         if (!check(ListenStopRequest, raw)) return badSchema(ListenStopRequest, raw);
         return nonRetryable(await this.listen.stopListener(origin, raw));
       }
+      case 'listen.hold': {
+        if (!check(ListenHoldRequest, raw)) return badSchema(ListenHoldRequest, raw);
+        return nonRetryable(await this.listen.hold(origin, raw));
+      }
       case 'listen.consent': {
         const payload = { ...raw, target: raw.target ?? S };
         if (!check(ListenConsentRequest, payload)) return badSchema(ListenConsentRequest, payload);
@@ -14340,7 +14356,7 @@ ${a.summary}` }],
       }
       case 'session.tell': {
         if (!check(SessionTellRequest, raw)) return badSchema(SessionTellRequest, raw);
-        return nonRetryable(await this.listen.tell(origin, raw));
+        return nonRetryable(await this.listen.tell(origin, this.withWakeHop(S, raw)));
       }
       case 'session.retire': {
         if (!check(SessionRetireRequest, raw)) return badSchema(SessionRetireRequest, raw);
@@ -14348,7 +14364,7 @@ ${a.summary}` }],
       }
       case 'session.ask': {
         if (!check(SessionAskRequest, raw)) return badSchema(SessionAskRequest, raw);
-        return nonRetryable(await this.listen.ask(origin, raw));
+        return nonRetryable(await this.listen.ask(origin, this.withWakeHop(S, raw)));
       }
       case 'agents.list': {
         return { ok: true, value: this.agentsList(caller) };
@@ -14594,6 +14610,51 @@ ${a.summary}` }],
   }
 
   /** Whether `target` names a known session (or has an active listener / consent record). */
+  /**
+   * RF-24: whether what is addressed to `target` may wake it as input while it does not listen: a session of ours,
+   * live, not put away, not a task run (its turn is its task), not a shared conversation (RF-16) and not isolated.
+   */
+  private wakeableListenTarget(target: string): boolean {
+    if (this.stopped || target.startsWith('run:') || target.startsWith('role:')) return false;
+    const row = this.index.get(target);
+    if (row === undefined && !this.lanes.has(target)) return false;
+    if (row?.endedAt !== undefined || this.index.archivedAt(target) !== undefined) return false;
+    if (this.moduleSessionIsolated.get(target) === true) return false;
+    return !this.isSharedListenSession(target);
+  }
+
+  /**
+   * RF-24 with decision 85: whether an item from `from` wakes its session on the owner's behalf: the owner (or the local
+   * CLI, a host, the config), a role's card (`role:<label>`, the host's), or an agent session of the owner's that has
+   * owner standing now. Anyone else's wakes it as a restricted turn.
+   */
+  private listenWakeStanding(from: string): 'owner' | 'other' {
+    if (from.startsWith('role:') || from === 'config' || from === 'cli' || from === 'host' || from.startsWith('host:')) return 'owner';
+    if (from.startsWith('session:')) from = from.slice('session:'.length);
+    if (this.ownerPrincipals().includes(from)) return 'owner';
+    if (this.index.get(from) === undefined && !this.lanes.has(from)) return 'other';
+    return this.checkSessionOwnerStanding(from).ok ? 'owner' : 'other';
+  }
+
+  /**
+   * RF-24: a tell or ask a session sends from a turn that a wake started carries that wake's hop on (unless it names
+   * one), so a chain of sessions waking each other ends at `maxHops` (`loop_guard`) as a chain of listeners does.
+   */
+  private withWakeHop<T extends { hop?: number }>(sessionKey: string, f: T): T {
+    if (f.hop !== undefined) return f;
+    let hop: number | undefined;
+    for (const i of this.lanes.get(sessionKey)?.currentTurn()?.inputs ?? []) {
+      if (i.source?.kind === 'inbox_wake' && typeof i.source.hop === 'number') hop = Math.max(hop ?? 0, i.source.hop);
+    }
+    return hop === undefined ? f : { ...f, hop };
+  }
+
+  /** Whether `target` runs a turn or has input waiting (RF-24: a session event then waits for its pull). */
+  private listenTargetBusy(target: string): boolean {
+    const snap = this.hub.snapshot(target);
+    return Boolean(this.lanes.get(target)?.currentTurn() || snap.turn || snap.queued.length > 0);
+  }
+
   private knownListenTarget(target: string): boolean {
     if (this.listedSession(target) || this.index.get(target) !== undefined) return true;
     if (this.listen.manager.activeListeners(target).length > 0) return true;
@@ -14759,6 +14820,7 @@ ${a.summary}` }],
     text: string,
     items: ListenItem[],
     markDelivered?: () => void,
+    opts: { owner?: boolean } = {},
   ): Promise<'delivered' | 'deferred' | 'dead'> {
     if (this.index.get(target)?.endedAt !== undefined) return 'dead';
     if (target.startsWith('run:') && !this.lanes.has(target)) return 'dead';
@@ -14780,11 +14842,14 @@ ${a.summary}` }],
       sortedIds.length === 1
         ? `wake:${sortedIds[0]}`
         : `wake:${createHash('sha256').update(`${target}:${sortedIds.join(',')}`).digest('hex').slice(0, 24)}`;
+    // On the owner's behalf (RF-24, decision 85): the owner's principal, so the turn keeps the session's owner standing.
+    const local = this.o.config.local.principal;
+    const principal = opts.owner && local.labels.includes(OWNER_LABEL) ? local : { id: 'system:listen', labels: ['system'] };
     const input: InputRecord = {
       inputId,
       origin: {
         kind: 'system',
-        principal: { id: 'system:listen', labels: ['system'] },
+        principal,
         evidence: 'device_only',
         via: 'listen',
         adapter: 'listen',

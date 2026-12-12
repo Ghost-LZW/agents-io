@@ -26,8 +26,7 @@ description: The aio CLI: learn who you are, find, tell or ask this person's oth
 - \`aio tell owner <line>\`: a letter to the owner (<=200 chars); \`--kind problem\`: what is wrong with your task.
 - \`aio ask <session> <line> --waiter me\`: a question.
 - \`aio session read <session>\`: its turns.
-- \`aio listen add --for tell,ask,session,answer --ttl 2h\`: be told.
-- \`aio listen --once --wait --timeout 5m\`: the next item.
+- Tells and asks come to you as input; \`aio listen hold on\`: keep them for \`aio listen --once --wait\`.
 - \`aio timer set <delay> <note>\`: wake later.
 - \`aio retire <line>\`: work done or handed off.
 - \`aio role list\`: roles. \`aio role handover <label> --to <session> --handoff <pointer>\`: hand yours on and retire.

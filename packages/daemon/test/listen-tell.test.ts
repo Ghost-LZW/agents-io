@@ -87,8 +87,9 @@ describe('Wake, listen, timers, tell, ask, and pane consent (RF-16, RF-17, WN-9)
     const feats = await c.features();
     expect(feats).toEqual(expect.arrayContaining(['reach.tell', 'reach.listen', 'reach.listen.line']));
 
-    // Seed a known target session `s:worker`.
+    // Seed a known target session `s:worker`; it holds what is sent to it for a pull (RF-24: else it is woken with it).
     await c.input('s:worker', 'hello');
+    expect(await c.listenHold({ target: 's:worker', hold: true })).toMatchObject({ target: 's:worker', hold: true, pending: 0 });
 
     // Unknown recipient -> honest `unknown_recipient` (CLI exits 65).
     const unk = await c.tell({ target: 's:nobody', line: 'ping' });
@@ -97,9 +98,9 @@ describe('Wake, listen, timers, tell, ask, and pane consent (RF-16, RF-17, WN-9)
     expect(cliUnk.code).toBe(65);
     expect(JSON.parse(cliUnk.out)).toMatchObject({ delivery: 'unknown_recipient' });
 
-    // `session.tell` is a notice (`expect: none`), never needs a waiter -> queued when no listener.
+    // `session.tell` is a notice (`expect: none`), never needs a waiter -> queued when no listener and held.
     const queued = await c.tell({ target: 's:worker', line: 'build green', from: 's:coord' });
-    expect(queued).toMatchObject({ delivery: 'queued', queued: 1 });
+    expect(queued).toMatchObject({ delivery: 'queued', queued: 1, reason: 'held_for_pull' });
 
     // `session.ask` without waiter and without active listener on `from` -> refused `no_waiter` (CLI exits 65).
     await expect(c.ask({ target: 's:worker', line: 'need approval?' })).rejects.toMatchObject({ code: 'no_waiter' });
@@ -382,7 +383,8 @@ describe('Wake, listen, timers, tell, ask, and pane consent (RF-16, RF-17, WN-9)
     await expect(c.listenConsent({ target: 'observe:p1', op: 'verify', code: 'aio-consent-aaaaaaaaaaaa' })).rejects.toMatchObject({ code: 'consent_invalid' });
     expect(echoChecks).toBe(0);
 
-    // Tells queue cleanly with no listener so `aio listen --once --json` can pull them.
+    // Tells queue cleanly with no listener, when it holds them (RF-24), so `aio listen --once --json` can pull them.
+    await c.listenHold({ target: 'observe:p1', hold: true });
     const q = await c.tell({ target: 'observe:p1', line: 'queued before a listener', from: 's:coord' });
     expect(q).toMatchObject({ delivery: 'queued' });
     const pulled = await c.listenNext({ target: 'observe:p1', once: true });

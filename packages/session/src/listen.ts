@@ -66,6 +66,7 @@ export type ListenLimits = {
   perHour: number;
   linePerHour: number;
   consentChallengeMs: number;
+  pullGraceMs: number;
 };
 
 export type PushDeliveryOutcome = 'delivered' | 'deferred' | 'dead';
@@ -154,6 +155,18 @@ export interface ListenManagerOptions {
     meta: RuleListenItemMeta,
     markDelivered: () => void,
   ) => Promise<PushDeliveryOutcome> | PushDeliveryOutcome;
+  /**
+   * Whether an addressed item (`WAKE_KINDS`: a tell, an ask, a session event, …) may wake `target` now through
+   * `onWake` (INVARIANTS RF-24). Asked only for a target that does not listen for the item's kind (no live listener,
+   * no pull in progress or within `pullGraceMs`) and does not hold its items for a pull (`setHold`). Absent: never.
+   */
+  mayWake?: (target: string, item: ListenItem) => boolean;
+  /**
+   * Deliver addressed items to a session that does not listen as its input (a turn, framed as from whom), batched and
+   * serialized per target like push delivery. `markDelivered` commits `listen_items.state = 'delivered'` inside the
+   * admission's transaction (`WN-3`). `'deferred'`/`'dead'` leave the items pending for a pull or a later try.
+   */
+  onWake?: (target: string, items: ListenItem[], markDelivered: (itemIds?: readonly string[]) => number) => Promise<PushDeliveryOutcome> | PushDeliveryOutcome;
   /** Called right after Phase 1 fires a due timer into `listen_items` (e.g. to settle ended observed targets). */
   onTimerFired?: (item: ListenItem, timer: ListenTimer) => void;
   /** Called once when `maxConsecutiveSelfWakes` trips for `target` and remaining self-set timers are auto-paused. */
@@ -343,7 +356,21 @@ type RawStreak = {
 type DeliveryWork =
   | { kind: 'timer'; item: ListenItem; timer: ListenTimer }
   | { kind: 'rule'; item: ListenItem; meta: RuleListenItemMeta }
+  | { kind: 'wake'; batch: ListenItem[] }
   | { kind: 'listener'; listener: Listener; batch: ListenItem[] };
+
+/**
+ * The kinds addressed to a session that wake it when it does not listen (RF-24): everything but a timer (its own
+ * direct path) and a rule item (`request`, its own direct path).
+ */
+export const WAKE_KINDS: ReadonlySet<ListenKind> = new Set<ListenKind>(['tell', 'ask', 'answer', 'session', 'mail', 'ref.read']);
+
+/** A session's choice to hold its items for a pull instead of being woken (`listen.hold`, RF-24). */
+export interface ListenHold {
+  target: string;
+  since: number;
+  madeBy: string;
+}
 
 function parseRuleMeta(raw: string | null | undefined): RuleListenItemMeta | undefined {
   if (!raw) return undefined;
@@ -480,6 +507,10 @@ export class ListenManager {
   private readonly activeDeliveries = new Map<string, Promise<void>>();
   /** Long-poll pull waiters per target. */
   private readonly pullWaiters = new Map<string, Set<() => void>>();
+  /** When each target last pulled (`next`): a session that pulled within `pullGraceMs` listens (RF-24). */
+  private readonly lastPulledAt = new Map<string, number>();
+  /** Items created before this never wake (RF-24, `listen_meta.wake_since`). */
+  private readonly wakeSince: number;
   /** Timer IDs that have already emitted a post-commit `'fired'` change notification. */
   private readonly emittedFiredTimers = new Set<string>();
 
@@ -580,7 +611,22 @@ export class ListenManager {
         window_start INTEGER NOT NULL,
         count INTEGER NOT NULL
       ) WITHOUT ROWID;
+
+      CREATE TABLE IF NOT EXISTS listen_holds (
+        target TEXT PRIMARY KEY,
+        since INTEGER NOT NULL,
+        made_by TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS listen_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
     `);
+    // RF-24: only items queued since waking began wake anyone; what waited before (for sessions that never pulled)
+    // stays for a pull instead of waking every such session at once on the first start.
+    this.db.prepare("INSERT INTO listen_meta (key, value) VALUES ('wake_since', ?) ON CONFLICT(key) DO NOTHING").run(String(this.now()));
+    this.wakeSince = Number((this.db.prepare("SELECT value FROM listen_meta WHERE key = 'wake_since'").get() as { value: string }).value);
 
     // P0-8 + TS-7: purely additive idempotent SQLite migrations on pre-existing DBs.
     const itemCols = (this.db.prepare('PRAGMA table_info(listen_items)').all() as { name: string }[]).map((c) => c.name);
@@ -687,6 +733,10 @@ export class ListenManager {
       rByPrefix: p('SELECT key, window_start, count FROM listen_rates WHERE substr(key, 1, ?) = ?'),
       rPut: p('INSERT INTO listen_rates (key, window_start, count) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET window_start=excluded.window_start, count=excluded.count'),
       rPrune: p('DELETE FROM listen_rates WHERE window_start < ?'),
+      // Holds (RF-24)
+      hGet: p('SELECT target, since, made_by FROM listen_holds WHERE target = ?'),
+      hPut: p('INSERT INTO listen_holds (target, since, made_by) VALUES (?, ?, ?) ON CONFLICT(target) DO NOTHING'),
+      hDel: p('DELETE FROM listen_holds WHERE target = ?'),
     };
   }
 
@@ -708,7 +758,7 @@ export class ListenManager {
 
   /** Retry push delivery (and direct hosted timer / rule delivery) for any target with pending items. */
   retryDeferred(): void {
-    if (!this.started || this.stopped || (!this.o.onDeliver && !this.o.onDeliverTimer && !this.o.onDeliverRuleItem)) return;
+    if (!this.started || this.stopped || (!this.o.onDeliver && !this.o.onDeliverTimer && !this.o.onDeliverRuleItem && !this.o.onWake)) return;
     const counts = this.pendingCounts();
     restoreEach(
       Object.keys(counts),
@@ -940,9 +990,9 @@ export class ListenManager {
    * timer's, which stays with the timer, nor a rule item giving `from` answer standing, whose grant is `from`'s, nor
    * one already being delivered; one `to` sent itself, one from `dropFrom`, or one `to` already has, is dropped), and with
    * `listeners: true` its live listeners (a listener a session made for itself is the new target's own; one for a
-   * delivery channel `to` already listens on is stopped instead). Then `to`'s delivery is kicked. Returns the counts.
+   * delivery channel `to` already listens on is stopped instead). Then `to`'s delivery is kicked (unless `kick: false`). Returns the counts.
    */
-  retarget(from: string, to: string, o: { listeners?: boolean; dropFrom?: readonly string[] } = {}): { items: number; listeners: number; dropped: number } {
+  retarget(from: string, to: string, o: { listeners?: boolean; dropFrom?: readonly string[]; kick?: boolean } = {}): { items: number; listeners: number; dropped: number } {
     this.sweepExpired();
     if (!from || !to || from === to) return { items: 0, listeners: 0, dropped: 0 };
     let items = 0;
@@ -976,7 +1026,8 @@ export class ListenManager {
       }
     });
     for (const l of ended) this.notifyEnded(l);
-    if (this.selectNextDelivery(to)) this.triggerDelivery(to);
+    // `kick: false`: the caller sends more first (a role's card) and kicks `to` itself, so it all goes in one delivery.
+    if (o.kick !== false && this.selectNextDelivery(to)) this.triggerDelivery(to);
     this.wakePullers(to);
     return { items, listeners, dropped };
   }
@@ -1094,11 +1145,59 @@ export class ListenManager {
     return undefined;
   }
 
+  /**
+   * Whether `target` listens for `kind` (RF-24): a live listener for it, a pull in progress, or a pull within
+   * `pullGraceMs` (a session pulling in a loop, between two pulls). Such a session keeps its pull.
+   */
+  listensFor(target: string, kind: ListenKind): boolean {
+    if (this.activeListeners(target, kind).length > 0) return true;
+    if ((this.pullWaiters.get(target)?.size ?? 0) > 0) return true;
+    const at = this.lastPulledAt.get(target);
+    return at !== undefined && this.now() - at < this.limits.pullGraceMs;
+  }
+
+  /** The session's hold (`listen.hold`, RF-24), undefined when it is woken. */
+  getHold(target: string): ListenHold | undefined {
+    const r = this.q.hGet!.get(target) as { target: string; since: number; made_by: string } | undefined;
+    return r ? { target: r.target, since: Number(r.since), madeBy: r.made_by } : undefined;
+  }
+
+  /**
+   * Hold `target`'s addressed items for a pull (`hold: true`), or wake it with them again (`false`, and what waits is
+   * delivered now). Durable; the same value again changes nothing. Returns the hold now.
+   */
+  setHold(target: string, hold: boolean, madeBy: string): ListenHold | undefined {
+    if (hold) this.q.hPut!.run(target, this.now(), madeBy);
+    else if (Number(this.q.hDel!.run(target).changes ?? 0) > 0 && this.selectNextDelivery(target)) this.triggerDelivery(target);
+    return this.getHold(target);
+  }
+
+  private selectWakeDelivery(target: string): { kind: 'wake'; batch: ListenItem[] } | undefined {
+    if (!this.o.onWake || !this.o.mayWake || target.startsWith('role:')) return undefined;
+    if (this.getHold(target)) return undefined;
+    const batch: ListenItem[] = [];
+    const listening = new Map<ListenKind, boolean>();
+    for (const raw of this.q.iPending!.all(target, 1000) as RawItem[]) {
+      if (this.inFlightItems.has(raw.id) || !WAKE_KINDS.has(raw.kind as ListenKind) || Number(raw.created_at) < this.wakeSince) continue;
+      const kind = raw.kind as ListenKind;
+      let l = listening.get(kind);
+      if (l === undefined) listening.set(kind, (l = this.listensFor(target, kind)));
+      if (l) continue;
+      const item = toItem(raw);
+      if (!this.o.mayWake(target, item)) continue;
+      batch.push(item);
+      if (batch.length >= this.limits.maxBatch) break;
+    }
+    return batch.length ? { kind: 'wake', batch } : undefined;
+  }
+
   private selectNextDelivery(target: string): DeliveryWork | undefined {
     const directTimer = this.selectDirectTimerDelivery(target);
     if (directTimer) return directTimer;
     const directRule = this.selectDirectRuleDelivery(target);
     if (directRule) return directRule;
+    const wake = this.selectWakeDelivery(target);
+    if (wake) return wake;
     const push = this.selectPushDelivery(target);
     return push ? { kind: 'listener', ...push } : undefined;
   }
@@ -1618,11 +1717,25 @@ export class ListenManager {
     o: { waitMs?: number; once?: boolean; maxBatch?: number; kinds?: ListenKind[]; child?: string } = {},
     signal?: AbortSignal,
   ): Promise<ListenNextResult> {
+    try {
+      return await this.pull(target, o, signal);
+    } finally {
+      // A long poll that ends is a pull too: the grace (RF-24) counts from its end.
+      this.lastPulledAt.set(target, this.now());
+    }
+  }
+
+  private async pull(
+    target: string,
+    o: { waitMs?: number; once?: boolean; maxBatch?: number; kinds?: ListenKind[]; child?: string },
+    signal?: AbortSignal,
+  ): Promise<ListenNextResult> {
     if (signal?.aborted) {
       return { target, items: [], remaining: this.pendingCount(target) };
     }
     this.sweepExpired();
     this.q.lTouchPoll!.run(this.now(), target);
+    this.lastPulledAt.set(target, this.now());
     const maxBatch = Math.min(Math.max(1, o.maxBatch ?? this.limits.maxBatch), this.limits.maxBatch);
     const waitMs = Math.min(Math.max(0, o.waitMs ?? 0), this.limits.maxWaitMs);
 
@@ -1668,7 +1781,7 @@ export class ListenManager {
    * after the active one finishes.
    */
   triggerDelivery(target: string): void {
-    if (!this.started || this.stopped || (!this.o.onDeliver && !this.o.onDeliverTimer && !this.o.onDeliverRuleItem)) return;
+    if (!this.started || this.stopped || (!this.o.onDeliver && !this.o.onDeliverTimer && !this.o.onDeliverRuleItem && !this.o.onWake)) return;
     if (this.inFlight.has(target)) {
       this.pendingRedeliver.add(target);
       return;
@@ -1779,6 +1892,33 @@ export class ListenManager {
           return;
         }
 
+        current = this.selectNextDelivery(target);
+        continue;
+      }
+
+      if (current.kind === 'wake') {
+        const { batch } = current;
+        if (!firstPass) for (const item of batch) this.inFlightItems.add(item.id);
+        firstPass = false;
+        const ids = batch.map((i) => i.id);
+        let outcome: PushDeliveryOutcome = 'deferred';
+        try {
+          outcome = await this.o.onWake!(target, batch, (some) => this.markDelivered(some ?? ids, this.now(), true));
+        } catch (err) {
+          this.o.onError?.(err, `wake:${target}`);
+          outcome = 'deferred';
+        }
+        try {
+          // Conditional no-op when the admission already committed the items' delivery.
+          if (outcome === 'delivered') this.markDelivered(ids, this.now(), false);
+        } finally {
+          for (const item of batch) this.inFlightItems.delete(item.id);
+        }
+        if (outcome !== 'delivered') {
+          // Left pending: a pull takes them, or a later idle event or sweep tries again.
+          this.wakePullers(target);
+          return;
+        }
         current = this.selectNextDelivery(target);
         continue;
       }

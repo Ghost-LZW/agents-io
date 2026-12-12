@@ -73,6 +73,8 @@ async function startKernelGateway() {
     ...registries,
     harness,
     listen: false,
+    // Who may tell or ask whom is tested here; waking a session that does not listen (RF-24) is wake-on-tell.test.ts's.
+    reachListen: { wakeable: () => false },
     logger: () => {},
   });
   cleanups.push(() => gw.stop());

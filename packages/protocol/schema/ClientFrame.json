@@ -4443,6 +4443,36 @@
           "type": "number"
         },
         "type": {
+          "const": "listen.hold",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "target": {
+          "minLength": 1,
+          "maxLength": 512,
+          "type": "string"
+        },
+        "hold": {
+          "type": "boolean"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "target"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
           "const": "listen.next",
           "type": "string"
         },

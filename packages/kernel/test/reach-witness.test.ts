@@ -181,6 +181,8 @@ async function startWitnessWorld(opts: {
     ...registries,
     harness,
     listen: false,
+    // Who may tell or ask whom is tested here; waking a session that does not listen (RF-24) is wake-on-tell.test.ts's.
+    reachListen: { wakeable: () => false },
     ...(opts.controlAllow ? { policy: { control: async () => 'allow' as const } } : {}),
     logger: () => {},
   });

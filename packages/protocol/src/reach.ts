@@ -314,6 +314,28 @@ export const ListenListResult = Type.Object({
 });
 export type ListenListResult = Static<typeof ListenListResult>;
 
+/**
+ * `listen.hold` (feature `reach.wake`, RF-24): whether a session holds what is addressed to it (tells, asks, session
+ * events) for a pull instead of being woken with it as input while it does not listen. `hold` absent: only read it.
+ */
+export const ListenHoldFields = {
+  target: Type.String({ minLength: 1, maxLength: 512 }),
+  hold: Type.Optional(Type.Boolean()),
+};
+export const ListenHoldRequest = Type.Object(ListenHoldFields);
+export type ListenHoldRequest = Static<typeof ListenHoldRequest>;
+
+export const ListenHoldResult = Type.Object({
+  target: Type.String(),
+  /** True: held for a pull (`aio listen`); false: woken as input while it does not listen (the default). */
+  hold: Type.Boolean(),
+  since: Type.Optional(Type.Integer()),
+  madeBy: Type.Optional(Type.String()),
+  /** Items pending for it now. */
+  pending: Type.Integer({ minimum: 0 }),
+});
+export type ListenHoldResult = Static<typeof ListenHoldResult>;
+
 /** `listen.stop`: stop a listener and its backing session waits. */
 export const ListenStopFields = {
   listenerId: Type.String({ minLength: 1 }),

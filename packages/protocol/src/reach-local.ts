@@ -79,6 +79,11 @@ export const LISTEN_LIMITS = {
   linePerHour: 4,
   /** Single-use echo consent challenge TTL (60 s). */
   consentChallengeMs: 60_000,
+  /**
+   * A session that pulled (`listen.next`) within this long listens (RF-24): what is addressed to it waits for its next
+   * pull instead of waking it as input.
+   */
+  pullGraceMs: 60_000,
 } as const;
 // ---- Formatting helpers (untrusted content framing) -----------------------
 
@@ -165,6 +170,23 @@ export function formatListenSystemInput(items: readonly ListenItem[]): string {
     }
   }
   return lines.join('\n');
+}
+
+/**
+ * Format what wakes a session that does not listen (RF-24) as its input: the items framed as
+ * {@link formatListenSystemInput} frames them (who each is from, untrusted), then one line on how to answer and how
+ * to have such items held for a pull instead.
+ */
+export function formatWakeInput(items: readonly ListenItem[]): string {
+  const asks = items.some((i) => i.expect === 'reply');
+  // A role's card comes from the role itself (`role:<label>`): nobody to answer there.
+  const all = [...new Set(items.map((i) => cleanOneLine(i.from, 80)))];
+  const senders = all.filter((f) => f && !f.includes(' ') && !f.startsWith('role:'));
+  const reply = senders.length === 1 ? `answer with aio tell ${senders[0]} <line>; ` : senders.length > 1 ? 'answer with aio tell <sender> <line>; ' : '';
+  return [
+    formatListenSystemInput(items),
+    `[delivered as input because you are not listening (aio listen); ${asks ? 'what you answer in this turn goes back to the asker; ' : ''}${reply}to hold such items for a pull instead: aio listen hold]`,
+  ].join('\n');
 }
 
 // ---- Reach socket path & process-proof handshake (RF-18) ------------------

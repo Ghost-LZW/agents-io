@@ -48,6 +48,7 @@ import type {
   LetterKind,
   ListenConsent,
   ListenKind,
+  ListenHoldResult,
   ListenListResult,
   ListenNextResult,
   ListenTimer,
@@ -173,6 +174,7 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
        aio listen add [<target>] [--via queue|wait|exit|input|line] [--for <kinds>] [--child <k1,k2>] [--ttl <dur>] [--note <text>] [--id <id>] [--json]
        aio listen (status | list) [<target>] [--all] [--json]
        aio listen stop <listenerId> [--json]
+       aio listen hold [on|off] [<target>] [--json]
        aio listen timer …   (as aio timer)
   receive what is sent to you (tells, asks, answers, child session events, timers); <target> defaults
   to your session; next returns, with their bodies, the items typed into your terminal that you have not
@@ -180,7 +182,9 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   --item <id>: that one item sent to you, whatever became of it (a typed line names the command to run);
   --for: a comma list of tell, session, timer, ask, answer, mail, ref.read, request; --ttl: how long a
   listener lives (each listener's expiry: aio whoami --json); a hand-opened terminal is typed into
-  (line, input) as one framed line while it is idle, at most 4 an hour, and asks no consent`,
+  (line, input) as one framed line while it is idle, at most 4 an hour, and asks no consent;
+  not listening (no listener, no pull in the last minute), a tell, an ask or a role card comes to you
+  as input: a new turn when idle, else at your next input point; hold on keeps them for a pull`,
   timer: `usage: aio timer set [--at <iso>] [--id <clientId>] [--target <key>] <delay> <note…> [--json]
        aio timer list [--all] [--json] | cancel <timerId> | pause <timerId> | resume <timerId>
   a durable timer that wakes your session with <note> (<delay>: 90s, 10m, 2h, …; or --at an ISO time),
@@ -1169,6 +1173,20 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
             });
             if (jsonOut) print(r);
             else for (const l of r.listeners) process.stdout.write(`${l.id}\t${l.state}\t${l.target}\t${l.channel.via}\n`);
+            return 0;
+          }
+          case 'hold': {
+            // RF-24: hold what is addressed to you for a pull instead of being woken with it (`on`), or not (`off`).
+            const [mode, pos] = args[0] === 'on' || args[0] === 'off' ? [args[0], args[1]] : [undefined, args[0]];
+            const target = await targetOf(pos);
+            const h = await client.call<ListenHoldResult>('listen.hold', { target, ...(mode !== undefined ? { hold: mode === 'on' } : {}) });
+            if (jsonOut) print(h);
+            else
+              process.stdout.write(
+                h.hold
+                  ? `${h.target}: held for a pull (aio listen); ${h.pending} pending; aio listen hold off to be woken again\n`
+                  : `${h.target}: woken as input when not listening; ${h.pending} pending; aio listen hold on to hold for a pull\n`,
+              );
             return 0;
           }
           case 'stop': {

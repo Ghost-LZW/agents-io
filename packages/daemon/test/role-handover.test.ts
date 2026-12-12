@@ -25,7 +25,7 @@ async function connectSession(w: World, sessionKey: string): Promise<LocalClient
 
 const listed = (w: World, key: string): SessionInfo | undefined => w.gw.sessions().find((s) => s.sessionKey === key);
 const items = (w: World, target: string) =>
-  w.gw.listen.manager.db.prepare("SELECT from_id AS fromId, summary, body, kind FROM listen_items WHERE target = ? AND state = 'pending' ORDER BY seq").all(target) as { fromId: string; summary: string; body: string | null; kind: string }[];
+  w.gw.listen.manager.db.prepare("SELECT from_id AS fromId, summary, body, kind FROM listen_items WHERE target = ? AND state IN ('pending', 'delivered') ORDER BY seq").all(target) as { fromId: string; summary: string; body: string | null; kind: string }[];
 
 const DISPLAY: Origin = { kind: 'peer', principal: { id: 'external:display', labels: ['external'] }, evidence: 'shared_secret', via: 'display', adapter: 'display' };
 

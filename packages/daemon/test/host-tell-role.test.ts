@@ -14,7 +14,7 @@ const script: FakeTurnScript = async (t) => {
 };
 
 const items = (w: World, target: string) =>
-  w.gw.listen.manager.db.prepare("SELECT from_id AS fromId, summary FROM listen_items WHERE target = ? AND state = 'pending' ORDER BY seq").all(target) as { fromId: string; summary: string }[];
+  w.gw.listen.manager.db.prepare("SELECT from_id AS fromId, summary FROM listen_items WHERE target = ? AND state IN ('pending', 'delivered') ORDER BY seq").all(target) as { fromId: string; summary: string }[];
 
 async function world() {
   const w = await daemon({ script });

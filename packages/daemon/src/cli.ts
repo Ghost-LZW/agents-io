@@ -186,10 +186,12 @@ local ends (as the local principal)
                 wait [--timeout <dur>] [--for kinds] [--target <key>] [--child <key>] [--max <n>] [--json]
                 add [--target <key>] [--via queue|wait|exit|input|line] [--for tell,session,timer,ask,answer] [--child <k1,k2>] [--ttl <dur>] [--note <t>] [--id <id>] [--json]
                 status [--target <key>] [--all] [--json] | stop <id> [--json]
+                hold [on|off] <session key> [--json]                  (hold what is sent to it for a pull instead of waking it with it as input)
                 timer add <target> <delay> <note…> [--id <id>] | timer list [--target <key>] [--all] | timer cancel <id>   [--json]
                                                                       (wake a session on tells, child session events, or durable timers;
                                                                        --once claims pending items (with --timeout/--wait: long-polls, exit 124 on timeout);
-                                                                       a hand-opened terminal is typed into (line/input) as one line while idle, no consent asked)
+                                                                       a hand-opened terminal is typed into (line/input) as one line while idle, no consent asked;
+                                                                       with no listener and no pull in the last minute, a tell, an ask or a role card goes in as its input)
   aio answer    <session key | run id> <request id> (--allow [--always] | --always | --deny [why] | --choose 1[,2] | --text <answer> | --pass-on) [--note <text>] [--json]
                                                                       (answers an open request as owner, or as a delegated agent session under a rule grant;
                                                                        --always: owner-only allow for the rest of the session; --pass-on: delegated agent
@@ -5430,7 +5432,7 @@ async function agentsCmd(a: CliArgs): Promise<number> {
 
 /**
  * `aio listen [--once] [--wait] [--timeout <dur>] [--target <key>] [--json]`, `aio listen --once --item <id>`
- * `aio listen add|status|stop|next|wait|consent|timer …`
+ * `aio listen add|status|stop|hold|next|wait|consent|timer …`
  */
 async function listenCmd(a: CliArgs): Promise<number> {
   const [sub, ...rest] = a.rest;
@@ -5571,6 +5573,16 @@ async function listenCmd(a: CliArgs): Promise<number> {
           }
           if (!r.listeners.length) console.error('no listeners');
         }
+        return 0;
+      }
+      case 'hold': {
+        // RF-24: a session holds what is addressed to it for a pull (`on`) or is woken with it as input (`off`).
+        const [mode, pos] = args[0] === 'on' || args[0] === 'off' ? [args[0], args[1]] : [undefined, args[0]];
+        const target = pos ?? str(a, 'target') ?? str(a, 'session');
+        if (!target) throw new ConfigError('usage: aio listen hold [on|off] <session>');
+        const h = await client.listenHold({ target, ...(mode !== undefined ? { hold: mode === 'on' } : {}) });
+        if (a.values.json) print(h);
+        else console.log(`${h.target}\t${h.hold ? 'held for a pull' : 'woken as input when not listening'}\tpending=${h.pending}`);
         return 0;
       }
       case 'stop': {

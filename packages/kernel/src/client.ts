@@ -144,6 +144,8 @@ import type {
   ListenAddRequest,
   ListenConsent,
   ListenConsentRequest,
+  ListenHoldRequest,
+  ListenHoldResult,
   ListenListRequest,
   ListenListResult,
   ListenNextRequest,
@@ -668,6 +670,13 @@ export class LocalClient {
     const r = await this.request({ type: 'listen.stop', ...req });
     if (!r.ok) throw LocalClient.failError(r);
     return r.value as Listener;
+  }
+
+  /** Read or set whether a session holds what is addressed to it for a pull (`listen.hold`, feature `reach.wake`, RF-24). */
+  async listenHold(req: ListenHoldRequest): Promise<ListenHoldResult> {
+    const r = await this.request({ type: 'listen.hold', ...req });
+    if (!r.ok) throw LocalClient.failError(r);
+    return r.value as ListenHoldResult;
   }
 
   /** Claim (or long-poll for) the next batch of pending items (`listen.next`, feature `reach.listen`). */
