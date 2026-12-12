@@ -679,6 +679,122 @@ export class Mailbox implements MailboxCore {
     return { kind: 'human', principals: owners, routes: to ? [routeKey(to)] : [] };
   }
 
+  // ---- agent tools (§7.4; increment 4a: an owner turn writes, a letter's turn reads its own pal) --
+
+  /**
+   * Who a turn may see through the tools: every pal in a turn the owner started (every input the
+   * owner's); in a letter's turn only the pals whose letters are among its inputs; nobody otherwise.
+   */
+  private toolScope(turn: TurnContext | undefined): { all: true } | { all: false; pals: Set<string> } {
+    if (turn && isOwnerTurn(turn)) return { all: true };
+    const pals = new Set<string>();
+    for (const i of turn?.inputs ?? []) {
+      if (i.origin.adapter === MAILBOX && typeof i.channelContext.senderId === 'string') pals.add(i.channelContext.senderId);
+    }
+    return { all: false, pals };
+  }
+
+  /** `mailbox_pals`: the approved pals the turn may see. */
+  toolPals(turn: TurnContext | undefined): { pals: { id: string; name: string; bio: string; mode: Mode; online: boolean }[]; note?: string } {
+    if (!this.isOn()) return { pals: [], note: 'no pals yet: your owner pairs with someone first (aio mail invite, or aio mail join <link>)' };
+    const scope = this.toolScope(turn);
+    const pals = this.store
+      .pals()
+      .filter((p) => p.state === 'approved' && (scope.all || scope.pals.has(p.id)))
+      .map((p) => {
+        const v = this.view(p);
+        return { id: v.id, name: v.name, bio: v.bio, mode: v.mode, online: v.online };
+      });
+    return scope.all ? { pals } : { pals, note: 'only the pal whose letter this turn answers: a turn your owner did not start sees no other pal' };
+  }
+
+  /** `mailbox_thread`: a thread's letters, within the turn's scope. */
+  toolThread(turn: TurnContext | undefined, a: { thread: string; pal?: string; before?: number; limit?: number }): { letters: LetterView[]; more: boolean } {
+    const scope = this.toolScope(turn);
+    if (!scope.all && !scope.pals.size) throw new MailToolError('a turn your owner did not start reads no letters (only a letter\'s own turn reads its pal\'s thread)');
+    let got: { letters: LetterView[]; more: boolean };
+    try {
+      got = this.history({ thread: a.thread, ...(a.pal ? { pal: a.pal } : {}), ...(a.before !== undefined ? { before: a.before } : {}), ...(a.limit !== undefined ? { limit: a.limit } : {}) });
+    } catch (e) {
+      if (e instanceof MailError) throw new MailToolError(e.message);
+      throw e;
+    }
+    if (scope.all) return got;
+    const letters = got.letters.filter((l) => scope.pals.has(l.pal));
+    if (!letters.length) throw new MailToolError(`no thread ${a.thread} with the pal whose letter this turn answers`);
+    return { letters, more: got.more };
+  }
+
+  /**
+   * `mailbox_send`: a new letter written by the agent of a turn the owner started (§7.4, §8.2: any
+   * other turn writes no new letter here; a letter's own reply is that turn's final answer). Each copy
+   * passes the outbound check (DL-6) first. Once per call: the letter id comes from the call's
+   * `operationId`, so a retried call answers what the first did.
+   */
+  async toolSend(call: { sessionKey: string; turn?: TurnContext; operationId?: string; args: { to: string | string[]; kind?: string; subject: string; body: string; thread?: string } }): Promise<{ letters: { id: string; to: string; state: LetterState | 'denied' | 'held' }[] }> {
+    const turn = call.turn;
+    if (!turn) throw new MailToolError('mailbox_send works only while a turn runs');
+    if (!isOwnerTurn(turn)) {
+      throw new MailToolError(
+        "only a turn your owner started may write a new letter. In a letter's turn your final answer is the reply to that letter; for anything else, tell your owner what you would write and to whom",
+      );
+    }
+    if (!this.isOn()) throw new MailToolError('no pals yet: your owner pairs with someone first (aio mail invite, or aio mail join <link>)');
+    const a = call.args;
+    const kind = (a.kind ?? 'ask') as LetterKind;
+    if (!['ask', 'task', 'note'].includes(kind)) throw new MailToolError('kind: ask, task or note');
+    const subject = a.subject.trim();
+    if (!subject || subject.length > LIMITS.subject) throw new MailToolError(`a subject, at most ${LIMITS.subject} characters`);
+    if (Buffer.byteLength(a.body) > LIMITS.body) throw new MailToolError(`the body is at most ${LIMITS.body} bytes`);
+    if (a.thread !== undefined && !THREAD.test(a.thread)) throw new MailToolError('thread: lower-case letters, digits, - and _, at most 64');
+    const to = [...new Set(Array.isArray(a.to) ? a.to : [a.to])];
+    if (!to.length) throw new MailToolError('to whom: a pal id from mailbox_pals');
+    const pals = to.map((id) => {
+      const p = this.store.pal(id);
+      if (!p || p.state !== 'approved') throw new MailToolError(`no pal ${id} (mailbox_pals lists them)`);
+      return p;
+    });
+    const seed = call.operationId ?? `${turn.sessionKey}/${turn.turnId}/${mintChain()}`;
+    const id = letterIdOf(`tool:${seed}`);
+    const thread = a.thread ?? threadOf(subject);
+    const cause = this.kernel.causeOf(turn.sessionKey, turn.turnId) ?? { hop: 1, chain: mintChain() };
+    const agent = this.agentName(turn.sessionKey) ?? null;
+    const out: { id: string; to: string; state: LetterState | 'denied' | 'held' }[] = [];
+    for (const p of pals) {
+      const prior = this.store.letter(p.id, id, 'out');
+      if (prior) {
+        out.push({ id, to: p.id, state: prior.state });
+        continue;
+      }
+      const route: ReplyRoute = { channel: MAILBOX, account: this.account, conversationId: p.id, threadId: thread };
+      let verdict: 'allow' | 'deny' | { hold: true; reason?: string };
+      try {
+        verdict = await this.kernel.outbound(turn, route, { text: `${subject}\n\n${a.body}` });
+      } catch {
+        verdict = 'deny';
+      }
+      if (typeof verdict === 'object') {
+        this.kernel.hold(route, { operationId: `${seed}:${p.id}`, sessionKey: turn.sessionKey, ...(verdict.reason !== undefined ? { reason: verdict.reason } : {}) });
+        out.push({ id, to: p.id, state: 'held' });
+        continue;
+      }
+      if (verdict !== 'allow') {
+        this.kernel.log('warn', `mailbox: a letter to ${p.id} from ${turn.sessionKey} was denied by the outbound policy`);
+        out.push({ id, to: p.id, state: 'denied' });
+        continue;
+      }
+      const row = { ...this.outRow(p.id, { id, kind, thread, inReplyTo: null, subject, body: a.body, hop: cause.hop, chain: cause.chain, agent }), session: turn.sessionKey };
+      try {
+        this.queueLetter(row);
+      } catch (e) {
+        if (e instanceof MailError) throw new MailToolError(e.message);
+        throw e;
+      }
+      out.push({ id, to: p.id, state: 'queued' });
+    }
+    return { letters: out };
+  }
+
   // ---- transport: the listener's side ---------------------------------------------------------
 
   async pairIn(raw: unknown): Promise<{ status: number; body: unknown }> {
@@ -1252,6 +1368,16 @@ export class Mailbox implements MailboxCore {
       }
     }
   }
+}
+
+/** A tool call the model should fix or take note of: the host answers the model with its message (`ModuleToolHandler`). */
+export class MailToolError extends Error {
+  override readonly name = 'ToolError';
+}
+
+/** A turn the owner started: it has inputs, and every one is from a principal the policy labels `owner` (ID-6). */
+export function isOwnerTurn(turn: TurnContext): boolean {
+  return turn.inputs.length > 0 && turn.inputs.every((i) => i.origin.kind !== 'agent' && (i.origin.principal?.labels ?? []).includes('owner'));
 }
 
 /** The turn's final answer: its last final `text.snapshot` (the compositor's final message), if any. */

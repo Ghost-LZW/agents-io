@@ -1,7 +1,7 @@
 # The agent mailbox: letters between people's agents (groups, first version)
 
-> Status: increments 1 and 2 built (§18 says how, and where they differ from this text); 3 to 6
-> are design. Every `file:line` below was read on `feat/host-executor` at
+> Status: increments 1 and 2 built, and 4a (the agents' tools for owner turns, §18.3); §18 says how, and
+> where they differ from this text. 3, the rest of 4, 5 and 6 are design. Every `file:line` below was read on `feat/host-executor` at
 > `91776c6` plus its working tree (2026-12-04); files that are new and uncommitted on that branch are
 > named without line numbers. Nothing was built or run. The new invariant group is **MB**
 > (mailbox); five small kernel additions (§9) are additive and documented where they land.
@@ -985,4 +985,33 @@ Differences from the text above, in increment 2:
   - A reply `answer` mode could not queue (the pal's outbox full) keeps its text as the draft of a `failed` letter: `waiting` lists it (`failed: true`), `decide send` and `discard` take it.
   - With `console.liveChannels`, a changed mailbox entry starts a new adapter for the same state directory; the module moves to it (stops the old mailbox, starts one on the new adapter with the new settings), so letters are placed and sends recorded again without a restart.
 
+### 18.3 Increment 4a: the agents' tools, for turns the owner started
+
+Built 2026-12-12, so that one person's agents can write to another's
+without the owner typing `aio mail send`: the first half of increment 4.
+
+| What | Where |
+|---|---|
+| `mailbox_pals`, `mailbox_thread` (read only) and `mailbox_send` | `channel/mailbox/src/feature.ts` `MAILBOX_TOOLS`, `tools`; `channel/mailbox/src/mailbox.ts` `toolPals`, `toolThread`, `toolSend` |
+| Scope by who started the turn (MB-7): every input the owner's sees every pal and writes; a letter's turn sees its own pal and writes nothing new; any other turn sees nobody | `mailbox.ts` `isOwnerTurn`, `toolScope` |
+| Each copy through the outbound check (DL-6): `deny` answers `denied`, a host's hold is settled with `kernel.hold` and answers `held`; nothing queued for either | `toolSend` |
+| Once per call: the letter id is derived from the call's `operationId` (`letterIdOf("tool:<operationId>")`), so a retried call answers the letter it wrote | `toolSend` |
+| The writing session is kept on the out row (`session`), for the reply routing of 4b | `toolSend` |
+
+Tests: `channel/mailbox/test/mailbox-tools.test.ts` (fake kernel), `packages/daemon/test/mailbox.e2e.test.ts`
+"an owner turn's agent lists its pals and writes with mailbox_send…" (two gateways, the tools called over
+the MCP endpoint). Invariant MB-7.
+
+Differences from §7.4 and §9.5:
+
+- **Not on by default yet.** `defaultOn` would give every agent whose `tools` is unset an MCP endpoint, which
+  decision 13 keeps off by default, and changes what every deployment's harnesses see. Until the owner turns it
+  on (one flag in `MAILBOX_TOOLS` and the tests that list what an agent with no `tools` gets), an agent's
+  `tools` names them. The tools are offered only once the mailbox is on (`offeredTools`), so an agent with
+  `tools: true` sees no change on a daemon that never invited or joined.
+- **A letter's turn that wants to write a new letter is refused**, with a message telling the agent to tell its
+  owner; the Send / Discard card of §8.2 rule 2 comes with the cards (increment 3) and 4b.
+- `mailbox_join` is not built: joining stays the owner's (`aio mail join <link>`).
+- Still to come in 4b: a reply to a tool-written letter wakes the writing session (`replies: "turn"`, §7.5),
+  rule 2 cards, the receiving rate limits and fold lines (§8.5), the default-on switch.
 

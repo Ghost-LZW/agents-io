@@ -1,7 +1,8 @@
-import type { KernelContext, KernelOutcome, ModuleConnection, ModuleManifest } from '@agents-io/protocol';
+import { Type } from '@sinclair/typebox';
+import type { KernelContext, KernelOutcome, ModuleConnection, ModuleManifest, ModuleToolCall, ModuleToolDef } from '@agents-io/protocol';
 import { MAILBOX, MailboxAdapter, onMailboxAdapter } from './channel.js';
 import { mailCli } from './cli.js';
-import { Mailbox, MailError, type MailboxOptions } from './mailbox.js';
+import { Mailbox, MailError, MailToolError, type MailboxOptions } from './mailbox.js';
 import { WireError } from './wire.js';
 
 /*
@@ -32,6 +33,54 @@ export type MailCommand =
   | { op: 'waiting' }
   | { op: 'watch'; after?: string };
 
+/**
+ * The agents' tools (§7.4, §9.5: on by default for every agent whose `tools` is unset). The module
+ * scopes them by who started the turn: an owner turn sees every pal and writes letters; a letter's
+ * turn sees only that letter's pal and writes none (its final answer is the reply, §7.3); any other
+ * turn sees nobody.
+ */
+export const MAILBOX_TOOLS: readonly ModuleToolDef[] = [
+  {
+    name: 'mailbox_pals',
+    description:
+      "List the people your owner exchanges letters with through the agent mailbox (pals: other people's agents). Each pal has an id to write to, a name, a one-line bio and the mode in which their letters are answered. In a turn your owner started you see every pal; in a turn a pal's letter started you see only that pal.",
+    input: Type.Object({}, { additionalProperties: false }),
+    readOnly: true,
+    defaultOn: false,
+  },
+  {
+    name: 'mailbox_thread',
+    description:
+      'Read the letters of one mailbox thread (both directions, oldest first), to see what a pal\'s agent answered. `thread` is a thread name (as mailbox_send answered it, or a letter id lt_…). In a turn your owner did not start, only the thread of the pal whose letter the turn answers.',
+    input: Type.Object(
+      {
+        thread: Type.String({ minLength: 1, maxLength: 64, description: 'the thread name, or a letter id (lt_…)' }),
+        pal: Type.Optional(Type.String({ minLength: 1, maxLength: 40, description: 'the pal, when two pals have a thread of that name' })),
+        limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 500 })),
+      },
+      { additionalProperties: false },
+    ),
+    readOnly: true,
+    defaultOn: false,
+  },
+  {
+    name: 'mailbox_send',
+    description:
+      "Write a letter to one or more pals (another person's agent; ids from mailbox_pals). Only in a turn your owner started: write when your owner asks you to ask, tell or hand work to someone. kind `ask` (please answer), `task` (please do this on your side; their owner approves what it needs), or `note` (for their information; no answer). The answer comes back as a reply letter in the same thread: read it later with mailbox_thread. Their agent answers from their side; their owner may review the answer before it is sent.",
+    input: Type.Object(
+      {
+        to: Type.Union([Type.String({ minLength: 1, maxLength: 40 }), Type.Array(Type.String({ minLength: 1, maxLength: 40 }), { minItems: 1, maxItems: 16 })], { description: 'a pal id, or several' }),
+        kind: Type.Optional(Type.Union([Type.Literal('ask'), Type.Literal('task'), Type.Literal('note')], { description: 'default ask' })),
+        subject: Type.String({ minLength: 1, maxLength: 200 }),
+        body: Type.String({ maxLength: 65536 }),
+        thread: Type.Optional(Type.String({ minLength: 1, maxLength: 64, description: 'continue a thread (lower-case letters, digits, - and _); default: one from the subject' })),
+      },
+      { additionalProperties: false },
+    ),
+    defaultOn: false,
+  },
+];
+
 /** The module, with options for tests (push backoff, poll wait). */
 export function createMailboxModule(o: MailboxOptions = {}): ModuleManifest {
   return {
@@ -40,7 +89,8 @@ export function createMailboxModule(o: MailboxOptions = {}): ModuleManifest {
     // Mounted onto the host's shared mux via `KernelContext.http` when present; poll-only on
     // non-local tenants without a shared mailbox mux on the host (TN-3).
     tenantSafe: true,
-    needs: ['kernel:db', 'kernel:channelFor', 'kernel:redispatch', 'kernel:causeOf', 'kernel:explain', 'kernel:events', 'kernel:head', 'kernel:owner', 'kernel:ownerRoute', 'kernel:sessions'],
+    needs: ['kernel:db', 'kernel:channelFor', 'kernel:redispatch', 'kernel:causeOf', 'kernel:explain', 'kernel:events', 'kernel:head', 'kernel:owner', 'kernel:ownerRoute', 'kernel:sessions', 'kernel:outbound', 'kernel:hold'],
+    mcpTools: MAILBOX_TOOLS,
     cli: {
       mail: {
         usage:
@@ -76,7 +126,22 @@ function mailboxInstance(kernel: KernelContext, o: MailboxOptions) {
   let box: Mailbox | undefined;
   let unsubscribe: (() => void) | undefined;
   let moving: Promise<void> = Promise.resolve();
+  const running = (): Mailbox => {
+    if (!box || kernel.stopping()) throw new MailToolError('the mailbox does not run in this daemon');
+    return box;
+  };
   return {
+    // Offered once the mailbox is on (the owner invited or joined): before that there is nobody to write to.
+    offeredTools: () => (box?.isOn() ? MAILBOX_TOOLS.map((t) => t.name) : []),
+    tools: {
+      mailbox_pals: (c: ModuleToolCall) => running().toolPals(c.turn),
+      mailbox_thread: (c: ModuleToolCall) => {
+        const a = c.args as { thread: string; pal?: string; limit?: number };
+        return running().toolThread(c.turn, { thread: a.thread, ...(a.pal ? { pal: a.pal } : {}), ...(a.limit !== undefined ? { limit: a.limit } : {}) });
+      },
+      mailbox_send: (c: ModuleToolCall) =>
+        running().toolSend({ sessionKey: c.sessionKey, ...(c.turn ? { turn: c.turn } : {}), ...(c.operationId ? { operationId: c.operationId } : {}), args: c.args as Parameters<Mailbox['toolSend']>[0]['args'] }),
+    },
     hooks: {
       onUndispatched: (a: Parameters<Mailbox['undispatched']>[0]) => box?.undispatched(a),
       onTurnCompleted: (a: { sessionKey: string; turnId: string; status: string }) => {

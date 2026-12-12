@@ -150,8 +150,8 @@ describe('the watch, live and topic tools as modules', () => {
       await w.stop();
       const resolve = (tools: string[]) => resolveConfig({ [section]: { enabled: false }, agents: { chat: { harness: 'claude-code', tools } }, defaultAgent: 'chat' }, { env: {}, baseDir: '/base', cwd: '/work' });
       expect(() => resolve(['send_message', names[0]])).toThrow(`agents.chat.tools: "${names[0]}" is a tool of module ${id}, which is off`);
-      // An unknown name's error lists the tools there are: the kernel's, then the groups that are on.
-      expect(() => resolve(['nope'])).toThrow(`agents.chat.tools: unknown tool "nope" (tools: ${TOOL_NAMES.filter((n) => !(names as readonly string[]).includes(n)).join(', ')})`);
+      // An unknown name's error lists the tools there are: the kernel's, then the groups that are on, then the agent mailbox's.
+      expect(() => resolve(['nope'])).toThrow(`agents.chat.tools: unknown tool "nope" (tools: ${[...TOOL_NAMES.filter((n) => !(names as readonly string[]).includes(n)), 'mailbox_pals', 'mailbox_thread', 'mailbox_send'].join(', ')})`);
     }
     // All five off: the kernel's own six, nothing else.
     const { listed, input } = await offered({ outputTools: true, watchTools: { enabled: false }, scheduleTools: { enabled: false }, timerTools: { enabled: false }, liveTools: { enabled: false }, topicTools: { enabled: false } }, { canLive: true });

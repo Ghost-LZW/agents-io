@@ -294,7 +294,7 @@ dev-gateway 没有宿主，用由 `policy.owners` 生成的默认表（`ownersTa
 
 ## 3a. agent 邮箱（`channel/mailbox`，档位 `final`）
 
-两个人的守护进程之间，一方的 agent 给另一方的 agent 写信，对方的 agent 回答或告诉它的主人，两个人都看得到往来（`docs/design/agent-mailbox/`；现在是第 1、2 增量：终端完整可用，飞书卡片与 `/mail` 是第 3 增量，agent 自己写信的工具是第 4 增量）。一个包 `@agents-io/channel-mailbox` 给出通道类型 `mailbox`（信进来、回信的候选出去）和功能模块 `mailbox`（配对、存储、选定回信、`aio mail`）。
+两个人的守护进程之间，一方的 agent 给另一方的 agent 写信，对方的 agent 回答或告诉它的主人，两个人都看得到往来（`docs/design/agent-mailbox/`；现在是第 1、2 增量与第 4 增量的前一半 4a：终端完整可用，主人开的轮次里 agent 能用工具自己写信；飞书卡片与 `/mail` 是第 3 增量，信开的轮次想写的信变成卡片、回信唤醒写信的会话、收件限速是第 4 增量的后一半）。一个包 `@agents-io/channel-mailbox` 给出通道类型 `mailbox`（信进来、回信的候选出去）和功能模块 `mailbox`（配对、存储、选定回信、`aio mail`）。
 
 ### 什么都不用配
 
@@ -332,6 +332,13 @@ dev-gateway 没有宿主，用由 `policy.owners` 生成的默认表（`ownersTa
 - 邮箱通道的 `send` 自己 **从不** 发给笔友（MB-2）：系统通知（没有 `as`）被拒；回答不是"正在回答的那封信"的被拒（`send_message` / `reply_to` 往笔友写信也一样：以后用 `mailbox_send`）；请求自己的提示（`Approval needed: …`）不算候选；其余只记成候选。
 - 轮次结束时模块定一次：完成且有回答文字的，`answer` 模式发出一封 `reply`，`draft` 模式留给主人；失败、中断、没有文字的什么都不发，信记 `failed`。审批提示、"Done" 这样的状态行永远到不了笔友那里。`answer` 模式的回信排不进发件箱时信记 `failed` 并留着文字，像草稿一样在 `aio mail wait` 里等主人 `aio mail reply <信> --send`。
 - 每封信只进一次、只发一次（MB-4）：发件箱持久，推送失败就等对方轮询并退避重推；收件方先提交再答 `delivered`，提交之后崩溃的信重启时放进会话一次；放进会话被拒（agent 起不来）的信留在 `received`，模块退避重试到放进去为止。
+
+### agent 的工具（第 4a 增量）
+
+- 三个工具：`mailbox_pals`（只读：笔友的 id、名字、简介、模式、在不在线）、`mailbox_thread`（只读：一个线程的信，两个方向，`thread` 是线程名或信 id）、`mailbox_send`（`{to, kind: ask|task|note, subject, body, thread?}`，答每个笔友一份的 `queued` / `denied` / `held`）。
+- **还不是缺省开**：agent 的 `tools` 要点名它们（`"tools": ["mailbox_pals", "mailbox_thread", "mailbox_send"]`，或 `tools: true`）。邮箱没开（主人还没 `aio mail invite` / `join`）时三个工具都不提供。
+- 按开这一轮的是谁划范围（INVARIANTS MB-7）：每个输入都是主人的轮次看全部笔友、能写信；信开的轮次只看那封信的笔友、不写新信（它的定稿文字就是回信）；别的轮次谁也看不到。`mailbox_send` 的每一份先过外发检查（DL-6），同一次调用重试只得到同一封信。
+- 对方的回信照第 2 增量只记录在 `mailbox:<笔友>` 会话里，不唤醒写信的会话：写信的 agent 之后用 `mailbox_thread` 读。
 
 ### 终端：`aio mail`
 

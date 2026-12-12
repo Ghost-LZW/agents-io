@@ -62,6 +62,10 @@ export interface Side {
   explained: Map<string, { matched: { bindingId: string; source: string; on: string; sessionKey?: string }[] }>;
   /** Whether the ingress leaves emitted letters to `onUndispatched` (default true); false: a deployment rule took them. */
   undispatch: { on: boolean };
+  /** How the fake kernel's outbound check answers (DL-6); default `allow`. */
+  verdict: { next: 'allow' | 'deny' | { hold: true; reason?: string } };
+  /** The sends the fake kernel's `hold` settled. */
+  holds: { route: ReplyRoute; operationId: string; sessionKey: string; reason?: string }[];
   /** The URL of its listener. */
   url(): string;
   stop(): Promise<void>;
@@ -73,6 +77,8 @@ export async function side(entry: Partial<MailboxChannelEntry> = {}, o: { dir?: 
   const refuse = { next: 0, tries: 0 };
   const explained: Side['explained'] = new Map();
   const undispatch = { on: true };
+  const verdict: Side['verdict'] = { next: 'allow' };
+  const holds: Side['holds'] = [];
   const dir = o.dir ?? tmp();
   const db = o.db ?? new DatabaseSync(':memory:');
   const settings = resolveMailbox({ type: 'mailbox', listen: { host: '127.0.0.1', port: 0 }, ...entry });
@@ -98,6 +104,11 @@ export async function side(entry: Partial<MailboxChannelEntry> = {}, o: { dir?: 
     ownerRoute: () => o.ownerRoute ?? null,
     sessions: { agentOf: () => 'default' },
     stopping: () => false,
+    outbound: async () => verdict.next,
+    hold: (route: ReplyRoute, a: { operationId: string; sessionKey: string; reason?: string }) => {
+      holds.push({ route, ...a });
+      return { status: 'held' as const };
+    },
     causeOf: (k: string, turnId: string) => (hops.has(`${k}/${turnId}`) ? { hop: hops.get(`${k}/${turnId}`)! + 1, chain: `chain-${turnId}` } : undefined),
     explain: (inputId: string) => (explained.has(inputId) ? { ok: true, value: { inputId, tableVersions: [], ...explained.get(inputId)! } } : { ok: false, code: 'unknown_input', message: 'no record' }),
     redispatch: async (item: InboundItem, r: { session?: { key: string } | string; on?: 'dispatch' | 'context' }) => {
@@ -161,6 +172,8 @@ export async function side(entry: Partial<MailboxChannelEntry> = {}, o: { dir?: 
     refuse,
     explained,
     undispatch,
+    verdict,
+    holds,
     send: (route, text, x = {}) => adapter.send(route, { text }, { operationId: x.operationId ?? `op_${++n}`, ...(x.as === null ? {} : { as: x.as ?? 'session:mailbox:x' }), ...(x.cause ? { cause: x.cause } : {}) }),
     url: () => (box.status() as { url: string }).url,
     stop: async () => {

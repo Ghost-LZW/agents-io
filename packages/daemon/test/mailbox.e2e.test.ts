@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { MailboxStore } from '@agents-io/channel-mailbox';
 import { cli } from './cli-helpers.js';
 import { daemon, type World } from './helpers.js';
+import { mcpCall, mcpTools } from './output-tools-helpers.js';
 
 /*
  * The agent mailbox end to end (docs/design/agent-mailbox §14.4): two daemons on one machine, each
@@ -156,5 +157,59 @@ describe('aio mail: two daemons on one machine', () => {
     expect(log.filter((e) => e.body.t === 'input.admitted')).toHaveLength(1);
     expect(log.filter((e) => e.body.t === 'turn.started')).toHaveLength(1);
     expect((await read(b, id)).filter((l) => l.dir === 'in')).toHaveLength(1);
+  }, 60_000);
+});
+
+describe('the agents\' mailbox tools: two daemons on one machine', () => {
+  it('an owner turn\'s agent lists its pals and writes with mailbox_send; the other owner sends the draft; the same agent reads the answer with mailbox_thread #MB-7 #CF-6', async () => {
+    const holder: { a?: World } = {};
+    const calls: Record<string, { isError: boolean; text: string }> = {};
+    const tools = ['mailbox_pals', 'mailbox_thread', 'mailbox_send'];
+    const a = await daemon({
+      raw: { ...listen().raw, agents: { chat: { harness: 'claude-code', tools } }, defaultAgent: 'chat' },
+      script: async (t) => {
+        const said = t.inputs.map((i) => (i.content[0] as { text?: string }).text ?? '').join(' ');
+        const mcp = holder.a!.harness.sessions.filter((s) => !s.args.sessionKey.startsWith('mailbox:')).at(-1)!.args.mcp;
+        if (said === 'list') calls.list = { isError: false, text: JSON.stringify(await mcpTools(mcp)) };
+        if (said === 'write') {
+          calls.pals = await mcpCall(mcp, 'mailbox_pals', {}, 'c_pals');
+          calls.send = await mcpCall(mcp, 'mailbox_send', { to: 'bob', kind: 'ask', subject: 'Review on Monday?', body: 'Can your side review the draft on Monday?' }, 'c_send');
+        }
+        if (said === 'read') calls.read = await mcpCall(mcp, 'mailbox_thread', { thread: 'review-on-monday' }, 'c_read');
+        t.emit({ t: 'text.snapshot', text: 'ok', final: true }, { audience: 'answer' });
+      },
+    });
+    holder.a = a;
+    const b = await daemon(listen());
+    const owner = { channelUserId: 'alice', evidence: 'platform_signed' as const };
+    // Before any pairing the mailbox is off: its tools are not offered.
+    await a.chat.inject({ sender: owner, text: 'list' });
+    await untilAsync(async () => calls.list);
+    expect(JSON.parse(calls.list!.text)).toEqual([]);
+    await pair(a, b, ['Alice', 'Bob']);
+
+    await a.chat.inject({ sender: owner, text: 'write' });
+    await untilAsync(async () => calls.send);
+    expect(calls.pals!.isError).toBe(false);
+    expect(JSON.parse(calls.pals!.text).pals.map((p: { id: string }) => p.id)).toEqual(['bob']);
+    expect(calls.send!.isError).toBe(false);
+    const id = (JSON.parse(calls.send!.text) as { letters: { id: string; state: string }[] }).letters[0]!.id;
+    expect(JSON.parse(calls.send!.text).letters).toEqual([{ id, to: 'bob', state: 'queued' }]);
+
+    // B's agent drafts in mailbox:alice; B's owner sends it as is.
+    const draft = await json<{ type: string; id: string; draft: string }>(b, 'wait', '--timeout', '15');
+    expect(draft).toMatchObject({ type: 'draft', id });
+    expect(draft.draft).toContain("[Letter from Alice's agent (chat) · ask");
+    expect((await mail(b, 'reply', id, '--send')).code).toBe(0);
+    await untilAsync(async () => (await read(a, 'review-on-monday')).find((l) => l.dir === 'in' && l.kind === 'reply'));
+
+    await a.chat.inject({ sender: owner, text: 'read' });
+    await untilAsync(async () => calls.read);
+    const letters = (JSON.parse(calls.read!.text) as { letters: { dir: string; kind: string; body: string }[] }).letters;
+    expect(letters.map((l) => [l.dir, l.kind])).toEqual([
+      ['out', 'ask'],
+      ['in', 'reply'],
+    ]);
+    expect(letters[1]!.body).toBe(draft.draft);
   }, 60_000);
 });

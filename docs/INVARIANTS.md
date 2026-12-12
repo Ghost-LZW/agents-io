@@ -112,6 +112,7 @@
 > 2026-12-12: RF-24, IN-11 and F4, a wake's standing is decided when the item is queued: the sender's standing as authenticated then is stored with the item (`listen_items.standing`) and delivery reads only that; no name or prefix of an item's `from` grants anything (a stranger on a channel named `host` or `role`, a tell sent from a restricted turn and delivered after its sender regained standing, both went in as the owner); `role`, `host`, `session`, `cli`, `config`, `system`, `timer` and `run` are reserved channel ids (`CORE_CHANNEL_IDS`); a message typed into a running turn (IN-11) is one of that turn's inputs as policy sees them, so a wake typed ahead carries its hop on and `maxHops` holds.
 > 2026-12-12: RF-24 added, wake on tell (feature `reach.wake`, decisions 44 and 85, docs/HOSTS.md §4.35): a tell, an ask, a session event or a role card to a session with no live listener and no recent pull goes in as its input (a turn when idle, its next input point when busy), on the owner's behalf when the owner's side sent it; a listening session keeps its pull; `listen.hold` (`aio listen hold on|off`) keeps them for a pull; the loop guards are unchanged. RF-16's "queued when no listener" now holds only for a session that holds or is not wakeable.
 > 2026-12-12: SI-12 added, a role is an address and is handed over in one step (features `session.role.address`, `session.role.handover`, `session.role.card`, docs/HOSTS.md §4.32b): `role:<label>` reaches the role's live holder (tell, ask, a rule's agent target, a binding's `session: { role }`), held while none holds it; `session.role.handover` moves the role, the old holder's waits, listeners, queued items and the sessions it led to the successor and retires it; a role's card (scope, handoff) is sent to every session given the role. SI-11 now names the holder's handover as the one way a session changes a role.
+> 2026-12-12: MB-7 added, the agent mailbox's tools (`docs/design/agent-mailbox/` §7.4, §18.3, increment 4a): `mailbox_pals`, `mailbox_thread`, `mailbox_send`, offered once the mailbox is on to an agent whose `tools` names them (not on by default yet). A turn the owner started sees every pal and writes letters, each through the outbound check (DL-6); a letter's turn sees only its own pal and writes none; any other turn sees nobody.
 > 2026-12-11: RQ-8, IR-1, IR-3 and IR-5, one answering tool (decision 86): who answers a request is decided by IO rules only, and every agent answers the same way. An appointment is an ordinary rule whose step gives an agent `standing: "answer"` (one with sessions and agents becomes two rules); no review token is minted; `request.appointed.reply`, the MCP tool `reply_appointed_request` (the name in `agents.<n>.tools` now means `answer_request`), `aio request reply` and `aio appoint` are gone; `appointments.list|add|remove` stay one release as aliases over such rules; rows older versions wrote for appointments are rewritten as ordinary rules at start.
 >
 > 用途：改动 agents-io 的人或 agent 用它判断"这个改动有没有打破某个承诺"。新增承诺先写进这里，再写测试；测试改名时同步改这里。
@@ -1542,7 +1543,7 @@
 
 ## 12d. agent 邮箱（MB）
 
-`docs/design/agent-mailbox/`：两个人各自的守护进程之间，agent 给对方的 agent 写信（新包 `channel/mailbox`：通道类型与功能模块 `mailbox`，`aio mail`）。第 1、2 增量（§15）：配对、`http` 推送与长轮询发件箱、信进来、轮次结束时选定那一封回信、`draft` / `answer` / `context` 三种模式、每个笔友一个会话、终端的审批去处。卡片、`/mail`、`confirm` 模式与 `maxHop` 扣留（第 3 增量）、agent 工具（第 4 增量，带 MB-7）还没有。
+`docs/design/agent-mailbox/`：两个人各自的守护进程之间，agent 给对方的 agent 写信（新包 `channel/mailbox`：通道类型与功能模块 `mailbox`，`aio mail`）。第 1、2 增量（§15）：配对、`http` 推送与长轮询发件箱、信进来、轮次结束时选定那一封回信、`draft` / `answer` / `context` 三种模式、每个笔友一个会话、终端的审批去处。卡片、`/mail`、`confirm` 模式与 `maxHop` 扣留（第 3 增量）还没有；agent 工具（第 4 增量）先做了 4a（`mailbox_pals`、`mailbox_thread`、`mailbox_send`，带 MB-7，§18.3），审批卡片、回信唤醒写信的会话与收件限速还没有。
 
 ### MB-1 信是 agent 的输入：永远不是人，不是主人
 
@@ -1587,6 +1588,13 @@
 - **测试**：标签 `#MB-6`；`channel/mailbox/test/mailbox.test.ts` "the sender comes from the token only: a from in the letter is dropped; a removed pal's token is refused at once"。
 - **状态**：有测试。
 
+
+### MB-7 主人没开的轮次只读它在答的那几封信的笔友的线程，也不写新信
+
+- **承诺**：agent 工具 `mailbox_pals`、`mailbox_thread`、`mailbox_send` 按开这一轮的是谁划范围：每个输入都是主人的（主体带 `owner` 标签、不是 agent 的输入）才是主人开的轮次，它看全部笔友、读全部线程、能写信；信开的轮次只看、只读输入里那几封信的笔友（`channelContext.senderId`），不写新信（它的回信是轮次的定稿文字，MB-2）；别的轮次（陌生人、混着信的主人轮次、没有输入）谁也看不到、什么都读不了、不写。`mailbox_send` 写的每一份先过外发检查（DL-6）：`deny` 答 `denied`、什么都不排；宿主扣下（U20）以 `KernelContext.hold` 结算、答 `held`、什么都不排；同一次调用（同一 `operationId`）重试只得到同一封信（MB-4）。信记下写它的会话。邮箱还没开（主人没邀请也没加入）时三个工具都不提供。
+- **实现**：`channel/mailbox/src/mailbox.ts` `isOwnerTurn`、`toolScope`、`toolPals`、`toolThread`、`toolSend`、`MailToolError`；`channel/mailbox/src/feature.ts` `MAILBOX_TOOLS`、`offeredTools`、`tools`。
+- **测试**：标签 `#MB-7`；`channel/mailbox/test/mailbox-tools.test.ts` "an owner turn is one whose every input is the owner's; a letter, a stranger, a mix or none is not"、"an owner turn sees every pal and writes a letter the pal's agent gets; a retried call writes it once"、"a letter's turn sees only its pal, reads only that pal's threads, and writes no new letter; a stranger's turn sees nobody"、"every letter a tool writes passes the outbound check: denied and held ones are never queued"（`#DL-6`）；`packages/daemon/test/mailbox.e2e.test.ts` "an owner turn's agent lists its pals and writes with mailbox_send; the other owner sends the draft; the same agent reads the answer with mailbox_thread"（两个真的网关，经 MCP 端点调用）。
+- **状态**：有测试。信开的轮次想写的别的信还不能变成"发送 / 丢弃"卡片（§8.2 规则 2 的卡片随第 3、4 增量），现在直接拒绝。
 
 ## 12e. 客户端界面（CL）
 
