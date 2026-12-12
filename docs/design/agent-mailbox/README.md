@@ -104,7 +104,7 @@ The mailbox needs no config entry and no restart:
 
 - The composition root runs the `mailbox` channel with the implicit entry `{ "type": "mailbox", "account": "me" }` whenever the config names no `mailbox` entry (§9.4). The adapter and the module idle: no listener, no port, no tools answer anything but "no pals yet".
 - The owner's **first** `/mail invite`, `/mail join <link>`, `aio mail invite` or `aio mail join <link>` (or the agent's `mailbox_join` in an owner turn) turns it on: the module writes `enabled`, its mailbox id and its card (name, bio) to its own table `module_mailbox_me`, and starts the listener on port 7445 (the next free port up to 7454 when that one is taken; the answer names it). After a restart the module reads `module_mailbox_me` and starts the listener again.
-- The card: name from the owner's display name as the owner's chat shows it, else the host name; bio empty. `/mail name <name> [bio]` or `aio mail name <name> [--bio <bio>]` changes it; pals get the change in a `pal` event (§3.2).
+- The card uses the configured `name`, then the name saved by `/mail name <name> [bio]` or `aio mail name <name> [--bio <bio>]`, then the owner's display name, finally the short host name. An embedding chat can supply the display name with `box.setOwnerName(name: string): void`; a nonblank fallback is saved separately across restarts. Pals get changes in a `pal` event (§3.2).
 
 A written entry is an optional override (§12), for a fixed port, a `publicUrl` behind a proxy,
 `listen: false`, or `enabled: false` to keep the feature off:
@@ -174,7 +174,7 @@ updates the pal's `reachable` flag, and polling works whichever side is reachabl
 | token | the side that checks it | `mbx_` + 256 bits base64url | `Authorization: Bearer` on every request; the checker stores only its SHA-256 |
 
 Tokens a side presents are in `<stateDir>/tokens.json` (mode 0600); the ones it checks are hashed in
-`module_mailbox_pals`. Name at most 40 characters, bio 80. A side's name, bio and `addrs` travel in
+`module_mailbox_pals`. Name at most 40 characters, bio 80. Cards and pal records carry an optional `machine` (host name, at most 255 characters); older peers can omit it. `box.set(palId, { name })` (`aio mail rename`) sets a local alias that survives card changes and re-pairing. On upgrade, a previous short host name matching the advertised machine can be refreshed; other differing names are retained as possible aliases. A side's name, machine, bio and `addrs` travel in
 `pal` events (`state: "updated"`) whenever they change, so a new port or `publicUrl` reaches every pal
 without re-pairing; a pal that cannot be pushed to gets it on its next poll.
 
