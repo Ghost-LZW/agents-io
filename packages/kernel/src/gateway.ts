@@ -8912,9 +8912,10 @@ ${a.summary}` }],
     // A compatible instance can resume this conversation on the same machine.
     // Store only the native id, in the same transaction as config.changed.
     const losesContext = hasContext && !sameInstance && natives[after.harness] === undefined;
-    const carry = !sameInstance && !kindChanged && before && a.newContext !== true &&
-      (after.kind === 'claude-code' || after.kind === 'codex') &&
-      this.capsKnown(key, after.harness)?.resume !== false
+    // A target not yet probed inherits its kind's current capability. Pane
+    // drivers resume via the executor even when the observer cannot itself.
+    const canResume = terminalLive || (this.capsKnown(key, after.harness)?.resume ?? (before && this.capsKnown(key, before.harness)?.resume));
+    const carry = losesContext && !kindChanged && before && a.newContext !== true && canResume
       ? natives[before.harness] ?? this.continuedNativeOf(key, before.harness) : undefined;
     if (a.newContext === false && hasContext && (kindChanged || (losesContext && !carry)))
       no(
