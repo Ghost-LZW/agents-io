@@ -168,6 +168,8 @@ export type ResolvedName =
       catalog?: string;
       /** `catalog`: the provider its requests go through, as saved defaults name it (`catalogProviderKey`). */
       provider?: string;
+      /** `catalog`: the machine's provider the name starts with, by its id there, when its resolver says one (`{kind: "provider", id}`). */
+      machineProvider?: string;
       ready: boolean;
       why?: string;
     }
@@ -224,6 +226,7 @@ export function resolveName(raw: string, machine: string, names: readonly Config
       kind: e.harness,
       catalog: e.name,
       provider: catalogProviderKey(e.provider),
+      ...(machineProviderOf(e.provider) !== undefined ? { machineProvider: machineProviderOf(e.provider) } : {}),
       ready: e.ready !== false,
       ...(e.ready === false ? { why: e.why ?? 'its catalog says so' } : {}),
     };
@@ -254,17 +257,33 @@ export const mayBeCatalog = (raw: string): boolean => !/^(preset|instance|id):/.
  */
 export function catalogProviderKey(v: unknown): string {
   const p = providerOf(v).provider;
+  const own = machineProviderOf(v);
+  if (own !== undefined) return own;
   if (p?.kind === 'endpoint') return `endpoint:${p.name ?? ''}`;
   if (p?.kind === 'login') return 'login';
   return 'catalog';
 }
 
-/** A catalog entry's `provider` as `models` passes it on (`CatalogProvider`), when it has that shape: a kind and a name, nothing else. */
+/**
+ * A catalog entry's `provider` as `models` passes it on (`CatalogProvider`), when it has that shape: a kind and a name,
+ * and for a machine's own provider (`kind: "provider"`) its id there, nothing else.
+ */
 function providerOf(v: unknown): { provider?: CatalogProvider } {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return {};
   const { kind, name } = v as { kind?: unknown; name?: unknown };
   if (typeof kind !== 'string' || !kind || kind.length > 32) return {};
-  return { provider: { kind, ...(typeof name === 'string' && name && name.length <= 200 ? { name } : {}) } };
+  const id = machineProviderOf(v);
+  return { provider: { kind, ...(typeof name === 'string' && name && name.length <= 200 ? { name } : {}), ...(id !== undefined ? { id } : {}) } };
+}
+
+/**
+ * The machine's provider a catalog entry runs on (`{kind: "provider", id}`, xm's catalog filled from what the machines
+ * report): its id as that machine reported it, started as `session.create`'s `provider` is; undefined for any other.
+ */
+export function machineProviderOf(v: unknown): string | undefined {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
+  const { kind, id } = v as { kind?: unknown; id?: unknown };
+  return kind === 'provider' && typeof id === 'string' && id.length > 0 && id.length <= 1024 && !/[\u0000-\u001f\u007f]/.test(id) ? id : undefined;
 }
 
 /** A catalog entry's own roles' models (`RunAliases`) as `models` passes them on: only roles and ids of that shape. */

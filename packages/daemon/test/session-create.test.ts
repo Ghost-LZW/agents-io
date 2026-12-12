@@ -34,7 +34,7 @@ const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
 const placedEvents = (events: SessionEvent[]) => events.filter((e) => e.body.t === 'session.placed');
 
 /** A module that provides another machine, `box-a` (as the executors module does), with a fake harness there and the queries a create asks. */
-function boxA(o: { state?: 'ready' | 'away'; features?: string[]; refuseCwd?: boolean; providers?: Record<string, unknown>[] } = {}) {
+function boxA(o: { state?: 'ready' | 'away'; features?: string[]; refuseCwd?: boolean; providers?: Record<string, unknown>[]; catalog?: Record<string, unknown>[] } = {}) {
   const asked: Record<string, unknown>[] = [];
   const opened: HarnessOpenArgs[] = [];
   // Binds a native session (as a real harness does), then echoes.
@@ -79,6 +79,7 @@ function boxA(o: { state?: 'ready' | 'away'; features?: string[]; refuseCwd?: bo
           },
           query: async (_m: string, op: string, args: Record<string, unknown>) => {
             if (op === 'providers.list') return { at: 1, providers: [...(o.providers ?? [])] };
+            if (op === 'models.list' && o.catalog) return { source: { state: 'ok' }, models: [...o.catalog] };
             if (op === 'providers.candidates') return { at: 2, candidates: [{ path: '~/.claude-work', kind: 'claude-code', shape: 'config-home', id: 'claude-code:~/.claude-work', from: ['dir:~'], access: 'none' }].filter((c) => args.kind === undefined || c.kind === args.kind) };
             asked.push(args);
             if (o.refuseCwd) throw Object.assign(new Error(`cwd "${String(args.cwd)}" is outside this machine's cwdRoots (/srv)`), { code: 'cwd_refused', detail: { reason: 'outside_roots', path: args.cwd } });
@@ -687,6 +688,31 @@ describe('session.create settings (features harness.settings, settings.defaults,
     const c2 = await w2.client();
     expect((await frame(c2, { type: 'providers', machine: 'box-a' })).error).toMatchObject({ code: 'unsupported', detail: { reason: 'executor_too_old' } });
     expect((await frame(c2, { type: 'session.create', opId: 'pv-4', machine: 'box-a', provider: 'claude-code:~/.claude' })).error).toMatchObject({ code: 'unsupported', detail: { reason: 'executor_too_old' } });
+  });
+
+  it("a catalog name its machine's resolver says runs on one of that machine's providers starts with it (xm's catalog filled from what the machines report) #session.create.provider #models", async () => {
+    const providers = [
+      { id: 'claude-code:~/.config/claude', kind: 'claude-code', home: '~/.config/claude', via: ['found'], access: 'gateway', model: 'gw-model', models: { state: 'ok', ids: [{ id: 'gw-model' }] } },
+      { id: 'codex:~/.codex', kind: 'codex', home: '~/.codex', via: ['home'], access: 'subscription' },
+    ];
+    const catalog = [
+      { name: 'gw-model', harness: 'claude-code', model: 'gw-model', provider: { kind: 'provider', id: 'claude-code:~/.config/claude' } },
+      { name: 'gone-model', harness: 'claude-code', model: 'gone-model', provider: { kind: 'provider', id: 'claude-code:~/gone' } },
+    ];
+    const g = boxA({ features: ['query', 'models', 'run.provider', 'providers'], providers, catalog });
+    const w = await daemon({ raw: granted(['box-a'], '*'), moduleRegistry: new ModuleRegistry([...builtinModules.modules, g.module]) });
+    const c = await w.client();
+    await frame(c, { type: 'providers', machine: 'box-a' });
+    // models.list passes the provider on with its id.
+    const models = await frame(c, { type: 'models', machine: 'box-a' });
+    expect((models.value as { models: Record<string, unknown>[] }).models.find((m) => m.name === 'gw-model')).toMatchObject({ source: 'catalog', provider: { kind: 'provider', id: 'claude-code:~/.config/claude' } });
+    const placed = await frame(c, { type: 'session.create', opId: 'cp-1', machine: 'box-a', model: 'gw-model', input: text('hi') });
+    expect(placed.ok).toBe(true);
+    await until(() => g.opened.length > 0);
+    // (Its model is what the machine's resolver gives it there, at the open: the fake executor resolves none.)
+    expect(g.opened[0]!.run).toMatchObject({ provider: 'claude-code:~/.config/claude' });
+    // One the machine no longer reports is refused, naming the model.
+    expect((await frame(c, { type: 'session.create', opId: 'cp-2', machine: 'box-a', model: 'gone-model' })).error).toMatchObject({ code: 'provider_unknown', detail: { model: 'gone-model', provider: 'claude-code:~/gone' } });
   });
 
   it("a machine's provider candidates for the owner alone, asked of an executor that answers them #providers.candidates #HS-3", async () => {

@@ -104,14 +104,17 @@ export const hasRunSettings = (run: { settings?: Readonly<Record<string, unknown
   !!run && (Object.keys(run.settings ?? {}).length > 0 || Object.keys(run.env ?? {}).length > 0);
 
 /**
- * Where a catalog name's requests go, as its resolver says it (`models.list`, shown only): an
- * endpoint (`kind: "endpoint"`, by the name its catalog gives it) or the machine's own sign-in of the
- * harness (`kind: "login"`). Never an address or a key.
+ * Where a catalog name's requests go, as its resolver says it (`models.list`): an endpoint
+ * (`kind: "endpoint"`, by the name its catalog gives it), the machine's own sign-in of the harness
+ * (`kind: "login"`), or one of the machine's own providers (`kind: "provider"`, by its `id`), which
+ * a session of the name starts with. Never an address or a key.
  */
 export const CatalogProvider = Type.Object(
   {
     kind: Type.String({ minLength: 1, maxLength: 32 }),
     name: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
+    /** `kind: "provider"`: a provider of the machine itself, by the id it reported (feature `providers`), which the session starts with. */
+    id: Type.Optional(Type.String({ minLength: 1, maxLength: 1024 })),
   },
   { additionalProperties: true },
 );

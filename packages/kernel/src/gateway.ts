@@ -17959,16 +17959,21 @@ ${a.summary}` }],
         if (own.env) run.env = own.env;
       }
       // Feature `session.create.provider` (decision 84): the owner's choice of config home and settings file, checked by the machine at the open.
-      if (args.provider !== undefined) {
-        if (!owner || clientId !== undefined) return refusal('launch_not_allowed', "only the owner chooses a new session's provider", { fields: ['provider'] });
+      // A catalog name its machine's resolver says runs on one of that machine's providers (`provider: {kind: "provider", id}`,
+      // a catalog filled from what the machines report) starts with that provider, for whoever may run the name.
+      const fromCatalog = args.provider === undefined && model?.ok ? model.machineProvider : undefined;
+      const wanted = args.provider ?? fromCatalog;
+      if (wanted !== undefined) {
+        if (args.provider !== undefined && (!owner || clientId !== undefined)) return refusal('launch_not_allowed', "only the owner chooses a new session's provider", { fields: ['provider'] });
+        const field = args.provider !== undefined ? { fields: ['provider'] } : { model: args.model };
         const execFeatures = local ? (child?.features ?? []) : (m.features ?? []);
-        if (!execFeatures.includes(EXEC_FEATURES.provider)) return refusal('unsupported', `${local ? "this machine's local executor" : `${machine}'s aio-exec`} is older: it starts no provider (update it there)`, { fields: ['provider'], reason: 'executor_too_old', machine });
+        if (!execFeatures.includes(EXEC_FEATURES.provider)) return refusal('unsupported', `${local ? "this machine's local executor" : `${machine}'s aio-exec`} is older: it starts no provider (update it there)`, { ...field, reason: 'executor_too_old', machine });
         const known = this.seenProviders(machine)?.providers;
-        const p = known?.find((x) => x.id === args.provider);
+        const p = known?.find((x) => x.id === wanted);
         const kindKey = acpInstanceFlavor(harness) ?? harness.kind;
-        if (known && !p) return refusal('provider_unknown', `no provider ${args.provider} on ${machine} (aio providers --on ${machine})`, { fields: ['provider'], provider: args.provider, machine });
-        if (p && p.kind !== kindKey) return refusal('provider_other_harness', `${args.provider} is a provider of ${p.kind}; the session runs ${kindKey}`, { fields: ['provider'], provider: args.provider, kind: p.kind });
-        run.provider = args.provider;
+        if (known && !p) return refusal('provider_unknown', `no provider ${wanted} on ${machine} (aio providers --on ${machine})`, { ...field, provider: wanted, machine });
+        if (p && p.kind !== kindKey) return refusal('provider_other_harness', `${wanted} is a provider of ${p.kind}; the session runs ${kindKey}`, { ...field, provider: wanted, kind: p.kind });
+        run.provider = wanted;
       }
       if (owner && clientId === undefined) {
         const kindKey = acpInstanceFlavor(harness) ?? harness.kind;
