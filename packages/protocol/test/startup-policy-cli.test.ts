@@ -23,18 +23,21 @@ describe('startup-policy-cli helpers', () => {
       trust: 'clear',
       bypassWarning: 'auto',
       apiKey: 'ask',
+      hooks: 'ask',
       clearTrustRoots: true,
     });
     expect(p2).toEqual({
       cosmetic: 'auto',
       bypassWarning: 'auto',
       apiKey: 'ask',
+      hooks: 'ask',
     });
 
     const p3 = applyStartupPolicyUpdate(p2, {
       cosmetic: 'clear',
       bypassWarning: 'clear',
       apiKey: 'clear',
+      hooks: 'clear',
     });
     expect(p3).toBeUndefined();
     expect(normalizeStartupPolicy({})).toBeUndefined();
@@ -60,6 +63,7 @@ describe('startup-policy-cli helpers', () => {
         cosmetic: 'auto',
         bypassWarning: 'ask',
         apiKey: 'auto',
+        hooks: 'auto',
         trustRoots: ['~/repos', '/srv/app'],
       }),
     ).toBe(
@@ -68,6 +72,7 @@ describe('startup-policy-cli helpers', () => {
         'cosmetic: auto',
         'bypassWarning: ask',
         'apiKey: auto',
+        'hooks: auto',
         'trustRoots: ~/repos, /srv/app',
       ].join('\n'),
     );

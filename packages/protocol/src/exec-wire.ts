@@ -1026,6 +1026,8 @@ export const PaneStartupPolicySchema = Type.Object(
     bypassWarning: Type.Optional(Type.Union([Type.Literal('ask'), Type.Literal('auto')])),
     /** Custom API-key confirmation: `"auto"` (only when injected by agents-io) or `"ask"` (always ask). */
     apiKey: Type.Optional(Type.Union([Type.Literal('ask'), Type.Literal('auto')])),
+    /** Codex's "Hooks need review" (hooks in its home not trusted yet): `"auto"` (default: "Trust all and continue") or `"ask"`. */
+    hooks: Type.Optional(Type.Union([Type.Literal('ask'), Type.Literal('auto')])),
   },
   { additionalProperties: false },
 );

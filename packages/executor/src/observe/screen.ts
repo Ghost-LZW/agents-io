@@ -84,7 +84,7 @@ const CODEX_PICKER_TITLE = /^\s*(?:Select Model(?:\s+and\s+Effort)?|Resume a pre
 const CODEX_OVERLAY = /(?:\bT\s+R\s+A\s+N\s+S\s+C\s+R\s+I\s+P\s+T\b|^\s*(?:Select Model(?:\s+and\s+Effort)?|Resume a previous session|Select a session|Select Approval(?:\s+Mode)?|Select Permissions?|Select Personality|Select Reasoning Effort|Switch Account)\s*$|⇧←)/i;
 /** Of the overlays, the one that points at a question waiting elsewhere (`⇧← pending question`): the rest are Codex's own navigation. */
 const CODEX_PENDING = /⇧←/;
-const CODEX_PROMPT_TITLE = /^(?:Would you like to\b|Do you trust\b|Trust this folder\?|Update available\b|Question\s+\d+\/\d+)/i;
+const CODEX_PROMPT_TITLE = /^(?:Would you like to\b|Do you trust\b|Trust this folder\?|Hooks need review\b|Update available\b|Question\s+\d+\/\d+)/i;
 const CODEX_HISTORY_STOP = /^\s*(?:[•✗■›]|└)/;
 const CODEX_BG = /\x1b\[(?:[0-9;]*;)?48;(?:2;\d+;\d+;\d+|5;\d+)/;
 
@@ -448,7 +448,7 @@ export function boxHolds(box: string, text: string): boolean {
 
 export type MenuRole = 'allow_once' | 'allow_session' | 'deny';
 export type MenuHeld = 'persists' | 'free_text' | 'mode';
-export type PromptClass = 'trust' | 'add_dir' | 'login' | 'cosmetic' | 'bypass_warning' | 'api_key';
+export type PromptClass = 'trust' | 'add_dir' | 'login' | 'cosmetic' | 'bypass_warning' | 'api_key' | 'hooks';
 export interface ReadMenuOptions {
   cwd?: string;
 }
@@ -504,6 +504,9 @@ const LOGIN_CUE = /\b(?:select login method|choose how you want to use (?:codex|
 const LOGIN_OPTION = /^(?:sign in (?:with|another way)\b|log\s*in with\b|claude account with subscription\b|anthropic console account\b|use an api key\b)/i;
 const BYPASS_CUE = /\bBypass Permissions mode\b/i;
 const API_KEY_CUE = /\b(?:Detected a custom API key|Do you want to use this API key\?)\b/i;
+/** Codex's start-up review of hooks new or changed since they were trusted ("Hooks need review", codex-cli 0.17x). */
+const HOOKS_CUE = /^\s*Hooks need review\b/i;
+const HOOKS_TRUST_ALL = /^trust all\b/i;
 const TRUST_QUESTION = /\b(?:do you trust\b|trust this folder\b|quick safety check:.*trust)/i;
 const TRUST_YES = /^(?:yes,?\s*(?:i trust this folder|proceed|continue)|trust and continue)\.?$/i;
 const TRUST_NO = /^(?:no,?\s*(?:exit|quit|don'?t trust|cancel)|back to agent command center)\b/i;
@@ -757,6 +760,8 @@ function detectPromptClass(
   if (LOGIN_CUE.test(heading) || options.some((o) => LOGIN_OPTION.test(o.label))) return { promptClass: 'login' };
   if (BYPASS_CUE.test(heading)) return { promptClass: 'bypass_warning', elevated: true };
   if (API_KEY_CUE.test(heading)) return { promptClass: 'api_key', elevated: true };
+  // Trusted hooks run outside the sandbox (Codex says so on the screen): the card is elevated.
+  if ((HOOKS_CUE.test(header ?? '') || HOOKS_CUE.test(title)) && options.some((o) => HOOKS_TRUST_ALL.test(o.label))) return { promptClass: 'hooks', elevated: true };
   if (isAddDirTrustContent(header, title, preview, options, above)) {
     const trustDir = above ? extractAddDirPath(above) : undefined;
     return { promptClass: 'add_dir', trust: true, ...(trustDir ? { trustDir } : {}) };

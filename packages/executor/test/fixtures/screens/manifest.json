@@ -640,6 +640,39 @@
       "surfaceOutcome": "request"
     },
     {
+      "file": "codex-hooks-review.txt",
+      "harness": "codex",
+      "confirmationKind": "hook_trust",
+      "cwd": "/workspace/app",
+      "screen": "dialog",
+      "menu": {
+        "kind": "question",
+        "promptClass": "hooks",
+        "elevated": true,
+        "denyKey": "escape",
+        "options": [
+          {
+            "n": 1
+          },
+          {
+            "n": 2
+          },
+          {
+            "n": 3
+          }
+        ]
+      },
+      "cardRisk": "high",
+      "allowedDecisions": [
+        "answer",
+        "deny"
+      ],
+      "launchPolicy": {
+        "default": "auto"
+      },
+      "surfaceOutcome": "request"
+    },
+    {
       "file": "codex-idle.txt",
       "harness": "codex",
       "confirmationKind": "survey_update",

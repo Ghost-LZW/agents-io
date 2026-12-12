@@ -112,7 +112,7 @@ daemon
   aio skill     (install | status | remove) [--dir <path>] [--json]
                                                                (install, inspect, or remove the aio skill for hand-opened agents)
   aio pane      startup-policy [--local | --agent <name>] [--config <path>] [--json]
-  aio pane      startup-policy set [--local | --agent <name>] [--trust ask|auto|clear] [--cosmetic ask|auto|clear] [--bypass-warning ask|auto|clear] [--api-key ask|auto|clear] [--trust-root <path> …] [--clear-trust-roots] [--config <path>] [--json]
+  aio pane      startup-policy set [--local | --agent <name>] [--trust ask|auto|clear] [--cosmetic ask|auto|clear] [--bypass-warning ask|auto|clear] [--api-key ask|auto|clear] [--hooks ask|auto|clear] [--trust-root <path> …] [--clear-trust-roots] [--config <path>] [--json]
   aio pane      startup-policy clear [--local | --agent <name>] [--config <path>] [--json]
                                                                (read, update, or clear pane startup prompt policy for local or an agent)
 
@@ -7855,7 +7855,7 @@ async function runPaneCommand(argv: string[], env: NodeJS.ProcessEnv = process.e
   const { StartupPolicyCliError, applyStartupPolicyUpdate, formatStartupPolicy, normalizeStartupPolicy } = await import('@agents-io/protocol');
   const { writeFileAtomic } = await import('./tenants.js');
   const paneUsage =
-    'usage: aio pane startup-policy [--local | --agent <name>] [set [--trust ask|auto|clear] [--cosmetic ask|auto|clear] [--bypass-warning ask|auto|clear] [--api-key ask|auto|clear] [--trust-root <path> ...] [--clear-trust-roots] | clear] [--config <path>] [--json]';
+    'usage: aio pane startup-policy [--local | --agent <name>] [set [--trust ask|auto|clear] [--cosmetic ask|auto|clear] [--bypass-warning ask|auto|clear] [--api-key ask|auto|clear] [--hooks ask|auto|clear] [--trust-root <path> ...] [--clear-trust-roots] | clear] [--config <path>] [--json]';
   let parsed;
   try {
     parsed = parseArgs({
@@ -7870,6 +7870,7 @@ async function runPaneCommand(argv: string[], env: NodeJS.ProcessEnv = process.e
         cosmetic: { type: 'string' },
         'bypass-warning': { type: 'string' },
         'api-key': { type: 'string' },
+        hooks: { type: 'string' },
         'trust-root': { type: 'string', multiple: true },
         'clear-trust-roots': { type: 'boolean' },
         json: { type: 'boolean' },
@@ -7911,6 +7912,7 @@ async function runPaneCommand(argv: string[], env: NodeJS.ProcessEnv = process.e
     values.cosmetic !== undefined ||
     values['bypass-warning'] !== undefined ||
     values['api-key'] !== undefined ||
+    values.hooks !== undefined ||
     values['trust-root'] !== undefined ||
     values['clear-trust-roots'] === true;
   if (op !== 'set' && hasPolicyFlags) {
@@ -7973,6 +7975,7 @@ async function runPaneCommand(argv: string[], env: NodeJS.ProcessEnv = process.e
         ...(values.cosmetic !== undefined ? { cosmetic: values.cosmetic } : {}),
         ...(values['bypass-warning'] !== undefined ? { bypassWarning: values['bypass-warning'] } : {}),
         ...(values['api-key'] !== undefined ? { apiKey: values['api-key'] } : {}),
+        ...(values.hooks !== undefined ? { hooks: values.hooks } : {}),
         ...(values['trust-root'] !== undefined ? { trustRoots: values['trust-root'] } : {}),
         ...(values['clear-trust-roots'] ? { clearTrustRoots: true } : {}),
       });
@@ -8044,6 +8047,7 @@ async function runPaneCommand(argv: string[], env: NodeJS.ProcessEnv = process.e
       ...(values.cosmetic !== undefined ? { cosmetic: values.cosmetic } : {}),
       ...(values['bypass-warning'] !== undefined ? { bypassWarning: values['bypass-warning'] } : {}),
       ...(values['api-key'] !== undefined ? { apiKey: values['api-key'] } : {}),
+      ...(values.hooks !== undefined ? { hooks: values.hooks } : {}),
       ...(values['trust-root'] !== undefined ? { trustRoots: values['trust-root'] } : {}),
       ...(values['clear-trust-roots'] ? { clearTrustRoots: true } : {}),
     });

@@ -244,24 +244,60 @@ function placeSessionStart(top: Record<string, unknown>, command: string): { cha
   return { changed: true, group: list.length, handler: 0 };
 }
 
-/** Codex's trust hash of one command hook of SessionStart (its `version_for_toml` of the normalized handler). */
-export function codexHookTrustHash(command: string, timeoutSec = HOOK_TIMEOUT_SEC): string {
-  const identity = JSON.stringify({ event_name: 'session_start', hooks: [{ async: false, command, timeout: timeoutSec, type: 'command' }] });
+/** JSON with every object's keys sorted (Codex's own form of a hook's identity; also to compare two readings of a file). */
+const stable = (v: unknown): string =>
+  Array.isArray(v) ? `[${v.map(stable).join(',')}]` : isObj(v) ? `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${stable(v[k])}`).join(',')}}` : JSON.stringify(v);
+
+/** The timeout Codex gives a command hook that names none (seconds). */
+const CODEX_DEFAULT_TIMEOUT_SEC = 600;
+/** The fields of a command handler Codex's trust identity is known to hold; a handler with another is never trusted from here. */
+const CODEX_HANDLER_FIELDS = new Set(['type', 'command', 'timeout', 'async', 'statusMessage']);
+
+/** `SessionStart` → `session_start`: the event as Codex names it in a trust key and identity. */
+export const codexEventName = (event: string): string => event.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
+
+/**
+ * Codex's trust hash of one command handler (its `version_for_toml`: sha256 of the sorted JSON of
+ * `{event_name, matcher?, hooks: [the normalized handler]}`, `async` false and `timeout` 600 when not
+ * given), as codex-cli 0.175 to 0.177 write it on "Trust all". Undefined for a handler this does not
+ * know how Codex reads (not a command, another field): such a hook is never trusted from here.
+ */
+export function codexHandlerTrustHash(event: string, handler: unknown, matcher?: unknown): string | undefined {
+  if (!isObj(handler) || handler.type !== 'command' || typeof handler.command !== 'string') return undefined;
+  if (Object.keys(handler).some((k) => !CODEX_HANDLER_FIELDS.has(k))) return undefined;
+  if (handler.timeout !== undefined && !(typeof handler.timeout === 'number' && Number.isInteger(handler.timeout) && handler.timeout >= 0)) return undefined;
+  if (handler.async !== undefined && typeof handler.async !== 'boolean') return undefined;
+  if (handler.statusMessage !== undefined && typeof handler.statusMessage !== 'string') return undefined;
+  if (matcher !== undefined && typeof matcher !== 'string') return undefined;
+  const h = {
+    async: handler.async ?? false,
+    command: handler.command,
+    ...(handler.statusMessage !== undefined ? { statusMessage: handler.statusMessage } : {}),
+    timeout: handler.timeout ?? CODEX_DEFAULT_TIMEOUT_SEC,
+    type: 'command',
+  };
+  const identity = stable({ event_name: codexEventName(event), hooks: [h], ...(matcher !== undefined ? { matcher } : {}) });
   return `sha256:${createHash('sha256').update(identity).digest('hex')}`;
 }
 
-/** JSON with every object's keys sorted, to compare two readings of a file. */
-const stable = (v: unknown): string =>
-  Array.isArray(v) ? `[${v.map(stable).join(',')}]` : isObj(v) ? `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${stable(v[k])}`).join(',')}}` : JSON.stringify(v);
+/** Codex's trust hash of one command hook of SessionStart (`codexHandlerTrustHash`). */
+export function codexHookTrustHash(command: string, timeoutSec = HOOK_TIMEOUT_SEC): string {
+  return codexHandlerTrustHash('SessionStart', { type: 'command', command, timeout: timeoutSec })!;
+}
 
 const tomlKey = (s: string): string => `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
 
 /**
- * Codex's trust of our hook in `config.toml`: `[hooks.state."<key>"] trusted_hash = "<hash>"` for each
- * key. The table is replaced in place, or added at the end; the file is read before and after, and
- * written only when everything else in it reads the same. Returns whether it was written.
+ * Codex's trust of hooks in `config.toml`: `[hooks.state."<key>"] trusted_hash = "<hash>"` for each
+ * key (one hash for all, or a hash per key). The table is replaced in place, or added at the end; the
+ * file is read before and after, and written only when everything else in it reads the same. Returns
+ * whether it was written.
  */
-export function trustCodexHook(configToml: string, keys: readonly string[], hash: string): boolean {
+export function trustCodexHook(configToml: string, keys: readonly string[], hash: string): boolean;
+export function trustCodexHook(configToml: string, entries: ReadonlyMap<string, string>): boolean;
+export function trustCodexHook(configToml: string, keysOrEntries: readonly string[] | ReadonlyMap<string, string>, oneHash?: string): boolean {
+  const want = keysOrEntries instanceof Map ? new Map(keysOrEntries) : new Map((keysOrEntries as readonly string[]).map((k) => [k, oneHash!] as const));
+  const keys = [...want.keys()];
   const real = targetOf(configToml);
   const before = existsSync(real) ? readFileSync(real, 'utf8') : '';
   let parsed: Record<string, unknown>;
@@ -273,7 +309,7 @@ export function trustCodexHook(configToml: string, keys: readonly string[], hash
   const stateOf = (t: Record<string, unknown>) => (isObj(t.hooks) && isObj(t.hooks.state) ? t.hooks.state : {});
   const trusted = (t: Record<string, unknown>, k: string) => {
     const e = stateOf(t)[k];
-    return isObj(e) && e.trusted_hash === hash;
+    return isObj(e) && e.trusted_hash === want.get(k);
   };
   const todo = keys.filter((k) => !trusted(parsed, k));
   if (!todo.length) return false;
@@ -294,6 +330,8 @@ export function trustCodexHook(configToml: string, keys: readonly string[], hash
   }
   let text = before;
   for (const k of todo) {
+    const hash = want.get(k)!;
+    if (!/^sha256:[0-9a-f]{64}$/.test(hash)) throw new Error('not a trust hash: left alone');
     const header = `[hooks.state.${tomlKey(k)}]`;
     const lines = text.split('\n');
     const at = lines.findIndex((l) => l.trim() === header);
@@ -330,6 +368,44 @@ export function trustCodexHook(configToml: string, keys: readonly string[], hash
   return true;
 }
 
+/** The keys Codex may name a handler's trust by: its home as given (the default home) and canonical (`CODEX_HOME`). */
+function codexTrustKeys(configDir: string, event: string, group: number, handler: number): string[] {
+  return [...new Set([resolve(configDir), realpathSafe(configDir)])].map((d) => `${join(d, 'hooks.json')}:${codexEventName(event)}:${group}:${handler}`);
+}
+
+/**
+ * Codex's trust recorded for the hooks of a Codex home `pick` names by their command (agents-io's own,
+ * herdr's that agents-io installs), each at the place it stands now in `hooks.json`, with the hash of
+ * the handler as written: so a hook another install moved or changed is trusted again, and no other
+ * hook is (`pick` sees only the command). `hooks.json` is only read. True when `config.toml` was written;
+ * throws with a reason a person can act on.
+ */
+export function trustCodexHooksOf(configDir: string, pick: (command: string) => boolean): boolean {
+  const file = targetOf(join(configDir, 'hooks.json'));
+  if (!existsSync(file)) return false;
+  let top: unknown;
+  try {
+    top = JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    throw new Error('hooks.json is not JSON: its hooks left untrusted');
+  }
+  const events = isObj(top) && isObj(top.hooks) ? top.hooks : {};
+  const want = new Map<string, string>();
+  for (const [event, groups] of Object.entries(events)) {
+    if (!Array.isArray(groups)) continue;
+    groups.forEach((grp, g) => {
+      if (!isObj(grp) || !Array.isArray(grp.hooks)) return;
+      grp.hooks.forEach((handler, i) => {
+        if (!isObj(handler) || typeof handler.command !== 'string' || !pick(handler.command)) return;
+        const hash = codexHandlerTrustHash(event, handler, grp.matcher);
+        if (hash) for (const k of codexTrustKeys(configDir, event, g, i)) want.set(k, hash);
+      });
+    });
+  }
+  return want.size > 0 && trustCodexHook(join(configDir, 'config.toml'), want);
+}
+
+
 /** Install the hook in one home; true when a file changed. Throws with a reason a person can act on. */
 export function installSessionHook(h: SessionHookHome, script: string): boolean {
   const command = sessionHookCommand(script, h.hook);
@@ -348,7 +424,7 @@ export function installSessionHook(h: SessionHookHome, script: string): boolean 
     if (h.hook === 'codex') {
       // Trusted first: a hook Codex does not trust is never left in its hooks.json (it would ask about it at each start).
       // Codex names the hooks file by its home as given when it is the default, canonical when CODEX_HOME names it.
-      const keys = [...new Set([resolve(h.configDir), realpathSafe(h.configDir)])].map((d) => `${join(d, 'hooks.json')}:session_start:${r.group}:${r.handler}`);
+      const keys = codexTrustKeys(h.configDir, 'SessionStart', r.group, r.handler);
       trusted = trustCodexHook(join(h.configDir, 'config.toml'), keys, codexHookTrustHash(command));
     }
     return r.changed;
