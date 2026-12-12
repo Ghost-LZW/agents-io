@@ -32,6 +32,7 @@ export type RetentionKeep =
   | 'channel'
   | 'keep_listed'
   | 'retiring'
+  | 'parked'
   | 'running'
   | 'running_unknown'
   | 'open_request'

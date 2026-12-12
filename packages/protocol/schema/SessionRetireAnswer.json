@@ -21,6 +21,10 @@
         {
           "const": "handing_off",
           "type": "string"
+        },
+        {
+          "const": "parked",
+          "type": "string"
         }
       ]
     },
@@ -157,6 +161,65 @@
           "type": "string"
         },
         "message": {
+          "type": "string"
+        }
+      }
+    },
+    "parked": {
+      "additionalProperties": true,
+      "type": "object",
+      "required": [
+        "at",
+        "line",
+        "waitsOn",
+        "because"
+      ],
+      "properties": {
+        "at": {
+          "type": "number"
+        },
+        "line": {
+          "type": "string"
+        },
+        "waitsOn": {
+          "anyOf": [
+            {
+              "const": "owner",
+              "type": "string"
+            },
+            {
+              "const": "event",
+              "type": "string"
+            }
+          ]
+        },
+        "what": {
+          "type": "string"
+        },
+        "handoff": {
+          "type": "string"
+        },
+        "because": {
+          "anyOf": [
+            {
+              "const": "asked",
+              "type": "string"
+            },
+            {
+              "const": "handoff_open",
+              "type": "string"
+            },
+            {
+              "const": "handoff_unread",
+              "type": "string"
+            },
+            {
+              "const": "owner",
+              "type": "string"
+            }
+          ]
+        },
+        "letterId": {
           "type": "string"
         }
       }

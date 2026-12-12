@@ -1,6 +1,6 @@
 # Retiring a session (`aio retire`, feature `session.retire`)
 
-Status: built (INVARIANTS PL-13). Owner's rule, 2026-12-11: a session retires only when its work is
+Status: built (INVARIANTS PL-13, PL-14). Owner's rule, 2026-12-11: a session retires only when its work is
 done, wrapped up or handed off; never for being quiet (PL-9: `pane.closeIdleMs` and
 `pane.maxOpenTabs` are off by default).
 
@@ -32,6 +32,26 @@ The direct upstream is the one notices already go to (`resolveSessionUpstream`,
 handoff file (the format `sim handoff check` lints: front matter plus `Landed`, `Left, in order`,
 `Waiting on the owner`, `Only in this session's head`, `Still running outside the session`); the
 command carries only a pointer to it. Pointers before content.
+
+## Done or parked (PL-14)
+
+Owner, 2026-12-12: sessions whose work was not really finished were retired and disappeared when a file was mistaken for an accepted handoff. Reclaiming
+stays automatic; what changes is that work still waiting stays in the owner's view.
+
+| Outcome | When | What happens |
+|---|---|---|
+| **done** | `--done`, or a closed handoff, or someone took the work over (explicit `--to <session|role:label>` for open work) | archived, agent ended, tab closed (as above) |
+| **parked** | `--park "<what it waits for>"`, or a handoff to the owner whose file is open (or unreadable without `--done`) | agent ended and tab closed (machine freed), **not** archived: listed as parked with its line and what it waits for; a letter in the owner's inbox when it waits on the owner; its own rules and listeners kept |
+
+`--waits-on owner|event` (default owner): an event is a timer, a tell, a rule the session set before parking. Its
+next admitted input (the owner's reply, the event) ends the parking, and the agent starts again with `--resume` on its
+own conversation. The owner marks it done with `aio retire --session <key> --done "<line>"` (xm: one action), and can
+park a session a retire already put away with `aio retire --session <key> --park "<what>" "<line>"` (it is put back).
+
+The handoff file is read by the `aio` CLI where the session runs (the daemon may run elsewhere): open when its front
+matter `status` is not closed/done, or `Left…` or `Waiting on the owner` has an item. `<repo>:<path>@<commit>` is read
+at that commit from `<root>/<repo>` (`AIO_HANDOFF_REPOS`, default `~/repos`), else the file as it is now; a path is read
+as is. Writing a handoff is not handing off: handing off is someone taking the work.
 
 ## Ack, and what happens without one
 

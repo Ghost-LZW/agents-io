@@ -230,12 +230,44 @@ export type SessionTellResult = Static<typeof SessionTellResult>;
  * `timeoutMs`: how long a session taking the handoff has to take it (default 2 min).
  * `sessionKey`: which session (the owner or a host); a session retires only itself.
  */
+/**
+ * What a retiring session's handoff file says (feature `session.retire.park`, INVARIANTS PL-14), read by the `aio`
+ * CLI where the session runs (the daemon may run where the file is not): `open` (front matter `status` other than
+ * `closed`/`done`, or a non-empty `Left` or `Waiting on the owner` section), `closed`, or `unread` (`why`). `left` and
+ * `waiting`: the first items of those sections, one line each.
+ */
+export const RetireHandoffState = Type.Object(
+  {
+    state: Type.Union([Type.Literal('open'), Type.Literal('closed'), Type.Literal('unread')]),
+    status: Type.Optional(Type.String({ maxLength: 80 })),
+    left: Type.Optional(Type.Array(Type.String({ maxLength: 200 }), { maxItems: 5 })),
+    waiting: Type.Optional(Type.Array(Type.String({ maxLength: 200 }), { maxItems: 5 })),
+    why: Type.Optional(Type.String({ maxLength: 200 })),
+  },
+  { additionalProperties: true },
+);
+export type RetireHandoffState = Static<typeof RetireHandoffState>;
+
+/** What a parked session waits for (feature `session.retire.park`): the owner (a reply, a decision) or an event (a timer, a tell, a session it waits on). */
+export const ParkWaitsOn = Type.Union([Type.Literal('owner'), Type.Literal('event')]);
+export type ParkWaitsOn = Static<typeof ParkWaitsOn>;
+
+/**
+ * `session.retire` (PL-13, PL-14). `done`: nothing is left (archive and reclaim). `park`: what the work still waits
+ * for, one line: the session is parked instead (its agent ended, it stays in the owner's view, and the owner's reply
+ * or the awaited event resumes its conversation); `waitsOn` says on whom (default `owner`). `handoffState`: what the
+ * handoff file says (the CLI reads it); an open one parks a session handing off to the owner even with `done`.
+ */
 export const SessionRetireFields = {
   sessionKey: Type.Optional(Type.String({ minLength: 1, maxLength: 512 })),
   line: Type.String({ minLength: 1, maxLength: LISTEN_LIMITS.letterLineMaxChars }),
   to: Type.Optional(Type.String({ minLength: 1, maxLength: 512 })),
   handoff: Type.Optional(Type.String({ minLength: 1, maxLength: 512 })),
   timeoutMs: Type.Optional(Type.Integer({ minimum: 5_000, maximum: 900_000 })),
+  done: Type.Optional(Type.Boolean()),
+  park: Type.Optional(Type.String({ minLength: 1, maxLength: LISTEN_LIMITS.letterLineMaxChars })),
+  waitsOn: Type.Optional(ParkWaitsOn),
+  handoffState: Type.Optional(RetireHandoffState),
 };
 /**
  * `session.role.handover` (feature `session.role.handover`, INVARIANTS SI-12): hand the owner's role `role` to the

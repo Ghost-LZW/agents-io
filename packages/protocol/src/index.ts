@@ -53,6 +53,7 @@ export * from './launch-material.js';
 export * from './secret-store.js';
 export * from './cred-proxy.js';
 export * from './aio-skill.js';
+export * from './handoff-state.js';
 export * from './skill-install.js';
 export * from './skill-profiles.js';
 export * from './skill-set.js';

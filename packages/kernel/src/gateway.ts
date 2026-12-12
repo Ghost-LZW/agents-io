@@ -240,6 +240,7 @@ import {
   type SessionsPastAnswer,
   type SessionArchiveAnswer,
   type SessionRetireAnswer,
+  type SessionParked,
   type SessionArchiveClose,
   type SessionRenameAnswer,
   type SessionRoleAnswer,
@@ -455,6 +456,8 @@ import { MAINTENANCE_FLAG, cleanWhy, maintenanceText, parseMaintenance, readyTex
 
 /** Records flag `retired:<session key>`: the `archivedAt` of the archive a retire made (PL-13), so a listing can say it was retired. */
 const RETIRED_FLAG = 'retired:';
+/** Records flag `parked:<session key>`: a session that retired with work left waiting (PL-14), its `SessionParked` as JSON, until its next input. */
+const PARKED_FLAG = 'parked:';
 /** `records` flag of a session that handed its role over (`session.role.handover`, SI-12): `{ to, role, at, handoff? }`. */
 const HANDOVER_FLAG = 'handover:';
 /** How long a model listing waits for a machine's providers it never heard (decision 84). */
@@ -1319,6 +1322,8 @@ export class Gateway {
    * outlived the wait): tried again when its turn ends, else after `RETIRE_CLOSE_RETRY_MS`, then given up.
    */
   private readonly retireCloseRetry = new Map<string, { attempts: number; timer?: ReturnType<typeof setTimeout> }>();
+  /** Feature `session.retire.park` (PL-14): the parked sessions (records flags `parked:<key>`), read once, kept in step. */
+  private retireParkedMap?: Map<string, SessionParked>;
   /** Parked topic sessions whose lane closes when this fires (`topics.parkedIdleMs`). */
   private readonly parkedTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Event-loop delay histogram sampled across health probes (TS-6). */
@@ -1474,6 +1479,8 @@ export class Gateway {
         // `unarchivedByInput` reads again before it writes.
         queueMicrotask(() => this.unarchivedByInput(e.sessionKey, e.seq, b.inputId, by));
       }
+      // PL-14: a parked session's next input (the owner's reply, the awaited event) or being put away ends its parking.
+      if (Gateway.unparks(e) && this.parkedSessions().has(e.sessionKey)) this.setParked(e.sessionKey, undefined);
     });
     // Agents: the configured ones, or `default` on the default instance with sessions keyed by bare route keys as before.
     const legacyAdmit = o.policy?.admit;
@@ -9469,6 +9476,7 @@ ${a.summary}` }],
     if (named.keep.has(key)) return 'keep_listed';
     if (row.lastRoute !== undefined && named.channels.has(row.lastRoute.slice(0, row.lastRoute.indexOf(':')))) return 'channel';
     if (this.retiring.has(key)) return 'retiring';
+    if (this.parkedSessions().has(key)) return 'parked';
     if (this.liveTurns.has(key) || this.takeovers.get(key)?.takeover.connected) return 'running';
     const snap = this.hub.snapshot(key);
     if (snap.turn) return 'running';
@@ -10818,7 +10826,7 @@ ${a.summary}` }],
    * `unreachable` (its machine is away: never queued), and the executor's (`session_busy`,
    * `input_pending`, `herdr_unavailable`, `close_failed`).
    */
-  async closeSession(key: string, o: { force?: boolean; why?: 'close' | 'archive'; skipTokenRevoke?: boolean; keyEmpty?: boolean }, origin: Origin): Promise<Outcome> {
+  async closeSession(key: string, o: { force?: boolean; why?: 'close' | 'archive'; skipTokenRevoke?: boolean; keyEmpty?: boolean; keepRules?: boolean }, origin: Origin): Promise<Outcome> {
     if (this.stopped) return fail('stopped', 'daemon is stopping');
     if (typeof key !== 'string' || (!key.trim() && !(o.keyEmpty === true && key === ''))) return refusal('bad_request', 'sessionKey must not be empty or blank', { fields: ['sessionKey'] });
     if (key.startsWith('run:')) return refusal('unsupported', `${key} is a task run's session; it runs in no herdr tab`, { sessionKey: key, reason: 'headless' });
@@ -10835,7 +10843,8 @@ ${a.summary}` }],
       const v = await provider.paneClose(placed.machine, key, placed.instance, { why: o.why ?? 'close', by: principal ?? 'local', ...(o.force ? { force: true } : {}) });
       if (!o.skipTokenRevoke) {
         this.sessionTokens.revokeSession(key);
-        this.revokeSessionRules(key, 'session:closed');
+        // A parked session (PL-14) keeps its own rules: the event it waits for may come through one.
+        if (!o.keepRules) this.revokeSessionRules(key, 'session:closed');
       }
       const state = v.state === 'closed' || v.state === 'not_running' || v.state === 'closing' ? v.state : 'pending';
       const pane = typeof v.pane === 'string' ? { mux: 'herdr', ...(typeof v.server === 'string' ? { server: v.server } : {}), id: v.pane } : undefined;
@@ -10889,7 +10898,12 @@ ${a.summary}` }],
       return refusal('bad_request', `the retire line exceeds ${LISTEN_LIMITS.letterLineMaxChars} characters (${line.length}); write the details in a handoff file and pass --handoff <pointer>`);
     const pointer = args.handoff !== undefined ? cleanOneLine(args.handoff, 512) || undefined : undefined;
     if (this.retiring.has(key)) return refusal('already_retiring', `${key} is already handing off to ${this.retiring.get(key)!.to}; it retires when that session takes it`, { sessionKey: key });
-    if (this.index.archivedAt(key) !== undefined) return refusal('archived', `${key} is already put away`, { sessionKey: key });
+    const ownerActs = caller.self === undefined && this.ownerOrHost(caller.origin, this.ownerPrincipals());
+    const parkWhat = args.park !== undefined ? cleanOneLine(args.park, LISTEN_LIMITS.letterLineMaxChars) || undefined : undefined;
+    if (args.park !== undefined && parkWhat === undefined) return refusal('bad_request', '--park must say what the work waits for, in one line', { sessionKey: key });
+    if (parkWhat !== undefined && args.done === true) return refusal('bad_request', 'a session is either done (--done) or parked (--park "<what it waits for>"), not both', { sessionKey: key });
+    // PL-14: the owner may park a session a retire put away (a retire that should have parked): it is put back, parked.
+    if (this.index.archivedAt(key) !== undefined && !(ownerActs && parkWhat !== undefined)) return refusal('archived', `${key} is already put away`, { sessionKey: key });
     const children = this.waits.dispatcher.registry.list({ waiter: key, state: 'active' }).map((w) => w.child.sessionKey);
     if (children.length)
       return refusal('children_running', `${key} still waits on ${children.join(', ')}; hand them off or end those waits (aio wait) before retiring`, { sessionKey: key, children });
@@ -10897,15 +10911,19 @@ ${a.summary}` }],
     let to: string;
     let basis: 'to' | 'upstream' | 'no_upstream';
     if (args.to !== undefined) {
-      if (args.to === key) return refusal('bad_request', `${key} cannot hand off to itself`, { sessionKey: key });
+      const role = roleOfAddress(args.to);
+      if (args.to === key || (role !== undefined && this.roleHolder(role) === key)) return refusal('bad_request', `${key} cannot hand off to itself`, { sessionKey: key });
       to = args.to;
       basis = 'to';
+    } else if (parkWhat !== undefined || args.handoffState?.state === 'open' || (ownerActs && args.done && this.parkedOf(key))) {
+      // A dispatcher is not a named successor. A wait need not be delivered to it to take effect.
+      [to, basis] = ['owner', 'no_upstream'];
     } else {
       const up = this.resolveSessionUpstream(key, { ignoreCallerWaiting: true });
       if (up.kind === 'agent') [to, basis] = [up.sessionKey, 'upstream'];
       else if (up.kind === 'owner') [to, basis] = ['owner', 'upstream'];
       else {
-        if (pointer === undefined)
+        if (pointer === undefined && parkWhat === undefined)
           return refusal('handoff_required', `${key} has no upstream to hand off to: write the handoff (a workstream handoff file) and pass --handoff <path or repo:path@commit>, or name who takes it with --to <session>`, { sessionKey: key });
         [to, basis] = ['owner', 'no_upstream'];
       }
@@ -10917,10 +10935,42 @@ ${a.summary}` }],
       ...extra,
     });
 
+    // PL-14: done, or parked. Parked when asked (`park`), or, handing off to the owner (nobody takes the work over), when
+    // its handoff is open, or names a file the CLI could not read and the session did not say `done`.
+    const hs = args.handoffState;
+    const because: SessionParked['because'] | undefined =
+      parkWhat !== undefined
+        ? ownerActs
+          ? 'owner'
+          : 'asked'
+        : to === 'owner' && (!ownerActs || hs?.state === 'open')
+          ? hs?.state === 'open'
+            ? 'handoff_open'
+            : pointer !== undefined && args.done !== true && hs?.state !== 'closed'
+              ? 'handoff_unread'
+              : undefined
+          : undefined;
+    const park: Omit<SessionParked, 'at' | 'letterId'> | undefined =
+      because === undefined
+        ? undefined
+        : {
+            line,
+            waitsOn: args.waitsOn ?? 'owner',
+            ...((w) => (w ? { what: w } : {}))(parkWhat ?? (hs?.waiting?.[0] !== undefined ? cleanOneLine(hs.waiting[0], LISTEN_LIMITS.letterLineMaxChars) : hs?.left?.[0] !== undefined ? cleanOneLine(hs.left[0], LISTEN_LIMITS.letterLineMaxChars) : undefined)),
+            ...(pointer !== undefined ? { handoff: pointer } : {}),
+            because,
+          };
+    const settle = async (): Promise<Partial<SessionRetireAnswer>> => (park ? await this.parkNow(key, park, caller) : await this.retireNow(key, caller));
+    const ended = (): SessionRetireAnswer['state'] => (park ? 'parked' : 'retired');
+
     if (to === 'owner') {
-      // The owner retiring a session the owner is upstream of: nothing to hand anyone.
-      if (caller.self === undefined && this.ownerOrHost(caller.origin, this.ownerPrincipals())) {
-        return { ok: true, value: { ...answer('retired', 'none'), ...(await this.retireNow(key, caller)) } };
+      // The owner retiring a session the owner is upstream of: nothing to hand anyone (parking it writes its own letter).
+      if (ownerActs) {
+        return { ok: true, value: { ...answer(ended(), 'none'), ...(await settle()) } };
+      }
+      if (park) {
+        const parked = await this.parkNow(key, park, caller);
+        return { ok: true, value: { ...answer('parked', parked.parked?.letterId !== undefined ? 'inbox' : 'none', parked.parked?.letterId), ...parked } };
       }
       const letter = this.retireLetter(key, `Retired: ${line}${pointer !== undefined ? ` (handoff: ${pointer})` : ''}`);
       if (!letter) return refusal('no_owner_feed', `no owner inbox to hand ${key} off to; it stays open`, { sessionKey: key });
@@ -10932,7 +10982,7 @@ ${a.summary}` }],
     if (!told.ok) return told;
     const t = told.value as { delivery: string; itemId?: string; reason?: string };
     if (t.delivery === 'unknown_recipient' || t.itemId === undefined) return refusal('unknown_recipient', `cannot hand off to ${to}: ${t.reason ?? 'unknown session'}; ${key} stays open`, { sessionKey: key, to });
-    if (t.delivery === 'delivered') return { ok: true, value: { ...answer('retired', 'delivered', t.itemId), ...(await this.retireNow(key, caller)) } };
+    if (t.delivery === 'delivered') return { ok: true, value: { ...answer(ended(), 'delivered', t.itemId), ...(await settle()) } };
     const timeoutMs = args.timeoutMs ?? 120_000;
     const itemId = t.itemId;
     const deadline = Date.now() + timeoutMs;
@@ -10944,7 +10994,7 @@ ${a.summary}` }],
       this.retiring.delete(key);
       if (this.stopped) return;
       if (taken || (!this.listen.dropPendingItem(itemId) && this.listen.itemState(itemId) === 'delivered')) {
-        void this.retireNow(key, caller).catch((e: unknown) => this.log('warn', `retire ${key}: ${(e as Error)?.message ?? String(e)}`));
+        void settle().catch((e: unknown) => this.log('warn', `retire ${key}: ${(e as Error)?.message ?? String(e)}`));
         return;
       }
       this.retireLetter(key, `Handoff from ${key} to ${to} was not taken in ${Math.round(timeoutMs / 1000)} s; ${key} stays open. ${line}${pointer !== undefined ? ` (handoff: ${pointer})` : ''}`);
@@ -10990,6 +11040,96 @@ ${a.summary}` }],
     return { ...at, ...(close ? { close } : {}) };
   }
 
+  /**
+   * PL-14: park a session whose work waits on the owner or an event: not put away (put back when a retire had put it
+   * away and the owner parks it), its agent ended and its tab closed as a retire's (after the running turn), its own
+   * rules and listeners kept so the awaited event still reaches it, a letter in the owner's inbox when it waits on
+   * the owner, and the records flag a listing shows (`SessionInfo.parked`) until its next input.
+   */
+  private async parkNow(key: string, p: Omit<SessionParked, 'at' | 'letterId'>, caller: { origin: Origin; self?: string }): Promise<Pick<SessionRetireAnswer, 'parked' | 'close'>> {
+    const by = caller.self !== undefined ? this.retireOrigin(key) : caller.origin;
+    if (this.index.archivedAt(key) !== undefined) {
+      const r = this.archiveSession(key, false, by);
+      if (!r.ok) {
+        this.log('warn', `park ${key}: not put back: ${r.message}`);
+        return {};
+      }
+      this.records.setFlag(`${RETIRED_FLAG}${key}`, undefined);
+    }
+    const letterId =
+      p.waitsOn === 'owner'
+        ? this.retireLetter(key, `Parked, waits on you: ${p.line}${p.what !== undefined && p.what !== p.line ? ` — waiting for: ${p.what}` : ''}${p.handoff !== undefined ? ` (handoff: ${p.handoff})` : ''}. Reply to resume it; mark it done when nothing is left.`)
+        : undefined;
+    const parked: SessionParked = { ...p, at: Date.now(), ...(letterId !== undefined ? { letterId } : {}) };
+    this.setParked(key, parked);
+    this.log('info', `session ${key} parked (${p.because}): waits on ${p.waitsOn}${p.what !== undefined ? `: ${p.what}` : ''}`);
+    if (!this.terminalBinding(key)) return { parked };
+    if (this.liveTurns.has(key)) {
+      this.closeAfterTurn.add(key);
+      return { parked, close: { state: 'pending', message: 'its agent ends when the running turn ends' } };
+    }
+    const c = await this.closeSession(key, { why: 'archive', keepRules: true }, by);
+    if (!c.ok) {
+      if (Gateway.retireCloseRetriable(c.code)) {
+        this.retryRetireClose(key, `${c.code}: ${c.message}`);
+        return { parked, close: { state: 'pending', code: c.code, message: `${c.message}; tried again when its turn ends` } };
+      }
+      return { parked, close: { state: 'refused', code: c.code, message: c.message } };
+    }
+    const v = c.value as SessionCloseAnswer;
+    if (v.state === 'pending') this.retryRetireClose(key, 'its executor did not answer');
+    return { parked, close: { state: v.state, ...(v.pane ? { pane: v.pane } : {}), ...(v.tab ? { tab: v.tab } : {}) } };
+  }
+
+  /** PL-14: the parked sessions, from the records flags (read once). */
+  private parkedSessions(): Map<string, SessionParked> {
+    if (this.retireParkedMap) return this.retireParkedMap;
+    const m = new Map<string, SessionParked>();
+    for (const f of this.records.flagsWith(PARKED_FLAG)) {
+      try {
+        const v = JSON.parse(f.value) as SessionParked;
+        if (v && typeof v === 'object' && typeof v.line === 'string') m.set(f.name.slice(PARKED_FLAG.length), v);
+      } catch {
+        // A flag this daemon cannot read is no parking.
+      }
+    }
+    return (this.retireParkedMap = m);
+  }
+
+  /** PL-14: what a session is parked for, or undefined. */
+  parkedOf(key: string): SessionParked | undefined {
+    return this.parkedSessions().get(key);
+  }
+
+  /** PL-14: park `key` (`p`) or end its parking (undefined), durably. */
+  private setParked(key: string, p: SessionParked | undefined): void {
+    const m = this.parkedSessions();
+    if (p === undefined) {
+      if (!m.delete(key)) return;
+      this.records.setFlag(`${PARKED_FLAG}${key}`, undefined);
+      this.log('info', `session ${key} resumed from parking`);
+      return;
+    }
+    m.set(key, p);
+    this.records.setFlag(`${PARKED_FLAG}${key}`, JSON.stringify(p));
+  }
+
+  /**
+   * PL-14: an event that ends a session's parking: an input it admitted (the rule that puts an archived one back: the
+   * owner's reply, a wake, a timer), or being put away. Not a turn's start alone: the turn it parked from may be seen
+   * to start late (a terminal's), and must not undo the parking.
+   */
+  private static unparks(e: SessionEvent): boolean {
+    const b = e.body;
+    if (b.t === 'session.archived') return b.archived;
+    return archiveChange(e) === false;
+  }
+
+  /** A parked session (PL-14) or one put away: what a retire's close still applies to. */
+  private retiredOrParked(key: string): boolean {
+    return this.index.archivedAt(key) !== undefined || this.parkedSessions().has(key);
+  }
+
   /** Delays between a retired session's close attempts (each also tried at its next turn end); then given up, logged. */
   static readonly RETIRE_CLOSE_RETRY_MS = [5_000, 15_000, 30_000, 60_000, 120_000, 300_000, 600_000];
 
@@ -11000,7 +11140,7 @@ ${a.summary}` }],
 
   /** Try a retired session's close again: at its next turn end or idle, or after the next delay; given up after the last. */
   private retryRetireClose(key: string, why: string): void {
-    if (this.stopped || this.index.archivedAt(key) === undefined) return void this.retireCloseRetry.delete(key);
+    if (this.stopped || !this.retiredOrParked(key)) return void this.retireCloseRetry.delete(key);
     const r = this.retireCloseRetry.get(key) ?? { attempts: 0 };
     if (r.timer) clearTimeout(r.timer);
     const delay = Gateway.RETIRE_CLOSE_RETRY_MS[r.attempts];
@@ -11029,8 +11169,9 @@ ${a.summary}` }],
     const pending = this.retireCloseRetry.get(key);
     if (pending?.timer) clearTimeout(pending.timer);
     if (pending) pending.timer = undefined;
-    if (this.stopped || this.index.archivedAt(key) === undefined) return void this.retireCloseRetry.delete(key);
-    void this.closeSession(key, { why: 'archive' }, this.retireOrigin(key)).then(
+    if (this.stopped || !this.retiredOrParked(key)) return void this.retireCloseRetry.delete(key);
+    const parked = this.index.archivedAt(key) === undefined;
+    void this.closeSession(key, { why: 'archive', ...(parked ? { keepRules: true } : {}) }, this.retireOrigin(key)).then(
       (c) => {
         if (c.ok) {
           const v = c.value as SessionCloseAnswer;
@@ -14651,7 +14792,9 @@ ${a.summary}` }],
     if (this.stopped || target.startsWith('run:') || target.startsWith('role:')) return false;
     const row = this.index.get(target);
     if (row === undefined && !this.lanes.has(target)) return false;
-    if (row?.endedAt !== undefined || this.index.archivedAt(target) !== undefined) return false;
+    if (this.index.archivedAt(target) !== undefined) return false;
+    // A parked session (PL-14) waits for exactly this: what is addressed to it resumes it, its agent ended or not.
+    if (row?.endedAt !== undefined && !this.parkedSessions().has(target)) return false;
     if (this.moduleSessionIsolated.get(target) === true) return false;
     return !this.isSharedListenSession(target);
   }
@@ -16543,6 +16686,7 @@ ${a.summary}` }],
       // SI-1: every listed session has one (its machine and hosting always said).
       placement,
       ...(row?.archivedAt !== undefined ? { archivedAt: row.archivedAt } : {}),
+      ...((p) => (p && row?.archivedAt === undefined ? { parked: p } : {}))(this.parkedOf(sessionKey)),
       ...(row?.endedAt !== undefined ? { endedAt: row.endedAt } : {}),
       // Feature `sessions.where`: the index's own times, the same values its `sessions.past` entry has.
       ...(row?.createdAt !== undefined ? { createdAt: row.createdAt } : {}),

@@ -4140,6 +4140,75 @@
           "minimum": 5000,
           "maximum": 900000,
           "type": "integer"
+        },
+        "done": {
+          "type": "boolean"
+        },
+        "park": {
+          "minLength": 1,
+          "maxLength": 200,
+          "type": "string"
+        },
+        "waitsOn": {
+          "anyOf": [
+            {
+              "const": "owner",
+              "type": "string"
+            },
+            {
+              "const": "event",
+              "type": "string"
+            }
+          ]
+        },
+        "handoffState": {
+          "additionalProperties": true,
+          "type": "object",
+          "required": [
+            "state"
+          ],
+          "properties": {
+            "state": {
+              "anyOf": [
+                {
+                  "const": "open",
+                  "type": "string"
+                },
+                {
+                  "const": "closed",
+                  "type": "string"
+                },
+                {
+                  "const": "unread",
+                  "type": "string"
+                }
+              ]
+            },
+            "status": {
+              "maxLength": 80,
+              "type": "string"
+            },
+            "left": {
+              "maxItems": 5,
+              "type": "array",
+              "items": {
+                "maxLength": 200,
+                "type": "string"
+              }
+            },
+            "waiting": {
+              "maxItems": 5,
+              "type": "array",
+              "items": {
+                "maxLength": 200,
+                "type": "string"
+              }
+            },
+            "why": {
+              "maxLength": 200,
+              "type": "string"
+            }
+          }
         }
       }
     },

@@ -53,7 +53,7 @@ describe('aio skill specification #SK-1', () => {
     // RF-24: what is sent to a session that does not listen reaches it as input; it may hold it for a pull.
     expect(AIO_SKILL_TEXT).toContain('Tells and asks come to you as input; `aio listen hold on`');
     // What #205 gave agents: rules scoped to their own session and a one-way letter to the owner.
-    expect(AIO_SKILL_TEXT).toContain('`aio rules list`, `aio rules add`, `aio rules remove <id>`, `aio rules test`: your session\'s rules.');
+    expect(AIO_SKILL_TEXT).toContain("- `aio rules`: your session's rules (list, add, remove, test).");
     expect(AIO_SKILL_TEXT).toContain('- `aio tell owner <line>`: a letter to the owner (<=200 chars)');
     expect(AIO_SKILL_TEXT).toContain('`aio --help` for the rest.');
     // The host's skill set (SK-2): named for agents, not backticked (a host's command, not the executor's `aio`).
@@ -62,7 +62,9 @@ describe('aio skill specification #SK-1', () => {
     expect(AIO_SKILL_TEXT).toContain('`--kind problem`: what is wrong with your task.');
     expect(AIO_SKILL_TEXT).toContain('- `aio session read <session>`:');
     // A machine taken down is put into maintenance first, and taken out after.
-    expect(AIO_SKILL_TEXT).toContain('`aio machine down <m> --why <text> [--until 2h]` before taking it down; `aio machine up <m>` after.');
+    expect(AIO_SKILL_TEXT).toContain('`aio machine down <m> --why <text>`, then `aio machine up <m>`: maintenance.');
+    // PL-14: done or parked, said plainly; writing a handoff is not handing the work to someone.
+    expect(AIO_SKILL_TEXT).toContain('- `aio retire <line> --done`: nothing left; `--park <what>`: wait for owner/event. Open handoffs park unless --to session/role accepts.');
   });
 
   it('resolves shared target plus existing-only declared harness skillDirs and extraDirs without duplicates #SK-1', () => {

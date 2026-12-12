@@ -1172,6 +1172,7 @@ export const FEATURES = [
   'sessions.past',
   'session.archive',
   'session.retire',
+  'session.retire.park',
   'session.close',
   'sessions.where',
   'session.running',

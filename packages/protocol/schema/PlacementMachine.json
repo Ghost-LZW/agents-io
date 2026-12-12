@@ -22,6 +22,9 @@
     "hostname": {
       "type": "string"
     },
+    "address": {
+      "type": "string"
+    },
     "state": {
       "anyOf": [
         {

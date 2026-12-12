@@ -1898,6 +1898,29 @@ export const SessionCloseAnswer = Type.Object(
 export type SessionCloseAnswer = Static<typeof SessionCloseAnswer>;
 
 /**
+ * A parked session (feature `session.retire.park`, INVARIANTS PL-14): it retired with work left that waits on the
+ * owner or on an event, so it was not put away. Its agent was ended to free the machine; it stays listed, and the
+ * next input (the owner's reply, the awaited event) clears this and resumes its conversation (`--resume <native id>`).
+ * `line`: its retire line; `what`: what it waits for; `handoff`: the pointer; `because`: `asked` (`--park`),
+ * `handoff_open` (its handoff file says work is left), `handoff_unread` (a pointer the CLI could not read, without
+ * `--done`), or `owner` (the owner parked it). `at`: when.
+ */
+export const SessionParked = Type.Object(
+  {
+    at: Type.Number(),
+    line: Type.String(),
+    waitsOn: Type.Union([Type.Literal('owner'), Type.Literal('event')]),
+    what: Type.Optional(Type.String()),
+    handoff: Type.Optional(Type.String()),
+    because: Type.Union([Type.Literal('asked'), Type.Literal('handoff_open'), Type.Literal('handoff_unread'), Type.Literal('owner')]),
+    /** The owner's inbox letter that says so (only when it waits on the owner). */
+    letterId: Type.Optional(Type.String()),
+  },
+  { additionalProperties: true },
+);
+export type SessionParked = Static<typeof SessionParked>;
+
+/**
  * What an archive did to the session's agent and tab (`SessionArchiveAnswer.close`, feature
  * `session.close`): a `SessionCloseAnswer`'s `state`, `pane` and `tab` (an adopted session's, or one
  * following a terminal a person opened, ends its agent the same way: `tab: "kept"`), or `skipped`
@@ -1942,7 +1965,8 @@ export type SessionArchiveAnswer = Static<typeof SessionArchiveAnswer>;
 export const SessionRetireAnswer = Type.Object(
   {
     sessionKey: Type.String(),
-    state: Type.Union([Type.Literal('retired'), Type.Literal('handing_off')]),
+    /** `parked` (PL-14): its work waits on the owner or an event; it is not put away (`parked` says why and on what). */
+    state: Type.Union([Type.Literal('retired'), Type.Literal('handing_off'), Type.Literal('parked')]),
     handoff: Type.Object(
       {
         to: Type.String(),
@@ -1956,6 +1980,8 @@ export const SessionRetireAnswer = Type.Object(
     timeoutMs: Type.Optional(Type.Integer({ minimum: 0 })),
     archivedAt: Type.Optional(Type.Number()),
     close: Type.Optional(SessionArchiveClose),
+    /** With `state: "parked"`: what it waits for and why it was parked rather than put away. */
+    parked: Type.Optional(SessionParked),
   },
   { additionalProperties: true },
 );
@@ -2339,6 +2365,8 @@ export const SessionInfo = Type.Object({
   placement: Type.Optional(Placement),
   /** Feature `session.archive`: when it was put away (epoch ms of its `session.archived`); absent when it is not archived. */
   archivedAt: Type.Optional(Type.Number()),
+  /** Feature `session.retire.park` (PL-14): it retired with work left that waits on the owner or an event; cleared by its next input. */
+  parked: Type.Optional(SessionParked),
   /** When the session ended (epoch ms of its `notice { code: 'session_ended' }`, e.g. an exited or forgotten observed terminal agent); absent while not ended. */
   endedAt: Type.Optional(Type.Number()),
   /**

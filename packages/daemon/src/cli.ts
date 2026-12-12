@@ -7,6 +7,7 @@ import { constants as osConstants, homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { retireAnswerLine, retireParkFields } from '@agents-io/protocol/lite';
 import type { HarnessSettingsSchema, ListenNextResult, MachineProvider, ProviderCandidate, SettingUse } from '@agents-io/protocol';
 import type { AppointedDecision, AppointedDecisionsListAnswer, AppointedDecisionsListQuery, Attention, BodyOf, ClientKeyBounds, ClientKeyScope, Decision, DeliveriesListAnswer, DeliveriesListQuery, DiffFilePatch, DispatchRecord, DispatchedQuery, FeedDelivery, ExplainResult, GitDiffScope, InputSource, IoEventKind, IoItemKind, IoRule, IoRuleCondition, IoRuleDraft, IoRuleKind, LetterKind, IoRuleStanding, IoRuleStep, IoRuleTarget, IoRuleTestSample, ItemsListAnswer, ItemsListQuery, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PaneStartupPolicy, PlacementMachine, RenderedMessage, ReplyRoute, RequestKind, RequestOverturnArgs, RequestOverturnResult, RequestRiskLevel, RequestsListAnswer, RouteExplanation, RulesListResult, RulesTestResult, RunEnded, RunStart, Preset, PresetsAnswer, RefTarget, SessionArchiveAnswer, SessionRetireAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView, SessionRenameAnswer, HostStatusAnswer, SessionRoleHandoverAnswer } from '@agents-io/protocol';
 // A command loads only what it uses: the static imports below are the light entries (`…/lite`: no
@@ -297,16 +298,22 @@ local ends (as the local principal)
   aio sessions  [--archived | --all] [--include-children] [--json]   (one line each: what it can do (can steer,stop,queue | read only),
                                                                        then attention, what is pending now; --json: SessionInfo[] as is;
                                                                        archived ones are left out: --archived lists only them, --all every one)
-  aio retire    <line…> [--to <session|owner>] [--handoff <pointer>] [--timeout <dur>] [--session <key>] [--json]
-                                                                      (a session whose work is done, wrapped up or handed off retires: the line
-                                                                       (<=200 chars, what was done and what is left) goes to --to, else its direct
-                                                                       upstream; a session must take it (its listener) within --timeout (2m) or it
-                                                                       goes to the owner's inbox and the session stays open; no upstream: write a
-                                                                       handoff file and pass --handoff <path or repo:path@commit>; then the session
-                                                                       is archived, its agent ended and its tab closed (after this turn; a
-                                                                       busy agent is tried again); nothing is deleted;
-                                                                       --session: the owner retires a session by key; exit 0 retired or handing
-                                                                       off, 65 handoff_required/children_running/unknown_recipient, 77 forbidden)
+  aio retire    <line…> [--done | --park "<what it waits for>" [--waits-on owner|event]] [--to <session|owner>] [--handoff <pointer>] [--timeout <dur>] [--session <key>] [--json]
+                                                                      (a session whose work is done or handed off retires; one whose work waits on
+                                                                       the owner or an event PARKS: done (--done, nothing left): archived, its agent
+                                                                       ended, its tab closed; parked (--park, or a --handoff whose file is open:
+                                                                       status not closed, or items under Left / Waiting on the owner): its agent
+                                                                       ended, but it stays listed as parked with its line and what it waits for, in
+                                                                       the owner's inbox when it waits on the owner; the owner's reply or the
+                                                                       event (a timer, a tell, a rule you set) resumes its conversation.
+                                                                       Open work parks unless a named --to <session|role:label> accepts it. A
+                                                                       successor must take it (its listener) within --timeout (2m), else
+                                                                       it goes to the owner's inbox and the session stays open; no upstream: pass
+                                                                       --handoff <path or repo:path@commit> (read here to see whether it is open)
+                                                                       or --park; nothing is deleted. The answer says retired or parked.
+                                                                       --session: the owner retires (--done marks a parked one done) or parks a
+                                                                       session by key; exit 0 retired, parked or handing off, 65
+                                                                       handoff_required/children_running/unknown_recipient, 77 forbidden)
   aio archive   <session key>… | --key-empty [--keep-open] [--force] [--dry-run]    (put sessions away: out of aio sessions and a display's list, never deleted;
   aio unarchive <session key>… [--dry-run]                              unarchive, or a message to it, puts it back; 65 not_found, 77 not allowed;
                                                                        a session whose agent runs in a terminal: its agent ends (and a tab
@@ -522,7 +529,7 @@ const EXAMPLES: Record<string, string[]> = {
   watch: ['aio watch add --session main channel=lark-bot conversation=group mode=digest every=30m', 'aio watch list --json'],
   timer: ['aio timer set 10m "check CI build" --json', 'aio timer set --target main --at 2026-12-08T10:00:00Z "follow up"', 'aio timer list --json', 'aio timer cancel lt_1'],
   timers: ['aio timers', 'aio timers --session main --json', 'aio timers pause lt_1', 'aio timers resume standup --kind schedule'],
-  retire: ['aio retire "README switched to pnpm; nothing left"', 'aio retire "tests green; release notes left" --to s:lead:k3q --json', 'aio retire "round done" --handoff handoffs:app.md@e594b28'],
+  retire: ['aio retire "README switched to pnpm; nothing left" --done', 'aio retire "tests green; release notes left" --to s:lead:k3q --json', 'aio retire "printer picked; waits on the purchase" --park "the owner buys it and says the model" --handoff handoffs:app.md@e594b28', 'aio retire --session s:xm:k3q --done "nothing left"   # the owner marks a parked session done'],
   archive: ['aio archive s:coder:abc123 s:coder:def456 --dry-run', 'aio archive s:coder:abc123 --json'],
   unarchive: ['aio unarchive s:coder:abc123'],
   rename: ['aio rename s:coder:abc123 "release prep"', 'aio rename s:coder:abc123 --clear --json', 'aio rename me "triage of the home mail inbox"   # from inside a session: its own'],
@@ -765,6 +772,9 @@ export function parseCli(argv: string[]): CliArgs {
         body: { type: 'string' },
         to: { type: 'string' },
         handoff: { type: 'string' },
+        done: { type: 'boolean' },
+        park: { type: 'string' },
+        'waits-on': { type: 'string' },
         line: { type: 'string' },
         ttl: { type: 'string' },
         note: { type: 'string' },
@@ -4609,11 +4619,12 @@ export function pastLines(r: SessionsPastAnswer, now: number = Date.now()): stri
  * One line of `aio sessions`: key, state, seq, then what applies of turn, requests, launch, what the
  * session can do (feature `session.caps`: `can steer,stop,queue`, `read only`; no column while
  * unknown), where it runs (feature `session.placement`: `box-a:~/src/app claude-code fast/high`),
- * attention (feature `attention`) and `archived` for one put away (feature `session.archive`).
+ * attention (feature `attention`), `archived` for one put away (feature `session.archive`) and `parked, waits on …`
+ * for one parked (PL-14).
  */
 export function sessionLine(s: SessionInfo): string {
   const notLive = !s.live && s.resolvedState?.phase === 'failed' ? `\tnot live (${s.resolvedState.reason}${s.resolvedState.detail ? `: ${s.resolvedState.detail}` : ''})` : '';
-  return `${s.sessionKey}\t${s.state}\tseq ${s.head}${s.turnId ? `\tturn ${s.turnId}` : ''}${s.pendingRequests.length ? `\trequests ${s.pendingRequests.join(',')}` : ''}${s.launch?.cwd ? `\tcwd ${s.launch.cwd}` : ''}${s.launch?.envKeys.length ? `\tenv ${s.launch.envKeys.join(',')}` : ''}${s.title ? `\t${s.title}` : ''}${s.sessionKind === 'subagent' ? `\tsubagent${s.parent ? ` of ${s.parent}` : ''}` : ''}${s.runningChildren !== undefined && s.runningChildren > 0 ? `\tchildren ${s.runningChildren}` : ''}${s.caps ? `\t${capsColumn(s.caps)}` : ''}${s.placement ? `\t${placementColumn(s.placement)}` : ''}${s.attention ? `\t${attentionColumn(s.attention)}` : ''}${notLive}${s.archivedAt !== undefined ? '\tarchived' : ''}`;
+  return `${s.sessionKey}\t${s.state}\tseq ${s.head}${s.turnId ? `\tturn ${s.turnId}` : ''}${s.pendingRequests.length ? `\trequests ${s.pendingRequests.join(',')}` : ''}${s.launch?.cwd ? `\tcwd ${s.launch.cwd}` : ''}${s.launch?.envKeys.length ? `\tenv ${s.launch.envKeys.join(',')}` : ''}${s.title ? `\t${s.title}` : ''}${s.sessionKind === 'subagent' ? `\tsubagent${s.parent ? ` of ${s.parent}` : ''}` : ''}${s.runningChildren !== undefined && s.runningChildren > 0 ? `\tchildren ${s.runningChildren}` : ''}${s.caps ? `\t${capsColumn(s.caps)}` : ''}${s.placement ? `\t${placementColumn(s.placement)}` : ''}${s.attention ? `\t${attentionColumn(s.attention)}` : ''}${notLive}${s.archivedAt !== undefined ? '\tarchived' : ''}${s.parked ? `\tparked, waits on ${s.parked.waitsOn}${s.parked.what !== undefined ? `: ${s.parked.what}` : ''}` : ''}`;
 }
 
 /**
@@ -5283,7 +5294,13 @@ async function tellCmd(a: CliArgs): Promise<number> {
  */
 async function retireCmd(a: CliArgs): Promise<number> {
   const line = a.rest.join(' ').trim();
-  if (!line) throw new ConfigError('usage: aio retire <line…> [--to <session|owner>] [--handoff <pointer>] [--timeout <dur>] [--session <key>] [--json]');
+  if (!line) throw new ConfigError('usage: aio retire <line…> [--done | --park "<what it waits for>" [--waits-on owner|event]] [--to <session|owner>] [--handoff <pointer>] [--timeout <dur>] [--session <key>] [--json]');
+  let fields: ReturnType<typeof retireParkFields>;
+  try {
+    fields = retireParkFields({ done: a.values.done === true, park: str(a, 'park'), waitsOn: str(a, 'waits-on'), handoff: str(a, 'handoff') });
+  } catch (e) {
+    throw new ConfigError(`aio retire: ${(e as Error).message}`);
+  }
   const timeout = str(a, 'timeout');
   const timeoutMs = timeout !== undefined ? parseDuration(timeout) : undefined;
   let client: LocalClient;
@@ -5300,6 +5317,7 @@ async function retireCmd(a: CliArgs): Promise<number> {
       ...(str(a, 'to') !== undefined ? { to: str(a, 'to')! } : {}),
       ...(str(a, 'handoff') !== undefined ? { handoff: str(a, 'handoff')! } : {}),
       ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      ...fields,
     });
     if (a.values.json) print(r);
     else console.log(retireLine(r));
@@ -5312,16 +5330,8 @@ async function retireCmd(a: CliArgs): Promise<number> {
   }
 }
 
-/** One line saying what `aio retire` did. */
-export function retireLine(r: SessionRetireAnswer): string {
-  const to = r.handoff.to === 'owner' ? "the owner's inbox" : r.handoff.to;
-  if (r.state === 'handing_off')
-    return `handing off to ${to}: ${r.sessionKey} retires when it takes the handoff (within ${Math.round((r.timeoutMs ?? 0) / 1000)} s); otherwise the handoff goes to the owner's inbox and ${r.sessionKey} stays open`;
-  const handed = r.handoff.delivery === 'none' ? 'nothing to hand off' : r.handoff.delivery === 'inbox' ? `handoff in ${to}` : `handoff taken by ${to}`;
-  // A terminal agents-io did not open keeps its tab: only the agent there ends (decision 68).
-  const close = r.close ? (r.close.tab === 'kept' ? `; agent ${r.close.state === 'closed' ? 'ended' : r.close.state}, its terminal stays` : `; tab ${r.close.state}`) + (r.close.message ? ` (${r.close.message})` : '') : '';
-  return `retired ${r.sessionKey}: ${handed}; archived${close}`;
-}
+/** One line saying what `aio retire` did (shared with the executor's `aio retire`). */
+export const retireLine = retireAnswerLine;
 
 /**
  * `aio ask <target> <line…> [--body <text>] [--from <session>] [--waiter <person|session>] [--id <id>] [--json]`

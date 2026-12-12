@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { writeFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { createServer, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -355,4 +355,20 @@ describe('executor reach-cli help (an agent finds every option)', () => {
       expect(r.out).toMatch(/not available to a session \(refused, exit 77\)/);
     }
   });
+});
+
+it('retire reads the handoff on the executor and reports the parked outcome #PL-14', async () => {
+  const dir = makeTmpDir();
+  const file = join(dir, 'release.md');
+  writeFileSync(file, '---\nstatus: open\n---\n## Left\n- approve release');
+  const sock = reachSocketPathFor(dir);
+  const { calls } = await startReachStub(sock, (type) => {
+    if (type === 'session.retire') return { ok: true, value: { state: 'parked', sessionKey: 's:a', handoff: { to: 'owner' }, parked: { waitsOn: 'owner', what: 'approve release' } } };
+    return { ok: true, value: { session: 's:a', scope: 'session', isolated: false } };
+  });
+  const res = await runReach(['retire', 'ready', '--handoff', file], { AIO_SOCKET: sock, AIO_SESSION_PASS: 'aios_h_tok' });
+  expect(res.code, res.err).toBe(0);
+  expect(calls.at(-1)).toMatchObject({ type: 'session.retire', body: { line: 'ready', handoffState: { state: 'open', left: ['approve release'] } } });
+  expect(res.out).toContain('parked s:a');
+  expect(res.out).toContain('waits on the owner: approve release');
 });

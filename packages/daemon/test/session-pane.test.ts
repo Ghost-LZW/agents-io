@@ -991,6 +991,39 @@ describe('pane-kinds part 3: event-started pane.default, paneCaps, pending senti
     await w.stop();
   });
 
+  it('a parked session in a terminal a person opened: its agent ends after the turn it parked from, even one seen to start late; it stays listed parked and keeps its own rules #PL-14 #PL-9', async () => {
+    const busy = () => Object.assign(new Error('box-a: a turn runs in herdr w1:p3'), { code: 'session_busy' });
+    const box = boxA({ closeValue: { tab: 'closed' }, closeErrors: [busy()] });
+    const w = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
+    const owner: Origin = { kind: 'human', principal: { id: 'fake:alice', labels: ['owner'] }, evidence: 'device_only', via: 'test', adapter: 'test' };
+    const key = 'observe:m_aaaaaaaaaaaaaaaaaaaa/uuid-parked';
+    await box.kernel().lanes.open(key, '@box-a/claude', { eager: true });
+    await until(() => box.fake.sessions.length > 0);
+    const observe: ObserveDeclaration = { input: 'pane', answers: 'none', interrupt: 'none', fidelity: 'transcript', where: 'herdr w1:p3', pane: PANE };
+    const session = box.fake.sessions.at(-1)!;
+    session.queue.push({ ts: Date.now(), level: 'detail', audience: 'status', durability: 'durable', body: { t: 'session.bound', nativeId: 'uuid-parked', observe } });
+    await until(() => w.gw.hub.log.read(key, 0).some((e) => e.body.t === 'session.bound'));
+    const rules = (w.gw as unknown as { revokeSessionRules(k: string, why: string): void });
+    const revoked: string[] = [];
+    const orig = rules.revokeSessionRules.bind(w.gw);
+    rules.revokeSessionRules = (k: string, why: string) => {
+      revoked.push(`${k} ${why}`);
+      orig(k, why);
+    };
+    const r = await w.gw.retireSession({ sessionKey: key, line: 'waits on the device sign-in', park: 'the owner signs in on the device' }, { origin: owner });
+    expect(r).toMatchObject({ ok: true, value: { state: 'parked', parked: { because: 'owner' }, close: { state: 'pending', code: 'session_busy' } } });
+    expect(box.closed).toHaveLength(1);
+    // The turn it parked from, seen to start only now, then ending: the parking stays and its agent ends.
+    session.queue.push({ ts: Date.now(), turnId: 'turn_p1', level: 'summary', audience: 'status', durability: 'durable', body: { t: 'turn.started', turnId: 'turn_p1', inputIds: [], replyRoute: null } });
+    session.queue.push({ ts: Date.now(), turnId: 'turn_p1', level: 'summary', audience: 'status', durability: 'durable', body: { t: 'turn.completed', turnId: 'turn_p1', status: 'completed' } });
+    await until(() => box.closed.length === 2);
+    expect(box.closed.map((c) => c.opts)).toEqual([0, 1].map(() => expect.objectContaining({ why: 'archive' })));
+    expect(w.gw.index.archivedAt(key)).toBeUndefined();
+    expect(w.gw.parkedOf(key)).toMatchObject({ line: 'waits on the device sign-in', waitsOn: 'owner' });
+    expect(revoked.filter((x) => x.startsWith(key))).toEqual([]);
+    await w.stop();
+  });
+
   it('closing a tab, or a reset that closes it, keeps the session live and every medium of its inputs: a tab close is not an archive #MD-2 #PL-9', async () => {
     const box = boxA({ mode: 'input' });
     const w = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]), gateway: { blobRetention: { putAwayDelayMs: 0, sweepEveryMs: 0 } } });

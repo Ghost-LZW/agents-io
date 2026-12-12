@@ -27,6 +27,8 @@ import {
   parseUntil,
   proveByChild,
   reachSocketPathFor,
+  retireAnswerLine,
+  retireParkFields,
 } from '@agents-io/protocol/lite';
 import type {
   AgentsListAnswer,
@@ -111,7 +113,7 @@ const REACH_CLI_USAGE = `usage: aio <command> [options]      aio <command> --hel
   agents     the sessions you can reach
   tell       send a notice to another session
   ask        send a request to another session (needs a waiter)
-  retire     your work is done or handed off: settle the handoff, then archive your session and close its tab
+  retire     your work is done (archived) or parked (waits on the owner or an event; resumed by the reply)
   listen     receive tells, answers and child events; add, list and stop listeners
   timer      durable follow-up timers that wake you
   wait       block until another session's turn or run ends
@@ -153,16 +155,27 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   --hop <n>         how many agents this message already passed through (the loop guard stops it past maxHops)
   --from <session>  only your own session
   a refusal by a rate (rate_limited, or loop_guard for the per-pair cap) exits 75 and says when to retry`,
-  retire: `usage: aio retire <line…> [--to <session|owner>] [--handoff <pointer>] [--timeout <dur>] [--json]
-  retire your session once its work is done, wrapped up or handed off; nothing is deleted
+  retire: `usage: aio retire <line…> [--done | --park "<what it waits for>" [--waits-on owner|event]] [--to <session|owner>] [--handoff <pointer>] [--timeout <dur>] [--json]
+  end your session's work in one of two ways; nothing is deleted:
+    done    nothing is left (or someone took the work over): your session is archived, its agent ended, its tab closed
+    parked  work is left that waits on the owner (a purchase, a sign-in, a decision) or on an event: your agent is
+            ended to free the machine, but the session stays in the owner's view as parked, with your line and what
+            it waits for (a letter in the owner's inbox when it waits on the owner); the owner's reply, or the event,
+            resumes this same conversation
   <line>            one line (<=200 chars): what was done and what is left
-  --to <session>    who takes it (default: your direct upstream, the session or person that gave you the work);
+  --done            say it is done: nothing left
+  --park <what>     say it is parked, and what it waits for (one line)
+  --waits-on <who>  owner (default) or event (a timer, a tell, a rule you set before retiring)
+  --handoff <ptr>   where the handoff is written (a workstream handoff file: path or repo:path@commit). It is read
+                    here: an open handoff (status not closed, or items under Left or Waiting on the owner) PARKS
+                    the session unless someone takes it over (--to); one that cannot be read parks unless --done.
+                    Writing a handoff is not handing off: handing off is someone taking the work (--to)
+  --to <target>     name a session or role:<label> taking over (default for finished work: direct upstream);
                     a session must take it (its listener) within --timeout (default 2m), else it goes to the
                     owner's inbox and your session stays open
-  --handoff <ptr>   where the handoff is written (a workstream handoff file: path or repo:path@commit);
-                    required when you have no upstream
-  then your session is archived and its tab closes when this turn ends; 65 handoff_required,
-  children_running (you still wait on sessions), unknown_recipient`,
+  the answer says which happened (retired … (done) or parked …); the agent ends when this turn ends;
+  65 handoff_required (no upstream: pass --handoff or --park), children_running (you still wait on sessions),
+  unknown_recipient`,
   ask: `usage: aio ask <target> <line…> [--waiter me|<session>] [--body <text>] [--id <clientId>] [--hop <n>] [--from <session>] [--json]
   send a request (expect: reply) to another session; prints its delivery and request id; target role:<label>:
   the session holding that role now (none holds it: unknown_recipient, exit 65; a tell is held instead)
@@ -737,6 +750,9 @@ export const REACH_CLI_OPTIONS = {
   'letter-kind': { type: 'string' },
   to: { type: 'string' },
   handoff: { type: 'string' },
+  done: { type: 'boolean' },
+  park: { type: 'string' },
+  'waits-on': { type: 'string' },
   line: { type: 'string' },
   addressee: { type: 'string' },
   nobody: { type: 'boolean' },
@@ -1066,15 +1082,22 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
 
       case 'retire': {
         const line = rest.join(' ').trim();
-        if (!line) throw new ReachCliError('usage', 'usage: aio retire <line…> [--to <session|owner>] [--handoff <pointer>] [--timeout <dur>]', 2);
+        if (!line) throw new ReachCliError('usage', 'usage: aio retire <line…> [--done | --park "<what it waits for>" [--waits-on owner|event]] [--to <session|owner>] [--handoff <pointer>] [--timeout <dur>]', 2);
+        let fields: ReturnType<typeof retireParkFields>;
+        try {
+          fields = retireParkFields({ done: values.done === true, park: values.park, waitsOn: values['waits-on'], handoff: values.handoff });
+        } catch (e) {
+          throw new ReachCliError('usage', `aio retire: ${(e as Error).message}`, 2);
+        }
         const r = await client.call<SessionRetireAnswer>('session.retire', {
           line,
+          ...fields,
           ...(values.to !== undefined ? { to: values.to } : {}),
           ...(values.handoff !== undefined ? { handoff: values.handoff } : {}),
           ...(values.timeout !== undefined ? { timeoutMs: parseDurationMs(values.timeout) } : {}),
         });
         if (jsonOut) print(r);
-        else process.stdout.write(`${retireSummary(r)}\n`);
+        else process.stdout.write(`${retireAnswerLine(r)}\n`);
         return 0;
       }
 
@@ -1964,15 +1987,4 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
   } finally {
     client?.close();
   }
-}
-
-/** One line saying what `aio retire` did (as the daemon's `aio retire` prints it). */
-function retireSummary(r: SessionRetireAnswer): string {
-  const to = r.handoff.to === 'owner' ? "the owner's inbox" : r.handoff.to;
-  if (r.state === 'handing_off')
-    return `handing off to ${to}: ${r.sessionKey} retires when it takes the handoff (within ${Math.round((r.timeoutMs ?? 0) / 1000)} s); otherwise the handoff goes to the owner's inbox and ${r.sessionKey} stays open`;
-  const handed = r.handoff.delivery === 'none' ? 'nothing to hand off' : r.handoff.delivery === 'inbox' ? `handoff in ${to}` : `handoff taken by ${to}`;
-  // A terminal agents-io did not open keeps its tab: only the agent there ends (decision 68).
-  const close = r.close ? (r.close.tab === 'kept' ? `; agent ${r.close.state === 'closed' ? 'ended' : r.close.state}, its terminal stays` : `; tab ${r.close.state}`) + (r.close.message ? ` (${r.close.message})` : '') : '';
-  return `retired ${r.sessionKey}: ${handed}; archived${close}`;
 }
