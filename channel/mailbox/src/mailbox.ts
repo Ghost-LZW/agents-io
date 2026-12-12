@@ -1,12 +1,13 @@
 import { hostname } from 'node:os';
 import { Groups, type GroupNotice, type Invitation } from './groups.js';
+import { GroupTurns, type GroupDraft, type Precheck, type TurnNotice } from './group-turns.js';
 import { restoreDetached, restoreEach, routeKey, type BodyOf, type InboundEnvelope, type InboundItem, type InputRecord, type KernelContext, type KernelOutcome, type Origin, type RenderedMessage, type ReplyRoute, type Resolver, type SendOp, type SendResult, type SessionEvent, type TurnContext } from '@agents-io/protocol';
 import { MAILBOX, MailboxSendRefused, type MailboxAdapter, type MailboxCore, type MailboxSettings } from './channel.js';
 import { httpClient, MailboxListener, PeerError } from './http.js';
 import { LETTER_ID, letterIdOf, mintChain, mintInviteCode, mintLetterId, mintMailboxId, mintRequestId, mintToken, palIdOf, THREAD, threadOf, tokenHash } from './ids.js';
 import { MailboxStore, MODES, wireLetter, type LetterRow, type Mode, type PalRow } from './store.js';
 import { TokenFile } from './tokens.js';
-import { httpBase, LIMITS, parseInvite, PREFIX, readAddrs, readCard, readEvent, WireError, type Card, type Letter, type LetterKind, type LetterState, type MailEvent, type PairAnswer } from './wire.js';
+import { httpBase, LIMITS, parseInvite, PREFIX, readAddrs, readCard, readEvent, WireError, type Card, type Letter, type LetterKind, type LetterState, type MailEvent, type Member, type PairAnswer, type Post } from './wire.js';
 
 /*
  * The running agent mailbox of one daemon (docs/design/agent-mailbox, increment 2): this side's
@@ -29,6 +30,7 @@ export class MailError extends Error {
 }
 
 export interface MailboxOptions {
+  groupPrecheck?: Precheck;
   now?: () => number;
   /** Push retry backoff: first wait and cap (ms); default 2 s doubling to 60 s, ±20 % (§5.4). */
   backoff?: { firstMs: number; maxMs: number };
@@ -70,6 +72,7 @@ export interface LetterView {
 
 /** What waits for the owner (`aio mail wait`, `/mail`). */
 export type WaitingItem =
+  | GroupDraft
   | Invitation
   | { type: 'request'; request: string; pal: string; name: string; bio: string }
   | { type: 'draft'; id: string; pal: string; palName: string; thread: string; subject: string; draft: string; failed?: true }
@@ -78,6 +81,7 @@ export type WaitingItem =
 /** One event of the watch feed (`aio mail wait --follow`). */
 export type WatchEvent = { seq: string; waits?: boolean } & (
   | GroupNotice
+  | TurnNotice
   | { type: 'letter'; letter: LetterView }
   | { type: 'pal'; pal: PalView }
   | { type: 'approval'; request: string; session: string; pal: string; summary: string }
@@ -100,6 +104,7 @@ const jitter = (ms: number) => Math.round(ms * (0.8 + Math.random() * 0.4));
 export class Mailbox implements MailboxCore {
   readonly store: MailboxStore;
   readonly groups: Groups;
+  readonly groupTurns: GroupTurns;
   private readonly tokens: TokenFile;
   private readonly settings: MailboxSettings;
   private readonly account: string;
@@ -133,7 +138,19 @@ export class Mailbox implements MailboxCore {
     this.account = adapter.account;
     this.now = o.now ?? Date.now;
     this.groups = new Groups(kernel.db, this.store, this.settings.outbox, () => this.card(), this.now,
-      pal => this.wake(pal), notice => this.emit(notice, notice.type === 'group.invite'));
+      pal => this.wake(pal), notice => {
+        this.emit(notice, notice.type === 'group.invite');
+        if (notice.type === 'group') this.groupTurns.discardOrphans(notice.group.id);
+        if (notice.type === 'post') {
+          try {
+            this.groupTurns.route(notice.post);
+          } catch (error) {
+            kernel.log('warn', `mailbox: routing ${notice.post.id} failed: ${error}`);
+          }
+        }
+      }, () => kernel.agents.names());
+    this.groupTurns = new GroupTurns(kernel, this.groups, () => this.card().id,
+      notice => this.emit(notice, notice.type === 'group.draft'), o.groupPrecheck);
     this.backoff = o.backoff ?? { firstMs: 2000, maxMs: 60_000 };
     this.pollWaitS = o.pollWaitS ?? 25;
   }
@@ -502,6 +519,7 @@ export class Mailbox implements MailboxCore {
    * and `always` act on held letters (the `confirm` mode, increment 3).
    */
   decide(id: string, action: string, text?: string, pal?: string): { state: LetterState } {
+    if (id.startsWith('gd_')) return this.groupTurns.decide(id, action, text);
     const row = this.oneLetter(id, pal, 'in');
     // A reply `answer` mode could not send (the pal's outbox was full) waits like a draft.
     const drafted = (row.state === 'draft' || row.state === 'failed') && row.draft !== null;
@@ -547,7 +565,7 @@ export class Mailbox implements MailboxCore {
 
   /** What waits for the owner now, and the feed position to watch from (`aio mail wait`). */
   waiting(): { items: WaitingItem[]; seq: string } {
-    const items: WaitingItem[] = this.groups.list().invites;
+    const items: WaitingItem[] = [...this.groups.list().invites, ...this.groupTurns.drafts()];
     const names = new Map(this.store.pals().map((p) => [p.id, p.name]));
     for (const p of this.store.pals()) if (p.state === 'request' && p.request) items.push({ type: 'request', request: p.request, pal: p.id, name: p.name, bio: p.bio });
     for (const l of this.store.letters()) if (l.dir === 'in' && (l.state === 'draft' || l.state === 'failed') && l.draft) items.push({ type: 'draft', id: l.id, pal: l.pal, palName: names.get(l.pal) ?? l.pal, thread: l.thread, subject: l.subject, draft: l.draft.text, ...(l.state === 'failed' ? { failed: true as const } : {}) });
@@ -640,11 +658,15 @@ export class Mailbox implements MailboxCore {
    */
   turnCompleted(a: { sessionKey: string; turnId: string; status: string }): void {
     const open = this.store.lettersOf(a.sessionKey, 'answering');
-    if (!open.length) return;
+    if (!open.length && !a.sessionKey.startsWith('group:')) return;
     const head = this.kernel.head(a.sessionKey);
     const evs = this.kernel.events(a.sessionKey, Math.max(0, head - 2000));
     const started = evs.find((e) => e.body.t === 'turn.started' && e.body.turnId === a.turnId)?.body as BodyOf<'turn.started'> | undefined;
     const consumed = new Set([...(started?.inputIds ?? []), ...evs.flatMap((e) => (e.body.t === 'input.consumed' && e.body.turnId === a.turnId ? e.body.inputIds : []))]);
+    if (a.sessionKey.startsWith('group:')) {
+      for (const { body } of evs) if (body.t === 'input.admitted' && body.disposition === 'observe_only') consumed.delete(body.inputId);
+      this.groupTurns.complete(a.sessionKey, consumed, a.status === 'completed' ? finalText(evs, a.turnId) : undefined);
+    }
     const taken = open.filter((l) => l.inputId !== null && consumed.has(l.inputId));
     if (!taken.length) return;
     const cands = taken.map((l) => this.candidates.get(`${l.pal}/${l.id}`)).filter((c): c is NonNullable<typeof c> => c !== undefined);
@@ -705,6 +727,7 @@ export class Mailbox implements MailboxCore {
   private toolScope(turn: TurnContext | undefined): { all: true } | { all: false; pals: Set<string> } {
     if (turn && isOwnerTurn(turn)) return { all: true };
     const pals = new Set<string>();
+    if (turn?.inputs.some(input => input.origin.adapter === MAILBOX && input.channelContext.group)) return { all: false, pals };
     for (const i of turn?.inputs ?? []) {
       if (i.origin.adapter === MAILBOX && typeof i.channelContext.senderId === 'string') pals.add(i.channelContext.senderId);
     }
@@ -712,7 +735,9 @@ export class Mailbox implements MailboxCore {
   }
 
   /** `mailbox_pals`: the approved pals the turn may see. */
-  toolPals(turn: TurnContext | undefined): { pals: { id: string; name: string; bio: string; mode: Mode; online: boolean }[]; note?: string } {
+  toolPals(turn: TurnContext | undefined): { pals: { id: string; name: string; bio: string; mode: Mode; online: boolean }[]; members?: Member[]; note?: string } {
+    const group = this.groupTurns.scope(turn);
+    if (group) return { pals: [], members: this.groups.local(group)?.group.members ?? [] };
     if (!this.isOn()) return { pals: [], note: 'no pals yet: your owner pairs with someone first (aio mail invite, or aio mail join <link>)' };
     const scope = this.toolScope(turn);
     const pals = this.store
@@ -726,7 +751,13 @@ export class Mailbox implements MailboxCore {
   }
 
   /** `mailbox_thread`: a thread's letters, within the turn's scope. */
-  toolThread(turn: TurnContext | undefined, a: { thread: string; pal?: string; before?: number; limit?: number }): { letters: LetterView[]; more: boolean } {
+  toolThread(turn: TurnContext | undefined, a: { thread: string; pal?: string; before?: number; limit?: number }): { letters: LetterView[]; more: boolean; posts?: Post[] } {
+    const group = this.groupTurns.scope(turn);
+    if (group) {
+      if (a.thread !== `group:${group}` || a.pal) throw new MailToolError('only this group thread is available');
+      const { posts } = this.groups.history(group, a.before, a.limit);
+      return { letters: [], posts, more: (posts[0]?.seq ?? 0) > 1 };
+    }
     const scope = this.toolScope(turn);
     if (!scope.all && !scope.pals.size) throw new MailToolError('a turn your owner did not start reads no letters (only a letter\'s own turn reads its pal\'s thread)');
     let got: { letters: LetterView[]; more: boolean };

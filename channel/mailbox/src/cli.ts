@@ -21,14 +21,18 @@ const USAGE = `usage:
   aio mail group [list]                                       groups and invitations
   aio mail group create <name>
   aio mail group add|remove <group> <pal>
+  aio mail group add-agent|remove-agent <group> <agent> [--listen all|mention|off]
+  aio mail group settings <group>
+  aio mail group set <group> <agent> [--listen all|mention|off] [--sender <member>] [--profile restricted|bypass] [--mode draft|answer|context] [--reset]
   aio mail group join|leave <group>
-  aio mail group post <group> [--text <t>|stdin] [--id <id>]
+  aio mail group post <group> [--text <t>|stdin] [--id <id>] [--mentions <member,...>]
   aio mail group read <group>
   aio mail [list] [--pal <pal>] [--waiting] [--json]           threads, newest first, with states
   aio mail read <thread|letter> [--pal <pal>] [--json]         a thread's letters
   aio mail send <pal>[,<pal>…] --subject <s> [--text <t>|stdin] [--kind ask|task|note] [--thread <t>] [--id <id>]
   aio mail reply <letter> [--text <t>|stdin] [--send] [--pal <pal>]   answer yourself; on a draft --send sends it as is
   aio mail decide <letter> <send|discard|answer|show|ignore|always> [--pal <pal>]
+  aio mail decide <group-draft> <send|discard> [--text <t>]
   aio mail wait [--timeout <s>] [--json]                       what waits now; else block until something does (exit 3 on timeout)
   aio mail wait --follow [--json]                              what waits now, then one line per new event
   aio mail pals [--json]                                       your card and invite link, pals, requests
@@ -74,14 +78,19 @@ export async function mailCli(a: ModuleCliArgs): Promise<number> {
           out(result, [...result.groups.map(entry => `${entry.id}\t${entry.name}\t${entry.members.map(person => person.name).join(', ')}`), ...result.invites.map(waitingLine)].join('\n') || 'no groups');
           return 0;
         }
-        if (!group || args.length !== (action === 'add' || action === 'remove' ? 3 : 2)) return usage();
+        if (!group || args.length !== (['add', 'remove', 'add-agent', 'remove-agent', 'set'].includes(action) ? 3 : 2)) return usage();
+        if (['add-agent', 'remove-agent', 'settings', 'set'].includes(action)) {
+          const result = await call({ op: `group.${action.replace('-agent', '')}`, group, agent: target, listen: o.listen, sender: o.sender, profile: o.profile, mode: o.mode, reset: o.reset });
+          out(result, JSON.stringify(result, null, 2));
+          return 0;
+        }
         if (action === 'read') {
           const result = await call({ op: 'group.history', group }) as { posts: Post[] };
-          out(result, result.posts.map(post => `${post.seq}\t${post.author.person}\t${post.text}`).join('\n'));
+          out(result, result.posts.map(post => `${post.seq}\t${post.author.agent ?? post.author.person}\t${post.text}`).join('\n'));
         } else if (action === 'post') {
           const text = typeof o.text === 'string' ? o.text : await stdinText();
           if (!text) return usage('give the post with --text, or on stdin');
-          const result = await call({ op: 'group.post', group, text, id: o.id }) as { post?: Post; id?: string };
+          const result = await call({ op: 'group.post', group, text, id: o.id, mentions: typeof o.mentions === 'string' ? o.mentions.split(',') : [] }) as { post?: Post; id?: string };
           out(result, result.post ? `posted ${result.post.id} (#${result.post.seq})` : `queued ${result.id}`);
         } else if (action === 'join' || action === 'leave') {
           out(await call({ op: `group.${action}`, group }), `${action === 'join' ? 'joining' : 'left'} ${group}`);
@@ -132,7 +141,7 @@ export async function mailCli(a: ModuleCliArgs): Promise<number> {
       }
       case 'decide': {
         if (args.length !== 2) return usage('decide <letter> <send|discard|answer|show|ignore|always>');
-        const v = (await call({ op: 'decide', id: args[0], action: args[1], ...pal })) as { state: string };
+        const v = (await call({ op: 'decide', id: args[0], action: args[1], text: o.text, ...pal })) as { state: string };
         out(v, `${args[0]}: ${v.state}`);
         return 0;
       }
@@ -270,6 +279,8 @@ function printWaiting(v: unknown, json: boolean, quietWhenEmpty = false): number
 
 function waitingLine(i: WaitingItem): string {
   switch (i.type) {
+    case 'group.draft':
+      return `${i.agent} in ${i.group}: aio mail decide ${i.id} send|discard\n  > ${i.draft}`;
     case 'group.invite':
       return `invitation to ${i.name} from ${i.home}: aio mail group join ${i.group}`;
     case 'request':
@@ -283,12 +294,18 @@ function waitingLine(i: WaitingItem): string {
 
 function eventLine(e: WatchEvent): string {
   switch (e.type) {
+    case 'group.limit':
+      return `${e.seq}\t${e.group} ${e.member}: ${e.reason} limit`;
+    case 'group.decided':
+      return `${e.seq}\t${e.group} ${e.id}: ${e.state}`;
+    case 'group.draft':
+      return `${e.seq}\t${waitingLine(e)}`;
     case 'group.invite':
       return `${e.seq}\t${waitingLine(e)}`;
     case 'group':
       return `${e.seq}\tgroup ${e.group.id}\t${e.group.name}`;
     case 'post':
-      return `${e.seq}\t${e.post.group} #${e.post.seq}\t${e.post.author.person}\t${e.post.text}`;
+      return `${e.seq}\t${e.post.group} #${e.post.seq}\t${e.post.author.agent ?? e.post.author.person}\t${e.post.text}`;
     case 'letter':
       return `${e.seq}\t${e.letter.dir === 'in' ? 'from' : 'to'} ${e.letter.palName}\t${e.letter.kind}\t"${e.letter.subject}"\t${e.letter.state}\t${e.letter.id}`;
     case 'pal':

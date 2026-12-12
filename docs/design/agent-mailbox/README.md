@@ -789,6 +789,9 @@ way brings its own path, outside the core.
 | `groups` | — | `{groups, invites}` |
 | `group.create` | `{name}` | `{group}`; turns the mailbox on, this daemon is home |
 | `group.add` / `group.remove` | `{group, pal}` | `{group}`; home invites an approved pal or revokes access |
+| `group.add` / `group.remove` | `{group, agent, listen?}` | `{group}`; add/remove a local interactive agent. `listen` only on add. Away from home wait for the `group` roster update. |
+| `group.settings` | `{group}` | `{agents: string[], settings: Setting[]}`; available local agents and this owner's settings only |
+| `group.set` | `{group, agent, listen?, sender?, profile?, mode?, reset?}` | `{setting: Setting}`; `sender` is an exact roster member id; `reset: true` deletes that sender's override |
 | `group.join` / `group.leave` | `{group}` | `{joining: true}` / `{left: true}`; leave also declines an invite |
 | `group.post` | `{group, text, id?, mentions?, replyTo?}` | `{post}` at home, otherwise `{queued: true, id}` until the stamped `post` event |
 | `group.history` | `{group, before?, limit?}` | `{posts}` in ascending sequence, latest 100 by default, `before` is an exclusive sequence |
@@ -797,7 +800,7 @@ way brings its own path, outside the core.
 | `waiting` | — | `{items}`: what `/mail` and `aio mail wait` print |
 | `watch` | `{after?}` | the connection stays open and carries events (below), each with a `seq`; `after` resumes |
 
-People-only groups (MB-8) use the paired outbox in both directions, not letter turns. Run `aio mail group create <name>`,
+Groups (MB-8) use the paired outbox in both directions, not letter turns. Run `aio mail group create <name>`,
 then `aio mail group add <group> <pal>` at home. The invited owner sees `group.invite` in `aio mail wait` or
 `aio mail group list` and accepts with `aio mail group join <group>`. Only then does the home share the roster and
 subsequent posts. `aio mail group post <group> --text <text>` and `aio mail group read <group>` write and read
@@ -806,9 +809,53 @@ the `group:<id>` thread. `aio mail group leave <group>` leaves; the home stays a
 `group` in requests is a `g_` id (16 base32 characters). A group is `{id, name, home, members, seq}`. For people,
 `{id, kind: "person", name, daemon, addedBy}` uses the mailbox id for both `id` and `daemon`, a unique handle for
 `name` and the home's id for `addedBy`. A `group` watch notice signals a directory refresh. Each `post` notice is
-`{type: "post", seq: "w_…", post: {id, group, seq, author: {person}, text, mentions, replyTo?, hop, chain, sentAt}}`.
+`{type: "post", seq: "w_…", post: {id, group, seq, author: {person, daemon?, agent?}, text, mentions, replyTo?, hop, chain, sentAt}}`.
 The outer cursor is local; the post sequence is the home's. Post ids use letter syntax; retry with the same id.
-Mentions are member ids. Text is limited to 16 KiB. No agent is invoked.
+Mentions are member ids; the home also resolves `@handle` tokens. Text is limited to 16 KiB.
+
+#### Agent members and local settings
+
+An agent member is `{id: "<daemon>:<agent>", kind: "agent", name, daemon, agent, addedBy: daemon}`.
+`person` is the authenticated mailbox id (also the daemon id); agent posts additionally carry `daemon` and the
+local agent name. Use `person` for a person's rule, `person:agent` for that agent, never the display handle.
+Only the owner's daemon enrolls its agents. The home derives the daemon from the pairing, checks membership,
+and derives an agent reply's chain and next hop from its `replyTo` in this group. It ignores claimed authors,
+hops and sequences. A person's post starts a new chain. Only roster and posts travel, never permissions or drafts.
+
+`Rule = {profile: "restricted" | "bypass", mode: "draft" | "answer" | "context"}`.
+`Setting = Rule & {agent, listen: "all" | "mention" | "off", senders: Record<memberId, Rule>}`.
+The default is all/restricted/draft. Setting a profile selects draft for restricted or answer for bypass unless
+an explicit mode accompanies it. Sender overrides are complete rules, initially copied from the agent setting.
+`listen` is per agent, not per sender. `context` never triggers a turn. Settings changes emit `group` (refresh
+`group.settings`). These operations run over the owner's local module connection, never the peer HTTP endpoint.
+
+```text
+aio mail group add-agent <group> <agent> [--listen all|mention|off]
+aio mail group settings <group>
+aio mail group set <group> <agent> --sender <member-id> --profile bypass
+aio mail group set <group> <agent> --mode draft --listen mention
+aio mail group set <group> <agent> --sender <member-id> --reset
+aio mail group remove-agent <group> <agent>
+```
+
+Every eligible post, including another agent's but not the agent's own echo, goes to `group:<agent>:<group>`.
+The optional synchronous `MailboxOptions.groupPrecheck(agent, post)` may skip a turn by returning false; it is
+off by default. Routing is deterministic, not a model classifier. Inputs quote the speaker and up to 30 earlier
+posts since the last turn. `mailbox_thread` reads only `group:<group>` (`{posts, letters: [], more}`);
+`mailbox_pals` returns `{members, pals: []}`; `mailbox_send` is unavailable to these turns. Even bypass never
+grants an owner label. The kernel's built-in-only `inputProfile` hook checks locally recorded inputs; a mixed
+batch requires unanimous bypass. Isolation and restricted agent-owner or embedding policies still take precedence.
+Restricted approvals go to the local owner. Only a completed turn's nonempty final text can leave, once, in this
+group. A batch needs unanimous answer mode for immediate posting; otherwise the owner decides.
+
+Additional `watch` events (each also has local `seq: "w_…"`):
+
+- `{type: "group.draft", waits: true, id: "gd_…", group, agent, replyTo, draft}`. `waiting.items` has the same
+  item without `waits` or `seq`. Use `decide {id, action: "send" | "discard", text?}` or `aio mail decide <id> send|discard`.
+- `{type: "group.decided", id, group, state: "answered" | "ignored"}`. Sending away from home queues the reply;
+  wait for `post` to display the authoritative sequence.
+- `{type: "group.limit", group, member, reason: "hops" | "pair" | "rate"}`. The receiving lane reports IN-8
+  (default max hop 8, 10 turns per peer per 15 minutes); the home reports the sending member's six posts/minute.
 
 ```json
 {"seq":"w_412","type":"letter","letter":{"id":"lt_c7m2…","thread":"release-date","pal":"bob","dir":"in","kind":"ask",

@@ -1601,7 +1601,8 @@
 - **承诺**：群主机用已批准的配对令牌确定发件人，核对当前成员资格；邀请未接受或成员已退出、被移除时拒绝发言。主机忽略投稿自报的作者和序号，按群分配递增 `seq`，日志和给各成员的发件箱一起提交。成员仅接收主机盖章的消息，按 `(group, id)` 去重，按 `seq` 展示。
 - **实现**：`channel/mailbox/src/groups.ts` `receive`、`stamp`、`commit`；`channel/mailbox/src/wire.ts` `submission`；`channel/mailbox/src/mailbox.ts` `ingest`。
 - **测试**：标签 `#MB-8`；`channel/mailbox/test/mailbox.test.ts`（冒名、重试、队列满时回滚）；`packages/daemon/test/mailbox.e2e.test.ts`（三个守护进程、两端只轮询、离线重启、移除后拒绝）。
-- **状态**：有测试。本增量只支持人。
+- **群内 agent**：只有所属守护进程能添加自己的 agent。主机校验发言资格，按本群被回复的消息延续链和跳数，每成员每分钟至多六条。各端独立保存权限，按群、agent 和发送者匹配，默认 `restricted`、草稿。`bypass` 不改变发送者身份（MB-1）；只有完成的轮次可按模式发出一条定稿或等待主人决定（MB-2）；工具只读本群、不写新信（MB-7）。跳数、成对次数（IN-8）和发言频率触顶有 `group.limit` 事件。
+- **状态**：有测试。`channel/mailbox/src/group-turns.ts`；`channel/mailbox/test/mailbox-tools.test.ts`、`channel/mailbox/test/mailbox.test.ts`、`packages/daemon/test/mailbox.e2e.test.ts`（权限切换、草稿、跨守护进程 agent 互答、三种上限）。
 
 ## 12e. 客户端界面（CL）
 

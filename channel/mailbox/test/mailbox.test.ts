@@ -33,6 +33,104 @@ async function poll(s: Side, token: string, q = 'wait=0') {
 const placedOf = (a: Side, id: string) => a.placed.find((p) => p.env.id.endsWith(`/${id}`));
 
 describe('group relay', () => {
+  it('only the local owner sets sender rules and drafts survive restart but not removal #MB-2 #MB-8', async () => {
+    const home = await side();
+    const peer = await side();
+    const { aSeesB, bSeesA } = await paired(home, peer);
+    const { group } = home.box.groups.create('Release');
+    const id = group.id;
+    home.box.groups.add(id, aSeesB);
+    await until(() => peer.box.groups.list().invites[0]);
+    peer.box.groups.join(id);
+    await until(() => peer.box.groups.list().groups[0]);
+    peer.box.groups.addAgent(id, 'helper');
+    await until(() => home.box.groups.list().groups[0]?.members.length === 3);
+    expect(() => home.box.groups.configure(id, 'helper', { profile: 'bypass' })).toThrow();
+    expect(home.box.groups.settings(id).settings).toEqual([]);
+    peer.box.groups.configure(id, 'helper', { sender: group.home, profile: 'bypass', mode: 'draft' });
+    const spoof = { type: 'group', group: id, action: 'submit', invitation: 1, agent: 'helper', post: { id: mintLetterId(), text: 'spoof', mentions: [] } };
+    expect((await push(home, tokenOf(peer, bSeesA), [spoof])).body).toMatchObject({ results: [{ error: { code: 'bad_post' } }] });
+    home.box.groups.post(id, { text: 'hello' });
+    const placed = await until(() => peer.placed[0]);
+    peer.turn(placed.sessionKey, [placed.inputId], { text: 'waiting' });
+    await peer.stop();
+    const restarted = await side({}, { dir: peer.dir, db: peer.db });
+    expect(restarted.box.waiting().items).toMatchObject([{ type: 'group.draft', draft: 'waiting' }]);
+    expect(restarted.box.groups.settings(id).settings[0]?.senders[group.home]).toEqual({ profile: 'bypass', mode: 'draft' });
+    restarted.box.groups.removeAgent(id, 'helper');
+    expect(restarted.box.waiting().items).toEqual([]);
+    await until(() => home.box.groups.list().groups[0]?.members.length === 2);
+    expect((await push(home, tokenOf(peer, bSeesA), [spoof])).body).toMatchObject({ results: [{ error: { code: 'not_member' } }] });
+  });
+
+  it('a remote member sees the home rate refusal on watch #MB-8', async () => {
+    const host = await side();
+    const peer = await side();
+    const { aSeesB } = await paired(host, peer);
+    const { group } = host.box.groups.create('Team');
+    host.box.groups.add(group.id, aSeesB);
+    await until(() => peer.box.groups.list().invites[0]);
+    peer.box.groups.join(group.id);
+    await until(() => peer.box.groups.list().groups[0]);
+    const limits: unknown[] = [];
+    peer.box.watch(undefined, event => { if (event.type === 'group.limit') limits.push(event); });
+    for (let count = 0; count < 7; count++) peer.box.groups.post(group.id, { text: 'post' });
+    await until(() => limits.length > 0);
+    expect(limits[0]).toMatchObject({ reason: 'rate', group: group.id, member: peer.box.card().id });
+    expect(host.box.groups.history(group.id).posts).toHaveLength(6);
+  });
+
+  it('listening filters turns, caps history at 30, advances after silence and retains drafts for one decision #MB-2 #MB-8', async () => {
+    let now = Date.now();
+    const host = await side({}, { now: () => now });
+    await host.box.ensureOn();
+    const { groups } = host.box;
+    const { group } = groups.create('Team');
+    groups.addAgent(group.id, 'helper', 'mention');
+    for (let index = 1; index <= 32; index++) {
+      if (index % 6 === 1) now += 61_000;
+      groups.post(group.id, { text: `message ${index}.` });
+    }
+    expect(host.placed).toEqual([]);
+    groups.post(group.id, { text: '@helper look' });
+    const first = host.placed[0]!;
+    expect(first.sessionKey).toBe(`group:helper:${group.id}`);
+    expect(first.input.content[0]).toMatchObject({ text: expect.stringContaining('message 3.') });
+    expect(first.input.content[0]).toMatchObject({ text: expect.not.stringContaining('message 2.') });
+    host.turn(first.sessionKey, [first.inputId]);
+    groups.configure(group.id, 'helper', { listen: 'off' });
+    groups.post(group.id, { text: '@helper later' });
+    expect(host.placed).toHaveLength(1);
+    groups.configure(group.id, 'helper', { listen: 'all' });
+    groups.post(group.id, { text: 'now' });
+    const second = host.placed[1]!;
+    expect(second.input.content[0]).toMatchObject({ text: expect.stringContaining('@helper later') });
+    expect(second.input.content[0]).toMatchObject({ text: expect.not.stringContaining('@helper look') });
+    host.turn(second.sessionKey, [second.inputId], { text: 'draft' });
+    const [draft] = host.box.groupTurns.drafts();
+    expect(draft).toMatchObject({ group: group.id, agent: 'helper', draft: 'draft' });
+    host.box.decide(draft!.id, 'discard');
+    expect(() => host.box.decide(draft!.id, 'send')).toThrow();
+    groups.post(group.id, { text: 'last' });
+    host.turn(second.sessionKey, [host.placed[2]!.inputId], { text: 'partial', status: 'failed' });
+    expect(host.box.waiting().items).toEqual([]);
+    expect(groups.history(group.id).posts).toHaveLength(36);
+  });
+
+  it('the home enforces six posts per group member per minute and reports the cap #MB-8', async () => {
+    const host = await side();
+    await host.box.ensureOn();
+    const { groups } = host.box;
+    const { group } = groups.create('Team');
+    const limits: unknown[] = [];
+    host.box.watch(undefined, event => { if (event.type === 'group.limit') limits.push(event); });
+    for (let index = 0; index < 6; index++) groups.post(group.id, { text: 'ok' });
+    expect(() => groups.post(group.id, { text: 'too many' })).toThrow('six posts');
+    expect(limits).toMatchObject([{ member: group.home, group: group.id, reason: 'rate' }]);
+    expect(groups.history(group.id).posts).toHaveLength(6);
+    expect(groups.post(groups.create('Another').group.id, { text: 'ok' })).toMatchObject({ post: { seq: 1 } });
+  });
+
   it('an offline home stamps queued submissions only after restart; a different pal cannot forge a copy #MB-8', async () => {
     const home = await side();
     const peer = await side();

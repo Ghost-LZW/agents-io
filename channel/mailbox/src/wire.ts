@@ -44,7 +44,8 @@ export type MailEvent =
 
 export interface Member {
   id: string;
-  kind: 'person';
+  kind: 'person' | 'agent';
+  agent?: string;
   name: string;
   daemon: string;
   addedBy: string;
@@ -68,7 +69,7 @@ export interface Submission {
 
 export interface Post extends Submission {
   seq: number;
-  author: { person: string };
+  author: { person: string; daemon?: string; agent?: string };
   hop: number;
   chain: string;
   sentAt: number;
@@ -78,7 +79,9 @@ export type GroupEvent = { type: 'group'; group: string; invitation: number } & 
   | { action: 'invite'; name: string }
   | { action: 'join' | 'leave' | 'removed' }
   | { action: 'roster'; members: Member[]; revision: number; last: number }
-  | { action: 'submit'; post: Submission }
+  | { action: 'agent.add' | 'agent.remove'; agent: string }
+  | { action: 'rate'; member: string }
+  | { action: 'submit'; post: Submission; agent?: string }
   | { action: 'post'; post: Post }
 );
 
@@ -133,10 +136,17 @@ const str = (v: unknown, max: number): v is string => typeof v === 'string' && v
 const positive = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) > 0;
 const person = (value: unknown): value is string => typeof value === 'string' && MAILBOX_ID.test(value);
 const label = (value: unknown): value is string => str(value, LIMITS.name) && !!value.trim();
+export const agentName = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(value);
+export const memberId = (daemon: string, agent?: string): string => agent ? `${daemon}:${agent}` : daemon;
+function memberRef(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  const [daemon, agent, extra] = value.split(':');
+  return person(daemon) && extra === undefined && (agent === undefined || agentName(agent));
+}
 
 export function submission(group: string, raw: unknown): Submission {
   if (!isObj(raw) || typeof raw.id !== 'string' || !LETTER_ID.test(raw.id) || typeof raw.text !== 'string' || !raw.text.trim()
-    || !Array.isArray(raw.mentions) || !raw.mentions.every(person) || (raw.replyTo !== undefined && (typeof raw.replyTo !== 'string' || !LETTER_ID.test(raw.replyTo))))
+    || !Array.isArray(raw.mentions) || !raw.mentions.every(memberRef) || (raw.replyTo !== undefined && (typeof raw.replyTo !== 'string' || !LETTER_ID.test(raw.replyTo))))
     throw new WireError(400, 'bad_post', 'expected a post id, text, member ids and optional replyTo');
   if (Buffer.byteLength(raw.text) > LIMITS.body) throw new WireError(413, 'too_large', 'post exceeds 16 KiB');
   return { group, id: raw.id, text: raw.text, mentions: [...new Set<string>(raw.mentions)], ...(raw.replyTo ? { replyTo: raw.replyTo } : {}) };
@@ -153,9 +163,17 @@ function groupEvent(raw: Record<string, unknown>): GroupEvent {
       return { ...base, action, name: raw.name };
     case 'join': case 'leave': case 'removed':
       return { ...base, action };
+    case 'agent.add': case 'agent.remove':
+      if (!agentName(raw.agent)) throw invalid;
+      return { ...base, action, agent: raw.agent };
+    case 'rate':
+      if (typeof raw.member !== 'string' || !memberRef(raw.member)) throw invalid;
+      return { ...base, action, member: raw.member };
     case 'roster': {
       if (!positive(revision) || !(last === 0 || positive(last)) || !Array.isArray(members)) throw invalid;
       const roster = members.map((member: unknown): Member => {
+        if (isObj(member) && member.kind === 'agent' && person(member.daemon) && member.addedBy === member.daemon && agentName(member.agent) && member.id === memberId(member.daemon, member.agent) && label(member.name))
+          return { id: member.id, daemon: member.daemon, kind: 'agent', name: member.name, addedBy: member.daemon, agent: member.agent };
         if (!isObj(member) || !person(member.id) || member.daemon !== member.id || member.kind !== 'person' || !label(member.name) || !person(member.addedBy)) throw invalid;
         return { id: member.id, daemon: member.id, kind: 'person', name: member.name, addedBy: member.addedBy };
       });
@@ -163,10 +181,12 @@ function groupEvent(raw: Record<string, unknown>): GroupEvent {
       return { ...base, action, members: roster, revision, last };
     }
     case 'submit':
-      return { ...base, action, post: submission(group, post) };
+      if (raw.agent !== undefined && !agentName(raw.agent)) throw invalid;
+      return { ...base, action, post: submission(group, post), ...(raw.agent ? { agent: raw.agent } : {}) };
     case 'post':
-      if (!isObj(post) || !isObj(post.author) || !person(post.author.person) || !positive(post.seq) || post.hop !== 1 || !str(post.chain, 128) || !positive(post.sentAt)) throw invalid;
-      return { ...base, action, post: { ...submission(group, post), author: { person: post.author.person }, seq: post.seq, hop: 1, chain: post.chain, sentAt: post.sentAt } };
+      if (!isObj(post) || !isObj(post.author) || !person(post.author.person) || !positive(post.seq) || !positive(post.hop) || !str(post.chain, 128) || !positive(post.sentAt)) throw invalid;
+      if (post.author.agent !== undefined && !agentName(post.author.agent)) throw invalid;
+      return { ...base, action, post: { ...submission(group, post), author: { person: post.author.person, ...(post.author.agent ? { daemon: post.author.person, agent: post.author.agent } : {}) }, seq: post.seq, hop: post.hop, chain: post.chain, sentAt: post.sentAt } };
     default: throw invalid;
   }
 }

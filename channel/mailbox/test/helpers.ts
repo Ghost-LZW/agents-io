@@ -73,7 +73,7 @@ export interface Side {
 
 let n = 0;
 
-export async function side(entry: Partial<MailboxChannelEntry> = {}, o: { dir?: string; db?: DatabaseSync; ownerRoute?: ReplyRoute | null; owners?: string[]; ownerSession?: string } = {}): Promise<Side> {
+export async function side(entry: Partial<MailboxChannelEntry> = {}, o: { dir?: string; db?: DatabaseSync; ownerRoute?: ReplyRoute | null; owners?: string[]; ownerSession?: string; now?: () => number } = {}): Promise<Side> {
   const refuse = { next: 0, tries: 0 };
   const explained: Side['explained'] = new Map();
   const undispatch = { on: true };
@@ -103,6 +103,7 @@ export async function side(entry: Partial<MailboxChannelEntry> = {}, o: { dir?: 
     owner: () => ({ principals: o.owners ?? ['fake:alice'], ...(o.ownerSession ? { sessionKey: o.ownerSession } : {}) }),
     ownerRoute: () => o.ownerRoute ?? null,
     sessions: { agentOf: () => 'default' },
+    agents: { names: () => ['default', 'helper'] },
     stopping: () => false,
     outbound: async () => verdict.next,
     hold: (route: ReplyRoute, a: { operationId: string; sessionKey: string; reason?: string }) => {
@@ -148,7 +149,7 @@ export async function side(entry: Partial<MailboxChannelEntry> = {}, o: { dir?: 
     },
   } as unknown as ChannelContext;
   void adapter.start(ctx);
-  box = new Mailbox(kernel, adapter, { backoff: { firstMs: 30, maxMs: 200 }, pollWaitS: 1, wrongCodeDelayMs: 10 });
+  box = new Mailbox(kernel, adapter, { now: o.now ?? Date.now, backoff: { firstMs: 30, maxMs: 200 }, pollWaitS: 1, wrongCodeDelayMs: 10 });
   await box.start();
   const turn: Side['turn'] = (sessionKey, inputIds, t = {}) => {
     const turnId = `turn_${++n}`;

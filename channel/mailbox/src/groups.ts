@@ -3,20 +3,26 @@ import type { KernelDatabase } from '@agents-io/protocol';
 import type { MailboxSettings } from './channel.js';
 import { base32, mintChain, mintLetterId } from './ids.js';
 import type { MailboxStore, PalRow } from './store.js';
-import { LIMITS, submission, WireError, type Card, type Group, type GroupEvent, type Member, type Post, type Submission } from './wire.js';
+import { agentName, memberId, LIMITS, submission, WireError, type Card, type Group, type GroupEvent, type Member, type Post, type Submission } from './wire.js';
+
+export type Listen = 'all' | 'mention' | 'off';
+export type Rule = { profile: 'restricted' | 'bypass'; mode: 'answer' | 'draft' | 'context' };
+export type Setting = Rule & { agent: string; listen: Listen; senders: Record<string, Rule> };
 
 interface RecordState {
   group: Group;
   revision: number;
+  settings?: Setting[];
   invitations: Record<string, number>;
   state: 'invited' | 'joining' | 'active' | 'left';
 }
 
 export type Invitation = { type: 'group.invite'; group: string; name: string; home: string };
-export type GroupNotice = Invitation | { type: 'post'; post: Post } | { type: 'group'; group: Group };
+export type GroupNotice = Invitation | { type: 'post'; post: Post } | { type: 'group'; group: Group }
+  | { type: 'group.limit'; group: string; member: string; reason: 'rate' | 'pair' | 'hops' };
 
 function member(card: Card, home: string, roster: Member[]): Member {
-  const base = card.name.trim().replace(/\s+/g, '-') || card.id;
+  const base = card.name.trim().replace(/\s+/g, '-').slice(0, LIMITS.name) || card.id;
   let name = base;
   for (let suffix = 2; roster.some(entry => entry.name === name); suffix++) {
     const tail = `-${suffix}`;
@@ -40,12 +46,14 @@ export class Groups {
     private readonly now: () => number,
     private readonly wake: (pal: string) => void,
     private readonly notify: (notice: GroupNotice) => void,
+    private readonly agents: () => string[],
   ) {
     db.exec(`
       CREATE TABLE IF NOT EXISTS module_mailbox_groups (id TEXT PRIMARY KEY, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS module_mailbox_posts (
         thread TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL, data TEXT NOT NULL, at INTEGER NOT NULL,
         PRIMARY KEY (thread, id), UNIQUE (thread, seq));
+      CREATE INDEX IF NOT EXISTS module_mailbox_post_rate ON module_mailbox_posts(thread, at);
     `);
     this.queries = {
       get: db.prepare('SELECT data FROM module_mailbox_groups WHERE id = ?'),
@@ -54,6 +62,8 @@ export class Groups {
       find: db.prepare('SELECT data FROM module_mailbox_posts WHERE thread = ? AND id = ?'),
       history: db.prepare('SELECT data FROM module_mailbox_posts WHERE thread = ? AND seq < ? ORDER BY seq DESC LIMIT ?'),
       append: db.prepare('INSERT INTO module_mailbox_posts VALUES (?, ?, ?, ?, ?)'),
+      rate: db.prepare(`SELECT count(*) AS total FROM module_mailbox_posts WHERE thread = ? AND at > ?
+        AND json_extract(data, '$.author.person') = ? AND json_extract(data, '$.author.agent') IS ?`),
       prune: db.prepare('DELETE FROM module_mailbox_posts WHERE at < ?'),
       purge: db.prepare(`DELETE FROM module_mailbox_outbox WHERE pal = ? AND json_extract(event, '$.type') = 'group' AND json_extract(event, '$.group') = ?`),
     };
@@ -87,6 +97,13 @@ export class Groups {
   private commit(record: RecordState, deliveries: [string, GroupEvent][], post?: Post, purge?: string): void {
     const { group } = record;
     const at = this.now();
+    if (record.state === 'left') delete record.settings;
+    if (!post && record.settings?.length) {
+      const members = new Set(group.members.map(entry => entry.id));
+      for (const setting of record.settings) {
+        for (const sender of Object.keys(setting.senders)) if (!members.has(sender)) delete setting.senders[sender];
+      }
+    }
     this.db.exec('SAVEPOINT mailbox_group');
     try {
       if (purge) this.queries.purge.run(purge, group.id);
@@ -95,7 +112,7 @@ export class Groups {
       for (const [pal, event] of deliveries) {
         if (Buffer.byteLength(JSON.stringify(event)) > LIMITS.event - 64) throw new WireError(413, 'too_large', 'group event too large');
         this.store.enqueue(pal, event, at);
-        if (event.action === 'post' || event.action === 'submit' || event.action === 'invite') {
+        if (event.action === 'post' || event.action === 'submit' || event.action === 'invite' || event.action === 'rate') {
           const mine = this.store.outboxSize(pal);
           const all = this.store.outboxSize();
           const { perPal, total } = this.bounds;
@@ -111,7 +128,7 @@ export class Groups {
     for (const [pal] of deliveries) this.wake(pal);
     if (post) this.notify({ type: 'post', post });
     else if (record.state === 'invited') this.notify(this.inviteView(group));
-    else this.notify({ type: 'group', group });
+    else if (deliveries[0]?.[1].action !== 'rate') this.notify({ type: 'group', group });
   }
 
   private inviteView(group: Group): Invitation {
@@ -172,15 +189,86 @@ export class Groups {
     const revision = ++record.revision;
     const deliveries: [string, GroupEvent][] = [];
     if (removed) {
-      group.members = group.members.filter(entry => entry.id !== removed.mailboxId);
+      group.members = group.members.filter(entry => entry.daemon !== removed.mailboxId);
       if (removed.state === 'approved') deliveries.push([removed.id, { type: 'group', action: 'removed', group: group.id, invitation: invitations[removed.mailboxId]! }]);
       delete invitations[removed.mailboxId];
     }
     for (const entry of group.members) {
-      if (entry.id === group.home) continue;
+      if (entry.kind !== 'person' || entry.id === group.home) continue;
       deliveries.push([this.pal(entry.id).id, { type: 'group', action: 'roster', group: group.id, invitation: invitations[entry.id]!, revision, members: group.members, last: group.seq }]);
     }
     this.commit(record, deliveries, undefined, removed?.id);
+  }
+
+  settings(id: string): { settings: Setting[]; agents: string[] } {
+    return { settings: this.active(id).settings ?? [], agents: this.agents() };
+  }
+
+  local(id: string): { group: Group; settings: Setting[] } | undefined {
+    const record = this.get(id);
+    if (record?.state !== 'active') return undefined;
+    return { group: record.group, settings: record.settings ?? [] };
+  }
+
+  configure(id: string, agent: string, input: Record<string, unknown>): { setting: Setting } {
+    const record = this.active(id);
+    const setting = record.settings?.find(entry => entry.agent === agent);
+    if (!setting) denied();
+    const { sender, profile, mode, listen } = input;
+    if (sender !== undefined && (typeof sender !== 'string' || !record.group.members.some(entry => entry.id === sender) || listen !== undefined))
+      throw new WireError(400, 'invalid', 'sender must be a member id; listen is per agent');
+    if (listen !== undefined) {
+      if (listen !== 'all' && listen !== 'mention' && listen !== 'off') throw new WireError(400, 'invalid', 'listen: all, mention or off');
+      setting.listen = listen;
+    }
+    if (sender && input.reset === true) delete setting.senders[sender];
+    else {
+      const rule = sender ? setting.senders[sender] ??= { profile: setting.profile, mode: setting.mode } : setting;
+      if (profile !== undefined) {
+        if (profile !== 'restricted' && profile !== 'bypass') throw new WireError(400, 'invalid', 'profile: restricted or bypass');
+        rule.profile = profile;
+        rule.mode = profile === 'bypass' ? 'answer' : 'draft';
+      }
+      if (mode !== undefined) {
+        if (mode !== 'answer' && mode !== 'draft' && mode !== 'context') throw new WireError(400, 'invalid', 'mode: answer, draft or context');
+        rule.mode = mode;
+      }
+    }
+    this.commit(record, []);
+    return { setting };
+  }
+
+  addAgent(id: string, agent: string, listen: Listen = 'all'): { group: Group } {
+    if (!agentName(agent) || !this.agents().includes(agent) || !['all', 'mention', 'off'].includes(listen))
+      throw new WireError(400, 'invalid', 'expected a local interactive agent and listen: all, mention or off');
+    const record = this.active(id);
+    const settings = record.settings ??= [];
+    if (!settings.some(entry => entry.agent === agent)) settings.push({ agent, listen, profile: 'restricted', mode: 'draft', senders: {} });
+    return this.changeAgent(record, this.me().id, agent, 'agent.add');
+  }
+
+  removeAgent(id: string, agent: string): { group: Group } {
+    const record = this.active(id);
+    if (!record.settings?.some(entry => entry.agent === agent)) denied();
+    record.settings = record.settings.filter(entry => entry.agent !== agent);
+    return this.changeAgent(record, this.me().id, agent, 'agent.remove');
+  }
+
+  private changeAgent(record: RecordState, sender: string, agent: string, action: 'agent.add' | 'agent.remove') {
+    const { group, invitations } = record;
+    if (!group.members.some(entry => entry.id === sender)) denied();
+    if (group.home !== this.me().id) {
+      this.commit(record, [[this.pal(group.home).id, { type: 'group', action, group: group.id, invitation: invitations[sender]!, agent }]]);
+    } else {
+      const id = memberId(sender, agent);
+      if (action === 'agent.remove') group.members = group.members.filter(entry => entry.id !== id);
+      else if (!group.members.some(entry => entry.id === id)) {
+        const handle = member({ id, name: agent, bio: '' }, sender, group.members);
+        group.members.push({ ...handle, daemon: sender, kind: 'agent', agent });
+      }
+      this.roster(record);
+    }
+    return { group };
   }
 
   remove(id: string, palId: string): { group: Group } {
@@ -208,36 +296,61 @@ export class Groups {
     return { posts: rows.reverse().map(row => JSON.parse(row.data)) };
   }
 
-  private find(post: Submission): Post | undefined {
+  private find(post: Pick<Submission, 'group' | 'id'>): Post | undefined {
     const row = this.queries.find.get(`group:${post.group}`, post.id) as { data: string } | undefined;
     return row && JSON.parse(row.data);
   }
 
   post(id: string, input: Record<string, unknown>): { post: Post } | { queued: true; id: string } {
+    return this.submit(id, input);
+  }
+
+  reply(id: string, agent: string, replyTo: string, text: string, postId: string) {
+    if (!this.settings(id).settings.some(entry => entry.agent === agent)) denied();
+    return this.submit(id, { text, id: postId, replyTo }, agent);
+  }
+
+  private submit(id: string, input: Record<string, unknown>, agent?: string): { post: Post } | { queued: true; id: string } {
     const record = this.active(id);
     const { group } = record;
     const draft = submission(id, { ...input, id: input.id ?? mintLetterId(), mentions: input.mentions ?? [] });
     const mine = this.me().id;
-    if (group.home === mine) return this.stamp(record, mine, draft);
+    if (group.home === mine) return this.stamp(record, mine, draft, agent);
     const prior = this.find(draft);
-    if (prior?.author.person === mine) return { post: prior };
-    this.commit(record, [[this.pal(group.home).id, { type: 'group', action: 'submit', group: id, invitation: record.invitations[mine]!, post: draft }]]);
+    if (prior?.author.person === mine && prior.author.agent === agent) return { post: prior };
+    this.commit(record, [[this.pal(group.home).id, { type: 'group', action: 'submit', group: id, invitation: record.invitations[mine]!, post: draft, ...(agent ? { agent } : {}) }]]);
     return { queued: true, id: draft.id };
   }
 
-  private stamp(record: RecordState, sender: string, draft: Submission): { post: Post } {
+  private stamp(record: RecordState, sender: string, draft: Submission, agent?: string): { post: Post } {
     const { group, invitations } = record;
     const members = new Set(group.members.map(entry => entry.id));
-    if (!members.has(sender)) denied();
+    const authorId = memberId(sender, agent);
+    if (!members.has(sender) || !members.has(authorId)) denied();
     const prior = this.find(draft);
     if (prior) {
-      if (prior.author.person !== sender) throw new WireError(400, 'duplicate', 'post id taken');
+      if (prior.author.person !== sender || prior.author.agent !== agent) throw new WireError(400, 'duplicate', 'post id taken');
       return { post: prior };
     }
     if (!draft.mentions.every(person => members.has(person))) throw new WireError(400, 'bad_post', 'mention group members only');
-    const post: Post = { ...draft, seq: ++group.seq, author: { person: sender }, hop: 1, chain: mintChain(), sentAt: this.now() };
+    const parent = agent && draft.replyTo ? this.find({ group: group.id, id: draft.replyTo }) : undefined;
+    if (agent && !parent) throw new WireError(400, 'bad_post', 'agent replies require a group post');
+    const rate = this.queries.rate.get(`group:${group.id}`, this.now() - 60_000, sender, agent ?? null) as { total: number };
+    if (rate.total >= 6) {
+      this.notify({ type: 'group.limit', group: group.id, member: authorId, reason: 'rate' });
+      if (sender !== group.home) this.commit(record, [[this.pal(sender).id, { type: 'group', group: group.id, invitation: invitations[sender]!, action: 'rate', member: authorId }]]);
+      throw new WireError(400, 'group_rate', 'six posts per member per group per minute');
+    }
+    const author = agent ? { person: sender, daemon: sender, agent } : { person: sender };
+    const mentions = new Set(draft.mentions);
+    for (const token of draft.text.split(/[\s,;!?，。！？、]+/)) {
+      const match = token.startsWith('@') && group.members.find(entry => entry.name === token.slice(1));
+      if (match) mentions.add(match.id);
+    }
+    const post: Post = { ...draft, mentions: [...mentions], seq: ++group.seq, author, hop: (parent?.hop ?? 0) + 1, chain: parent?.chain ?? mintChain(), sentAt: this.now() };
     const deliveries: [string, GroupEvent][] = [];
-    for (const person of members) {
+    for (const { id: person, kind } of group.members) {
+      if (kind !== 'person') continue;
       if (person !== group.home) deliveries.push([this.pal(person).id, { type: 'group', action: 'post', group: group.id, invitation: invitations[person]!, post }]);
     }
     this.commit(record, deliveries, post);
@@ -261,7 +374,11 @@ export class Groups {
     const { group, invitations } = record;
     if (group.home === mine) {
       if (invitations[sender] !== invitation) denied();
-      if (action === 'submit') return this.stamp(record, sender, event.post);
+      if (action === 'submit') return this.stamp(record, sender, event.post, event.agent);
+      if (action === 'agent.add' || action === 'agent.remove') {
+        this.changeAgent(record, sender, event.agent, action);
+        return { ok: true };
+      }
       if (action === 'leave') this.roster(record, pal);
       else if (action === 'join') {
         if (!group.members.some(entry => entry.id === sender)) {
@@ -271,7 +388,9 @@ export class Groups {
       } else denied();
     } else {
       if (sender !== group.home || invitation !== invitations[mine] || record.state === 'left') denied();
-      if (action === 'removed') {
+      if (action === 'rate' && record.state === 'active') {
+        this.notify({ type: 'group.limit', group: group.id, member: event.member, reason: 'rate' });
+      } else if (action === 'removed') {
         record.state = 'left';
         this.commit(record, [], undefined, pal.id);
       } else if (action === 'roster' && record.state !== 'invited') {
@@ -284,6 +403,7 @@ export class Groups {
           this.commit(record, []);
         }
       } else if (action === 'post' && record.state === 'active') {
+        if (!group.members.some(entry => entry.id === memberId(event.post.author.person, event.post.author.agent))) denied();
         if (!this.find(event.post)) {
           group.seq = Math.max(group.seq, event.post.seq);
           this.commit(record, [], event.post);

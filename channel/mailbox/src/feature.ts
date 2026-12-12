@@ -1,5 +1,5 @@
 import { Type } from '@sinclair/typebox';
-import type { KernelContext, KernelOutcome, ModuleConnection, ModuleManifest, ModuleToolCall, ModuleToolDef } from '@agents-io/protocol';
+import type { InputRecord, KernelContext, KernelOutcome, ModuleConnection, ModuleManifest, ModuleToolCall, ModuleToolDef } from '@agents-io/protocol';
 import { MAILBOX, MailboxAdapter, onMailboxAdapter } from './channel.js';
 import { mailCli } from './cli.js';
 import { Mailbox, MailError, MailToolError, type MailboxOptions } from './mailbox.js';
@@ -43,7 +43,7 @@ export const MAILBOX_TOOLS: readonly ModuleToolDef[] = [
   {
     name: 'mailbox_pals',
     description:
-      "List the people your owner exchanges letters with through the agent mailbox (pals: other people's agents). Each pal has an id to write to, a name, a one-line bio and the mode in which their letters are answered. In a turn your owner started you see every pal; in a turn a pal's letter started you see only that pal.",
+      "List the people your owner exchanges letters with through the agent mailbox. Owner turns see every pal; letter turns see only that pal; group turns see only the group's members.",
     input: Type.Object({}, { additionalProperties: false }),
     readOnly: true,
     defaultOn: false,
@@ -51,11 +51,12 @@ export const MAILBOX_TOOLS: readonly ModuleToolDef[] = [
   {
     name: 'mailbox_thread',
     description:
-      'Read the letters of one mailbox thread (both directions, oldest first), to see what a pal\'s agent answered. `thread` is a thread name (as mailbox_send answered it, or a letter id lt_…). In a turn your owner did not start, only the thread of the pal whose letter the turn answers.',
+      'Read a mailbox thread, oldest first. Pass a thread name or letter id (lt_…). Letter turns read only that pal. Group turns read posts only in their own group:<id> thread; before is an exclusive post sequence.',
     input: Type.Object(
       {
         thread: Type.String({ minLength: 1, maxLength: 64, description: 'the thread name, or a letter id (lt_…)' }),
         pal: Type.Optional(Type.String({ minLength: 1, maxLength: 40, description: 'the pal, when two pals have a thread of that name' })),
+        before: Type.Optional(Type.Integer({ minimum: 1 })),
         limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 500 })),
       },
       { additionalProperties: false },
@@ -89,7 +90,7 @@ export function createMailboxModule(o: MailboxOptions = {}): ModuleManifest {
     // Mounted onto the host's shared mux via `KernelContext.http` when present; poll-only on
     // non-local tenants without a shared mailbox mux on the host (TN-3).
     tenantSafe: true,
-    needs: ['kernel:db', 'kernel:channelFor', 'kernel:redispatch', 'kernel:causeOf', 'kernel:explain', 'kernel:events', 'kernel:head', 'kernel:owner', 'kernel:ownerRoute', 'kernel:sessions', 'kernel:outbound', 'kernel:hold'],
+    needs: ['kernel:agents', 'kernel:db', 'kernel:channelFor', 'kernel:redispatch', 'kernel:causeOf', 'kernel:explain', 'kernel:events', 'kernel:head', 'kernel:owner', 'kernel:ownerRoute', 'kernel:sessions', 'kernel:outbound', 'kernel:hold'],
     mcpTools: MAILBOX_TOOLS,
     cli: {
       mail: {
@@ -109,6 +110,10 @@ export function createMailboxModule(o: MailboxOptions = {}): ModuleManifest {
           follow: 'boolean',
           reset: 'boolean',
           mode: 'string',
+          listen: 'string',
+          profile: 'string',
+          sender: 'string',
+          mentions: 'string',
           name: 'string',
           block: 'boolean',
           bio: 'string',
@@ -136,13 +141,13 @@ function mailboxInstance(kernel: KernelContext, o: MailboxOptions) {
     tools: {
       mailbox_pals: (c: ModuleToolCall) => running().toolPals(c.turn),
       mailbox_thread: (c: ModuleToolCall) => {
-        const a = c.args as { thread: string; pal?: string; limit?: number };
-        return running().toolThread(c.turn, { thread: a.thread, ...(a.pal ? { pal: a.pal } : {}), ...(a.limit !== undefined ? { limit: a.limit } : {}) });
+        return running().toolThread(c.turn, c.args as Parameters<Mailbox['toolThread']>[1]);
       },
       mailbox_send: (c: ModuleToolCall) =>
         running().toolSend({ sessionKey: c.sessionKey, ...(c.turn ? { turn: c.turn } : {}), ...(c.operationId ? { operationId: c.operationId } : {}), args: c.args as Parameters<Mailbox['toolSend']>[0]['args'] }),
     },
     hooks: {
+      inputProfile: (session: string, input: InputRecord) => box?.groupTurns.profile(session, input),
       onUndispatched: (a: Parameters<Mailbox['undispatched']>[0]) => box?.undispatched(a),
       onTurnCompleted: (a: { sessionKey: string; turnId: string; status: string }) => {
         try {
@@ -212,12 +217,18 @@ async function operate(box: Mailbox, raw: unknown, conn: ModuleConnection): Prom
       await box.ensureOn();
       return box.groups.create(need('name'));
     case 'group.add':
+      if (c.agent !== undefined) return box.groups.addAgent(need('group'), need('agent'), c.listen as 'all' | 'mention' | 'off' | undefined);
       return box.groups.add(need('group'), need('pal'));
+    case 'group.settings':
+      return box.groups.settings(need('group'));
+    case 'group.set':
+      return box.groups.configure(need('group'), need('agent'), c);
     case 'group.join':
       return box.groups.join(need('group'));
     case 'group.leave':
       return box.groups.leave(need('group'));
     case 'group.remove':
+      if (c.agent !== undefined) return box.groups.removeAgent(need('group'), need('agent'));
       return box.groups.remove(need('group'), need('pal'));
     case 'group.post':
       return box.groups.post(need('group'), c);

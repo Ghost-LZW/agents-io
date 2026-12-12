@@ -2,7 +2,7 @@ import { join } from 'node:path';
 import { globSync, readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
-import { mailAsk, MailboxStore, type Group, type Post } from '@agents-io/channel-mailbox';
+import { mailAsk, mailStream, MailboxStore, type Group, type Post, type WatchEvent } from '@agents-io/channel-mailbox';
 import { cli } from './cli-helpers.js';
 import { daemon, until, type World } from './helpers.js';
 import { mcpCall, mcpTools } from './output-tools-helpers.js';
@@ -111,6 +111,107 @@ it('three owners share one ordered log across sleep; a removed member cannot pos
   await json(laptop, 'group', 'leave', group.id);
   await untilAsync(async () => (await directory(home)).groups[0]?.members.length === 1 || false);
 }, 90_000);
+
+it('group profiles change permissions but never identity; drafts and agent chains use the home log #MB-1 #MB-2 #MB-8 #IN-8', async () => {
+  const start = (agent: string) => daemon({
+    harnessOptions: { fixedProfile: true, caps: { resume: true } },
+    raw: { ...listen().raw, policy: { owners: ['fake:alice'], loopGuard: { maxHops: 4 } }, agents: { [agent]: { harness: 'claude-code', profile: 'bypass' } }, defaultAgent: agent },
+    script: async turn => { turn.emit({ t: 'text.snapshot', text: `reply from ${agent}`, final: true }, { audience: 'answer' }); },
+  });
+  const home = await start('one');
+  const peer = await start('two');
+  const { aSeesB } = await pair(home, peer, ['First', 'Second']);
+  const { group } = await json<{ group: Group }>(home, 'group', 'create', 'Chat');
+  const id = group.id;
+  const log = () => home.gw.hub.log.read(`group:one:${id}`, 0);
+  const history = async (count: number) => untilAsync(async () => {
+    const { posts } = await json<{ posts: Post[] }>(home, 'group', 'read', id);
+    return posts.length >= count && posts;
+  });
+  await json(home, 'group', 'add', id, aSeesB);
+  await json(peer, 'wait', '--timeout', '5');
+  await json(peer, 'group', 'join', id);
+  const roster = (world: World, count: number) => untilAsync(async () => (await json<{ groups: Group[] }>(world, 'group', 'list')).groups[0]?.members.length === count);
+  await roster(peer, 2);
+  expect((await mail(home, 'group', 'add-agent', id, 'two')).code).toBe(1);
+  await json(home, 'group', 'add-agent', id, 'one');
+  await json(home, 'group', 'set', id, 'one', '--sender', group.home, '--profile', 'bypass');
+  await json(home, 'group', 'post', id, '--text', 'hello');
+  expect((await history(2))[1]).toMatchObject({ author: { person: group.home, agent: 'one' }, hop: 2, text: 'reply from one' });
+  await json(peer, 'group', 'post', id, '--text', 'question');
+  const draft = await json<{ id: string }>(home, 'wait', '--timeout', '5');
+  expect(draft).toMatchObject({ type: 'group.draft', agent: 'one', draft: 'reply from one' });
+  expect(await history(3)).toHaveLength(3);
+  expect(log().flatMap(({ body }) => body.t === 'turn.started' ? [body.run?.profile] : [])).toEqual(['bypass', 'restricted']);
+  expect(log().filter(({ body }) => body.t === 'input.admitted').map(event => event.body)).toMatchObject([1, 2].map(() => ({ input: { origin: { kind: 'agent', principal: { labels: ['agent'] } } } })));
+  await json(home, 'decide', draft.id, 'send');
+  expect((await history(4))[3]).toMatchObject({ author: { agent: 'one' }, hop: 2 });
+  await json(peer, 'group', 'add-agent', id, 'two');
+  await roster(peer, 4);
+  await json(home, 'group', 'set', id, 'one', '--mode', 'answer');
+  await json(peer, 'group', 'set', id, 'two', '--mode', 'answer');
+  await json(peer, 'group', 'set', id, 'two', '--sender', group.home, '--mode', 'context');
+  const notices: WatchEvent[] = [];
+  const controller = new AbortController();
+  const stream = mailStream(home.config.socketPath, { op: 'watch', after: 'w_0' }, controller.signal, value => { notices.push(value as WatchEvent); return true; });
+  try {
+    await json(home, 'group', 'post', id, '--text', 'go');
+    const chain = (await history(9)).slice(4);
+    expect(chain.map(post => post.author.agent)).toEqual([undefined, 'one', 'two', 'one', 'two']);
+    expect(chain.map(post => post.hop)).toEqual([1, 2, 3, 4, 5]);
+    expect(new Set(chain.map(post => post.chain)).size).toBe(1);
+    await until(() => notices.some(event => event.type === 'group.limit' && event.reason === 'hops'));
+    expect(await history(9)).toHaveLength(9);
+  } finally {
+    controller.abort();
+    await stream;
+  }
+}, 30_000);
+
+it('group MCP tools stay in the group; a silent turn posts nothing #MB-1 #MB-2 #MB-7', async () => {
+  const calls: Record<string, Awaited<ReturnType<typeof mcpCall>>> = {};
+  const tools = ['mailbox_pals', 'mailbox_thread', 'mailbox_send'];
+  const host: World = await daemon({
+    raw: { ...listen().raw, agents: { chat: { harness: 'claude-code', tools } }, defaultAgent: 'chat' },
+    script: async () => {
+      const mcp = host.harness.sessions.at(-1)!.args.mcp;
+      calls.directory = await mcpCall(mcp, 'mailbox_pals', {}, 'directory');
+      calls.thread = await mcpCall(mcp, 'mailbox_thread', { thread: `group:${group.id}` }, 'thread');
+      calls.other = await mcpCall(mcp, 'mailbox_thread', { thread: `group:${other.id}` }, 'other');
+      calls.write = await mcpCall(mcp, 'mailbox_send', { to: 'peer', subject: 'no', body: 'no' }, 'write');
+    },
+  });
+  const { group } = await json<{ group: Group }>(host, 'group', 'create', 'Team');
+  const { group: other } = await json<{ group: Group }>(host, 'group', 'create', 'Private');
+  await json(host, 'group', 'add-agent', group.id, 'chat', '--listen', 'mention');
+  await json(host, 'group', 'set', group.id, 'chat', '--profile', 'bypass');
+  await json(host, 'group', 'post', group.id, '--text', '@chat hello');
+  await until(() => host.gw.hub.log.read(`group:chat:${group.id}`, 0).some(event => event.body.t === 'turn.completed'));
+  expect(JSON.parse(calls.directory!.text).members).toHaveLength(2);
+  expect(JSON.parse(calls.thread!.text).posts).toMatchObject([{ text: '@chat hello' }]);
+  expect(calls.other!.isError).toBe(true);
+  expect(calls.write!.text).toContain('only a turn your owner started');
+  expect((await json<{ posts: Post[] }>(host, 'group', 'read', group.id)).posts).toHaveLength(1);
+  expect(await mailAsk(host.config.socketPath, { op: 'waiting' })).toMatchObject({ ok: true, value: { items: [] } });
+});
+
+it('a group reports the kernel pair limit even for a new chain #IN-8 #MB-1', async () => {
+  const host = await daemon({ raw: { ...listen().raw, policy: { owners: ['fake:alice'], loopGuard: { pair: { maxTurns: 1 } } } } });
+  const { group } = await json<{ group: Group }>(host, 'group', 'create', 'Chat');
+  await json(host, 'group', 'add-agent', group.id, 'default');
+  await json(host, 'group', 'post', group.id, '--text', 'once');
+  await json(host, 'wait', '--timeout', '5');
+  await json(host, 'group', 'post', group.id, '--text', 'again');
+  const events: WatchEvent[] = [];
+  const signal = AbortSignal.timeout(3000);
+  await mailStream(host.config.socketPath, { op: 'watch', after: 'w_0' }, signal, value => {
+    const event = value as WatchEvent;
+    events.push(event);
+    return event.type !== 'group.limit';
+  });
+  expect(events.at(-1)).toMatchObject({ type: 'group.limit', reason: 'pair', group: group.id });
+  expect(host.gw.hub.log.read(`group:default:${group.id}`, 0).filter(({ body }) => body.t === 'turn.started')).toHaveLength(1);
+});
 
 describe('aio mail: two daemons on one machine', () => {
   it('routes incoming pair requests through letter channels without a second inbox notice', async () => {
