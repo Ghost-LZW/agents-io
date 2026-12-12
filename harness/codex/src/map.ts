@@ -480,7 +480,8 @@ export interface CodexProfile {
 }
 
 export const DEFAULT_PROFILES: Record<string, CodexProfile> = {
-  bypass: { approvalPolicy: 'never', sandbox: 'workspace-write' },
+  // The owner's turns: YOLO, as `codex --yolo` and Claude Code's bypassPermissions (no sandbox, so network and the whole disk).
+  bypass: { approvalPolicy: 'never', sandbox: 'danger-full-access' },
 };
 
 /** Profiles not configured and not built in: ask before leaving the sandbox. */

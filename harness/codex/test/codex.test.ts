@@ -170,6 +170,17 @@ describe('open', () => {
     expect(fake.spawned).toBe(1); // one process, many threads
   });
 
+  it('the built-in bypass is YOLO: never ask, no sandbox, on the thread and on a turn that switches to it #ID-6', async () => {
+    const { fake, harness } = setup();
+    const s = await open(harness, { run: { ...run, profile: 'restricted' } });
+    expect(fake.sent('thread/start')[0]!.params).toMatchObject({ approvalPolicy: 'on-request', sandbox: 'workspace-write' });
+    await s.startTurn('t1', [input('i1', 'owner')], run);
+    await tick();
+    expect(fake.sent('turn/start').at(-1)!.params).toMatchObject({ approvalPolicy: 'never', sandboxPolicy: { type: 'dangerFullAccess' } });
+    await open(harness, { sessionKey: 's2' });
+    expect(fake.sent('thread/start')[1]!.params).toMatchObject({ approvalPolicy: 'never', sandbox: 'danger-full-access' });
+  });
+
   it('rejects a per-session env (one shared app-server), accepts an empty one #HC-2', async () => {
     const { fake, harness } = setup();
     await expect(open(harness, { env: { K: 'v' } })).rejects.toThrow(/per-session env.*own app-server/);

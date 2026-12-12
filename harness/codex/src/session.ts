@@ -79,7 +79,7 @@ import { RpcError, type RpcClient } from './rpc.js';
 
 /** Per-session options, read from `HarnessOpenArgs.options`. */
 export interface CodexOpenOptions {
-  /** agents-io profile name → Codex approval/sandbox settings. Built in: `bypass` (never ask, workspace-write). */
+  /** agents-io profile name → Codex approval/sandbox settings. Built in: `bypass` (never ask, danger-full-access: YOLO). */
   profiles?: Record<string, CodexProfile>;
   /** Extra Codex config overrides for thread/start / thread/resume (same keys as config.toml). */
   config?: Record<string, unknown>;

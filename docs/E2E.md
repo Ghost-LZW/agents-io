@@ -91,7 +91,7 @@ alias aio-e2e="node $PWD/packages/daemon-e2e/dist/cli.js"   # §1.1 的自动场
 }
 ```
 
-- 预设 = 一个 harness 实例 + `model` + `effort`（可选 `description`，`/preset` 列表里显示）。没写的 model / effort 用实例的 `run`（没写就不传，claude 用它设置文件里的 `model`，codex 用 `CODEX_HOME` 里 config.toml 的设置）。上例的两个实例相当于 shell 里的 `codex-gw`（`CODEX_HOME=~/.config/codex codex --yolo`）和 `claude-gw`（`CLAUDE_CONFIG_DIR=~/.config/claude claude --settings … --dangerously-skip-permissions`）；权限由下面说的 profile 决定，主人的轮次默认就是 `bypass`。codex 内置的 `bypass` 是 `workspace-write` 沙箱，要和 `--yolo` 一样就像上例那样把它设成 `danger-full-access`。
+- 预设 = 一个 harness 实例 + `model` + `effort`（可选 `description`，`/preset` 列表里显示）。没写的 model / effort 用实例的 `run`（没写就不传，claude 用它设置文件里的 `model`，codex 用 `CODEX_HOME` 里 config.toml 的设置）。上例的两个实例相当于 shell 里的 `codex-gw`（`CODEX_HOME=~/.config/codex codex --yolo`）和 `claude-gw`（`CLAUDE_CONFIG_DIR=~/.config/claude claude --settings … --dangerously-skip-permissions`）；权限由下面说的 profile 决定，主人的轮次默认就是 `bypass`。codex 内置的 `bypass` 就是 YOLO（`approvalPolicy: never` + `danger-full-access`，在窗格里启动时是 `--dangerously-bypass-approvals-and-sandbox`），和 `--yolo` 一样；要更窄就在实例的 `profiles.bypass` 里改。
 - agent 写 `preset` 或 `harness`，二选一；写 `preset` 时 agent 自己的 `model` / `effort` 仍然优先于预设的。
 - 对话里，主人发 `/preset` 列出全部预设和本会话当前用的；`/preset <名字>` 让本会话从下一轮起换成该预设，并清掉本会话 `/model`、`/effort` 设过的值；`/preset default` 回到 agent 自己的。只改这一个会话（话题），存在日志库里，重启后还在；新话题仍用 agent 的默认。
 - 换到另一个实例时，lane 关掉旧绑定、在新实例上开会话（`notice runtime_restart`）。新实例看不到在旧实例上聊过的内容（回复里会提示，`/new` 开干净的话题）；以后换回来时，续接那个实例在本会话里的原生会话。cwd、`instructionsFile`、工具仍是 agent 的。权限不跟着预设走，仍由 agent 的 `profile`、策略（只有主人时是 `bypass`）和 `/bypass` 决定。

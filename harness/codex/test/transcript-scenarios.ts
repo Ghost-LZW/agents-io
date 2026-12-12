@@ -63,12 +63,15 @@ export interface CodexScenario {
 }
 
 const model = 'gpt-6-sol';
+/** The sandbox these were recorded under (the built-in bypass then; it is YOLO now): the replay checks every frame. */
+const recordedBypass = { bypass: { approvalPolicy: 'never', sandbox: 'workspace-write' } } satisfies Record<string, CodexProfile>;
 
 export const CODEX_SCENARIOS: CodexScenario[] = [
   {
     name: 'plain-turn',
     description: 'One turn answered with text, no tools; the session closes after it.',
     run: { harness: 'codex', model, effort: 'low', profile: 'bypass' },
+    profiles: recordedBypass,
     async drive(s, ev) {
       await s.startTurn('t1', [input('in-1', 'Reply with exactly the word: pong. Do not run any command.')]);
       await ev.until(completed);
@@ -78,6 +81,7 @@ export const CODEX_SCENARIOS: CodexScenario[] = [
     name: 'steer',
     description: 'A long answer steered once it started: the steered input joins the running turn, which then answers it.',
     run: { harness: 'codex', model, effort: 'low', profile: 'bypass' },
+    profiles: recordedBypass,
     async drive(s, ev) {
       await s.startTurn('t1', [input('in-1', 'Count from 1 to 400, one number per line, with no other text. Do not run any command.')]);
       await ev.until((e) => e.body.t === 'text.delta');
@@ -102,6 +106,7 @@ export const CODEX_SCENARIOS: CodexScenario[] = [
     name: 'interrupt',
     description: 'A long answer interrupted once it started: the turn ends interrupted.',
     run: { harness: 'codex', model, effort: 'low', profile: 'bypass' },
+    profiles: recordedBypass,
     async drive(s, ev) {
       await s.startTurn('t1', [input('in-1', 'Count from 1 to 400, one number per line, with no other text. Do not run any command.')]);
       await ev.until((e) => e.body.t === 'text.delta');

@@ -296,6 +296,15 @@ describe('pane: Codex and ACP/agy command lines & drivers', () => {
     expect(res.argv).not.toContain('-a');
     expect(res.argv.slice(-3)).toEqual(['--', 'th_123', 'continue']);
 
+    // The built-in bypass (an instance that configures no profiles) is YOLO too: no sandbox, never ask.
+    const builtIn = { ...codexInst, profiles: {} } as unknown as Instance;
+    const yolo = codexPaneCommand(builtIn, { run: run({ profile: 'bypass' }) }, {});
+    expect(yolo.argv).toContain('--dangerously-bypass-approvals-and-sandbox');
+    expect(yolo.argv).not.toContain('-s');
+    expect(yolo.argv).not.toContain('workspace-write');
+    const builtInRestricted = codexPaneCommand(builtIn, { run: run({ profile: 'restricted' }) }, {});
+    expect(builtInRestricted.argv[builtInRestricted.argv.indexOf('-s') + 1]).toBe('workspace-write');
+
     // isolatedPosture overrides bypass -> -a on-request -s read-only
     const iso = codexPaneCommand(codexInst, { run: run({ profile: 'bypass' }), isolatedPosture: true, attachmentsDir: '/tmp/attach/b_1' }, {});
     expect(iso.argv).not.toContain('--dangerously-bypass-approvals-and-sandbox');
