@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach } from 'vitest';
 import type { HarnessAdapter, Policy } from '@agents-io/protocol';
-import { FakeChannel, FakeHarness, type FakeTurnScript } from '@agents-io/testkit';
+import { FakeChannel, FakeHarness, type FakeHarnessOptions, type FakeTurnScript } from '@agents-io/testkit';
 import { type ChannelRegistry, type GatewayOptions, type HarnessInstance, type HarnessRegistry, type HelloResult, LocalClient, type ModuleRegistry, readTokenFile, tokenPath } from '@agents-io/kernel';
 import { type Config, Gateway, InstanceHarness, resolveConfig } from '../src/defaults.js';
 import type { HarnessDeclares } from './declares.js';
@@ -82,6 +82,8 @@ export async function daemon(
     channelStartGraceMs?: number;
     /** What the FakeHarness declares (as the adapter it stands in for would). */
     declares?: HarnessDeclares;
+    /** The FakeHarness's options (its caps; `fixedProfile` as Claude Code fixes permissions at launch). */
+    harnessOptions?: FakeHarnessOptions;
     /** The harness kinds the config is resolved with and the daemon runs (default the built-in ones; every instance is still the FakeHarness). */
     harnessRegistry?: HarnessRegistry;
     /** The channel types the config is resolved with and the daemon runs (default the built-in ones). */
@@ -108,7 +110,7 @@ export async function daemon(
   if (o.console && !o.dir) writeFileSync(configPath, JSON.stringify(raw, null, 2) + '\n', { mode: 0o600 });
   const config = { ...base, socketPath: join(dir, 'run', 'aio.sock'), ...(o.console ? { source: { path: configPath, envFile: join(dir, '.env.live') } } : {}) };
   const chat = o.chat ?? new FakeChannel('fake');
-  const harness = Object.assign(new FakeHarness(o.script), o.declares);
+  const harness = Object.assign(new FakeHarness(o.script, 'fake', o.harnessOptions), o.declares);
   const built: HarnessInstance[] = [];
   const gw = await Gateway.start({
     config,

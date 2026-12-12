@@ -4903,20 +4903,31 @@ export class Gateway {
     // owner's carries none, `withRunOverride`) runs on another adapter object of the same id, so the lane closes the binding
     // and opens it again with them, resuming the same native session (PL-4). Not in a terminal tab (its process is the
     // person's, launched once, as its profile), nor on a harness that cannot resume (that would lose the conversation).
-    const settingsOpened = new Map<string, { base: HarnessAdapter; print: string; adapter: HarnessAdapter }>();
+    // The same for a profile (TR-9): a harness that fixes tool permissions at launch (Claude Code) and resumes
+    // runs a turn planned under another profile (a non-owner's routed input, a peer's tell, triage's delivery) on
+    // the same native session opened again under that profile, instead of refusing it (`start_failed`); the
+    // owner's next turn opens it again under the owner's. No turn runs under a profile it was not planned with.
+    const settingsOpened = new Map<string, { base: HarnessAdapter; print: string; profile: string; adapter: HarnessAdapter }>();
     const withRunSettings = (name: string, run: RunSpec | undefined, base: HarnessAdapter): HarnessAdapter => {
       const cur = settingsOpened.get(name);
       if (cur && cur.base !== base) settingsOpened.delete(name);
       const same = cur?.base === base ? cur : undefined;
       if (!run || this.placeRecord(sessionKey)?.pane) return same?.adapter ?? base;
       const print = settingsPrint(run);
+      const profile = run.profile;
       if (!same) {
-        settingsOpened.set(name, { base, print, adapter: base });
+        settingsOpened.set(name, { base, print, profile, adapter: base });
         return base;
       }
-      if (same.print === print) return same.adapter;
+      const caps = this.capsKnown(sessionKey, name);
+      const profileMoved = same.profile !== profile && caps?.switchProfileMidSession === false;
+      if (same.print === print && !profileMoved) {
+        same.profile = profile;
+        return same.adapter;
+      }
       same.print = print;
-      if (this.capsKnown(sessionKey, name)?.resume === true) same.adapter = sameAdapter(base);
+      same.profile = profile;
+      if (caps?.resume === true) same.adapter = sameAdapter(base);
       return same.adapter;
     };
     const effectiveMcpTools = (() => {
@@ -12133,7 +12144,12 @@ ${a.summary}` }],
       return;
     }
 
-    const upstream = this.resolveSessionUpstream(e.sessionKey);
+    const resolved = this.resolveSessionUpstream(e.sessionKey);
+    // IR-8: a failed turn of a session someone other than the owner started (a shared chat's, a module-isolated
+    // one, a followed terminal another person holds) has no upstream to tell, yet the deployment is the owner's: the
+    // owner is told that it failed and why (the fixed code), never what it said (no answer text: it is another's).
+    const strangerFailure = failed && resolved.kind === 'none' && resolved.reason === 'non_owner_starter' && this.ownerPrincipals().length > 0;
+    const upstream: IoNoticeUpstream = strangerFailure ? { kind: 'owner', basis: 'system' } : resolved;
     let finishedElapsed: number | undefined;
     if (!failed) {
       const eventElapsed = Math.max(0, e.ts - live.startedAt);
@@ -12175,12 +12191,12 @@ ${a.summary}` }],
       }
     }
 
-    const safeAnswer = live.lastAnswer
+    const safeAnswer = live.lastAnswer && !strangerFailure
       ? Gateway.truncateTailUtf16(redactLine(live.lastAnswer).trim(), 1000)
       : '';
     // Map failure codes to a fixed safe summary; never copy raw error.message into the feed.
     const errCode = b.error?.code && /^[a-z0-9._-]{1,64}$/i.test(b.error.code) ? b.error.code : undefined;
-    const failSummary = failed ? (errCode ? `Turn failed (${errCode}).` : 'Turn failed.') : '';
+    const failSummary = failed ? (errCode ? `Turn failed (${errCode}).` : 'Turn failed.') + (strangerFailure ? ` ${e.sessionKey} was started by someone other than the owner; its turn could not be told to them.` : '') : '';
     const parts = [failSummary, safeAnswer].filter(Boolean);
     const text = Gateway.truncateHeadUtf16(parts.join('\n\n') || (failed ? 'Turn failed.' : 'Turn completed.'), 2000);
     const eventId = `turn-notice:${e.sessionKey}:${b.turnId}`;
@@ -15020,7 +15036,8 @@ ${a.summary}` }],
     const canSwitch = lane?.canSwitchProfileMidSession();
     let fixedProfile = false;
     if (canSwitch !== undefined) {
-      fixedProfile = !canSwitch;
+      // TR-9: a headless session whose harness resumes is opened again under the turn's profile: not fixed.
+      fixedProfile = !canSwitch && !this.reopensForProfile(target);
     } else if (openProf !== undefined) {
       // Fail closed while a session is open and harness caps are unprobed/assumed (e.g. remote before hello.inventory).
       fixedProfile = true;
@@ -15033,6 +15050,17 @@ ${a.summary}` }],
       ...(forcedIsolated ? { profile: 'restricted' } : lastProf !== undefined ? { profile: lastProf } : {}),
       fixedProfile,
     };
+  }
+
+  /**
+   * TR-9: whether a turn of `target` planned under another profile than its harness was opened with reopens that
+   * harness on the same native session (`openLane`'s `withRunSettings`): a hosted headless session (no terminal
+   * tab, not taken over by a terminal UI, not a followed terminal) whose harness resumes.
+   */
+  private reopensForProfile(target: string): boolean {
+    const lane = this.lanes.get(target);
+    if (!lane || this.placeRecord(target)?.pane || this.takeovers.has(target) || this.index.get(target)?.observe) return false;
+    return this.capsKnown(target, lane.harnessId)?.resume === true;
   }
 
   /** Side-effect-free profile resolution for `origin` targeting `target` (mirrors `agentPolicy` + `withRunOverride`). */

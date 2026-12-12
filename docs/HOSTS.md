@@ -1943,7 +1943,7 @@ A subagent the agent launched is one item of `type: "subagent"` with `detail.kin
 - **CLI**: `aio retire <line…> [--to <session|owner>] [--handoff <pointer>] [--timeout <dur>] [--session <key>] [--json]`, the same on an executor's reach socket (without `--session`). Exit 0 retired or handing off, 65 refused, 77 forbidden. The aio skill lists it.
 - **In memory only**: a pending handoff and a close deferred to the turn's end are forgotten by a daemon restart (the session stays open; nothing is lost).
 
-### 4.56 Agent triage: a model picks the session (built-in module `triage`; INVARIANTS TR-1 to TR-3)
+### 4.56 Agent triage: a model picks the session (built-in module `triage`; INVARIANTS TR-1 to TR-9)
 
 Binding rules route on fixed fields. When where a message should go depends on what it says, the
 module `triage` decides with one turn of an agent the deployment configures, among the sessions
@@ -1953,9 +1953,16 @@ online, or the owner. Design: `docs/design/triage/`.
 "triage": {
   "agent": "judge",                                   // an interactive agent; a cheap model is enough
   "match": [{ "channel": "open-wechat", "account": "primary", "conversation": "<id>" }],
-  "sessions": ["s:xm:*"],                             // optional: which sessions may be picked (exact or prefix*)
+  "sessions": ["s:xm:*"],                             // optional: which sessions may be picked (exact, prefix*, role:*, role:<label>)
   "timeoutMs": 120000,                                // optional: then the owner
-  "guide": "triage-guide.md"                          // optional: the owner's routing preferences, read at each decision
+  "guide": "triage-guide.md",                         // optional: the owner's routing preferences, read at each decision
+  // Group traffic (TR-7, TR-8), all optional:
+  "includeObserve": true,                             // judge messages admitted only as context too (a group message mentioning nobody here)
+  "drop": "observed",                                 // who may be dropped: "observed" (default) or "all" (addressed ones too: a shared account)
+  "window": 12,                                       // the chat's last 12 messages the module saw are the context; the channel is asked only on demand
+  "escalate": { "agent": "judge-strong" },            // "need_context": read the thread (read-only) and ask this agent
+  "fold": { "windowMs": 60000 },                      // one delivery a minute per (target, chat) for observed messages
+  "maxAgeMs": 600000                                  // older messages (a backlog after a restart) are recorded, not delivered
 },
 "agents": {
   // the judge: a cheap model; list the two lookups in `tools` to let it read more when unsure
@@ -1965,10 +1972,13 @@ online, or the owner. Design: `docs/design/triage/`.
 
 - **What it takes**: a message no rule dispatched and no host took (`onUndispatched`), addressed to
   the deployment, on a `match` entry (all given fields equal). Rules come first: a conversation a
-  binding dispatches is never triaged; to triage one, take it out of the table.
+  binding dispatches is never triaged; to triage one, take it out of the table. With
+  `includeObserve`, also a message admitted only as context (a group message that mentions nobody
+  here; an adapter's own drops, clicks and the deployment's echoes never) (TR-7).
 - **The decision**: one turn of `agent` in the module's session `triage:judge`, reset before each
   decision, input from the peer `module:triage`. The first line of the answer is
-  `<session key | owner> — <why>`.
+  `<session key | role:<label> | owner | drop | need_context> — <why>` (`drop` only where it may
+  drop, `need_context` only with `escalate`).
 - **What the judge is told** (TR-4), all computed without a model and bounded:
   - each candidate: key, title, the owner's role (`aio role set`), agent, machine, directory,
     state, and `lately:` its last finished turn in one line (the brief's reduction, 200 chars);
@@ -1996,10 +2006,39 @@ online, or the owner. Design: `docs/design/triage/`.
 - **What the candidates say about themselves**: their title. A session sets it with
   `aio rename me <title…>` (`session.rename` over reach, own session only, SI-2); the module (owner
   view) also sees a person's title, a topic's and a first line.
-- **A Claude Code session fixes its permissions at launch**: a session opened for the owner
-  (`bypass`) cannot run a non-owner's `restricted` turn. Such a pick goes to the owner (and the
-  sender is told the message failed, as for any turn that cannot start). For messages from people
-  other than the owner, offer sessions that run restricted, or Codex sessions.
+- **Roles are targets** (TR-6): `role:*` offers every role a live session holds, `role:<label>`
+  that one; each once (its most recently active holder), as `role:<label>` with its card's scope
+  (`leads:`), and delivered as `{ role }` (like `aio tell role:<label>`). `aio role handover` (or
+  `aio role set`) moves the next message without a config change; a released role is not offered
+  from the next decision on. A key pattern in `sessions` also offers the followed terminals it
+  names (not only hosted sessions); without `sessions`, only hosted ones, by key.
+- **Group traffic** (TR-7): an observed message's answers are its session, `owner` and `drop`;
+  anything else, a judge that fails and a delivery that does not run are `drop` (it was context
+  before; the owner is not told). `drop: "all"` gives addressed messages the same (a deployment on
+  the owner's own account, where the owner reads them anyway). A session gets an observed message
+  as one notice: "Triage (<why>): a message seen in <where>, not addressed to this deployment.
+  Nothing you answer is sent to that chat.", up to 5 earlier messages of the chat, then the
+  message (its attachments kept), with no reply route: nothing it answers goes into that chat.
+- **Window, escalation, folding, backlog** (TR-8): `window: n` makes the earlier messages the
+  chat's last `n` the module saw (every thread; observed and dropped ones too; in memory since
+  start), never a channel call; `triage_conversation_history` still reads the channel on demand.
+  `escalate`: a `need_context` answer reads the message's thread (else chat) from the channel,
+  read-only, up to 30 messages, and asks `escalate.agent` once in the session `triage:escalate`
+  (it cannot answer `need_context`); without `escalate`, `need_context` is the fallback. `fold`:
+  the first observed message from a chat to a target goes at once and opens a window; the next
+  ones to that target from that chat wait, and at the window's end go as one delivery
+  ("N messages seen in …"); a burst that goes on gets one delivery per window. Held messages are
+  in memory (a restart loses what was held; their rows say `folded`). `maxAgeMs`: a message whose
+  `sentAt` is older is judged and recorded (`stale`), never delivered.
+- **Outcomes** in `daemon_triage`: `delivered`, `owner`, `owner_unreached`, `dropped`, `folded`
+  (held for the next delivery, which records `folded: { count, rows }`), `stale`; rows of observed
+  messages say `observed: true`.
+- **A Claude Code session fixes its permissions at launch** (TR-9): a headless session opened for
+  the owner (`bypass`) whose harness resumes runs a turn planned under another profile (a
+  non-owner's routed message, triage's delivery, a timer or tell with another's standing) on the
+  same conversation opened again under that profile, and the owner's next turn opens it again
+  under the owner's. In a terminal tab (the person's process) or on a harness that cannot resume,
+  such a pick still cannot start: it goes to the fallback (the owner, or dropped for observed).
 - **With `strangers` on**, a stranger's chat message is that module's (the owner decides who is
   let in); triage takes it only after the owner allows the sender.
 
