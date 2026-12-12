@@ -150,13 +150,18 @@ describe('pane-kinds part 2 unit contracts', () => {
     const claude = paneDriverFor('claude-code')!;
 
     expect(claude.terminalCaps()).toEqual({ modelSwitch: 'turn', effortSwitch: 'turn', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], compact: '/compact', plan: true });
-    expect(codex.terminalCaps()).toEqual({ modelSwitch: 'none', effortSwitch: 'none', compact: '/compact', plan: false });
+    // Codex's TUI takes `/model <slug>` (its effort only with a model: no effort command); agy's `/model` and `/effort`.
+    expect(codex.terminalCaps()).toEqual({ modelSwitch: 'turn', effortSwitch: 'none', compact: '/compact', plan: false });
+    expect(codex.controlCommands?.modelCommand?.('gpt-6.2-sol')).toBe('/model gpt-6.2-sol');
+    expect(codex.controlCommands?.effortCommand).toBeUndefined();
+    expect(acp.controlCommands?.modelCommand?.('gemini-4-neon-high')).toBe('/model gemini-4-neon-high');
+    expect(acp.controlCommands?.effortCommand?.('high')).toBe('/effort high');
     // The efforts agy documents (`agy --help` `--effort`): declared by the driver, for an agy instance and for a terminal
     // read by its agy screen; another ACP flavor declares none. The core names no harness (it matches by what is declared).
     const agyEfforts = ['low', 'medium', 'high', 'xhigh', 'max'];
     const acpInst = (launch: Record<string, unknown>) => ({ name: 'a', kind: 'acp', env: {}, profiles: {}, options: {}, run: {}, launch }) as unknown as Parameters<typeof acp.terminalCaps>[0];
-    expect(acp.terminalCaps()).toEqual({ modelSwitch: 'none', effortSwitch: 'none', efforts: agyEfforts, compact: '/compact', plan: false });
-    expect(acp.terminalCaps(acpInst({ command: '/opt/stub/agy', flavor: 'agy' }))).toEqual({ modelSwitch: 'none', effortSwitch: 'none', efforts: agyEfforts, compact: '/compact', plan: false });
+    expect(acp.terminalCaps()).toEqual({ modelSwitch: 'turn', effortSwitch: 'turn', efforts: agyEfforts, compact: '/compact', plan: false });
+    expect(acp.terminalCaps(acpInst({ command: '/opt/stub/agy', flavor: 'agy' }))).toEqual({ modelSwitch: 'turn', effortSwitch: 'turn', efforts: agyEfforts, compact: '/compact', plan: false });
     expect(acp.terminalCaps(acpInst({ command: '/opt/stub/agy' })).efforts).toEqual(agyEfforts);
     expect(acp.terminalCaps(acpInst({ command: '/opt/stub/synth-acp', flavor: 'synth-acp' }))).toEqual({ modelSwitch: 'none', effortSwitch: 'none', compact: '/compact', plan: false });
     expect(acp.terminalCaps(acpInst({ command: '/opt/stub/synth-acp' })).efforts).toBeUndefined();

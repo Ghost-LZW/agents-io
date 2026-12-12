@@ -291,6 +291,11 @@ describe('an adopted terminal agent in a herdr pane takes typed input (observe-o
     expect(await m.host.cmd(withRun(4, 'turn_3', 'third', { model: 'claude-opus-4', effort: 'high' }))).toMatchObject({ ok: true, value: { state: 'accepted' } });
     await m.host.waitFor(() => ofTurn(m.host.evs(B), 'turn_3').find((b) => b.t === 'turn.completed'));
     expect(sent()).toEqual(['first', '/model claude-opus-4', '/effort high', 'second', 'third']);
+
+    // A gateway's model with its context window marker, as Claude Code takes it (`/model gemini-4-neon[1m]`).
+    expect(await m.host.cmd(withRun(5, 'turn_4', 'fourth', { model: 'gemini-4-neon[1m]', effort: 'high' }))).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    await m.host.waitFor(() => ofTurn(m.host.evs(B), 'turn_4').find((b) => b.t === 'turn.completed'));
+    expect(sent()).toEqual(['first', '/model claude-opus-4', '/effort high', 'second', 'third', '/model gemini-4-neon[1m]', 'fourth']);
   }, 30_000);
 
   it('a model chosen for it before its first message from here is typed into its pane before that message (decision 68: one kind of terminal session) #PL-4 #OV-4', async () => {

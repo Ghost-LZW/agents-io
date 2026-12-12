@@ -208,8 +208,26 @@
               "type": "string"
             }
           }
+        },
+        "modelSwitchWhy": {
+          "type": "object",
+          "required": [
+            "code",
+            "message"
+          ],
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            }
+          }
         }
       }
+    },
+    "provider": {
+      "type": "string"
     },
     "machine": {
       "type": "string"

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import type { HarnessEvent } from '@agents-io/protocol';
-import { ClaudeTranscriptParser, claudeOpensTurn, onceKey } from '../../src/observe/parse-claude.js';
+import { ClaudeTranscriptParser, claudeOpensTurn, modelSetBy, onceKey } from '../../src/observe/parse-claude.js';
 import { fixture } from './helpers.js';
 
 /** Every event of a fixture, line by line; `after` runs once the lines are read. */
@@ -638,5 +638,25 @@ describe('Claude Code transcript parser (observe-only §4.3)', () => {
     });
     expect(onceKey(opened)).toBe('request.opened:q:asktest1:toolu_ask_9');
     expect(onceKey(resolved)).toBe('request.resolved:q:asktest1:toolu_ask_9');
+  });
+});
+
+describe('a model set with /model in its terminal is read back from its answer', () => {
+  const line = (content: string, uuid: string) => ({ type: 'user', message: { role: 'user', content }, uuid, timestamp: '2026-12-12T00:00:00.000Z', sessionId: 's', cwd: '/home/dev', isSidechain: false });
+  it('takes the id Claude Code says it set (also with its window marker and "saved as your default"), never a label with a blank', () => {
+    const p = new ClaudeTranscriptParser({ fileKey: 'fkfkfkfk', cwd: '/home/dev', now: () => 0 });
+    p.line({ type: 'assistant', message: { role: 'assistant', model: 'claude-opus-5-5', content: [{ type: 'text', text: 'hi' }] }, uuid: 'a1', timestamp: '2026-12-12T00:00:00.000Z', isSidechain: false });
+    expect(p.modelId).toBe('claude-opus-5-5');
+    p.line(line('<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args>gemini-4-neon[1m]</command-args>', 'u1'));
+    p.line(line('<local-command-stdout>Set model to `gemini-4-neon[1m]` and saved as your default for new sessions</local-command-stdout>', 'u2'));
+    expect(modelSetBy(line('<local-command-stdout>Set model to `gemini-4-neon[1m]`</local-command-stdout>', 'u3'))).toBe('gemini-4-neon[1m]');
+    expect(p.modelId).toBe('gemini-4-neon[1m]');
+    // An alias's label is no model id: what runs stays as the transcript last said it.
+    p.line(line('<local-command-stdout>Set model to `Opus 5.5` and saved as your default for new sessions</local-command-stdout>', 'u4'));
+    expect(p.modelId).toBe('gemini-4-neon[1m]');
+    // Read before where reading starts (a reopen) too.
+    const q = new ClaudeTranscriptParser({ fileKey: 'fkfkfkfk', cwd: '/home/dev', now: () => 0 });
+    q.prime(line('<local-command-stdout>Set model to `\u001b[1mglm-5.1\u001b[22m`</local-command-stdout>', 'u5'));
+    expect(q.modelId).toBe('glm-5.1');
   });
 });

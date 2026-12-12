@@ -1176,6 +1176,7 @@ export const FEATURES = [
   'sessions.where',
   'session.running',
   'session.adopt',
+  'session.continue',
   'session.history',
   'session.rename',
   'session.role',

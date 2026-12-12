@@ -345,6 +345,34 @@ const SessionCreateFields = {
   callerWaits: Type.Optional(Type.Boolean()),
 };
 
+/** `session.continue`'s arguments (`KernelContext.sessions.continue`, feature `session.continue`). */
+export const SessionContinueArgs = Type.Object({
+  sessionKey: Type.String({ minLength: 1 }),
+  opId: Type.String({ minLength: 1, maxLength: 256 }),
+  harness: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+  provider: Type.Optional(Type.String({ minLength: 1, maxLength: 512 })),
+  model: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
+  effort: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+  pane: Type.Optional(Type.Boolean()),
+  retire: Type.Optional(Type.Boolean()),
+  title: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
+});
+export type SessionContinueArgs = Static<typeof SessionContinueArgs>;
+
+/** `session.continue`'s answer: `session.create`'s for the new session, and what was done with the old one. */
+export interface SessionContinueAnswer {
+  sessionKey: string;
+  from: string;
+  machine: string;
+  cwd?: string;
+  /** The brief given as the first message: how many of the old session's turns it covers; `read: false` when it could not be read. */
+  brief: { turns: number; read: boolean };
+  role?: string;
+  handedOver?: boolean;
+  retired: boolean;
+  [k: string]: unknown;
+}
+
 /** `session.create`'s arguments (`KernelContext.sessions.create`). */
 export const SessionCreateArgs = Type.Object(SessionCreateFields);
 export type SessionCreateArgs = Static<typeof SessionCreateArgs>;
@@ -2233,7 +2261,20 @@ export const SessionConfig = Type.Object(
       ),
     ),
     harness: Type.Object({ instance: Type.String(), kind: Type.String(), plan: Type.Boolean(), compact: Type.Boolean() }, { additionalProperties: true }),
-    caps: Type.Object({ modelSwitch: Type.Optional(SwitchCap), effortSwitch: Type.Optional(SwitchCap), efforts: Type.Optional(Type.Array(Type.String())), attachments: Type.Optional(AttachmentCaps) }),
+    caps: Type.Object({
+      modelSwitch: Type.Optional(SwitchCap),
+      effortSwitch: Type.Optional(SwitchCap),
+      efforts: Type.Optional(Type.Array(Type.String())),
+      attachments: Type.Optional(AttachmentCaps),
+      /**
+       * Why the model cannot be changed from here, with `modelSwitch: "none"`: `read_only` (its terminal takes no input
+       * from here), `older_executor` (its machine's executor declares no terminal controls), `takeover` (the harness's
+       * own terminal UI holds it), `harness` (its harness neither switches in-process nor reopens on this session).
+       */
+      modelSwitchWhy: Type.Optional(Type.Object({ code: Type.String(), message: Type.String() })),
+    }),
+    /** The provider the session runs with (feature `session.create.provider`), as the machine's `providers` name it; when set. */
+    provider: Type.Optional(Type.String()),
     machine: Type.String(),
     applies: Type.Optional(RunConfigApplies),
   },

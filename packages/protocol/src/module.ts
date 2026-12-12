@@ -5,7 +5,7 @@ import type { AdminSession, AdminStatus } from './admin.js';
 import type { AdminContribution } from './admin-module.js';
 import type { Attention } from './attention.js';
 import type { ChannelAdapter, RenderedMessage } from './channel.js';
-import type { ClientCommand, ModelsAnswer, ModelsQuery, Placement, PlacementMachine, RunConfigApplies, SessionAdoptAnswer, SessionAdoptArgs, SessionConfig, SessionConfigSet, SessionCreateAnswer, SessionCreateArgs, SessionArchiveAnswer, SessionCloseAnswer, SessionFilesAnswer, SessionHistoryPage, SessionInfoAnswer, SessionInfoQuery, SessionRenameAnswer, SessionRoleAnswer, SessionsPastAnswer, SessionsPastQuery, WatchDraft } from './client.js';
+import type { ClientCommand, ModelsAnswer, ModelsQuery, Placement, PlacementMachine, RunConfigApplies, SessionAdoptAnswer, SessionAdoptArgs, SessionConfig, SessionContinueAnswer, SessionContinueArgs, SessionConfigSet, SessionCreateAnswer, SessionCreateArgs, SessionArchiveAnswer, SessionCloseAnswer, SessionFilesAnswer, SessionHistoryPage, SessionInfoAnswer, SessionInfoQuery, SessionRenameAnswer, SessionRoleAnswer, SessionsPastAnswer, SessionsPastQuery, WatchDraft } from './client.js';
 import type { ReplyRoute } from './common.js';
 import type { DispatchedAnswer, DispatchedQuery } from './dispatch.js';
 import type { PaneStartupPolicy } from './exec-wire.js';
@@ -1240,6 +1240,14 @@ export interface KernelContext {
      * Idempotent; returns the host `sessionKey` and `placement` once `session.bound` has arrived.
      */
     adopt?(args: SessionAdoptArgs, origin: Origin): Promise<{ ok: true; value: SessionAdoptAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+    /**
+     * `session.continue` (feature `session.continue`): the owner's or a host's. Continue `sessionKey`'s work on a new
+     * session on the same machine and in the same directory, on the `harness`, `provider`, `model` and `effort` named
+     * (as `create` takes them): its brief is the new session's first message; the new one answers to the old one's
+     * upstream and the sessions the old one dispatched answer to the new one; a role the old one holds is handed over
+     * (the old one then retires), else `retire: true` retires it. `opId` makes a retry find the same new session.
+     */
+    continue?(args: SessionContinueArgs, origin: Origin): Promise<{ ok: true; value: SessionContinueAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   };
   /** The model names a machine knows (feature `models`): the `models` frame's answer. */
   readonly models: {

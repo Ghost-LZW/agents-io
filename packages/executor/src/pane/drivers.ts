@@ -339,12 +339,17 @@ const codexDriver: PaneDriver = {
     };
   },
   resumeHint: (id) => `codex resume ${id}`,
+  // Codex's TUI takes `/model <slug>` (for this session only); its effort goes with a model (`/model <slug>
+  // --reasoning=<level>`), so no effort command of its own is offered.
   terminalCaps: () => ({
-    modelSwitch: 'none',
+    modelSwitch: 'turn',
     effortSwitch: 'none',
     compact: '/compact',
     plan: false,
   }),
+  controlCommands: {
+    modelCommand: (m) => `/model ${m}`,
+  },
 };
 
 /** The effort levels agy documents (`agy --help`, `--effort`). */
@@ -418,15 +423,23 @@ const acpDriver: PaneDriver = {
     };
   },
   resumeHint: (id) => `agy --conversation ${id}`,
-  // The efforts agy takes (`agy --help` `--effort`; also the suffix of its model ids): an agy instance's, or a terminal
-  // read by its agy screen (no instance). Another ACP flavor declares none.
-  terminalCaps: (inst) => ({
-    modelSwitch: 'none',
-    effortSwitch: 'none',
-    ...(inst === undefined || resolveAcpFlavor(inst) === 'agy' ? { efforts: [...AGY_EFFORTS] } : {}),
-    compact: '/compact',
-    plan: false,
-  }),
+  // agy's TUI takes `/model <name>` (a name, slug or label; agy also saves it as its default) and `/effort <level>`;
+  // the efforts it takes (`agy --help` `--effort`; also the suffix of its model ids): an agy instance's, or a terminal
+  // read by its agy screen (no instance). Another ACP flavor declares none and takes no change typed from here.
+  terminalCaps: (inst) => {
+    const agy = inst === undefined || resolveAcpFlavor(inst) === 'agy';
+    return {
+      modelSwitch: agy ? 'turn' : 'none',
+      effortSwitch: agy ? 'turn' : 'none',
+      ...(agy ? { efforts: [...AGY_EFFORTS] } : {}),
+      compact: '/compact',
+      plan: false,
+    };
+  },
+  controlCommands: {
+    modelCommand: (m) => `/model ${m}`,
+    effortCommand: (e) => `/effort ${e}`,
+  },
 };
 
 export type PaneDriverKind = 'claude-code' | 'codex' | 'acp';

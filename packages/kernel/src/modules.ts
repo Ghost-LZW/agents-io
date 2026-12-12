@@ -125,6 +125,8 @@ import type {
   SessionRoleAnswer,
   SessionCloseAnswer,
   SessionAdoptArgs,
+  SessionContinueAnswer,
+  SessionContinueArgs,
   SessionAdoptAnswer,
   SessionsPastQuery,
   Policy,
@@ -1239,6 +1241,8 @@ export interface KernelBackend {
   closeSession(sessionKey: string, opts: { force?: boolean }, origin: Origin): Promise<{ ok: true; value: SessionCloseAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.sessions.adopt`: the `session.adopt` frame, as `origin`. */
   adoptSession(args: SessionAdoptArgs, origin: Origin): Promise<{ ok: true; value: SessionAdoptAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  /** Feature `session.continue`: continue a session on a new one (another harness, provider or model), same machine and directory. */
+  continueSession(args: SessionContinueArgs, origin: Origin): Promise<{ ok: true; value: SessionContinueAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.requests.list`: open pending requests visible to `origin` (feature `requests.list`). */
   requestsList(origin: Origin, opts?: { sessionKey?: string; includeParked?: boolean }): Promise<{ ok: true; value: RequestsListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   requestsAppointedList?(origin: Origin, query?: AppointedDecisionsListQuery): Promise<{ ok: true; value: AppointedDecisionsListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
@@ -1682,6 +1686,13 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
         if (refused) throw new Error(`module ${id}: sessions.adopt refused origin (${refused})`);
         return live().adoptSession(args as SessionAdoptArgs, origin);
+      },
+      continue: async (args, origin) => {
+        if (!isObject(args) || !nonEmpty((args as { sessionKey?: unknown }).sessionKey) || !nonEmpty((args as { opId?: unknown }).opId)) throw new Error(`module ${id}: sessions.continue takes ({ sessionKey, opId, harness?, provider?, model?, effort?, pane?, retire? }, origin)`);
+        if (!isObject(origin)) throw new Error(`module ${id}: sessions.continue takes the caller's origin`);
+        const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
+        if (refused) throw new Error(`module ${id}: sessions.continue refused origin (${refused})`);
+        return live().continueSession(args as SessionContinueArgs, origin);
       },
     },
     models: {

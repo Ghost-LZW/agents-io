@@ -454,6 +454,8 @@ import { MAINTENANCE_FLAG, cleanWhy, maintenanceText, parseMaintenance, readyTex
 const RETIRED_FLAG = 'retired:';
 /** `records` flag of a session that handed its role over (`session.role.handover`, SI-12): `{ to, role, at, handoff? }`. */
 const HANDOVER_FLAG = 'handover:';
+/** `records` flag of a session that continues another (`sessions.continue`): the session it continues, whose upstream it answers to. */
+const CONTINUES_FLAG = 'continues:';
 /** `records` flag of a role's card (`session.role.card`, SI-12): `{ scope?, handoff?, by, at }`, keyed by the cleaned label. */
 const ROLE_CARD_FLAG = 'rolecard:';
 import { checkLaunch, launchView, sameLaunch, type LaunchCheck } from './launch.js';
@@ -2752,6 +2754,7 @@ export class Gateway {
       sessionFsFind: (q, origin) => gw().sessionFsFindQuery(q, origin) as ReturnType<KernelBackend['sessionFsFind']>,
       closeSession: (key, opts, origin) => gw().closeSession(key, opts, origin) as ReturnType<KernelBackend['closeSession']>,
       adoptSession: (args, origin) => gw().adoptSession(args, origin) as ReturnType<KernelBackend['adoptSession']>,
+      continueSession: (args, origin) => gw().continueSession(args, origin) as ReturnType<KernelBackend['continueSession']>,
       requestsList: async (origin, opts) => gw().requestsList(origin, opts) as Awaited<ReturnType<KernelBackend['requestsList']>>,
       requestsAppointedList: async (origin, query) =>
         gw().requestsAppointedList(origin, query) as Awaited<ReturnType<NonNullable<KernelBackend['requestsAppointedList']>>>,
@@ -8950,6 +8953,7 @@ ${a.summary}` }],
     const set = this.overridePreset(o);
     const chosen = runPlacement(o, set !== undefined, set?.preset.profile);
     const caps = this.sessionCaps(key) ?? this.runCapsOf(key, run.harness);
+    const why = caps?.modelSwitch === 'none' ? this.modelSwitchWhy(key, caps, run.kind) : undefined;
     return {
       model: chosen.modelName ?? run.model ?? null,
       ...(chosen.modelSource !== undefined ? { modelSource: chosen.modelSource } : {}),
@@ -8966,9 +8970,25 @@ ${a.summary}` }],
         ...(caps?.effortSwitch !== undefined ? { effortSwitch: caps.effortSwitch } : {}),
         ...(caps?.efforts !== undefined ? { efforts: caps.efforts } : {}),
         ...(caps?.attachments !== undefined ? { attachments: caps.attachments } : {}),
+        ...(why !== undefined ? { modelSwitchWhy: why } : {}),
       },
+      ...(o.provider !== undefined ? { provider: o.provider } : {}),
       machine: this.placement(key)?.machine ?? LOCAL_MACHINE,
     };
+  }
+
+  /**
+   * Why a session's model cannot be changed from here (`caps.modelSwitch: "none"`), from the same facts `changeRun`
+   * refuses on, so a client can say it beside a picker it draws disabled: a terminal that takes no input from here, one
+   * whose executor declares no controls, the harness's own terminal UI holding it, or a harness that cannot switch.
+   */
+  private modelSwitchWhy(key: string, caps: SessionCaps, kind: string): { code: string; message: string } {
+    const obs = this.index.get(key)?.observe;
+    if (this.takeovers.has(key)) return { code: 'takeover', message: "its harness's own terminal UI holds it: change the model there" };
+    if (obs !== undefined && obs.input === 'none') return { code: 'read_only', message: 'its terminal takes no input from here: change the model in its terminal' };
+    if (obs !== undefined && obs.paneCaps === undefined) return { code: 'older_executor', message: "its machine's executor is older and declares no terminal controls: update it there, or change the model in its terminal" };
+    if (caps.readOnly === true) return { code: 'read_only', message: 'it is read only: change the model where it runs' };
+    return { code: 'harness', message: `${kind} cannot change its model on this session (it neither switches in-process nor reopens on the same native session): continue on a new session instead` };
   }
 
   /** The `session.config` frame (LocalHost): a known session's `sessionConfig`, else `not_found`. */
@@ -10008,6 +10028,101 @@ ${a.summary}` }],
     } catch {
       return undefined;
     }
+  }
+
+  /**
+   * `sessions.continue` (feature `session.continue`): continue a session's work on a new session, on another harness,
+   * provider or model, on the same machine and in the same directory (a harness of another kind cannot take its
+   * conversation over, and a terminal's harness cannot change its own config home; Persona's "another agent kind: a new
+   * conversation"). The owner's or a host's only. In order: the old session's brief (as `session.read` gives it,
+   * bounded) is the new session's first message, with how to read more; the new session is created as `session.create`
+   * creates one (`harness`, `provider`, `model`, `effort` the caller's; in a terminal tab when the old one ran in one);
+   * the two are linked: the new one answers to whom the old one answered (`resolveSessionUpstream`), and the sessions
+   * the old one dispatched answer to the new one (the handover record `resolveSessionUpstream` follows); a role the old
+   * one holds is handed over (`session.role.handover`, which retires the old one); else the old one retires when
+   * `retire` says so. A refusal of the create is the answer, nothing linked.
+   */
+  async continueSession(
+    args: { sessionKey: string; opId: string; harness?: string; provider?: string; model?: string; effort?: string; pane?: boolean; retire?: boolean; title?: string },
+    origin: Origin,
+  ): Promise<Outcome> {
+    if (this.stopped) return fail('stopped', 'daemon is stopping');
+    const old = typeof args.sessionKey === 'string' ? args.sessionKey : '';
+    if (!this.ownerOrHost(origin, this.ownerPrincipals())) return refusal('forbidden', 'continuing a session on another harness is the owner\'s or a host\'s', { sessionKey: old });
+    if (!old || old.startsWith('run:')) return refusal('bad_request', `${old || '(none)'} is no session that can be continued`, { sessionKey: old });
+    if (!this.isOurSession(old) || !this.sessionExists(old)) return refusal('not_found', `no session ${old}`, { sessionKey: old });
+    if (this.retiring.has(old)) return refusal('already_retiring', `${old} is already handing off to ${this.retiring.get(old)!.to}`, { sessionKey: old });
+    const place = this.placement(old);
+    const machine = place?.machine ?? LOCAL_MACHINE;
+    const cwd = place?.cwd;
+    // The brief, as `session.read` gives an owner: bounded by the reduction.
+    const got = this.readHostedTurns(old);
+    let brief: { text: string; turns: number } | undefined;
+    if (got.ok) {
+      const home = homedir();
+      const red = reduceBrief(got.turns, { home, ref: old });
+      const header: BriefHeader = { ...got.header, ref: old, source: got.source, mode: 'brief' };
+      brief = { text: renderRead(header, red, { home }), turns: red.total };
+    }
+    const before = this.sessionRun(old);
+    const role = this.index.get(old)?.role;
+    const title = args.title ?? this.index.get(old)?.title;
+    const text = [
+      `You continue the work of session ${old} (${before.kind}${before.model ? `, ${before.model}` : ''}${cwd ? `, in ${cwd}` : ''}), which ran on another harness or model. Take over where it stopped: read the brief below, check the state of the files and work in this directory, and go on with what was left.`,
+      role !== undefined ? `It held the role ${JSON.stringify(role)}; the role is handed over to you with this session.` : undefined,
+      `Read more of it with: aio session read ${old} (--before <n> for older turns, --turn <n> for one turn).`,
+      '',
+      brief?.text ?? `(Its brief could not be read: ${got.ok ? '' : got.message})`,
+    ].filter((x): x is string => x !== undefined).join('\n');
+    const created = await this.createSession(
+      {
+        opId: `continue:${args.opId}`,
+        ...(this.agentOfSession(old) !== undefined ? { agent: this.agentOfSession(old)! } : {}),
+        machine,
+        ...(cwd !== undefined ? { cwd } : {}),
+        ...(args.harness !== undefined ? { harness: args.harness } : {}),
+        ...(args.provider !== undefined ? { provider: args.provider } : {}),
+        ...(args.model !== undefined ? { model: args.model } : {}),
+        ...(args.effort !== undefined ? { effort: args.effort } : {}),
+        ...((args.pane ?? (place?.hosting === 'pane' || place?.hosting === 'terminal')) ? { pane: true } : {}),
+        ...(title ? { title: title.slice(0, 200) } : {}),
+        input: { content: [{ type: 'text', text }] },
+      } as SessionCreateArgs & { opId: string },
+      origin,
+    );
+    if (!created.ok) return created;
+    const v = created.value as { sessionKey: string };
+    const to = v.sessionKey;
+    // Linked: the new one answers to the old one's upstream; what the old one dispatched answers to the new one.
+    this.records.setFlag(`${CONTINUES_FLAG}${to}`, old);
+    let handedOver = false;
+    let retired = false;
+    if (role !== undefined) {
+      const h = await this.handoverRole({ role, to, from: old, line: `continued on a new session (${to})` } as SessionRoleHandoverRequest, { origin });
+      handedOver = h.ok;
+      retired = h.ok;
+    }
+    if (!handedOver) {
+      if (this.handedTo(old) === undefined) this.records.setFlag(`${HANDOVER_FLAG}${old}`, JSON.stringify({ to, at: Date.now(), continued: true }));
+      if (args.retire === true) {
+        await this.retireNow(old, { origin });
+        retired = true;
+      }
+    }
+    this.log('info', `session ${old} continued on ${to} (${machine}${cwd ? ` ${cwd}` : ''})${role !== undefined ? `, role ${JSON.stringify(role)} ${handedOver ? 'handed over' : 'not handed over'}` : ''}${retired ? ', retired' : ''}`);
+    return {
+      ok: true,
+      value: {
+        ...(created.value as Record<string, unknown>),
+        sessionKey: to,
+        from: old,
+        machine,
+        ...(cwd !== undefined ? { cwd } : {}),
+        brief: { turns: brief?.turns ?? 0, read: brief !== undefined },
+        ...(role !== undefined ? { role, handedOver } : {}),
+        retired,
+      },
+    };
   }
 
   /**
@@ -11611,6 +11726,12 @@ ${a.summary}` }],
     // 4. Starter, one path for a hosted session and a followed terminal. A task run is not started by a person.
     if (sessionKey.startsWith('run:')) {
       return { kind: 'none', reason: 'no_upstream' };
+    }
+    // 3b. A session that continues another (`sessions.continue`): answers to whom that one answered (once, no chain loops).
+    const continues = this.records.flag(`${CONTINUES_FLAG}${sessionKey}`);
+    if (continues !== undefined && continues !== sessionKey && this.records.flag(`${CONTINUES_FLAG}${continues}`) !== sessionKey) {
+      const up = this.resolveDirectUpstream(continues, { ...opts, ignoreCallerWaiting: true });
+      if (!(up.kind === 'agent' && up.sessionKey === sessionKey)) return up;
     }
     const creator = this.placeRecord(sessionKey)?.creator;
     if (creator !== undefined) {

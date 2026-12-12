@@ -215,6 +215,25 @@ export type ClaudeInputLine =
 const COMMAND_NAME = /<command-name>\s*(\/[^<\s]+)\s*<\/command-name>/;
 const LOCAL_STDOUT = /<local-command-stdout>([\s\S]*?)<\/local-command-stdout>/;
 
+/** Claude Code's answer to `/model <id>`: "Set model to `<id>`" (and, on newer ones, "and saved as your default…"). */
+const MODEL_SET = /^Set model to `([^`\s]{1,200})`/;
+// eslint-disable-next-line no-control-regex
+const ANSI = /\u001b\[[0-9;]*m/g;
+
+/**
+ * The model id a main-thread `/model` answer names (`<local-command-stdout>Set model to \`gemini-4-neon[1m]\``), or
+ * undefined: none, or a label with a blank ("Set model to \`Opus 5.5\`", an alias's), which is no model id.
+ */
+export function modelSetBy(value: unknown): string | undefined {
+  const v = value as Line | null;
+  if (!v || typeof v !== 'object' || v.type !== 'user' || v.isSidechain === true) return undefined;
+  if (classifyUser(v).k !== 'none') return undefined;
+  const { text } = textOf(v.message?.content);
+  if (text === undefined) return undefined;
+  const out = LOCAL_STDOUT.exec(text);
+  return out ? MODEL_SET.exec(out[1]!.replace(ANSI, '').trim())?.[1] : undefined;
+}
+
 /** A main-thread line as the receipt of typed input reads it; undefined for anything else. */
 export function claudeInputLine(value: unknown): ClaudeInputLine | undefined {
   const v = value as Line | null;
@@ -458,6 +477,10 @@ export class ClaudeTranscriptParser {
     else if (v.type === 'permission-mode' && typeof v.permissionMode === 'string') this.mode = v.permissionMode;
     else if (v.type === 'user' && typeof v.permissionMode === 'string' && classifyUser(v).k === 'open') this.mode = v.permissionMode;
     else if (v.type === 'assistant' && typeof v.message?.model === 'string' && v.message.model && v.message.model !== '<synthetic>') this.model = v.message.model;
+    else if (v.type === 'user') {
+      const set = modelSetBy(v);
+      if (set !== undefined) this.model = set;
+    }
     // What a turn start reports as `previous` is what the terminal was in before it.
     if (this.mode !== undefined && v.type === 'user' && classifyUser(v).k === 'open') this.reported = this.mode;
   }
@@ -582,8 +605,13 @@ export class ClaudeTranscriptParser {
         }
         return;
       }
-      default:
+      default: {
+        // `/model <id>` typed into its terminal (by a person, or from here): what it runs from now on, read back from
+        // the terminal's own answer before its next reply says it.
+        const set = modelSetBy(v);
+        if (set !== undefined) this.model = set;
         this.flush();
+      }
     }
   }
 

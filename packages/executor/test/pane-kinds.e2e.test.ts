@@ -520,12 +520,13 @@ describe('pane-kinds Part 4: per-kind real fixtures, lifecycle, idle/eviction, a
     // Honest terminalCaps in session.bound + refusal of model/effort changes
     const bound = events(key).find((e) => e.body.t === 'session.bound' && (e.body as { observe?: { paneCaps?: unknown } }).observe?.paneCaps);
     expect((bound?.body as { observe?: { paneCaps?: unknown } })?.observe?.paneCaps).toEqual({
-      modelSwitch: 'none',
+      modelSwitch: 'turn',
       effortSwitch: 'none',
       compact: '/compact',
       plan: false,
     });
-    await expect(owner.setSessionConfig(key, { model: 'id:gpt-5' })).rejects.toMatchObject({ code: 'unsupported' });
+    // Its effort goes only with a model in Codex's TUI: no effort change from here.
+    await expect(owner.setSessionConfig(key, { effort: 'high' })).rejects.toMatchObject({ code: 'unsupported' });
 
     // Real captured codex-shell-approval.txt -> card opened and answered as any request is (#301, decision 68): the
     // policy's resolver for this bypass session allows it (`auto`), pressed in the pane through the checked respond.

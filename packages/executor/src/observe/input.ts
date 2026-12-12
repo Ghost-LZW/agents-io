@@ -189,8 +189,11 @@ export interface PaneInputOptions {
   drain?: () => void;
 }
 
-/** A model or effort as it may be typed after a slash command (never a second command or a flag). */
-const CONTROL_VALUE_RE = /^[A-Za-z0-9._:@/+=-]{1,128}$/;
+/**
+ * A model or effort as it may be typed after a slash command (never a second command or a flag): a model id may end in
+ * a context window marker as Claude Code takes it (`gemini-4-neon[1m]`).
+ */
+const CONTROL_VALUE_RE = /^[A-Za-z0-9._:@/+=-]{1,128}(?:\[[0-9]{1,4}[km]\])?$/;
 
 const coded = (code: string, message: string, detail?: Record<string, unknown>) =>
   Object.assign(new Error(message), { code, ...(detail ? { detail } : {}) });
