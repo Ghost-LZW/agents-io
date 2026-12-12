@@ -132,7 +132,7 @@ describe('triage: a judge turn picks the session', () => {
     // The owner's turn opens s:billing under the owner's profile.
     await w.chat.inject({ conversation: { id: 'c-alice', kind: 'dm' }, sender: alice, text: 'warm up' });
     const owner = await w.client();
-    owner.input('s:billing', 'warm up');
+    await owner.input('s:billing', 'warm up');
     await until(() => inputsIn(w, 's:billing').length === 1, 5000);
     await w.chat.inject({ conversation: { id: 'c-eve', kind: 'dm' }, sender: eve, text: 'my invoice is wrong' });
     const told = await until(() => sentTo(w, 'c-alice').find((s) => lastText(s).includes('could not run it')), 5000);
@@ -167,7 +167,7 @@ describe('triage: what the judge is told (TR-4)', () => {
     await owner.setSessionRole('s:billing', 'accounts');
     // Given a role, a session is sent its card (SI-12): that turn ends first.
     await until(() => completed() === 1, 5000);
-    owner.input('s:billing', 'check the March invoices');
+    await owner.input('s:billing', 'check the March invoices');
     await until(() => completed() === 2, 5000);
     // The channel gives the conversation's earlier messages.
     w.chat.historyAnswer = [
@@ -260,7 +260,7 @@ describe('triage: the judge may look closer (TR-5)', () => {
       { raw: { agents: { judge: { harness: 'claude-code', tools: ['triage_session_brief', 'triage_conversation_history'] } } } },
     );
     holder.w = w;
-    owner.input('s:billing', 'check the March invoices');
+    await owner.input('s:billing', 'check the March invoices');
     await until(() => w.gw.hub.log.read('s:billing', 0).some((e: SessionEvent) => e.body.t === 'turn.completed'), 5000);
     await w.chat.inject({ conversation: { id: 'c-eve', kind: 'dm' }, sender: eve, text: 'my invoice is wrong' });
     await until(() => sentTo(w, 'c-eve').find((s) => s.finalized), 8000);
@@ -568,7 +568,7 @@ describe('triage: a headless session opened for the owner runs a non-owner turn 
     const { w, owner } = await setup(() => 's:billing — an invoice', {}, { harness: reopening });
     const opens = () => w.harness.sessions.filter((s) => s.args.sessionKey === 's:billing').map((s) => s.openedProfile);
     const turns = () => w.gw.hub.log.read('s:billing', 0).filter((e: SessionEvent) => e.body.t === 'turn.completed').map((e: SessionEvent) => (e.body as { status: string }).status);
-    owner.input('s:billing', 'warm up');
+    await owner.input('s:billing', 'warm up');
     await until(() => turns().length === 1, 5000);
     expect(opens()).toEqual(['bypass']);
     // A tell from another of the owner's sessions wakes it with the owner's standing (RF-24): same binding.
@@ -586,7 +586,7 @@ describe('triage: a headless session opened for the owner runs a non-owner turn 
     await until(() => turns().length === 3, 5000);
     expect(opens()).toEqual(['bypass', 'restricted']);
     // The owner's next turn gets the owner's profile back.
-    owner.input('s:billing', 'owner again');
+    await owner.input('s:billing', 'owner again');
     await until(() => turns().length === 4, 5000);
     const started = inputsIn(w, 's:billing').map((e: SessionEvent) => (e.body as { run: { profile: string } }).run.profile);
     expect(started).toEqual(['bypass', 'bypass', 'restricted', 'bypass']);
