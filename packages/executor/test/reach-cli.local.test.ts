@@ -278,6 +278,7 @@ describe('executor reach-cli process proof, default socket, formatting, and exit
       if (type === 'session.hello' || type === 'caller.whoami') return { ok: true, value: who };
       if (type === 'session.read') {
         if ((body.target as { session?: string } | undefined)?.session === 's:hidden') return { ok: false, code: 'not_allowed', message: 'not a session s:me may read' };
+        if (body.search) return { ok: true, value: { ...brief, mode: 'search', hits: [] } };
         if (body.ref === 'rf_ratelimit') return { ok: false, code: 'rate_limited', message: 'retry in 30 s', retryable: true };
         return { ok: true, value: brief };
       }
@@ -295,6 +296,9 @@ describe('executor reach-cli process proof, default socket, formatting, and exit
     expect(page.code, page.err).toBe(0);
     expect(JSON.parse(page.out)).toEqual(brief);
     expect(calls.filter((c) => c.type === 'session.read').at(-1)?.body).toEqual({ ref: 'rf_0123456789', before: 5, limit: 2 });
+    const found = await runReach(['session', 'read', 'rf_0123456789', '--search', 'x.y', '--before', '5', '--json'], env);
+    expect(found.code).toBe(0);
+    expect(calls.filter(c => c.type === 'session.read').at(-1)?.body).toEqual({ ref: 'rf_0123456789', search: 'x.y', before: 5 });
     expect((await runReach(['session', 'read', 's:hidden'], env)).code).toBe(77);
     expect((await runReach(['session', 'read', 'rf_ratelimit'], env)).code).toBe(75);
     expect((await runReach(['session', 'read', 's:peer', '--turn', '1', '--limit', '2'], env)).code).toBe(2);

@@ -31,8 +31,54 @@
         {
           "const": "turn",
           "type": "string"
+        },
+        {
+          "const": "search",
+          "type": "string"
         }
       ]
+    },
+    "hits": {
+      "maxItems": 20,
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "turn",
+          "field",
+          "quote"
+        ],
+        "properties": {
+          "turn": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "field": {
+            "anyOf": [
+              {
+                "const": "prompt",
+                "type": "string"
+              },
+              {
+                "const": "answer",
+                "type": "string"
+              }
+            ]
+          },
+          "quote": {
+            "maxLength": 226,
+            "type": "string"
+          }
+        }
+      }
+    },
+    "next": {
+      "minimum": 1,
+      "type": "integer"
+    },
+    "partial": {
+      "const": true,
+      "type": "boolean"
     },
     "turns": {
       "additionalProperties": true,

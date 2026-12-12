@@ -118,7 +118,7 @@ const REACH_CLI_USAGE = `usage: aio <command> [options]      aio <command> --hel
   schedule   recurring turns for your session
   answer     answer a request routed to you under a rule
   request    reply to a delegated review with its single-use token
-  session    session read: another session's brief, a page or one turn (only one aio agents lets you tell)
+  session    session read: another session's brief, search, page or turn (only one aio agents lets you tell)
   items      your own session's item record (what it was sent, sent, and who read it)
   rules      list, add, remove and test IO rules scoped to your own session
   machine    put a machine into maintenance before taking it down (down), and out of it after (up)
@@ -231,7 +231,8 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   the owner's notices: not available to a session (refused, exit 77)`,
   requests: `usage: aio requests
   the owner's list of open requests: not available to a session (refused, exit 77)`,
-  session: `usage: aio session read <session key | rf_…> [--before <n>] [--limit <n>] [--turn <n>] [--json]
+  session: `usage: aio session read <session key | rf_…> [--before <n>] [--limit <n>] [--turn <n>] [--search <literal>] [--json]
+  --search: case-sensitive text in completed prompts and answers; --before resumes, --limit counts hits.
   another session of your owner, as a brief: its first and latest prompts and final answers, never its
   tools, at most 8000 characters; only a session aio agents lists you with can=tell, by its key; the
   handle rf_… goes to stderr; with it, --before <n> --limit <n> (up to 20): the turns before n, at most
@@ -730,6 +731,7 @@ export const REACH_CLI_OPTIONS = {
   before: { type: 'string' },
   limit: { type: 'string' },
   turn: { type: 'string' },
+  search: { type: 'string' },
   since: { type: 'string' },
   kind: { type: 'string' },
   'letter-kind': { type: 'string' },
@@ -1419,13 +1421,20 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
         const before = whole('before');
         const limit = whole('limit', 20);
         const turn = whole('turn');
-        if (turn !== undefined && (before !== undefined || limit !== undefined)) throw new ReachCliError('usage', 'session read: --turn goes alone (--before and --limit are for a page)', 2);
+        const search = values.search;
+        if (search !== undefined && (!search || [...search].length > 128)) throw new ReachCliError('usage', '--search: expected 1 to 128 characters', 2);
+        if (turn !== undefined && (search !== undefined || before !== undefined || limit !== undefined)) throw new ReachCliError('usage', 'session read: --turn goes alone', 2);
         const r = await client.call<SessionReadAnswer>('session.read', {
           ...(/^rf_/.test(ref) ? { ref } : { target: { session: ref } }),
           ...(before !== undefined ? { before } : {}),
           ...(limit !== undefined ? { limit } : {}),
+          ...(search !== undefined ? { search } : {}),
           ...(turn !== undefined ? { turn } : {}),
         });
+        if (search !== undefined && r.mode !== 'search') {
+          process.stderr.write('session search unsupported by this daemon\n');
+          return 69;
+        }
         if (jsonOut) print(r);
         else {
           process.stdout.write(`${r.text}\n`);

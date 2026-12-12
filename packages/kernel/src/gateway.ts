@@ -405,6 +405,7 @@ import {
   LogTurns,
   reduceBrief,
   reducePage,
+  reduceSearch,
   reduceTurn,
   renderRead,
   turnsFromTranscript,
@@ -19060,24 +19061,30 @@ ${a.summary}` }],
     const got = await this.readTurnsOf(target, owners, o);
     if (!got.ok) return got;
     const home = homedir();
-    let red: Reduced | undefined;
+    const search = q.search === undefined ? undefined : reduceSearch(got.turns, {
+      home, search: q.search, limit: q.limit ?? READ_PAGE_LIMIT_DEFAULT,
+      ...(q.before !== undefined ? { before: q.before } : {}),
+      partial: 'session' in got.target && this.hub.log.floor(got.target.session) > 0,
+    });
+    let red: Reduced | undefined = search;
     if (q.turn !== undefined) {
       red = reduceTurn(got.turns, q.turn, { home });
       if (!red) return refusal('bad_request', `no turn ${q.turn}: ${reduceTurn(got.turns, 1, { home })?.total ?? 0} turns have ended`, { turn: q.turn });
-    } else if (q.before !== undefined || q.limit !== undefined) {
+    } else if (!search && (q.before !== undefined || q.limit !== undefined)) {
       red = reducePage(got.turns, { home, limit: q.limit ?? READ_PAGE_LIMIT_DEFAULT, ...(q.before !== undefined ? { before: q.before } : {}) });
     }
     // Read: the reader's handle of the target now exists (one per reader and target, RF-9).
     const ref = q.ref ?? this.refs.mint(holder, got.target);
     if (q.ref !== undefined) this.refs.touch(q.ref);
     red ??= reduceBrief(got.turns, { home, ref });
-    const mode = q.turn !== undefined ? ('turn' as const) : q.before !== undefined || q.limit !== undefined ? ('page' as const) : ('brief' as const);
+    const mode = search ? ('search' as const) : q.turn !== undefined ? ('turn' as const) : q.before !== undefined || q.limit !== undefined ? ('page' as const) : ('brief' as const);
     const header: BriefHeader = { ...got.header, ref, source: got.source, mode };
     return {
       ok: true,
       value: {
         ref,
         text: renderRead(header, red, { home }),
+        ...(search ? { hits: search.hits, ...(search.next ? { next: search.next } : {}), ...(search.partial ? { partial: true as const } : {}) } : {}),
         mode,
         turns: { total: red.total, ...(red.first !== undefined ? { first: red.first, last: red.last } : {}), ...(red.asOf !== undefined ? { asOf: red.asOf } : {}) },
         ...(red.more ? { more: true } : {}),
@@ -21120,9 +21127,9 @@ function toScheduleView(s: Schedule): ScheduleView {
   });
 }
 
-/** What every `session.read` is refused for its shape alone, whoever reads: a handle and a target, or neither; a turn with a page. */
+/** What every `session.read` is refused for its shape alone, whoever reads: a handle and a target, or neither; a turn with a page or search. */
 function readShapeRefusal(q: SessionReadQuery): Outcome | undefined {
   if ((q.ref === undefined) === (q.target === undefined)) return refusal('bad_request', 'give a handle (ref) or a target, one of them');
-  if (q.turn !== undefined && (q.before !== undefined || q.limit !== undefined)) return refusal('bad_request', 'turn goes alone: before and limit are for a page');
+  if (q.turn !== undefined && (q.search !== undefined || q.before !== undefined || q.limit !== undefined)) return refusal('bad_request', 'turn cannot be combined with search, before or limit');
   return undefined;
 }

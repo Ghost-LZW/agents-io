@@ -116,6 +116,10 @@ describe('session.read and items.list for session callers', () => {
     const page = await c.sessionRead({ ref: a.ref, before: 3, limit: 1 });
     expect(page).toMatchObject({ mode: 'page', turns: { total: 3, first: 2, last: 2 }, more: true });
     expect(page.text).toContain('| owner: and the examples');
+    expect((await c.sessionRead({ ref: a.ref, search: 'hunter2hunter2' })).hits).toEqual([]);
+    const audit = (await (await w.client()).itemsList({ kind: 'read' })).items.find(r => r.code === 'search');
+    expect(audit?.summary).toContain('search, turns 1-3 of 3');
+    expect(JSON.stringify(audit)).not.toContain('hunter2');
     const one = await c.sessionRead({ ref: a.ref, turn: 1 });
     expect(one.text).toContain('turn 1 of 3');
     await expect(c.exchange({ type: 'session.read', ref: a.ref, limit: 21 })).resolves.toMatchObject({ ok: false, error: { code: 'bad_request' } });
@@ -126,7 +130,7 @@ describe('session.read and items.list for session callers', () => {
     const { c: third } = await asSession(w, 's:third');
     const theirs = await third.sessionRead({ target: { session: 's:peer' } });
     expect(theirs.ref).not.toBe(a.ref);
-    await expect(c.sessionRead({ ref: theirs.ref })).rejects.toMatchObject({ code: 'not_allowed' });
+    await expect(third.sessionRead({ ref: a.ref, search: 'README' })).rejects.toMatchObject({ code: 'not_allowed' });
     // A session is named by its key: not a harness transcript by native id, not a pane.
     await expect(c.sessionRead({ target: { machine: 'local', kind: 'claude-code', nativeId: 'n-1' } })).rejects.toMatchObject({ code: 'unsupported' });
     // Nothing of what was read went into any session's log.
@@ -196,7 +200,7 @@ describe('session.read and items.list for session callers', () => {
     await turns(w, 's:caller', ['hello']);
     const { c } = await asSession(w, 's:caller');
     for (let i = 0; i < LISTEN_LIMITS.perMinute; i++) await c.sessionRead({ target: { session: 's:peer' } });
-    const over = await c.exchange({ type: 'session.read', target: { session: 's:peer' } });
+    const over = await c.exchange({ type: 'session.read', search: 'plan', target: { session: 's:peer' } });
     expect(over).toMatchObject({ ok: false, error: { code: 'rate_limited', retryable: true } });
     expect((over as { error: { message: string } }).error.message).toMatch(/reached 6 reads per minute; retry in \d+ s/);
     // Reading spent nothing of telling.

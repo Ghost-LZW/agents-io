@@ -4016,6 +4016,11 @@
             }
           ]
         },
+        "search": {
+          "minLength": 1,
+          "maxLength": 128,
+          "type": "string"
+        },
         "before": {
           "minimum": 1,
           "type": "integer"
