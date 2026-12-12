@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -69,6 +69,14 @@ export interface Side {
   /** The URL of its listener. */
   url(): string;
   stop(): Promise<void>;
+}
+
+/** The token `s` presents to its pal `pal` (`<stateDir>/tokens.json`). */
+export const tokenOf = (s: Side, pal: string): string => (JSON.parse(readFileSync(join(s.dir, 'state', 'tokens.json'), 'utf8')) as Record<string, string>)[pal]!;
+
+export async function push(s: Side, token: string, events: unknown[]) {
+  const r = await fetch(`${s.url()}/mailbox/v1/events`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` }, body: JSON.stringify({ events }) });
+  return { status: r.status, body: (await r.json()) as { results?: { state?: string; error?: { code: string; status: number } }[]; error?: { code: string } } };
 }
 
 let n = 0;
