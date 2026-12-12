@@ -157,6 +157,7 @@ describe('session placement on the executors side', () => {
       machineId: a.machineId,
       self: false,
       hostname: 'box-a.lan',
+      address: '10.0.0.2',
       state: 'ready',
       connectionState: 'connected',
       kinds: ['claude-code', 'codex'],

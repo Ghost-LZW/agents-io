@@ -1207,6 +1207,7 @@ export function placementMachines(host: ExecutorHost): PlacementMachine[] {
         machineId: m.machineId,
         self: isLocal,
         ...(m.hostname ? { hostname: m.hostname } : {}),
+        ...(m.address ? { address: m.address } : {}),
         state: live ? 'ready' : 'away',
         connectionState,
         ...(startup ? { startup } : {}),
