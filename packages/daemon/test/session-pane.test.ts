@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { ClientResultFrame, SessionCreateAnswer, errors, type Decision, type HarnessAdapter, type HarnessEvent, type HarnessOpenArgs, type HarnessPlace, type HarnessSession, type KernelContext, type ModuleManifest, type ObserveDeclaration, type Origin, type PaneStartupPolicy, type PlacementMachine, type PlacementPane } from '@agents-io/protocol';
-import { FakeChannel, FakeHarness } from '@agents-io/testkit';
+import { FakeChannel, FakeHarness, type FakeTurnScript } from '@agents-io/testkit';
 import { FEATURES, ModuleRegistry, placementColumn, whereLine } from '@agents-io/kernel';
 import { builtinModules } from '../src/bundle.js';
 import { paneColumn } from '../src/cli.js';
@@ -50,6 +50,7 @@ function boxA(
     closeErrors?: Error[];
     closeValue?: Record<string, unknown>;
     pendingFirst?: boolean;
+    onBrief?: FakeTurnScript;
     /** The executor's `applyRun` (feature `run.apply`): absent = answers `applied`; `off` = an older executor (no such command); an Error = refuses. */
     applyRun?: 'off' | 'deferred' | Error;
   } = {},
@@ -86,6 +87,7 @@ function boxA(
       }
     }
     const text = t.inputs.flatMap((i) => i.content).map((c) => (c.type === 'text' ? c.text : '')).join(' ');
+    if (text.startsWith('You continue the work of session')) await o.onBrief?.(t);
     if (t.inputs.some((i) => i.channelContext.nativeCommand === true)) {
       await new Promise((r) => setTimeout(r, 20));
       t.emit({ t: 'notice', code: 'compacting', message: 'context compacted' });
@@ -139,7 +141,7 @@ function boxA(
             if (pane && mode === 'fail') throw Object.assign(new Error("box-a: the new tab's shell never reached its prompt; the tab herdr w1:p3 stays open: close it when you have read it"), { code: 'pane_start_failed' });
             return fake.open(args);
           },
-          placeOf: (key: string): HarnessPlace => ({ machine: m, machineId: 'm_aaaaaaaaaaaaaaaaaaaa', hostname: machine.hostname!, target, kind: machine.instances![0]?.kind ?? 'claude-code', ...(local ? { self: true } : {}), ...(x.cwdOf(key) !== undefined ? { cwd: x.cwdOf(key)! } : {}) }),
+          placeOf: (key: string): HarnessPlace => ({ machine: m, machineId: 'm_aaaaaaaaaaaaaaaaaaaa', hostname: machine.hostname!, target, kind: machine.instances!.find((instance) => instance.target === target)?.kind ?? 'claude-code', ...(local ? { self: true } : {}), ...(x.cwdOf(key) !== undefined ? { cwd: x.cwdOf(key)! } : {}) }),
         }),
         query: async (_m: string, op: string, args: Record<string, unknown>) => {
           if (op === 'models.list') {
@@ -152,12 +154,13 @@ function boxA(
           // As an executor answers it: the kinds it runs in panes first (Claude Code in step 1a), then its herdr.
           if (args.pane === true && !supportedPaneKinds.has(String(args.kind))) throw Object.assign(new Error(`${String(args.kind)} cannot run in a pane on this machine (pane.kinds: ${[...supportedPaneKinds].join(', ')})`), { code: 'pane_unsupported', detail: { reason: 'kind', kind: args.kind } });
           if (args.pane === true && (o.herdr ?? 'ready') !== 'ready') throw Object.assign(new Error(o.herdr === 'no_workspace' ? 'herdr has no workspace on this machine' : 'herdr is not running on this machine'), { code: 'herdr_unavailable', detail: { reason: o.herdr, cwd: '~/src/app' } });
-          const target = local ? String(args.target) : machine.instances![0]!.target;
+          const selected = machine.instances?.find((instance) => instance.target === args.target) ?? machine.instances?.[0];
+          const target = local ? String(args.target) : selected!.target;
           const matchedModel = typeof args.namedModel === 'string' ? o.models?.find((m) => m.name === args.namedModel) : undefined;
           return {
             cwd: '~/src/app',
             target,
-            kind: local ? String(args.kind) : machine.instances![0]!.kind,
+            kind: local ? String(args.kind) : selected!.kind,
             ...(args.pane === true ? { pane: { state: 'ready', server: 'default' } } : {}),
             ...(matchedModel ? { model: { name: matchedModel.name, harness: matchedModel.harness, ready: matchedModel.ready ?? true }, process: matchedModel.process ?? 'same' } : {}),
           };
@@ -324,6 +327,60 @@ describe('session.create with pane', () => {
 const OWNER: Origin = { kind: 'human', principal: { id: 'fake:alice', labels: ['owner'] }, evidence: 'device_only', via: 'test', adapter: 'test' };
 const DISPLAY: Origin = { kind: 'human', principal: { id: 'external:display', labels: ['external'] }, evidence: 'device_only', via: 'display', adapter: 'display' };
 const READY: PlacementPane = { mux: 'herdr', state: 'ready', servers: ['default'], default: 'headless', kinds: ['claude-code'] };
+
+describe('session.continue with a role', () => {
+  it('does not silently fall back to headless for an inherited tab #PL-9', async () => {
+    const box = boxA({ kinds: ['claude-code', 'codex'], pane: READY, mode: 'input' });
+    const w = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
+    const owner = await w.client();
+    const { sessionKey } = await owner.createSession({ machine: 'box-a', pane: true, input: hi });
+    await owner.setSessionRole(sessionKey, 'lead');
+    expect(await w.gw.continueSession({ sessionKey, harness: 'cx', opId: 'unsupported' }, OWNER)).toMatchObject({ ok: false, code: 'pane_unsupported' });
+    expect(w.gw.roleHolder('lead')).toBe(sessionKey);
+    expect(w.gw.index.archivedAt(sessionKey)).toBeUndefined();
+    expect(box.opened).toHaveLength(1);
+  });
+
+  it.each([
+    { pane: true, defaultPane: false, source: 'claude', harness: 'cx', kind: 'codex' },
+    { pane: false, defaultPane: false, source: 'cx', harness: 'claude', kind: 'claude-code' },
+    { pane: false, defaultPane: true, source: 'claude', harness: 'cx', kind: 'codex' },
+  ])('waits for the brief on $source → $harness (pane: $pane, default: $defaultPane) #SI-12 #PL-9', async ({ pane, defaultPane, source, harness, kind }) => {
+    const kinds = ['claude-code', 'codex'];
+    const gate = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const box = boxA({ kinds, pane: { ...READY, kinds, default: defaultPane ? 'pane' : 'headless' }, mode: 'input', onBrief: async (turn) => {
+      await gate.promise;
+      turn.emit({ t: 'input.consumed', turnId: turn.turnId, inputIds: turn.inputs.map((input) => input.inputId) });
+      await finish.promise;
+    } });
+    const w = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
+    const owner = await w.client();
+    const { sessionKey } = await owner.createSession({ machine: 'box-a', harness: source, pane, input: hi });
+    await until(() => w.gw.hub.log.read(sessionKey, 0).some((event) => event.body.t === 'turn.completed'));
+    await owner.setSessionRole(sessionKey, 'lead', undefined, { handoff: 'notes:lead.md@abcdef0' });
+    await until(() => w.gw.hub.log.read(sessionKey, 0).filter((event) => event.body.t === 'turn.completed').length >= 2);
+    const args = { sessionKey, opId: 'switch', harness, model: 'id:new-model' };
+    const pending = w.gw.continueSession(args, OWNER);
+    await until(() => box.opened.length === 2);
+    const next = box.opened[1]!.args.sessionKey;
+    await until(() => w.gw.hub.log.read(next, 0).some((event) => event.body.t === 'turn.started'));
+    expect(w.gw.roleHolder('lead')).toBe(sessionKey);
+    gate.resolve();
+    expect(await pending).toMatchObject({ ok: true, value: { sessionKey: next, handedOver: true, retired: true } });
+    finish.resolve();
+    expect(!!box.opened[0]!.pane).toBe(pane);
+    expect(!!box.opened[1]!.pane).toBe(pane || defaultPane);
+    expect(w.gw.sessions().find((session) => session.sessionKey === next)?.placement).toMatchObject({ harness: { kind }, model: 'new-model' });
+    expect(w.gw.roleHolder('lead')).toBe(next);
+    expect(w.gw.index.archivedAt(sessionKey)).toEqual(expect.any(Number));
+    expect(w.gw.roleCard('lead')?.handoff).toBe('notes:lead.md@HEAD');
+    const events = w.gw.hub.log.read(next, 0).map((event) => event.body);
+    expect(JSON.stringify(events)).not.toContain('@abcdef0');
+    expect(events.findIndex((body) => body.t === 'session.role')).toBeGreaterThan(events.findIndex((body) => body.t === 'input.consumed'));
+    expect(await w.gw.continueSession(args, OWNER)).toMatchObject({ ok: true, replayed: true, value: { sessionKey: next, handedOver: true } });
+  });
+});
 
 describe('session.pane: who types into a pane-hosted session from a client', () => {
   it('host-opened tabs (origin: pane) authorize inputs via policy.admit, even for non-creators or after owner/foreign turns #PL-9', async () => {

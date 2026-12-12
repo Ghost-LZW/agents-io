@@ -84,6 +84,14 @@ const FULL = ['query', 'run.settings', 'run.provider', 'providers', 'resume.carr
 const bodies = (w: World, key: string) => w.gw.hub.log.read(key, 0).map((e) => JSON.stringify(e.body)).join('\n');
 
 describe('session.continue on another provider of the same harness kind', () => {
+  it('starts a fresh brief rather than closing a role holder for a lazy resume #SI-12', async () => {
+    const { w, c, old } = await start(FULL);
+    await c.setSessionRole(old, 'lead');
+    const result = await w.gw.continueSession({ sessionKey: old, opId: 'switch', provider: 'claude-code:~/.config/claude', retire: true }, ownerOf(w));
+    expect(result).toMatchObject({ ok: true, value: { resumed: false, notResumed: { code: 'role_handover' }, handedOver: true, retired: true } });
+    expect(bodies(w, w.gw.roleHolder('lead')!)).toContain('You continue the work of session');
+  });
+
   it('resumes the same native conversation under the other provider, with no brief; while the old agent still runs it is refused session_busy, and retire closes it first #PL-13', async () => {
     const { box, w, old } = await start(FULL);
     const oldNative = w.gw.index.get(old)!.natives['@box-a/claude']!;

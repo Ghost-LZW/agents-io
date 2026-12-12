@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { FakeTurnScript } from '@agents-io/testkit';
 import { FEATURES } from '@agents-io/kernel';
 import type { Origin } from '@agents-io/protocol';
@@ -33,6 +33,30 @@ afterEach(async () => {
 });
 
 describe('session.continue', () => {
+  it.each(['failed', 'timeout'])('leaves the source, role card and children alone when starting the brief: %s #SI-12', async (failure) => {
+    const entered = Promise.withResolvers<void>();
+    const w = await daemon({ raw: raw(), script: async (turn) => {
+      if (!JSON.stringify(turn.inputs).includes('You continue the work')) return script(turn);
+      entered.resolve();
+      if (failure === 'failed') throw new Error('launch failed');
+      await new Promise((resolve) => turn.signal.addEventListener('abort', resolve, { once: true }));
+    } });
+    const owner = await w.client();
+    await owner.createSession({ sessionKey: 's:old' });
+    await owner.createSession({ sessionKey: 's:child', dispatchedBy: 's:old' });
+    await owner.setSessionRole('s:old', 'lead', undefined, { handoff: 'notes:lead.md@abcdef0' });
+    const args = { sessionKey: 's:old', opId: 'switch', harness: 'cx', retire: true };
+    const pending = w.gw.continueSession(args, ownerOf(w));
+    await entered.promise;
+    if (failure === 'timeout') vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 61_000);
+    const answer = await pending.finally(() => vi.restoreAllMocks());
+    expect(answer).toMatchObject({ ok: false, code: 'continue_start_failed', message: expect.stringContaining(failure === 'timeout' ? 'timed out' : 'failed') });
+    expect(w.gw.roleHolder('lead')).toBe('s:old');
+    expect(w.gw.roleCard('lead')?.handoff).toBe('notes:lead.md@abcdef0');
+    expect(w.gw.index.archivedAt('s:old')).toBeUndefined();
+    expect(w.gw.resolveSessionUpstream('s:child')).toMatchObject({ sessionKey: 's:old' });
+  });
+
   it('starts a new session on the named harness and model in the same place, with the old one\'s brief; what the old one dispatched answers to the new one, which answers to the old one\'s upstream; retire puts the old one away #PL-13', async () => {
     const w = await daemon({ raw: raw(), script });
     expect(FEATURES).toContain('session.continue');

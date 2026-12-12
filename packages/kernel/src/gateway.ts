@@ -265,6 +265,7 @@ import {
   type SessionConfig,
   type SessionConfigSet,
   type SessionCreateAnswer,
+  type SessionContinueArgs,
   type SessionCreateArgs,
   type KernelSendResult,
   type KernelSessionRun,
@@ -10131,6 +10132,29 @@ ${a.summary}` }],
     }
   }
 
+  private async continuationFailure(key: string, inputId: string, deadline: number): Promise<string | undefined> {
+    let seq = 0;
+    let turnId: string | undefined;
+    while (!this.stopped) {
+      let consumed = false;
+      for (const event of this.hub.log.read(key, seq)) {
+        seq = event.seq;
+        const body = event.body;
+        if ((body.t === 'input.rejected' || body.t === 'input.cancelled') && body.inputIds.includes(inputId)) return body.reason;
+        if ((body.t === 'turn.started' || body.t === 'turn.adopted') && body.inputIds.includes(inputId)) turnId = body.turnId;
+        if (body.t === 'input.consumed' && body.turnId === turnId && body.inputIds.includes(inputId)) consumed = true;
+        if (body.t === 'turn.completed' && body.turnId === turnId) {
+          if (body.status === 'completed') return undefined;
+          return body.error?.message ?? `the first turn ended ${body.status}`;
+        }
+      }
+      if (consumed) return undefined;
+      if (Date.now() >= deadline) return 'timed out waiting for the agent to take the brief';
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    return 'daemon is stopping';
+  }
+
   /** The session the old holder of a role handed it to (`session.role.handover`), when it did. */
   private handedTo(sessionKey: string): string | undefined {
     const v = this.records.flag(`${HANDOVER_FLAG}${sessionKey}`);
@@ -10162,7 +10186,7 @@ ${a.summary}` }],
    * processes: while the old session's agent runs, `session_busy` (close its terminal first), unless `retire` closes it.
    */
   async continueSession(
-    args: { sessionKey: string; opId: string; harness?: string; provider?: string; model?: string; effort?: string; pane?: boolean; retire?: boolean; resume?: boolean; title?: string },
+    args: SessionContinueArgs,
     origin: Origin,
   ): Promise<Outcome> {
     if (this.stopped) return fail('stopped', 'daemon is stopping');
@@ -10170,6 +10194,11 @@ ${a.summary}` }],
     if (!this.ownerOrHost(origin, this.ownerPrincipals())) return refusal('forbidden', 'continuing a session on another harness is the owner\'s or a host\'s', { sessionKey: old });
     if (!old.trim() || old.startsWith('run:')) return refusal('bad_request', `${old || '(none)'} is no session that can be continued`, { sessionKey: old });
     if (!this.isOurSession(old) || !this.sessionExists(old)) return refusal('not_found', `no session ${old}`, { sessionKey: old });
+    return this.clientOps.run({ principal: origin.principal?.id ?? 'local', opId: `handoff:${args.opId}`, frameType: 'session.continue', sessionKey: old }, () => this.continueOnce(args, origin));
+  }
+
+  private async continueOnce(args: SessionContinueArgs, origin: Origin): Promise<Outcome> {
+    const old = args.sessionKey;
     if (this.retiring.has(old)) return refusal('already_retiring', `${old} is already handing off to ${this.retiring.get(old)!.to}`, { sessionKey: old });
     const place = this.placement(old);
     const machine = place?.machine ?? LOCAL_MACHINE;
@@ -10208,6 +10237,10 @@ ${a.summary}` }],
       else if (!features.includes(EXEC_FEATURES.resumeCarry)) notResumed = { code: 'executor_too_old', message: `${machine}'s aio-exec is older: it cannot carry the transcript to the other provider (update it there): a new conversation with the brief` };
       else resumeNative = native;
     }
+    if (resumeNative !== undefined && role !== undefined) {
+      resumeNative = undefined;
+      notResumed = { code: 'role_handover', message: 'a role needs a working successor before its holder retires: starting a new conversation with the brief' };
+    }
     if (resumeNative !== undefined && this.lanes.get(old)?.harnessOpen() === true) {
       // Never one conversation in two processes: its agent must be closed first (what `retire` does).
       const busy = (why: string) => refusal('session_busy', `${old}'s agent still runs${this.terminalBinding(old) ? ' in its terminal' : ''} and holds the conversation ${why}: close its terminal first, or continue on a new conversation (resume: false)`, { sessionKey: old, reason: 'conversation_held' });
@@ -10220,13 +10253,19 @@ ${a.summary}` }],
       if (lane?.harnessOpen() === true && !this.terminalBinding(old)) await this.closeLane(old, lane, 'continued on another provider').catch((e) => this.log('warn', `${old}: closing its agent failed: ${(e as Error).message}`));
       if (this.lanes.get(old)?.harnessOpen() === true && closeState !== 'closed' && closeState !== 'not_running') return busy(`(retiring it did not end it yet: ${closeState ?? 'no answer'})`);
     }
+    const pointer = role !== undefined ? this.roleCard(role)?.handoff : undefined;
+    const currentHandoff = (value: string | undefined) => value?.replace(/@[a-f0-9]{3,64}$/i, '@HEAD');
+    const handoff = currentHandoff(pointer);
+    const summary = pointer && handoff ? brief?.text.replaceAll(pointer, () => handoff) : brief?.text;
     const text = [
       `You continue the work of session ${old} (${before.kind}${before.model ? `, ${before.model}` : ''}${cwd ? `, in ${cwd}` : ''}), which ran on another harness or model. Take over where it stopped: read the brief below, check the state of the files and work in this directory, and go on with what was left.`,
-      role !== undefined ? `It held the role ${JSON.stringify(role)}; the role is handed over to you with this session.` : undefined,
+      role !== undefined ? `Confirm you hold ${JSON.stringify(role)} before acting in that role.${handoff ? ` Read the latest committed version of the handoff (fetch updates first): ${handoff}` : ''}` : undefined,
       `Read more of it with: aio session read ${old} (--before <n> for older turns, --turn <n> for one turn).`,
       '',
-      brief?.text ?? `(Its brief could not be read: ${got.ok ? '' : got.message})`,
+      summary ?? `(Its brief could not be read: ${got.ok ? '' : got.message})`,
     ].filter((x): x is string => x !== undefined).join('\n');
+    const inheritPane = place?.hosting === 'pane' || place?.hosting === 'terminal' || !!this.terminalBinding(old);
+    const deadline = Date.now() + PANE_CREATE_WAIT_MS;
     const created = await this.createSession(
       {
         opId: `continue:${args.opId}`,
@@ -10237,7 +10276,7 @@ ${a.summary}` }],
         ...(args.provider !== undefined ? { provider: args.provider } : {}),
         ...(args.model !== undefined ? { model: args.model } : {}),
         ...(args.effort !== undefined ? { effort: args.effort } : {}),
-        ...((args.pane ?? (place?.hosting === 'pane' || place?.hosting === 'terminal')) ? { pane: true } : {}),
+        ...(inheritPane ? { pane: 'required' } : args.pane !== undefined ? { pane: args.pane } : {}),
         ...(title ? { title: title.slice(0, 200) } : {}),
         // A resumed conversation needs no brief: it is the same conversation.
         ...(resumeNative === undefined ? { input: { content: [{ type: 'text', text }] } } : {}),
@@ -10245,18 +10284,30 @@ ${a.summary}` }],
       origin,
     );
     if (!created.ok) return created;
-    const v = created.value as { sessionKey: string };
+    const v = created.value as SessionCreateAnswer;
     const to = v.sessionKey;
+    if (resumeNative === undefined) {
+      const failure = v.paneStart?.state === 'failed' ? v.paneStart.error?.message ?? 'pane launch failed'
+        : !v.input || v.input.disposition === 'rejected' ? v.input?.error?.message ?? 'brief was not admitted'
+        : await this.continuationFailure(to, v.input.inputId, deadline);
+      if (failure !== undefined) {
+        void this.command({ type: 'interrupt', sessionKey: to, cancelQueue: true }, origin).catch((err) => this.log('warn', `interrupt ${to}: ${err}`));
+        await this.retireNow(to, { origin });
+        return refusal('continue_start_failed', `${to}: ${failure}; ${old} was not handed over`, { sessionKey: to, from: old });
+      }
+    }
     if (resumeNative !== undefined) this.records.setFlag(`${RESUMES_FLAG}${to}`, JSON.stringify({ ...(this.placeRecord(to)?.instance !== undefined ? { instance: this.placeRecord(to)!.instance } : {}), nativeId: resumeNative }));
     // Linked: the new one answers to the old one's upstream; what the old one dispatched answers to the new one.
-    this.records.setFlag(`${CONTINUES_FLAG}${to}`, old);
     let handedOver = false;
     let retired = false;
     if (role !== undefined) {
-      const h = await this.handoverRole({ role, to, from: old, line: `continued on a new session (${to})` } as SessionRoleHandoverRequest, { origin });
-      handedOver = h.ok;
-      retired = h.ok;
+      const latest = currentHandoff(this.roleCard(role)?.handoff);
+      const h = await this.handoverRole({ role, to, from: old, ...(latest ? { handoff: latest } : {}), line: `continued on a new session (${to})` } as SessionRoleHandoverRequest, { origin });
+      if (!h.ok) return h;
+      handedOver = true;
+      retired = true;
     }
+    this.records.setFlag(`${CONTINUES_FLAG}${to}`, old);
     if (!handedOver) {
       if (this.handedTo(old) === undefined) this.records.setFlag(`${HANDOVER_FLAG}${old}`, JSON.stringify({ to, at: Date.now(), continued: true }));
       if (args.retire === true) {
