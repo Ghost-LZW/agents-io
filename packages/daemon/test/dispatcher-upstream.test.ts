@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { SessionCreateAnswer, SessionCreateArgs, errors, type Origin } from '@agents-io/protocol';
-import { FEATURES, clientKeyOrigin } from '@agents-io/kernel';
+import { SessionCreateAnswer, SessionCreateArgs, errors, type ModuleManifest, type Origin, type PlacementMachine } from '@agents-io/protocol';
+import { FEATURES, ModuleRegistry, clientKeyOrigin } from '@agents-io/kernel';
 import type { FakeTurnScript } from '@agents-io/testkit';
+import { builtinModules } from '../src/bundle.js';
 import { daemon, type World } from './helpers.js';
 
 /*
@@ -209,5 +210,55 @@ describe('session.create dispatcher hint (decision 86) #EX-9', () => {
     // 3. not_allowed carries no key (the answer must not tell a stranger what exists).
     const s = await create(w, { opId: 'n-1', dispatcher: { nativeId: 'lead-native' } }, STRANGER);
     expect(s.dispatcher).toEqual({ state: 'not_allowed' });
+  });
+
+  /**
+   * A test placement module standing in for the executors module: one fixture executor named `bob`, as
+   * `machines()` (and so `aio executor list`) would report it from its last join — an id the config names it by,
+   * a hostname (`bob.tail4df840.ts.net`) and an address (`10.42.1.122`) neither equal to that id.
+   */
+  function worldWithExecutor() {
+    const manifest: ModuleManifest = {
+      id: 'test-placement',
+      kind: 'feature',
+      setup: () => ({
+        start: async () => {},
+        placement: {
+          machines: (): PlacementMachine[] => [{ name: 'bob', self: false, state: 'ready', kinds: [], hostname: 'bob.tail4df840.ts.net', address: '10.42.1.122' }],
+        },
+      }),
+    };
+    return daemon({
+      raw: { agents: AGENTS, defaultAgent: 'coder', topicTitles: { enabled: false } },
+      script,
+      moduleRegistry: new ModuleRegistry([...builtinModules.modules, manifest]),
+    });
+  }
+
+  it("a machine hint names a session by its executor's hostname or address too, case-insensitively and with or without the domain, not only its configured id #EX-9", async () => {
+    const w = await worldWithExecutor();
+    // A hand-opened Claude Code session on executor `bob`, its native id the harness's own (a UUID, no machine prefix needed since it is bound as-is).
+    followTerminal(w, 's:xm:jhash7zc2hhr', '456833c2-6743-4ed6-b273-0c402d8cdf21', 'wS:p36', 'bob');
+    typeAtTerminal(w, 's:xm:jhash7zc2hhr', 'u1', 'hi');
+
+    // By the executor id itself: unchanged from before.
+    expect((await create(w, { opId: 'h-1', dispatcher: { nativeId: '456833c2-6743-4ed6-b273-0c402d8cdf21', machine: 'bob' } }, OWNER)).dispatcher).toEqual({
+      state: 'recorded',
+      sessionKey: 's:xm:jhash7zc2hhr',
+    });
+    // By its full hostname, its hostname's short form, upper-cased, and its address — all the same executor.
+    for (const hint of ['bob.tail4df840.ts.net', 'BOB.TAIL4DF840.TS.NET', '10.42.1.122']) {
+      expect((await create(w, { opId: `h-${hint}`, dispatcher: { nativeId: '456833c2-6743-4ed6-b273-0c402d8cdf21', machine: hint } }, OWNER)).dispatcher).toEqual({
+        state: 'recorded',
+        sessionKey: 's:xm:jhash7zc2hhr',
+      });
+    }
+    // By pane alone, the same hostname hint.
+    expect((await create(w, { opId: 'h-pane', dispatcher: { pane: 'wS:p36', machine: 'bob.tail4df840.ts.net' } }, OWNER)).dispatcher).toEqual({
+      state: 'recorded',
+      sessionKey: 's:xm:jhash7zc2hhr',
+    });
+    // A hostname naming a different executor (none here) finds nothing.
+    expect((await create(w, { opId: 'h-miss', dispatcher: { nativeId: '456833c2-6743-4ed6-b273-0c402d8cdf21', machine: 'alice.example.ts.net' } }, OWNER)).dispatcher).toEqual({ state: 'unknown' });
   });
 });

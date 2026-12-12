@@ -17397,7 +17397,10 @@ ${a.summary}` }],
    * session here. Else by the harness's own session id (`nativeId`: a native id the session was bound to, a followed
    * terminal's included, with or without its machine prefix) and/or its terminal pane (`pane`, a pane id such as a
    * herdr `w1:p3`), each given one (`pane`, `machine`) a filter every candidate must meet (a pane id repeats across
-   * machines); only a live session can be named, by key too: one put away or ended is passed over.
+   * machines); only a live session can be named, by key too: one put away or ended is passed over. `machine` matches
+   * a candidate's executor by its id (as recorded) or, case-insensitively and with or without the domain, any
+   * hostname or address that executor reported (`machines()`), so a scheduler that only knows the box as
+   * `bob.tail4df840.ts.net` still names a session placed on the executor id `bob`.
    * Undefined when none or more than one is left.
    */
   private resolveDispatcherHint(h: NonNullable<SessionCreateArgs['dispatcher']>): string | undefined {
@@ -17428,8 +17431,34 @@ ${a.summary}` }],
     }
     keys = [...new Set(keys)].filter(live);
     if (pane) keys = keys.filter((k) => paneOf(k) === pane);
-    if (machine) keys = keys.filter((k) => (this.index.get(k)?.machine ?? this.placeRecord(k)?.machine) === machine);
+    if (machine) keys = keys.filter((k) => this.machineHintMatches(machine, this.index.get(k)?.machine ?? this.placeRecord(k)?.machine));
     return keys.length === 1 ? keys[0] : undefined;
+  }
+
+  /**
+   * Feature `session.create.dispatcher`: whether a `machine` hint names the executor `id` runs on — by its id
+   * (exact), or, case-insensitively and with or without the domain, any hostname or address that executor reported
+   * at its last join (`machines()`, `hostname` / `address`). `id` undefined (no placement recorded yet) never
+   * matches.
+   */
+  private machineHintMatches(hint: string, id: string | undefined): boolean {
+    if (id === undefined) return false;
+    if (id === hint) return true;
+    const norm = (s: string) => s.trim().toLowerCase();
+    const short = (s: string) => {
+      const dot = s.indexOf('.');
+      return dot < 0 ? s : s.slice(0, dot);
+    };
+    const hintNorm = norm(hint);
+    if (norm(id) === hintNorm) return true;
+    const m = this.machines().find((x) => x.name === id);
+    if (!m) return false;
+    if (m.hostname !== undefined) {
+      const hostNorm = norm(m.hostname);
+      if (hostNorm === hintNorm || short(hostNorm) === short(hintNorm)) return true;
+    }
+    if (m.address !== undefined && norm(m.address) === hintNorm) return true;
+    return false;
   }
 
   /**

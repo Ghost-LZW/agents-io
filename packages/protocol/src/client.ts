@@ -1616,6 +1616,8 @@ export const PlacementMachine = Type.Object(
     machineId: Type.Optional(Type.String()),
     self: Type.Boolean(),
     hostname: Type.Optional(Type.String()),
+    /** The network address its executor last joined from (feature `session.create.dispatcher`: a `machine` hint may name a session's executor by this, as by `hostname`). */
+    address: Type.Optional(Type.String()),
     /** `maintenance` while `maintenance` is set (whether or not it is connected: `connectionState` says that). */
     state: Type.Union([Type.Literal('ready'), Type.Literal('away'), Type.Literal('maintenance')]),
     maintenance: Type.Optional(MachineMaintenance),
