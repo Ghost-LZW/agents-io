@@ -1110,7 +1110,7 @@ describe('pane-kinds part 3: event-started pane.default, paneCaps, pending senti
         if (pane.startupPolicy?.trust === 'ask' || (pane.startupPolicy?.trust !== 'auto' && pane.startupPolicy?.trustRoots !== undefined)) {
           t.emit({
             t: 'session.bound',
-            nativeId: `uuid-startup-${openedPanes.length}`,
+            nativeId: `pending:startup-${openedPanes.length}`,
             observe: {
               input: 'none',
               answers: 'screen',
@@ -1171,7 +1171,7 @@ describe('pane-kinds part 3: event-started pane.default, paneCaps, pending senti
       state: 'ready',
       kinds: ['claude-code'],
       defaultCwd: '/workspace/app',
-      features: ['query', 'pane', 'pane.startupPolicy', 'respond'],
+      features: ['query', 'pane', 'pane.startupPolicy', 'respond', 'observe.panes'],
       instances: [{ target: 'claude', kind: 'claude-code' }],
       pane: { mux: 'herdr', state: 'ready', servers: ['default'], default: 'pane', kinds: ['claude-code'] },
       observed: [],
@@ -1238,6 +1238,7 @@ describe('pane-kinds part 3: event-started pane.default, paneCaps, pending senti
     // 1. CLI-created session meets startup screen -> waiting + inbox request + io.rules channel delivery + agent startupPolicy passed.
     const created = await c.createSession({ machine: 'box-a', declares: ['session.pane'], input: hi });
     expect(created).toMatchObject({ hosting: 'pane', paneStart: { state: 'waiting', pane: PANE } });
+    expect(w.gw.placement(created.sessionKey)).toMatchObject({ running: true, hosting: 'pane', pane: PANE });
     expect(openedPanes.find((x) => x.sessionKey === created.sessionKey)?.pane?.startupPolicy).toEqual({
       trustRoots: ['~/repos'],
       cosmetic: 'ask',

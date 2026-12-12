@@ -355,6 +355,7 @@ export function paneWhere(server: PaneServer, pane: string, place?: { workspaceL
 }
 
 export interface LaunchAutoContext {
+  kind?: ScreenKind;
   isolatedPosture?: boolean;
   permissionMode?: string;
   injectedApiKey?: boolean;
@@ -514,7 +515,7 @@ function matchesLaunchAddDir(namedDir: string, launchAddDirs: readonly string[])
 /**
  * Pure launch-time prompt policy (`origin: "pane"` only): decides whether a startup menu is
  * auto-answered, surfaced as a request card, or terminal-only.
- * Folder trust is auto-answered by default and under `trust: 'auto'`, asked under `trust: 'ask'`,
+ * Outside non-bypass Codex, folder trust is auto-answered by default and under `trust: 'auto'`, asked under `trust: 'ask'`,
  * and when `trust` is unset with `trustRoots` given, auto-answered inside those roots and asked
  * outside (falling back to a request whenever no non-held "yes" option is found).
  * Add-directory trust is auto-answered at launch only for directories passed via `--add-dir` when
@@ -526,6 +527,8 @@ export function launchAutoPolicy(menu: PaneMenu, ctx: LaunchAutoContext): Launch
   if (menu.promptClass === 'login') return { action: 'terminal' };
   const policy = ctx.policy;
   if (menu.promptClass === 'trust') {
+    // Codex persists trust for the project. Ordinary profiles choose it on the card.
+    if (ctx.kind === 'codex' && ctx.permissionMode !== 'bypass') return { action: 'request' };
     if (policy?.trust === 'ask') return { action: 'request' };
     const allowed = policy?.trust === 'auto' || policy?.trustRoots === undefined || isTrustedDir(ctx.cwd, policy.trustRoots);
     if (!allowed) return { action: 'request' };
@@ -1498,6 +1501,7 @@ export class PaneSession implements HarnessSession {
     const port = this.o.opt.input;
     const startupPolicy = mergePaneStartupPolicy(deps.settings.startupPolicy, this.o.opt.pane.startupPolicy);
     const launchCtx: LaunchAutoContext = {
+      kind: this.kind,
       isolatedPosture: this.o.args.isolatedPosture,
       cwd: this.realCwd,
       ...(this.attachDir !== undefined ? { attachmentsDir: this.attachDir } : {}),

@@ -29,7 +29,7 @@ export type PaneScreen =
 
 export type ClaudeScreen = PaneScreen;
 
-/** How many bottom lines are looked at (the read asks herdr for this many). */
+/** How many rows to inspect after trimming empty space below the UI. */
 export const SCREEN_LINES = 40;
 
 const RULE = /^\s*─{8,}\s*$/;
@@ -142,14 +142,18 @@ function unmuted(raw: string, gray256 = false, ignoreInverse = false): string {
   return out;
 }
 
+/** Codex onboarding starts at the top of the viewport. Drop blank (also ANSI-painted)
+ * rows before taking the tail, or a tall terminal hides the entire prompt. */
+export function visibleTail(text: string, count: number): string[] {
+  const rows = text.replace(/\r\n?/g, '\n').split('\n');
+  while (rows.length && !plain(rows[rows.length - 1]!).trim()) rows.pop();
+  return rows.slice(-count);
+}
+
 /** Normalise the bottom `SCREEN_LINES` lines with trailing blanks removed. */
 function tailLines(text: string): { raw: string[]; lines: string[] } {
-  const raw = text.replace(/\r\n?/g, '\n').split('\n').slice(-SCREEN_LINES);
+  const raw = visibleTail(text, SCREEN_LINES);
   const lines = raw.map((l) => strip(plain(l).replace(/\u00a0/g, ' ')));
-  while (lines.length && lines[lines.length - 1] === '') {
-    lines.pop();
-    raw.pop();
-  }
   return { raw, lines };
 }
 
@@ -509,7 +513,7 @@ const HOOKS_CUE = /^\s*Hooks need review\b/i;
 const HOOKS_TRUST_ALL = /^trust all\b/i;
 const TRUST_QUESTION = /\b(?:do you trust\b|trust this folder\b|quick safety check:.*trust)/i;
 const TRUST_YES = /^(?:yes,?\s*(?:i trust this folder|proceed|continue)|trust and continue)\.?$/i;
-const TRUST_NO = /^(?:no,?\s*(?:exit|quit|don'?t trust|cancel)|back to agent command center)\b/i;
+const TRUST_NO = /^(?:no,?\s*(?:exit|quit|don'?t trust|cancel)|back to agent command center|quit$)\b/i;
 const ADD_DIR_HEADER = /^adding a new directory:?$/i;
 const ADD_DIR_QUESTION = /\b(?:is this a directory you created or one you trust|do you trust this directory|trust this directory)\b/i;
 const ADD_DIR_YES = /^yes,?\s*(?:add it|i trust this directory|proceed|continue)\.?$/i;

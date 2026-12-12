@@ -326,7 +326,9 @@ export function codexPaneCommand(inst: Instance, a: PaneCommandArgs, base: Reado
     argv,
     env,
     unset: [...new Set(a.modelUnset ?? [])],
-    permissionMode: useBypassFlag ? 'bypass' : clampedApproval,
+    permissionMode: useBypassFlag && (!ownApproval || mine.approval_policy === 'never') && (!ownSandbox || mine.sandbox_mode === 'danger-full-access')
+      ? 'bypass'
+      : ownApproval ? String(mine.approval_policy) : clampedApproval,
     ...(notes.length ? { note: notes.join('; ') } : {}),
     ...(a.attachmentsDir ? { addDirs: [a.attachmentsDir] } : {}),
   };

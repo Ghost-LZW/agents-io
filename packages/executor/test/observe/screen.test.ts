@@ -622,6 +622,9 @@ describe('menus as cards: reading the screen (observe-only §6) #OV-5', () => {
     expect(tm).toMatchObject({ kind: 'question', trust: true, denyKey: 'option', header: 'Folder access', title: 'Trust this folder?' });
     expect(readTrustMenu('codex', trustModern)).toMatchObject({ acceptOption: 1 });
     expect(optionOf(tm, { kind: 'deny' }, 'codex')).toBe(2);
+    // A direct launch with no overview to return to offers Quit instead.
+    const direct = trustModern.replace('Back to Agent Command Center', 'Quit').replace('esc back', 'esc quit');
+    expect(readTrustMenu('codex', direct)).toMatchObject({ acceptOption: 1 });
 
     // 9. Update prompt: surfaced as a question card, NEVER treated as folder trust.
     const updatePrompt = [

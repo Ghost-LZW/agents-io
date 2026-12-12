@@ -299,6 +299,9 @@ describe('pane: Codex and ACP/agy command lines & drivers', () => {
     // The built-in bypass (an instance that configures no profiles) is YOLO too: no sandbox, never ask.
     const builtIn = { ...codexInst, profiles: {} } as unknown as Instance;
     const yolo = codexPaneCommand(builtIn, { run: run({ profile: 'bypass' }) }, {});
+    expect(yolo.permissionMode).toBe('bypass');
+    const narrowed = codexPaneCommand(builtIn, { run: run({ profile: 'bypass', settings: { approval_policy: 'on-request' } }) }, {});
+    expect(narrowed.permissionMode).toBe('on-request');
     expect(yolo.argv).toContain('--dangerously-bypass-approvals-and-sandbox');
     expect(yolo.argv).not.toContain('-s');
     expect(yolo.argv).not.toContain('workspace-write');

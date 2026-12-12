@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { visibleTail } from '../observe/screen.js';
 import { cleanMuxLabel, sessionOf, type HerdrAgentSession, type HerdrStatus } from '../observe/herdr.js';
 import { resolveExecutableWithEnv } from '../shell-path.js';
 
@@ -401,13 +402,13 @@ export class PaneHerdr {
    */
   async read(server: PaneServer, pane: string, lines = 40): Promise<string | undefined> {
     // With colours: Claude Code draws its suggested prompt dim in the empty box (`readClaudeScreen` tells it from typing).
-    const r = await this.run(server, ['pane', 'read', pane, '--source', 'visible', '--lines', String(lines), '--ansi'], this.readMs);
+    const r = await this.run(server, ['pane', 'read', pane, '--source', 'visible', '--ansi'], this.readMs);
     if (!r.ok) return undefined;
     const v = resultOf(r.stdout);
     const read = (v?.read && typeof v.read === 'object' ? v.read : v) as Json | undefined;
     const text = typeof read?.text === 'string' ? read.text : v ? undefined : r.stdout;
     if (text === undefined) return undefined;
-    return text.replace(/\r\n?/g, '\n').split('\n').slice(-lines).join('\n');
+    return visibleTail(text, lines).join('\n');
   }
 
   /** Literal text into the pane (`pane send-text`): herdr types it as it is. */

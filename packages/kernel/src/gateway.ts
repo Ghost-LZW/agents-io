@@ -16754,7 +16754,10 @@ ${a.summary}` }],
     // SI-7: every terminal UI runs while its machine's latest `observed` list (the executor's pane scan) has it.
     const machinesList = tui && !fallback && state !== 'away' && !(observed && row?.endedAt !== undefined) ? this.machineList() : undefined;
     const conversations = [row?.observeNative, nativeId];
-    const running = this.runningOf(sessionKey, { tui, observed, launched: launchedHere(row?.observe) || placedInPane, state, fallback, machine, conversations, pane: row?.pane, endedAt: row?.endedAt, machines: machinesList });
+    // A live startup screen precedes the transcript and therefore the executor's first
+    // observed entry. Only the active binding can vouch for that pane during this gap.
+    const starting = laneOpen && row?.observe?.starting === true && row.pane !== undefined && !fallback && state !== 'away';
+    const running = starting || this.runningOf(sessionKey, { tui, observed, launched: launchedHere(row?.observe) || placedInPane, state, fallback, machine, conversations, pane: row?.pane, endedAt: row?.endedAt, machines: machinesList });
     const liveMachine = tui && running === true ? (machinesList ?? this.machineList()).find((x) => x.name === machine && x.observeTrusted !== false) : undefined;
     const liveObsEntry = liveMachine ? observedEntryOf(liveMachine, sessionKey, conversations, row?.pane) : undefined;
     // PL-1: a pane is said only while the terminal runs there (herdr may have given its id to another tab since); the live

@@ -215,8 +215,8 @@ describe('pane startup screens across real captured fixtures #OV-5 #PL-9', () =>
     expect(t.herdr.closed).toEqual([]);
   }, 15_000);
 
-  it('captured Codex folder-trust screen (no policy): auto-answers without opening a request and completes first turn', async () => {
-    const rawTrust = fixture('codex-folder-trust.txt');
+  it.each(['bypass', 'default'])('Codex folder trust in a tall pane (%s): completes the first turn', async (profile) => {
+    const rawTrust = fixture('codex-folder-trust.txt') + '\x1b[0m    \n'.repeat(60);
     let trusted = false;
     let rolloutPath = '';
     const nativeId = 'codex-startup-1';
@@ -240,11 +240,22 @@ describe('pane startup screens across real captured fixtures #OV-5 #PL-9', () =>
       },
     });
 
-    await t.host.cmd({ cid: execCid.open(B, 1, 1), n: 1, op: 'open', bid: B, gen: 1, he: 1, harness: 'codex', cwd: t.app, run, pane: { start: 'turn' } });
+    await t.host.cmd({ cid: execCid.open(B, 1, 1), n: 1, op: 'open', bid: B, gen: 1, he: 1, harness: 'codex', cwd: t.app, run: { ...run, profile }, pane: { start: 'turn' } });
     await t.host.cmd({ cid: execCid.startTurn('turn_1'), n: 2, op: 'startTurn', bid: B, gen: 1, he: 1, turnId: 'turn_1', inputs: [input('in_1', 'Answer with the single word: ok')] });
 
+    if (profile === 'default') {
+      const ev = await t.host.waitFor(() => t.host.evs(B).find((e) => e.e.body.t === 'request.opened'));
+      const card = ev.e.body as Extract<ExecEv['e']['body'], { t: 'request.opened' }>;
+      expect(t.herdr.keys).toEqual([]);
+      expect(card.allowedDecisions).toEqual(['answer', 'deny']);
+      expect(card.questions?.[0]?.options?.map((o) => o.label)).toEqual(['Trust and continue', 'Back to Agent Command Center']);
+      expect(await t.host.cmd({
+        cid: execCid.respond(card.requestId), n: 3, op: 'respond', bid: B, gen: 1, he: 1,
+        requestId: card.requestId, decision: { kind: 'answer', answers: { menu: 'Trust and continue' } },
+      })).toMatchObject({ ok: true, value: { state: 'applied' } });
+    }
     await t.host.waitFor(() => bodies(t.host).some((b) => b.t === 'turn.completed' && b.turnId === 'turn_1' && b.status === 'completed'));
-    expect(bodies(t.host).filter((b) => b.t === 'request.opened')).toEqual([]);
+    expect(bodies(t.host).filter((b) => b.t === 'request.opened')).toHaveLength(profile === 'default' ? 1 : 0);
     expect(t.herdr.keys.map((k) => k.keys[0])).toEqual(['enter']);
     expect(bodies(t.host).some((b) => b.t === 'text.snapshot' && b.text === 'ok')).toBe(true);
     expect(t.herdr.closed).toEqual([]);
@@ -500,7 +511,7 @@ describe('pane startup screens across real captured fixtures #OV-5 #PL-9', () =>
     expect(isTrustedDir('/workspace', ['/workspace'])).toBe(true);
     expect(isTrustedDir('/workspace-other/app', ['/workspace'])).toBe(false);
     expect(launchAutoPolicy(claudeTrust, { cwd: '/workspace/app' })).toEqual({ action: 'auto', targetOption: 2 });
-    expect(launchAutoPolicy(codexTrust, { cwd: '/workspace/app' })).toEqual({ action: 'auto', targetOption: 1 });
+    expect(launchAutoPolicy(codexTrust, { kind: 'codex', permissionMode: 'bypass', cwd: '/workspace/app' })).toEqual({ action: 'auto', targetOption: 1 });
     expect(launchAutoPolicy(agyTrust, { cwd: '/workspace/app' })).toEqual({ action: 'auto', targetOption: 1 });
     expect(launchAutoPolicy(claudeTrust, { cwd: '/elsewhere/app', policy: { cosmetic: 'ask' } })).toEqual({ action: 'auto', targetOption: 2 });
 
