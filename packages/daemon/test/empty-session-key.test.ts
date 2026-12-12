@@ -37,8 +37,8 @@ describe('legacy session keys and new input', () => {
     for (const key of ['', '\t \u3000']) {
       for (const args of [
         ['input', '--session', key, '--mode', 'steer', 'hello'], ['attach', `--session=${key}`], ['stop', '--session', key],
-        ['new', '--by', key], ['tell', key, 'hello'], ['ask', 'valid', '--from', key, 'hello'], ['wait', '--child', key, 'list'],
-        ['listen', 'next', key], ['listen', 'add', key], ['listen', 'ls', key], ['acp', '--session', key],
+        ['new', '--by', key], ['tell', key, 'hello'], ['ask', 'valid', '--from', key, 'hello'], ['wait', '--waiter', key, 'valid'],
+        ['listen', 'next', key], ['listen', 'add', key], ['listen', 'ls', '--session', key], ['acp', '--session', key],
         ['rules', 'test', '--session', key], ['role', 'clear', key], ['unarchive', 'valid', key],
       ]) {
         await expect(cli([...args, '--socket', '/no/such/socket']), args.join(' ')).rejects.toSatisfy((error: unknown) => exitCodeFor(error) === 2 && /blank/.test(String(error)));
@@ -104,6 +104,8 @@ describe('legacy session keys and new input', () => {
     for (const key of keys.slice(0, 2)) {
       expect(report.out).toContain(`aio archive '${key}'`);
       expect(kernel.events(key)).toHaveLength(1);
+      expect((await cli(['wait', 'list', '--child', key, ...socket, '--json'])).code).toBe(0);
+      expect((await cli(['listen', 'ls', key, ...socket, '--json'])).code).toBe(0);
       expect((await cli(['info', key, ...socket, '--json'])).code).toBe(0);
       expect((await cli(['session', 'read', key, ...socket, '--json'])).code).toBe(0);
       expect((await client.sessionHistory(key)).events).toHaveLength(1);

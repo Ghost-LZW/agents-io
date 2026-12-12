@@ -2107,12 +2107,8 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         if (!isObject(origin)) throw new Error(`module ${id}: waits.list takes the caller's origin`);
         if (filter !== undefined) {
           if (!isObject(filter)) throw new Error(`module ${id}: waits.list filter must be an object`);
-          if (filter.child !== undefined && (typeof filter.child !== 'string' || !filter.child.trim())) {
-            throw new Error(`module ${id}: waits.list filter.child must be a non-empty string`);
-          }
-          if (filter.waiter !== undefined && (typeof filter.waiter !== 'string' || !filter.waiter.trim())) {
-            throw new Error(`module ${id}: waits.list filter.waiter must be a non-empty string`);
-          }
+          if (filter.child !== undefined) text(filter.child, 'waits.list filter.child');
+          if (filter.waiter !== undefined) text(filter.waiter, 'waits.list filter.waiter');
         }
         if (!builtin) {
           const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
@@ -2120,8 +2116,8 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
           if (origin.kind !== 'human') throw new Error(`module ${id}: waits.list requires an owner origin`);
         }
         return live().waitsList(origin, {
-          ...(filter?.child ? { child: filter.child } : {}),
-          ...(filter?.waiter ? { waiter: filter.waiter } : {}),
+          ...(filter?.child !== undefined ? { child: filter.child } : {}),
+          ...(filter?.waiter !== undefined ? { waiter: filter.waiter } : {}),
         });
       },
     },

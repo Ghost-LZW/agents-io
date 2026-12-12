@@ -14708,8 +14708,8 @@ ${a.summary}` }],
         if (raw.waiter !== undefined && raw.waiter !== S) {
           return { ok: false, code: 'forbidden', message: `session ${S} may only list waits for ${S}`, retryable: false };
         }
-        if (raw.child !== undefined && (typeof raw.child !== 'string' || !raw.child)) {
-          return { ok: false, code: 'bad_request', message: 'wait.list child must be a non-empty string', retryable: false };
+        if (raw.child !== undefined && typeof raw.child !== 'string') {
+          return { ok: false, code: 'bad_request', message: 'wait.list child must be a string', retryable: false };
         }
         return nonRetryable(
           this.waits.list(origin, {

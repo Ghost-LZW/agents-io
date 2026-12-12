@@ -4456,7 +4456,6 @@
           "type": "string"
         },
         "target": {
-          "minLength": 1,
           "maxLength": 512,
           "type": "string"
         },
@@ -4729,7 +4728,6 @@
           "type": "string"
         },
         "target": {
-          "minLength": 1,
           "maxLength": 512,
           "type": "string"
         },

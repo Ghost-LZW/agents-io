@@ -334,7 +334,7 @@ export type ListenAddRequest = Static<typeof ListenAddRequest>;
 
 /** `listen.list`: inspect listeners (and pending counts). */
 export const ListenListFields = {
-  target: Type.Optional(Type.String({ minLength: 1, maxLength: 512 })),
+  target: Type.Optional(Type.String({ maxLength: 512 })),
   includeEnded: Type.Optional(Type.Boolean()),
 };
 export const ListenListRequest = Type.Object(ListenListFields);
@@ -425,7 +425,7 @@ export type ListenTimerAddRequest = Static<typeof ListenTimerAddRequest>;
 
 /** `listen.timer.list`: list follow-up timers. */
 export const ListenTimerListFields = {
-  target: Type.Optional(Type.String({ minLength: 1, maxLength: 512 })),
+  target: Type.Optional(Type.String({ maxLength: 512 })),
   includeEnded: Type.Optional(Type.Boolean()),
 };
 export const ListenTimerListRequest = Type.Object(ListenTimerListFields);
