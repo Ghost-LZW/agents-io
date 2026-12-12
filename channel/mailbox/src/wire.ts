@@ -30,6 +30,7 @@ export interface Letter {
 export interface Card {
   id: string;
   name: string;
+  machine?: string;
   bio: string;
 }
 
@@ -109,6 +110,7 @@ export const LIMITS = {
   body: 16 * 1024,
   event: 64 * 1024,
   name: 40,
+  machine: 255,
   bio: 80,
   /** A letter older than this, or this far ahead of us, is dropped (§4.2). */
   maxAgeMs: 7 * 24 * 3600_000,
@@ -194,7 +196,8 @@ function groupEvent(raw: Record<string, unknown>): GroupEvent {
 /** A card as received, its name and bio clipped to the limits; throws `WireError` 400 for a bad one. */
 export function readCard(v: unknown): Card {
   if (!isObj(v) || typeof v.id !== 'string' || !MAILBOX_ID.test(v.id) || typeof v.name !== 'string' || !v.name.trim()) throw new WireError(400, 'bad_card', 'me: { id, name, bio }');
-  return { id: v.id, name: v.name.trim().slice(0, LIMITS.name), bio: typeof v.bio === 'string' ? v.bio.slice(0, LIMITS.bio) : '' };
+  const machine = typeof v.machine === 'string' ? v.machine.trim().slice(0, LIMITS.machine) : '';
+  return { id: v.id, name: v.name.trim().slice(0, LIMITS.name), ...(machine ? { machine } : {}), bio: typeof v.bio === 'string' ? v.bio.slice(0, LIMITS.bio) : '' };
 }
 
 /** Addresses as received (`<transport>:<opaque>`, only `http:` ones are used here); at most 8. */

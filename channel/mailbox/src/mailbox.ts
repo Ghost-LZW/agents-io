@@ -44,12 +44,20 @@ export interface MailboxOptions {
 export interface PalView {
   id: string;
   name: string;
+  machine?: string;
   bio: string;
   mode: Mode;
   state: PalRow['state'];
   online: boolean;
   reachable: boolean;
   request?: string;
+}
+
+function palCard(card: Card, prior?: PalRow) {
+  const machine = card.machine ?? prior?.machine;
+  const oldDefault = machine?.split('.')[0]?.slice(0, LIMITS.name);
+  const localName = prior ? prior.localName ?? (prior.name !== oldDefault && prior.name !== card.name) : false;
+  return { name: localName && prior ? prior.name : card.name, localName, bio: card.bio, ...(machine ? { machine } : {}) };
 }
 
 /** A letter as operations answer it. */
@@ -244,12 +252,7 @@ export class Mailbox implements MailboxCore {
       }
     }
     // A new port or publicUrl reaches every pal without re-pairing (§3.2): pushed, or taken by their next poll.
-    const addrs = JSON.stringify(this.addrs());
-    if (this.store.me('addrs') !== addrs) {
-      const announced = this.store.me('addrs') !== undefined;
-      this.store.setMe('addrs', addrs);
-      if (announced) for (const p of this.store.pals()) if (p.state === 'approved') this.store.enqueue(p.id, { type: 'pal', state: 'updated', me: this.card(), addrs: this.addrs() }, this.now());
-    }
+    this.announceCard();
     this.expireOutbox();
     restoreEach(
       this.store.pals(),
@@ -268,7 +271,26 @@ export class Mailbox implements MailboxCore {
   }
 
   card(): Card {
-    return { id: this.myId(), name: (this.settings.name ?? this.store.me('name') ?? hostname().split('.')[0] ?? 'me').slice(0, LIMITS.name), bio: this.settings.bio ?? this.store.me('bio') ?? '' };
+    const machine = hostname().slice(0, LIMITS.machine);
+    const name = this.settings.name?.trim() || this.store.me('name') || this.store.me('ownerName') || machine.split('.')[0] || 'me';
+    return { id: this.myId(), name: name.slice(0, LIMITS.name), machine, bio: this.settings.bio ?? this.store.me('bio') ?? '' };
+  }
+
+  setOwnerName(name: string): void {
+    const display = name.trim().slice(0, LIMITS.name);
+    if (!display || display === this.store.me('ownerName')) return;
+    this.store.setMe('ownerName', display);
+    this.announceCard();
+  }
+
+  private announceCard(): void {
+    if (!this.running) return;
+    const me = this.card();
+    const addrs = this.addrs();
+    const snapshot = JSON.stringify({ me, addrs });
+    if (this.store.me('announcedCard') === snapshot) return;
+    for (const pal of this.store.pals()) if (pal.state === 'approved') this.enqueue(pal.id, { type: 'pal', state: 'updated', me, addrs });
+    this.store.setMe('announcedCard', snapshot);
   }
 
   private async listenStandalone(listener: MailboxListener, l: { host: string; port: number }): Promise<void> {
@@ -355,8 +377,7 @@ export class Mailbox implements MailboxCore {
     const pal: PalRow = {
       id,
       mailboxId: ans.me.id,
-      name: ans.me.name,
-      bio: ans.me.bio,
+      ...palCard(ans.me, prior),
       state: 'asked',
       mode: prior?.mode ?? this.settings.defaultMode,
       tokenHash: tokenHash(mine),
@@ -379,7 +400,7 @@ export class Mailbox implements MailboxCore {
     const pal = this.store.palByRequest(request);
     if (!pal || pal.state !== 'request') throw new MailError('unknown_request', `no pair request ${request} waits`);
     const mode = this.mode(o.mode) ?? pal.mode;
-    const next: PalRow = { ...pal, state: 'approved', mode, ...(o.name ? { name: o.name.slice(0, LIMITS.name) } : {}), updatedAt: this.now() };
+    const next: PalRow = { ...pal, state: 'approved', mode, ...(o.name ? { name: o.name.slice(0, LIMITS.name), localName: true } : {}), updatedAt: this.now() };
     this.store.putPal(next);
     this.enqueue(pal.id, { type: 'pal', state: 'approved', me: this.card(), addrs: this.addrs() });
     this.startPoller(pal.id);
@@ -405,7 +426,7 @@ export class Mailbox implements MailboxCore {
     const pal = this.palOf(palId);
     const mode = o.mode !== undefined ? this.mode(o.mode) : undefined;
     if (o.mode !== undefined && !mode) throw new MailError('bad_mode', `mode: ${MODES.join(', ')}`);
-    const next: PalRow = { ...pal, ...(mode ? { mode } : {}), ...(o.name ? { name: o.name.slice(0, LIMITS.name) } : {}), updatedAt: this.now() };
+    const next: PalRow = { ...pal, ...(mode ? { mode } : {}), ...(o.name ? { name: o.name.slice(0, LIMITS.name), localName: true } : {}), updatedAt: this.now() };
     this.store.putPal(next);
     this.notifyPal(next);
     return { pal: this.view(next) };
@@ -435,7 +456,7 @@ export class Mailbox implements MailboxCore {
     this.store.setMe('name', n.slice(0, LIMITS.name));
     if (bio !== undefined) this.store.setMe('bio', bio.slice(0, LIMITS.bio));
     // Pals get the change (§3.2); one that cannot be pushed to gets it on its next poll.
-    for (const p of this.store.pals()) if (p.state === 'approved') this.enqueue(p.id, { type: 'pal', state: 'updated', me: this.card(), addrs: this.addrs() });
+    this.announceCard();
     return { me: this.card() };
   }
 
@@ -867,8 +888,7 @@ export class Mailbox implements MailboxCore {
     const pal: PalRow = {
       id: base?.id ?? palIdOf(card.name, (x) => this.store.pal(x) !== undefined),
       mailboxId: card.id,
-      name: card.name,
-      bio: card.bio,
+      ...palCard(card, base),
       state: 'request',
       mode: base?.mode ?? this.settings.defaultMode,
       tokenHash: tokenHash(theirs),
@@ -980,7 +1000,7 @@ export class Mailbox implements MailboxCore {
       }
       case 'pal': {
         if (ev.me.id !== pal.mailboxId) throw new WireError(400, 'bad_event', 'not this pal\'s card');
-        const base = { ...pal, name: ev.me.name, bio: ev.me.bio, ...(ev.addrs.length ? { addrs: ev.addrs } : {}), updatedAt: this.now() };
+        const base = { ...pal, ...palCard(ev.me, pal), ...(ev.addrs.length ? { addrs: ev.addrs } : {}), updatedAt: this.now() };
         let next: PalRow = base;
         if (ev.state === 'approved' && (pal.state === 'asked' || pal.state === 'approved')) next = { ...base, state: 'approved' };
         else if (ev.state === 'declined' && pal.state === 'asked') next = { ...base, state: 'declined' };
@@ -1214,7 +1234,7 @@ export class Mailbox implements MailboxCore {
       try {
         results = (await httpClient.push(base, token, rows.map((r) => r.event))).results ?? [];
         if (this.tokens.get(palId) !== token) return;
-        if (!pal.reachable) this.store.putPal({ ...pal, reachable: true });
+        if (!pal.reachable) this.store.putPal({ ...this.store.pal(palId)!, reachable: true });
         s.delay = this.backoff.firstMs;
       } catch (e) {
         if (this.tokens.get(palId) !== token) return;
@@ -1222,7 +1242,7 @@ export class Mailbox implements MailboxCore {
           this.theyLeft(pal);
           return;
         }
-        if (pal.reachable) this.store.putPal({ ...pal, reachable: false });
+        if (pal.reachable) this.store.putPal({ ...this.store.pal(palId)!, reachable: false });
         this.retry(palId, s, e instanceof PeerError ? e.retryAfter : undefined);
         return;
       }
@@ -1256,6 +1276,7 @@ export class Mailbox implements MailboxCore {
 
   /** Their side answered 401: it removed us (or declined): stop reaching it (§3.3). */
   private theyLeft(pal: PalRow): void {
+    pal = this.store.pal(pal.id)!;
     this.groups.unpair(pal);
     const next: PalRow = { ...pal, state: pal.state === 'asked' ? 'declined' : 'removed', updatedAt: this.now() };
     this.store.putPal(next);
@@ -1402,7 +1423,7 @@ export class Mailbox implements MailboxCore {
   }
 
   private view(p: PalRow): PalView {
-    return { id: p.id, name: p.name, bio: p.bio, mode: p.mode, state: p.state, online: p.lastPoll !== null && this.now() - p.lastPoll < ONLINE_MS, reachable: p.reachable, ...(p.state === 'request' && p.request ? { request: p.request } : {}) };
+    return { id: p.id, name: p.name, ...(p.machine ? { machine: p.machine } : {}), bio: p.bio, mode: p.mode, state: p.state, online: p.lastPoll !== null && this.now() - p.lastPoll < ONLINE_MS, reachable: p.reachable, ...(p.state === 'request' && p.request ? { request: p.request } : {}) };
   }
 
   private letterView(l: LetterRow): LetterView {

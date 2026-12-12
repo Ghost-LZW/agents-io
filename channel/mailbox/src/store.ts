@@ -29,6 +29,8 @@ export interface PalRow {
   id: string;
   mailboxId: string;
   name: string;
+  machine?: string;
+  localName?: boolean;
   bio: string;
   state: PalState;
   mode: Mode;
@@ -121,6 +123,9 @@ export class MailboxStore {
         request_id TEXT PRIMARY KEY, session TEXT NOT NULL, pal TEXT NOT NULL, letter TEXT, summary TEXT NOT NULL, at INTEGER NOT NULL) WITHOUT ROWID;
     `);
     const p = (sql: string) => db.prepare(sql);
+    const columns = p('PRAGMA table_info(module_mailbox_pals)').all() as { name: string }[];
+    if (!columns.some(column => column.name === 'machine')) db.exec('ALTER TABLE module_mailbox_pals ADD COLUMN machine TEXT');
+    if (!columns.some(column => column.name === 'local_name')) db.exec('ALTER TABLE module_mailbox_pals ADD COLUMN local_name INTEGER');
     this.q = {
       meGet: p('SELECT v FROM module_mailbox_me WHERE k = ?'),
       meSet: p('INSERT INTO module_mailbox_me (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v'),
@@ -129,9 +134,10 @@ export class MailboxStore {
       palByMailbox: p('SELECT * FROM module_mailbox_pals WHERE mailbox_id = ? ORDER BY updated_at DESC'),
       palByRequest: p('SELECT * FROM module_mailbox_pals WHERE request = ?'),
       palAll: p('SELECT * FROM module_mailbox_pals ORDER BY created_at'),
-      palPut: p(`INSERT INTO module_mailbox_pals (id, mailbox_id, name, bio, state, mode, token_hash, addrs, request, reachable, last_poll, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      palPut: p(`INSERT INTO module_mailbox_pals (id, mailbox_id, name, bio, state, mode, token_hash, addrs, request, reachable, last_poll, created_at, updated_at, machine, local_name)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET mailbox_id = excluded.mailbox_id, name = excluded.name, bio = excluded.bio, state = excluded.state, mode = excluded.mode,
+          machine = excluded.machine, local_name = excluded.local_name,
           token_hash = excluded.token_hash, addrs = excluded.addrs, request = excluded.request, reachable = excluded.reachable, last_poll = excluded.last_poll, updated_at = excluded.updated_at`),
       letterGet: p('SELECT * FROM module_mailbox_letters WHERE pal = ? AND id = ? AND dir = ?'),
       letterById: p('SELECT * FROM module_mailbox_letters WHERE id = ? ORDER BY at'),
@@ -191,7 +197,7 @@ export class MailboxStore {
   }
 
   putPal(p: PalRow): void {
-    this.q.palPut.run(p.id, p.mailboxId, p.name, p.bio, p.state, p.mode, p.tokenHash, JSON.stringify(p.addrs), p.request, p.reachable ? 1 : 0, p.lastPoll, p.createdAt, p.updatedAt);
+    this.q.palPut.run(p.id, p.mailboxId, p.name, p.bio, p.state, p.mode, p.tokenHash, JSON.stringify(p.addrs), p.request, p.reachable ? 1 : 0, p.lastPoll, p.createdAt, p.updatedAt, p.machine ?? null, p.localName === undefined ? null : Number(p.localName));
   }
 
   // ---- letters ----
@@ -287,6 +293,8 @@ function palRow(r: unknown): PalRow | undefined {
     id: x.id as string,
     mailboxId: x.mailbox_id as string,
     name: x.name as string,
+    ...(typeof x.machine === 'string' ? { machine: x.machine } : {}),
+    ...(x.local_name != null ? { localName: x.local_name === 1 } : {}),
     bio: x.bio as string,
     state: x.state as PalState,
     mode: x.mode as Mode,
