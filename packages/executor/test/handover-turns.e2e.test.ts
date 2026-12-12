@@ -22,9 +22,12 @@ import {
 } from '@agents-io/protocol';
 // @ts-expect-error ESM build script without .d.ts
 import { buildExecBundle } from '../../../scripts/build-exec-bundle.mjs';
+import { HostRuntime } from '../src/bindings.js';
 import { Journal } from '../src/journal.js';
+import { Dialer } from '../src/link.js';
 import { holdSocketPath, hostDir, journalDir, reachSocketPath, sessionTokenPath, tokenPath } from '../src/paths.js';
 import { runReachCli } from '../src/reach-cli.js';
+import { ReachServer } from '../src/reach-server.js';
 import { FakeHost, HOST_ID, TOKEN, bid, input as hostInput, root, run } from './helpers.js';
 
 const trackedHosts: FakeHost[] = [];
@@ -571,11 +574,9 @@ describe('executor handover turn & open-request continuity (Part 2)', () => {
     writePrivateFile(tokenPath(stateDir, HOST_ID), TOKEN);
 
     // Delayed server binding on `sock` after 250ms (simulates slot 1 -> slot 2 reach.sock gap).
-    const { ReachServer } = await import('../src/reach-server.js');
-    const { Dialer } = await import('../src/link.js');
     const cfgPath = join(base, 'cfg.json');
     writeFileSync(cfgPath, JSON.stringify({ hosts: { [HOST_ID]: { url } }, harnesses: {}, observe: { enabled: false } }));
-    const runtime = new (await import('../src/bindings.js')).HostRuntime({
+    const runtime = new HostRuntime({
       hostId: HOST_ID,
       journal: Journal.open(journalDir(stateDir, HOST_ID)),
       config: { path: cfgPath, hosts: { [HOST_ID]: { url } }, instances: new Map(), cwdRoots: [base], defaultCwd: base },
@@ -604,7 +605,6 @@ describe('executor handover turn & open-request continuity (Part 2)', () => {
   it('adoptHeldSessions verifies adopted turnId is open in journal, settles un-adopted turns, and reconciles stale openRequests', async () => {
     const base = makeTmpDir('aioad-');
     const jDir = journalDir(base, HOST_ID);
-    const { HostRuntime } = await import('../src/bindings.js');
     const { HarnessServer } = await import('../../../harness/jsonl-bridge/src/server.js');
     const { claudeCodeHarnessModule } = await import('@agents-io/harness-claude-code');
 
