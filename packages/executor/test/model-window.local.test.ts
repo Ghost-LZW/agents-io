@@ -3,10 +3,10 @@ import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { claudeCodeKnowsModel, providerModelOf, sessionProviderWindow, windowMarkerTooBig, type MachineProvider, type RunSpec } from '@agents-io/protocol';
+import { providerModelOf, sessionProviderWindow, windowMarkerTooBig, type MachineProvider, type RunSpec } from '@agents-io/protocol';
 import { claudeCodeHarnessModule } from '@agents-io/harness-claude-code';
 import type { Instance } from '../src/config.js';
-import { claudeWindowFor, withClaudeWindow } from '../src/model-window.js';
+import { claudeCodeKnowsModel, claudeWindowFor, withClaudeWindow } from '../src/model-window.js';
 import { claudePaneCommand } from '../src/pane/command.js';
 import { modelsFromBody, ProviderService } from '../src/providers.js';
 

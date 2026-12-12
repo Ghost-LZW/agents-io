@@ -326,6 +326,7 @@ function mapCodeToExit(code: string, retryable?: boolean): number {
     code === 'pane_required' ||
     code === 'unbound' ||
     code === 'grant_expired' ||
+    code === 'review_expired' ||
     code === 'out_of_rule_scope' ||
     code === 'out_of_appointment_scope' ||
     code === 'decision_not_allowed' ||

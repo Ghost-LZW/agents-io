@@ -151,7 +151,7 @@ beforeAll(async () => {
     ]),
   );
   configPath = join(execBase, 'config.json');
-  writeFileSync(configPath, JSON.stringify({ hosts: {}, harnesses: {}, cwdRoots: [execBase], defaultCwd: work, observe: { claudeConfigDirs: [c.dir], harnesses: ['claude-code'], herdr: 'off' } }));
+  writeFileSync(configPath, JSON.stringify({ hosts: {}, harnesses: {}, cwdRoots: [execBase], defaultCwd: work, pane: { kinds: [] }, observe: { claudeConfigDirs: [c.dir], harnesses: ['claude-code'], herdr: 'off' } }));
 }, 90_000);
 
 afterAll(async () => {

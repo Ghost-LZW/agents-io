@@ -500,30 +500,10 @@ export function windowMarkerTooBig(models: Pick<ProviderModels, 'ids'> | undefin
  */
 export function sessionProviderWindow(providers: readonly MachineProvider[] | undefined, s: { kind: string; model: string | undefined; provider?: string; instance?: string }): number | undefined {
   if (!providers?.length || !s.model) return undefined;
-  const kind = s.kind === 'acp' ? 'agy' : s.kind;
-  const ofKind = providers.filter((p) => p.kind === kind);
+  const ofKind = providers.filter((p) => p.kind === s.kind);
   const p =
     (s.provider !== undefined ? ofKind.find((x) => x.id === s.provider) : undefined) ??
     (s.instance !== undefined ? ofKind.find((x) => x.usedBy?.includes(`instance:${s.instance}`)) : undefined) ??
     ofKind.find((x) => x.default);
   return providerWindowOf(p?.models, s.model);
 }
-
-/** Claude Code's own aliases (its `--model` takes them; a gateway maps them with `ANTHROPIC_DEFAULT_<ALIAS>_MODEL`). */
-const CLAUDE_ALIAS = /^(opus|sonnet|haiku|fable|best|default|opusplan)$/i;
-
-/**
- * Whether Claude Code knows a model's window by itself: one of its own aliases, or a `claude-…` id
- * (its catalog, a cloud's `anthropic.claude-…`). Any other id (a gateway's model) it takes at a
- * default window (1M since 2.1.323) unless told (`CLAUDE_CODE_MAX_CONTEXT_TOKENS`, which it reads
- * only for such ids).
- */
-export function claudeCodeKnowsModel(model: string): boolean {
-  const base = withoutWindowMarker(model).toLowerCase();
-  if (!base || CLAUDE_ALIAS.test(base)) return true;
-  // A namespaced id (`anthropic-compat/claude-…`) is a gateway's own name: Claude Code does not read it as its model.
-  return /^(claude-|(?:[a-z]{2,4}\.)?anthropic\.claude-)/.test(base);
-}
-
-/** The variable that tells Claude Code the window of a model it does not know. */
-export const CLAUDE_WINDOW_ENV = 'CLAUDE_CODE_MAX_CONTEXT_TOKENS';

@@ -228,6 +228,7 @@ export interface HarnessModule<L = unknown> {
   /** Rules across this kind's instances (in config order); the message of the first one broken. */
   checkAll?(instances: ReadonlyArray<{ readonly name: string; readonly launch: L }>): string | undefined;
   readonly defaults?: {
+    readonly providerKind?: string;
     /** `run.model` of an instance that sets none (default `''`). */
     readonly model?: string;
     /** A variable whose value overrides the default instance's model (only the default instance's). */

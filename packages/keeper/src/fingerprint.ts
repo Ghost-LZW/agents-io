@@ -15,6 +15,7 @@ export interface FingerprintCompanions {
 export const DEFAULT_HOST_FINGERPRINT_COMPANIONS: FingerprintCompanions = {
   dist: [
     'packages/protocol/dist/slots.js',
+    'packages/protocol/dist/semver.js',
     'packages/protocol/dist/keeper-version.js',
     'packages/daemon/dist/host-cmd.js',
     'packages/daemon/dist/host-info.js',
@@ -22,6 +23,7 @@ export const DEFAULT_HOST_FINGERPRINT_COMPANIONS: FingerprintCompanions = {
   ],
   src: [
     'packages/protocol/src/slots.ts',
+    'packages/protocol/src/semver.ts',
     'packages/protocol/src/keeper-version.ts',
     'packages/daemon/src/host-cmd.ts',
     'packages/daemon/src/host-info.ts',

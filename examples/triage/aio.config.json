@@ -1,0 +1,24 @@
+{
+  "channels": [{ "type": "lark-bot", "account": "default" }],
+  "harnesses": {
+    "fast": { "use": "claude-code", "run": { "model": "haiku" } },
+    "strong": { "use": "claude-code", "run": { "model": "sonnet" } }
+  },
+  "defaultHarness": "strong",
+  "agents": {
+    "judge": { "harness": "fast", "tools": ["triage_session_brief", "triage_conversation_history"] },
+    "judge-strong": { "harness": "strong" }
+  },
+  "triage": {
+    "agent": "judge",
+    "match": [{ "channel": "lark-bot", "account": "default" }],
+    "sessions": ["role:*"],
+    "guide": "triage-guide.md",
+    "includeObserve": true,
+    "drop": "observed",
+    "window": 12,
+    "escalate": { "agent": "judge-strong" },
+    "fold": { "windowMs": 60000 },
+    "maxAgeMs": 600000
+  }
+}

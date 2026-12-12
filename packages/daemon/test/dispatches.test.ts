@@ -729,6 +729,7 @@ describe('durable dispatch records (EX-9)', () => {
     const worker = await c.createSession({ agent: 'coder', title: 'Worker' });
 
     // 1. session.ask with an explicit waiter records a durable request dispatch
+    await c.listenAdd({ target: worker.sessionKey, kinds: ['ask'], channel: { via: 'queue' } });
     const asked = await c.ask({
       target: worker.sessionKey,
       line: 'check build output',

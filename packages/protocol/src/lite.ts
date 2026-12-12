@@ -7,6 +7,7 @@
  */
 export * from './constants.js';
 export * from './keeper-version.js';
+export * from './semver.js';
 export * from './frame.js';
 export * from './reach-local.js';
 export * from './items-format.js';

@@ -21,7 +21,8 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { compareSemver, type FailedVersion, type HandoverMetrics, type SlotId, type SupersededProbation } from '@agents-io/protocol';
+import type { FailedVersion, HandoverMetrics, SlotId, SupersededProbation } from '@agents-io/protocol';
+import { compareSemver } from '@agents-io/protocol/lite';
 
 export const KEEPER_STATE_VERSION = 1;
 export const DEFAULT_LOCK_STALE_MS = 30_000;

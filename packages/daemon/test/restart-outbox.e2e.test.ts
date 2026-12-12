@@ -484,11 +484,16 @@ describe('Outbox crash recovery under real child-process SIGKILL (Part C)', () =
     const d2 = await spawnChildDaemon(scriptPath, { ...baseOpts });
 
     // Wait for Compositor.restore() -> finish() to finalize the replayed :open card in place!
-    await until(() => platform.finalizes.some((f) => f.conversationId === 'conv-turn'));
+    await until(() => platform.finalizes.some((f) => f.conversationId === 'conv-turn') && platform.sends.some((send) => send.text.startsWith('[turn_cut]')));
+    await d2.stopClean();
 
     // 4. Verify replay exactness:
     const turnSends = platform.sends.filter((s) => s.conversationId === 'conv-turn');
-    const feedSends = platform.sends.filter((s) => s.conversationId === 'conv-feed');
+    const feed = platform.sends.filter((send) => send.conversationId === 'conv-feed');
+    const feedSends = feed.filter((send) => send.operationId === feedReq1.operationId);
+    expect(feed.filter((send) => send.operationId !== feedReq1.operationId)).toEqual([
+      expect.objectContaining({ text: expect.stringMatching(/^\[turn_cut\].*s:c1-turn/) }),
+    ]);
     // Exactly 2 HTTP calls each (original before SIGKILL + 1 replay after restart), identical operationId & uuid, NO duplicate :final send!
     expect(turnSends).toHaveLength(2);
     expect(turnSends[1]!.operationId).toBe(turnSends[0]!.operationId);
@@ -501,14 +506,14 @@ describe('Outbox crash recovery under real child-process SIGKILL (Part C)', () =
     const turnUnique = [...platform.uniqueMessages.values()].filter((u) => u.record.conversationId === 'conv-turn');
     const feedUnique = [...platform.uniqueMessages.values()].filter((u) => u.record.conversationId === 'conv-feed');
     expect(turnUnique).toHaveLength(1);
-    expect(feedUnique).toHaveLength(1);
+    expect(feedUnique).toHaveLength(2);
+    expect(feedUnique.filter((entry) => entry.record.operationId === feedReq1.operationId)).toHaveLength(1);
 
     // Compositor.restore() adopted the replayed :open messageId via outbox.get() fallback and finalized it in place.
     expect(platform.finalizes.filter((f) => f.conversationId === 'conv-turn')).toHaveLength(1);
     expect(platform.finalizes[0]!.providerMessageId).toBe(turnUnique[0]!.id);
 
     // Durable SQLite state: delivery.settled records 'delivered' for :open, feed_deliveries moved 'sending' -> 'sent'.
-    await d2.stopClean();
     const postDb = new DatabaseSync(d2.logPath, { readOnly: true });
     const settledBodies = (postDb.prepare("SELECT json FROM events WHERE session_key = 's:c1-turn'").all() as Array<{ json: string }>)
       .map((r) => (JSON.parse(r.json) as { body: { t: string; operationId?: string; result?: string; providerMessageId?: string } }).body)

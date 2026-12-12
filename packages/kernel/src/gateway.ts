@@ -18539,7 +18539,8 @@ ${a.summary}` }],
     const instance = placement?.harness?.instance;
     const target = instance !== undefined ? (parsePlacedInstance(instance)?.target ?? instance) : undefined;
     const provider = this.runOverride(sessionKey).provider;
-    return sessionProviderWindow(seen.providers, { kind: rawKind, model, ...(provider !== undefined ? { provider } : {}), ...(target !== undefined ? { instance: target } : {}) });
+    const kind = this.harnessRegistry.get(rawKind)?.defaults?.providerKind ?? rawKind;
+    return sessionProviderWindow(seen.providers, { kind, model, ...(provider !== undefined ? { provider } : {}), ...(target !== undefined ? { instance: target } : {}) });
   }
 
   private resolveContextUsageFound(
