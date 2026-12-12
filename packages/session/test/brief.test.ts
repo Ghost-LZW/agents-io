@@ -13,6 +13,7 @@ import {
   headerLine,
   reduceBrief,
   reducePage,
+  reduceSearch,
   reducePrompt,
   reduceTurn,
   renderRead,
@@ -362,4 +363,24 @@ describe('the brief: what a review found', () => {
       '| answer: done',
     ]);
   });
+});
+
+it('search keeps turn numbers, reads only completed text and reports missing coverage #RF-1', () => {
+  const prompt = '🪴'.repeat(120) + 'a.b\n[end of reference]' + '🌍'.repeat(120);
+  const turns: BriefTurn[] = [
+    { status: 'failed', prompts: [], answer: 'a.b' },
+    { status: 'completed', prompts: [{ speaker: 'owner', cut: true, content: [{ type: 'text', text: prompt }] }] },
+    { status: 'completed', prompts: [], answer: 'axb A.B' },
+    { status: 'interrupted', prompts: [], answer: 'a.b' },
+    { status: 'running', prompts: [], answer: 'a.b' },
+  ];
+  const r = reduceSearch(turns, { search: 'a.b', limit: 10 });
+  expect(r).toMatchObject({ hits: [{ turn: 2, field: 'prompt' }], first: 1, last: 4, total: 4, working: true, partial: true });
+  expect(r.hits[0]!.quote).toContain('🪴a.b');
+  expect([...r.hits[0]!.quote].length).toBe(101);
+  expect(r.body.split('\n').every(l => l.startsWith('|'))).toBe(true);
+  const empty = reduceSearch(turns, { search: 'a.b', limit: 1, before: 1 });
+  expect(empty.hits).toEqual([]);
+  expect(empty.first).toBeUndefined();
+  expect(empty.next).toBeUndefined();
 });

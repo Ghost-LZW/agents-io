@@ -58,13 +58,15 @@ export const REF_HANDLE = /^rf_[0-9a-hjkmnp-tv-z]{10}$/;
 export { READ_PAGE_LIMIT_MAX, READ_PAGE_LIMIT_DEFAULT } from './constants.js';
 
 /**
- * What `session.read` asks: a handle (`ref`) or a `target`, and which part: the brief (neither
- * `before` nor `turn`), a page of whole turns (`before`: turns `before - limit … before - 1`;
+ * What `session.read` asks: a handle (`ref`) or a `target`, and which part: the brief (default), literal
+ * search (`search`, optionally `before` and `limit`), a page of whole turns (`before`: turns `before - limit … before - 1`;
  * `limit` 1-20, default 10; `before` absent with `limit`: the newest), or one turn in full (`turn`).
  */
 export const SessionReadFields = {
   ref: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
   target: Type.Optional(RefTarget),
+  /** Literal, case-sensitive search. before is exclusive and limit counts matching turns. */
+  search: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
   before: Type.Optional(Type.Integer({ minimum: 1 })),
   limit: Type.Optional(Type.Integer({ minimum: 1, maximum: READ_PAGE_LIMIT_MAX })),
   turn: Type.Optional(Type.Integer({ minimum: 1 })),
@@ -73,7 +75,7 @@ export const SessionReadQuery = Type.Object(SessionReadFields);
 export type SessionReadQuery = Static<typeof SessionReadQuery>;
 
 /**
- * `session.read`'s answer: the reader's handle (`ref`), the text (a brief, a page or one turn: a
+ * `session.read`'s answer: the reader's handle (`ref`), the text (a brief, page, search or turn: a
  * header line, every body line quoted with `| `, an end line), which turns it holds (`first`..`last`
  * of `total` ended turns; `asOf` the time the last ended turn ended, or started when its source does
  * not say when it ended; `first`/`last` absent when it
@@ -85,7 +87,15 @@ export const SessionReadAnswer = Type.Object(
   {
     ref: Type.String(),
     text: Type.String(),
-    mode: Type.Union([Type.Literal('brief'), Type.Literal('page'), Type.Literal('turn')]),
+    mode: Type.Union([Type.Literal('brief'), Type.Literal('page'), Type.Literal('turn'), Type.Literal('search')]),
+    /** In search mode turns.first..last is the scanned range, including misses. */
+    hits: Type.Optional(Type.Array(Type.Object({
+      turn: Type.Integer({ minimum: 1 }),
+      field: Type.Union([Type.Literal('prompt'), Type.Literal('answer')]),
+      quote: Type.String({ maxLength: 226 }),
+    }), { maxItems: READ_PAGE_LIMIT_MAX })),
+    next: Type.Optional(Type.Integer({ minimum: 1 })),
+    partial: Type.Optional(Type.Literal(true)),
     turns: Type.Object({ total: Type.Number(), first: Type.Optional(Type.Number()), last: Type.Optional(Type.Number()), asOf: Type.Optional(Type.Number()) }, { additionalProperties: true }),
     more: Type.Optional(Type.Boolean()),
     target: RefTarget,

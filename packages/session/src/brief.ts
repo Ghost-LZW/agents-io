@@ -692,6 +692,49 @@ export function reducePage(turns: readonly BriefTurn[], o: ReduceOptions & { cap
   };
 }
 
+/** Locate one passage per completed turn, preferring the final answer. Keep read's
+ * numbering even across failed turns. Stop only between turns so before never skips a hit. */
+export function reduceSearch(turns: readonly BriefTurn[], o: ReduceOptions & {
+  search: string; before?: number; limit: number; partial?: boolean;
+}) {
+  const { list, working } = ended(turns);
+  const last = Math.min(list.length, (o.before ?? list.length + 1) - 1);
+  const hits: { turn: number; field: 'prompt' | 'answer'; quote: string }[] = [];
+  let first = last + 1;
+  let partial = !!o.partial;
+  function match(turn: number, field: 'prompt' | 'answer', text: string) {
+    const at = text.indexOf(o.search);
+    if (at < 0) return false;
+    const left = cutTail(text.slice(Math.max(0, at - 128), at), 48);
+    const end = at + o.search.length;
+    const right = cutHead(text.slice(end, end + 128), 48);
+    const passage = (left.length < at ? '…' : '') + left + o.search + right + (end + right.length < text.length ? '…' : '');
+    hits.push({ turn, field, quote: passage });
+    return true;
+  }
+  while (first > 1 && hits.length < o.limit) {
+    first--;
+    const t = list[first - 1]!;
+    if (t.status !== 'completed') continue;
+    if (t.prompts.some(p => p.cut)) partial = true;
+    if (t.answer && match(first, 'answer', reduceText(t.answer, o))) continue;
+    for (const p of t.prompts) if (match(first, 'prompt', reducePrompt(p, o))) break;
+  }
+  const more = first > 1;
+  const lines = [
+    `Searched ${last ? 'turns ' + first + '-' + last : 'no turns'} of ${list.length} (completed only), ${hits.length} matching turns.`,
+    ...(partial ? ['Partial source: some earlier history or prompt text unavailable.'] : []),
+    ...hits.flatMap(h => labelled(`turn ${h.turn} ${h.field}`, h.quote)),
+    ...(more ? [`Continue with the same search and --before ${first}.`] : []),
+  ];
+  const asOf = asOfOf(list);
+  return {
+    hits, body: quote(lines).join('\n'), shown: hits.map(h => h.turn), total: list.length, working, more,
+    ...(last ? { first, last } : {}), ...(asOf !== undefined ? { asOf } : {}),
+    ...(more ? { next: first } : {}), ...(partial ? { partial: true as const } : {}),
+  };
+}
+
 /** One turn in full (§3.4): its prompts and answer reduced by §3.2 only, cut at `BRIEF_TURN_CHARS`. Undefined: no such ended turn. */
 export function reduceTurn(turns: readonly BriefTurn[], n: number, o: ReduceOptions = {}): Reduced | undefined {
   const { list, working } = ended(turns);
@@ -715,8 +758,8 @@ export interface BriefHeader {
   /** A hosted session: its key and state; absent: not hosted. */
   hosted?: { sessionKey: string; state: string };
   source: 'log' | 'transcript' | 'kept';
-  /** Which part: the brief, a page or one turn. */
-  mode: 'brief' | 'page' | 'turn';
+  /** Which part: the brief, a page, search results or one turn. */
+  mode: 'brief' | 'page' | 'turn' | 'search';
   /** The machine was away: the log is as of this time. */
   away?: number;
 }

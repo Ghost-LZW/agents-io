@@ -86,6 +86,44 @@ describe('session.read', () => {
     expect(w.gw.hub.log.read('s1', 0).some((e) => JSON.stringify(e).includes(a.ref))).toBe(false);
   });
 
+  it('locates a buried correction with fewer calls and response bytes than paging #RF-1 #RF-9', async () => {
+    const { w } = await world();
+    const c = await w.client();
+    for (let turn = 1; turn <= 41; turn++) {
+      const message = turn === 1 ? 'Use port 8000' : turn === 21 ? 'Correction [v2]: use port 8080' : 'Ordinary progress. '.repeat(24);
+      await c.input('search', message);
+      await settled(w, 'search', turn);
+    }
+    const brief = await c.sessionRead({ target: { session: 'search' } });
+    expect(brief.text).not.toContain('8080');
+    const { ref } = brief;
+    const result = await c.sessionRead({ ref, search: 'Correction [v2]' });
+    expect(errors(SessionReadAnswer, result)).toEqual([]);
+    expect(result).toMatchObject({ mode: 'search', turns: { first: 1, last: 41, total: 41 },
+      hits: [{ turn: 21, field: 'answer', quote: 'echo: Correction [v2]: use port 8080' }] });
+    expect((await c.sessionRead({ ref, search: 'TOOL OUTPUT' })).hits).toEqual([]);
+    const first = await c.sessionRead({ ref, search: 'port', limit: 1 });
+    expect(first).toMatchObject({ next: 21, more: true, turns: { first: 21, last: 41 } });
+    const older = await c.sessionRead({ ref, search: 'port', before: first.next! });
+    expect(older).toMatchObject({ turns: { first: 1, last: 20 }, hits: [{ turn: 1 }] });
+    expect(older.next).toBeUndefined();
+    await expect(c.sessionRead({ ref, turn: 1, search: 'port' })).rejects.toMatchObject({ code: 'bad_request' });
+    const bytes = (v: unknown) => Buffer.byteLength(JSON.stringify(v));
+    const detail = await c.sessionRead({ ref, turn: result.hits![0]!.turn });
+    expect(detail.text).toContain('8080');
+    let calls = 0, paging = 0, before = 42;
+    while (before > 1) {
+      const page = await c.sessionRead({ ref, before });
+      calls++;
+      paging += bytes(page);
+      if (page.text.includes('8080')) break;
+      before = page.turns.first!;
+    }
+    console.info({ calls, paging, search: bytes(result), withDetail: bytes(result) + bytes(detail) });
+    expect(calls).toBe(3);
+    expect(bytes(result) + bytes(detail)).toBeLessThan(paging);
+  }, 30000);
+
   it('a harness session on this machine from its transcript; a native id a hosted session is bound to is that session, from the log #RF-1 #RF-9', async () => {
     const cl = claudeDir();
     const { w, work } = await world((q) => readClaudeTurns(cl.dir, q.nativeId));
@@ -136,6 +174,9 @@ describe('session.read', () => {
     expect(byRef.out).toContain('turn 1 of 1');
     const json = await cli(['session', 'read', 's1', ...sock, '--json']);
     expect(JSON.parse(json.out)).toEqual(await c.sessionRead({ target: { session: 's1' } }));
+    const found = await cli(['session', 'read', ref, ...sock, '--search', 'README', '--json']);
+    expect(JSON.parse(found.out)).toMatchObject({ mode: 'search', hits: [{ turn: 1 }] });
+    expect((await cli(['session', 'read', ref, ...sock, '--search', 'README'])).out).toContain('| turn 1 answer: echo: Fix the README');
     const bad = await cli(['session', 'read', 'nope', ...sock]);
     expect(bad.code).toBe(65);
     expect(bad.err).toMatch(/^not_found: /);

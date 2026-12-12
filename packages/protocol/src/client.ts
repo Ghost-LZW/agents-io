@@ -1061,7 +1061,7 @@ export const ClientFrame = Type.Union([
   SessionHistoryFrame,
   /**
    * Read another session (docs/HOSTS.md §4.28; docs/design/session-references §3, §5.1; INVARIANTS
-   * RF-1, RF-9): its brief, a page of older turns (`before`, `limit`) or one turn (`turn`), reduced
+   * RF-1, RF-9): its brief, literal search (`search`), a page of older turns (`before`, `limit`) or one turn (`turn`), reduced
    * (prompts labelled by speaker class and final answers only; never a tool call, a result or
    * reasoning). `ref` (a handle `rf_…`) or `target`: a hosted session (from the host's log), or
    * `{ machine: "local", kind, nativeId }` (a harness session on this machine agents-io does not host,

@@ -13,7 +13,7 @@ export const AIO_SKILL_DESC_MAX_CHARS = 200;
 
 export const AIO_SKILL_TEXT = `---
 name: aio
-description: The aio CLI: learn who you are, find, tell or ask this person's other agent sessions, be told, set a timer, keep rules for your session, write the owner. Use when work involves another agent.
+description: The aio CLI: find, tell or ask other sessions, be told, set a timer, keep rules for your session, write the owner. Use when work involves another agent.
 ---
 
 # Reach agents and the owner with \`aio\`
@@ -25,7 +25,7 @@ description: The aio CLI: learn who you are, find, tell or ask this person's oth
 - \`aio tell <session> <line>\`: one line, no answer; \`role:<label>\`: its holder; \`<session>@<link>\`: another deployment's.
 - \`aio tell owner <line>\`: a letter to the owner (<=200 chars); \`--kind problem\`: what is wrong with your task.
 - \`aio ask <session> <line> --waiter me\`: a question.
-- \`aio session read <session>\`: its turns.
+- \`aio session read <session>\`: \`--search <text>\`, then \`--turn <n>\`.
 - Tells and asks come to you as input; \`aio listen hold on\`: keep them for \`aio listen --once --wait\`.
 - \`aio timer set <delay> <note>\`: wake later.
 - \`aio retire <line>\`: work done or handed off.
