@@ -5,7 +5,6 @@
  * imports these from here and its types from the full entry (`import type`, which loads nothing).
  * Everything here is also exported by the full entry, the same bindings.
  */
-export * from './session-key-cli.js';
 export * from './constants.js';
 export * from './keeper-version.js';
 export * from './semver.js';

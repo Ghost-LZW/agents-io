@@ -90,7 +90,7 @@ export interface LocalHost {
   /** Feature `sessions.past`: the `sessions.past` frame's answer, as the connection's origin; without it the frame is `unsupported`. */
   sessionsPast?(q: SessionsPastQuery, origin: Origin): Promise<Outcome>;
   /** Feature `session.archive`: the `session.archive` frame, as the connection's origin (once per principal and `opId` when it has one); without it the frame is `unsupported`. */
-  sessionArchive?(args: { sessionKey: string; archived?: boolean; opId?: string; close?: boolean; force?: boolean }, origin: Origin): Promise<Outcome & { seq?: number; replayed?: true }>;
+  sessionArchive?(args: { sessionKey: string; archived?: boolean; opId?: string; close?: boolean; force?: boolean; keyEmpty?: boolean }, origin: Origin): Promise<Outcome & { seq?: number; replayed?: true }>;
   /** Feature `session.retire` (PL-13): the owner or a host retiring a session by key. */
   sessionRetire?(args: SessionRetireRequest, origin: Origin): Promise<Outcome>;
   /** Feature `session.rename` (SI-2): the `session.rename` frame, as the connection's origin (once per principal and `opId` when it has one); without it the frame is `unsupported`. */
@@ -168,7 +168,7 @@ export interface LocalHost {
   /** Feature `session.fs` (SI-10): bounded read-only file search. */
   sessionFsFindQuery?(q: SessionFsFindQuery, origin: Origin): Promise<Outcome>;
   /** Feature `session.close`: the `session.close` frame, as the connection's origin; without it the frame is `unsupported`. */
-  sessionClose?(args: { sessionKey: string; force?: boolean }, origin: Origin): Promise<Outcome>;
+  sessionClose?(args: { sessionKey: string; force?: boolean; keyEmpty?: boolean }, origin: Origin): Promise<Outcome>;
   /** Feature `session.adopt`: the `session.adopt` frame, as the connection's origin; without it the frame is `unsupported`. */
   sessionAdopt?(args: SessionAdoptArgs, origin: Origin): Promise<Outcome>;
   /** `session.read` (docs/HOSTS.md §4.28): another session's brief, page or turn, as the connection's origin; without it the frame is `unsupported`. */

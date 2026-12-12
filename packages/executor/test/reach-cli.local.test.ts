@@ -93,12 +93,6 @@ function makeTmpDir(): string {
 }
 
 describe('executor reach-cli process proof, default socket, formatting, and exit codes', () => {
-  it('rejects explicit blank keys before discovering an executor', async () => {
-    for (const args of [['tell', ' ', 'hello'], ['schedule', 'list', '--session', ''], ['listen', 'add', '--child', 'a, ,b']]) {
-      expect(await runReach(args, {})).toMatchObject({ code: 2, err: expect.stringContaining('blank') });
-    }
-  });
-
   it('defaults socket path to reachSocketPathFor(defaultStateDir(env)), proves via proveByChild, and prints hand-opened whoami line #RF-18 #RF-19', async () => {
     const stateDir = makeTmpDir();
     const sockPath = reachSocketPathFor(stateDir);

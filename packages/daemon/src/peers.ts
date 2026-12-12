@@ -246,7 +246,6 @@ export function mayInput(c: PeerClient, endpoint: PeerEndpoint, key: string): bo
  * unless the client may read it (then `forbidden`).
  */
 export function sessionFor(k: KernelContext, c: PeerClient, endpoint: PeerEndpoint, ref: string, need: 'read' | 'input'): { key: string; agent?: string } {
-  if (!ref.trim()) throw new PeerRefusal('invalid', 'session key must not be empty or blank');
   const may = need === 'read' ? mayRead : mayInput;
   if (k.sessions.known(ref) && may(c, endpoint, ref)) return { key: ref };
   if (ref.startsWith(ownPrefix(c.name, endpoint))) {

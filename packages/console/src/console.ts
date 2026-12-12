@@ -521,7 +521,6 @@ export class ConsoleServer {
     if (m === 'GET' && p === '/api/sessions') return { status: 200, body: h.sessions() };
     if (m === 'GET' && p === '/api/watches') {
       const sessionKey = searchParams.get('sessionKey') ?? undefined;
-      if (sessionKey !== undefined && !sessionKey.trim()) throw new HttpError(400, 'invalid_request', 'sessionKey must not be empty or blank');
       const rawKind = searchParams.get('sourceKind') ?? undefined;
       if (rawKind !== undefined && !(WATCH_SOURCE_KINDS as readonly string[]).includes(rawKind)) {
         throw new HttpError(400, 'invalid_request', `sourceKind must be one of ${WATCH_SOURCE_KINDS.join(', ')}`);

@@ -28,7 +28,6 @@ import {
   proveByChild,
   reachSocketPathFor,
   retireAnswerLine,
-  blankSessionArgument,
   retireParkFields,
 } from '@agents-io/protocol/lite';
 import type {
@@ -926,8 +925,6 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
 
   let client: ReachSocketClient | undefined;
   try {
-    const blank = blankSessionArgument(cmd, rest, values);
-    if (blank) throw new ReachCliError('usage', `${blank} must not be empty or blank (sessionKey)`, 2);
     let socketPath: string;
     if (socketRaw) {
       socketPath = resolve(socketRaw);

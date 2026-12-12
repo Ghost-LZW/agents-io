@@ -361,25 +361,6 @@ describe('console /ws', () => {
       ws.once('error', reject);
     });
 
-  it('refuses blank HTTP filters and WS input before opening a session #SI-13', async () => {
-    const world = await consoleDaemon({});
-    const headers = { Authorization: `Bearer ${world.gw.token}` };
-    const ws = new WebSocket(`${world.url.replace('http', 'ws')}/ws`, [ADMIN_WS_SUBPROTOCOL], { headers });
-    await opened(ws);
-    try {
-      const client = wsClient(ws);
-      for (const sessionKey of ['', ' \t']) {
-        const response = await fetch(`${world.url}/api/watches?sessionKey=${encodeURIComponent(sessionKey)}`, { headers });
-        expect(response.status).toBe(400);
-        const result = await client.ask({ type: 'command', command: { type: 'input', sessionKey, mode: 'steer', input: { content: [{ type: 'text', text: 'hello' }] } } });
-        expect(result).toMatchObject({ ok: false, error: { code: 'bad_request', detail: { fields: ['command.sessionKey'] } } });
-      }
-      expect(world.gw.sessions()).toEqual([]);
-    } finally {
-      ws.close();
-    }
-  });
-
   it('speaks the client frames: sessions, subscribe + input round-trip, as the console principal #ID-3 #SE-3', async () => {
     const origins: unknown[] = [];
     const w = await consoleDaemon({
