@@ -45,6 +45,7 @@ function positiveInt(envName, fallback) {
 }
 
 const CORE_WORKERS = positiveInt('AIO_GATE_WORKERS', Math.max(2, Math.min(4, Math.floor(CPUS / 2))));
+const LOCAL_WORKERS = positiveInt('AIO_GATE_LOCAL_WORKERS', CORE_WORKERS);
 const E2E_WORKERS = positiveInt('AIO_GATE_E2E_WORKERS', Math.max(2, Math.min(4, Math.floor(CPUS / 2))));
 
 const TSC_BIN = resolve(ROOT, 'node_modules', 'typescript', 'bin', 'tsc');
@@ -66,7 +67,7 @@ const tmpBase = !IS_WIN && existsSync('/tmp') ? '/tmp' : tmpdir();
 const GATE_RUN_DIR = realpathSync(mkdtempSync(join(tmpBase, 'aio-g-')));
 const TEST_TMP_DIR = join(GATE_RUN_DIR, 't');
 mkdirSync(TEST_TMP_DIR, { recursive: true, mode: 0o755 });
-const GO_CACHE_DIR = join(GATE_RUN_DIR, 'go-cache');
+const GO_CACHE_DIR = ORIG_ENV.AIO_GATE_GO_CACHE || join(GATE_RUN_DIR, 'go-cache');
 mkdirSync(GO_CACHE_DIR, { recursive: true, mode: 0o755 });
 const GO_HOME_DIR = join(GATE_RUN_DIR, 'go-home');
 const GO_XDG_CONFIG_DIR = join(GATE_RUN_DIR, 'go-xdg-config');
@@ -130,7 +131,7 @@ if (leaked.length > 0) {
   process.exit(1);
 }
 
-/** Go steps share the same allow-list + canary harness vars, with telemetry-off Go home and isolated GOCACHE. */
+/** Go steps share the same allow-list + canary harness vars, with telemetry-off Go home and dedicated GOCACHE. */
 const GO_ENV = hasGo
   ? buildHermeticEnv(ORIG_ENV, {
       home: GO_HOME_DIR,
@@ -185,9 +186,9 @@ const steps = [
     timeoutMs: 480_000,
   },
   {
-    name: `test:local (workers=${CORE_WORKERS})`,
+    name: `test:local (workers=${LOCAL_WORKERS})`,
     cmd: process.execPath,
-    args: [VITEST_BIN, 'run', '--project', 'local', '--passWithNoTests', `--maxWorkers=${CORE_WORKERS}`],
+    args: [VITEST_BIN, 'run', '--project', 'local', '--passWithNoTests', `--maxWorkers=${LOCAL_WORKERS}`],
     timeoutMs: 300_000,
   },
   {
@@ -276,8 +277,7 @@ function runStep(step) {
     timer.unref();
 
     const onSignal = (sig) => {
-      if (interruptedSignal) return;
-      interruptedSignal = sig;
+      interruptedSignal ??= sig;
       process.stderr.write(`\n[gate] ${sig}: stopping ${step.name}...\n`);
       cancelForce = killTree(child);
     };
@@ -361,11 +361,12 @@ const startedAt = Date.now();
 const results = [];
 let failed = false;
 
-try {
-  for (const step of steps) {
+async function runLane(lane) {
+  const completed = [];
+  for (const step of lane) {
     if (interruptedSignal) break;
     const res = await runStep(step);
-    results.push(step.report ? { ...res, report: true } : res);
+    completed.push(step.report ? { ...res, report: true } : res);
     if (!res.ok && !step.report) {
       failed = true;
       // Stop early if build failed (schema:check depends on fresh dist/) or interrupted.
@@ -373,6 +374,22 @@ try {
     }
   }
 
+  return completed;
+}
+
+try {
+  if (ORIG_ENV.AIO_GATE_PARALLEL === '1') {
+    const firstTest = steps.findIndex(step => step.name.startsWith('test:'));
+    results.push(...await runLane(steps.slice(0, firstTest)));
+    if (results[0]?.ok && !interruptedSignal) {
+      const rest = steps.slice(firstTest);
+      const lanes = rest.filter(step => step.name.startsWith('test:')).map(step => [step]);
+      lanes.push(rest.filter(step => !step.name.startsWith('test:')));
+      results.push(...(await Promise.all(lanes.map(runLane))).flat());
+    }
+  } else {
+    results.push(...await runLane(steps));
+  }
   if (!interruptedSignal) {
     const guardRes = checkHermeticity();
     results.push(guardRes);
@@ -400,5 +417,5 @@ for (const r of results) {
 if (!hasGo) {
   process.stdout.write('  SKIP             persona-plugin Go checks (`go` not on PATH)\n');
 }
-process.stdout.write(`[gate] ${failed ? 'FAILED' : 'PASSED'} in ${totalSec}s (cpus=${CPUS}, core/local workers=${CORE_WORKERS}, e2e workers=${E2E_WORKERS})\n`);
+process.stdout.write(`[gate] ${failed ? 'FAILED' : 'PASSED'} in ${totalSec}s (cpus=${CPUS}, core workers=${CORE_WORKERS}, local workers=${LOCAL_WORKERS}, e2e workers=${E2E_WORKERS})\n`);
 process.exit(failed ? 1 : 0);
