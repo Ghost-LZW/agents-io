@@ -5095,7 +5095,7 @@ export class Gateway {
   /** `session.prepare`: pin an agent and a launch to a key no input has opened yet (or the same ones again). */
   prepareSession(f: SessionPrepare): Outcome {
     if (this.stopped) return fail('stopped', 'daemon is stopping');
-    if (!f.sessionKey) return fail('invalid_frame', 'sessionKey is empty');
+    if (!f.sessionKey || !f.sessionKey.trim()) return fail('bad_request', 'sessionKey must not be empty or blank');
     if (f.sessionKey.startsWith('run:')) return fail('invalid_frame', `${f.sessionKey} is a task run session key (task runs use run.start)`);
     const agent = this.o.config.agents[f.agent];
     if (!agent) return fail('unknown_agent', `unknown agent ${JSON.stringify(f.agent)} (agents: ${Object.keys(this.o.config.agents).join(', ')})`);
@@ -5119,7 +5119,7 @@ export class Gateway {
    */
   async compactSession(f: SessionCompact, origin: Origin): Promise<Outcome> {
     if (this.stopped) return fail('stopped', 'daemon is stopping');
-    if (!f.sessionKey) return fail('invalid_frame', 'sessionKey is empty');
+    if (!f.sessionKey || !f.sessionKey.trim()) return fail('bad_request', 'sessionKey must not be empty or blank');
     if (f.sessionKey.startsWith('run:')) return fail('invalid_frame', `${f.sessionKey} is a task run session (it ends with its one turn)`);
     if (f.inputId !== undefined && !HOST_INPUT_ID.test(f.inputId))
       return fail('bad_input_id', 'inputId must be 1-256 letters, digits, ".", "_", ":" or "-", starting with a letter or digit (and not ctxo_…)');
@@ -5150,7 +5150,7 @@ export class Gateway {
    */
   async prewarmSession(f: SessionPrewarm): Promise<Outcome> {
     if (this.stopped) return fail('stopped', 'daemon is stopping');
-    if (!f.sessionKey) return fail('invalid_frame', 'sessionKey is empty');
+    if (!f.sessionKey || !f.sessionKey.trim()) return fail('bad_request', 'sessionKey must not be empty or blank');
     if (f.sessionKey.startsWith('run:')) return fail('invalid_frame', `${f.sessionKey} is a task run session (it ends with its one turn)`);
     if (!this.isOurSession(f.sessionKey))
       return fail('not_found', `${f.sessionKey} is not a session this daemon knows`);
@@ -9369,9 +9369,10 @@ ${a.summary}` }],
    * `ts` is `archivedAt`; the index folds it), with `within` in the same transaction (an op's
    * receipt); the same state again writes nothing and answers what it is. Never a deletion.
    */
-  archiveSession(key: string, archived: boolean, origin: Origin, opts: { within?: (answer: Outcome, seq: number) => void; retention?: { reason: RetentionRule; why: string } } = {}): Outcome & { seq?: number } {
+  archiveSession(key: string, archived: boolean, origin: Origin, opts: { within?: (answer: Outcome, seq: number) => void; retention?: { reason: RetentionRule; why: string }; keyEmpty?: boolean } = {}): Outcome & { seq?: number } {
     if (this.stopped) return fail('stopped', 'daemon is stopping');
-    if (typeof key !== 'string' || !key) return refusal('invalid_frame', 'sessionKey is empty');
+    // `keyEmpty`: the way to put away a session created with the key "" before that was refused.
+    if (typeof key !== 'string' || (!key.trim() && !(opts.keyEmpty === true && key === ''))) return refusal('bad_request', 'sessionKey must not be empty or blank', { fields: ['sessionKey'] });
     if (key.startsWith('run:')) return refusal('unsupported', `${key} is a task run's session; a run is listed by aio runs and ends by itself`, { sessionKey: key });
     // A key with only topic bookkeeping (a topic whose session never opened) is no session yet.
     if (!this.isOurSession(key) || !this.sessionExists(key)) return refusal('not_found', `no session ${key}`, { sessionKey: key });
@@ -9643,13 +9644,13 @@ ${a.summary}` }],
    * back and started it again in a new tab, which an old request must not end (`aio close` closes
    * it on purpose).
    */
-  async sessionArchive(args: { sessionKey: string; archived?: boolean; opId?: string; close?: boolean; force?: boolean }, origin: Origin): Promise<Outcome & { seq?: number; replayed?: true }> {
+  async sessionArchive(args: { sessionKey: string; archived?: boolean; opId?: string; close?: boolean; force?: boolean; keyEmpty?: boolean }, origin: Origin): Promise<Outcome & { seq?: number; replayed?: true }> {
     if (this.stopped) return fail('stopped', 'daemon is stopping');
     const archived = args.archived ?? true;
-    const opts = { ...(args.close !== undefined ? { close: args.close } : {}), ...(args.force ? { force: true } : {}) };
-    if (args.opId === undefined) return this.withArchiveClose(this.archiveSession(args.sessionKey, archived, origin), args.sessionKey, archived, origin, opts);
+    const opts = { ...(args.close !== undefined ? { close: args.close } : {}), ...(args.force ? { force: true } : {}), ...(args.keyEmpty ? { keyEmpty: true } : {}) };
+    if (args.opId === undefined) return this.withArchiveClose(this.archiveSession(args.sessionKey, archived, origin, { ...(args.keyEmpty ? { keyEmpty: true } : {}) }), args.sessionKey, archived, origin, opts);
     const r = await this.clientOps.run({ principal: origin.principal?.id ?? 'local', opId: args.opId, frameType: 'session.archive', sessionKey: args.sessionKey }, async (op) =>
-      this.archiveSession(args.sessionKey, archived, origin, { within: (answer, seq) => op.settle(answer, seq) }),
+      this.archiveSession(args.sessionKey, archived, origin, { within: (answer, seq) => op.settle(answer, seq), ...(args.keyEmpty ? { keyEmpty: true } : {}) }),
     );
     if (r.replayed) return r;
     return this.withArchiveClose(r, args.sessionKey, archived, origin, opts);
@@ -9789,7 +9790,7 @@ ${a.summary}` }],
    */
   renameSession(key: string, title: string | null, origin: Origin, opts: { within?: (answer: Outcome, seq: number) => void; self?: true } = {}): Outcome & { seq?: number; written?: { title: string | null; seq: number } } {
     if (this.stopped) return fail('stopped', 'daemon is stopping');
-    if (typeof key !== 'string' || !key) return refusal('invalid_frame', 'sessionKey is empty');
+    if (typeof key !== 'string' || !key.trim()) return refusal('bad_request', 'sessionKey must not be empty or blank', { fields: ['sessionKey'] });
     if (key.startsWith('run:')) return refusal('unsupported', `${key} is a task run's session; a run cannot be renamed`, { sessionKey: key });
     let cleaned: string | null;
     if (title === null) cleaned = null;
@@ -9868,7 +9869,7 @@ ${a.summary}` }],
    */
   setSessionRole(key: string, role: string | null, origin: Origin, opts: { within?: (answer: Outcome, seq: number) => void; card?: { scope?: string | null; handoff?: string | null } } = {}): Outcome & { seq?: number } {
     if (this.stopped) return fail('stopped', 'daemon is stopping');
-    if (typeof key !== 'string' || !key) return refusal('invalid_frame', 'sessionKey is empty');
+    if (typeof key !== 'string' || !key.trim()) return refusal('bad_request', 'sessionKey must not be empty or blank', { fields: ['sessionKey'] });
     if (key.startsWith('run:')) return refusal('unsupported', `${key} is a task run's session; a run has no role`, { sessionKey: key });
     let cleaned: string | null;
     if (role === null) cleaned = null;
@@ -10740,13 +10741,13 @@ ${a.summary}` }],
    * same way and keeps that tab (`tab: "kept"`, decision 68). Only while the session is archived now
    * (a message may have put it back meanwhile).
    */
-  async withArchiveClose<R extends Outcome>(r: R, key: string, archived: boolean, origin: Origin, o: { close?: boolean; force?: boolean }): Promise<R> {
+  async withArchiveClose<R extends Outcome>(r: R, key: string, archived: boolean, origin: Origin, o: { close?: boolean; force?: boolean; keyEmpty?: boolean }): Promise<R> {
     if (!r.ok || !archived || o.close === false || this.index.archivedAt(key) === undefined) return r;
     // A session whose agent never ran in a terminal: nothing to say (the answer is as before).
     if (!this.terminalBinding(key)) return r;
     let close: SessionArchiveClose;
     {
-      const c = await this.closeSession(key, { why: 'archive', ...(o.force ? { force: true } : {}) }, origin);
+      const c = await this.closeSession(key, { why: 'archive', ...(o.force ? { force: true } : {}), ...(o.keyEmpty ? { keyEmpty: true } : {}) }, origin);
       if (c.ok) {
         const v = c.value as SessionCloseAnswer;
         close = { state: v.state, ...(v.pane ? { pane: v.pane } : {}), ...(v.tab ? { tab: v.tab } : {}) };
@@ -10784,9 +10785,9 @@ ${a.summary}` }],
    * `unreachable` (its machine is away: never queued), and the executor's (`session_busy`,
    * `input_pending`, `herdr_unavailable`, `close_failed`).
    */
-  async closeSession(key: string, o: { force?: boolean; why?: 'close' | 'archive'; skipTokenRevoke?: boolean }, origin: Origin): Promise<Outcome> {
+  async closeSession(key: string, o: { force?: boolean; why?: 'close' | 'archive'; skipTokenRevoke?: boolean; keyEmpty?: boolean }, origin: Origin): Promise<Outcome> {
     if (this.stopped) return fail('stopped', 'daemon is stopping');
-    if (typeof key !== 'string' || !key) return refusal('invalid_frame', 'sessionKey is empty');
+    if (typeof key !== 'string' || (!key.trim() && !(o.keyEmpty === true && key === ''))) return refusal('bad_request', 'sessionKey must not be empty or blank', { fields: ['sessionKey'] });
     if (key.startsWith('run:')) return refusal('unsupported', `${key} is a task run's session; it runs in no herdr tab`, { sessionKey: key, reason: 'headless' });
     if (!this.isOurSession(key) || !this.sessionExists(key)) return refusal('not_found', `no session ${key}`, { sessionKey: key });
     const owners = this.ownerPrincipals();
@@ -10815,8 +10816,8 @@ ${a.summary}` }],
   }
 
   /** The `session.close` frame (LocalHost). */
-  sessionClose(args: { sessionKey: string; force?: boolean }, origin: Origin): Promise<Outcome> {
-    return this.closeSession(args.sessionKey, { why: 'close', ...(args.force ? { force: true } : {}) }, origin);
+  sessionClose(args: { sessionKey: string; force?: boolean; keyEmpty?: boolean }, origin: Origin): Promise<Outcome> {
+    return this.closeSession(args.sessionKey, { why: 'close', ...(args.force ? { force: true } : {}), ...(args.keyEmpty ? { keyEmpty: true } : {}) }, origin);
   }
 
   /** What retiring a session acts as when the session itself asked (PL-13): the daemon, on the session's word. */

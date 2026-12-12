@@ -115,7 +115,7 @@ export async function answerMethod(
   }
   if (f.type === 'session.archive') {
     if (!host.sessionArchive) return { ok: false, code: 'unsupported', message: 'session.archive is not supported by this server' };
-    const args = { sessionKey: f.sessionKey, ...(f.archived !== undefined ? { archived: f.archived } : {}), ...(f.opId !== undefined ? { opId: f.opId } : {}), ...(f.close !== undefined ? { close: f.close } : {}), ...(f.force !== undefined ? { force: f.force } : {}) };
+    const args = { sessionKey: f.sessionKey, ...(f.archived !== undefined ? { archived: f.archived } : {}), ...(f.opId !== undefined ? { opId: f.opId } : {}), ...(f.close !== undefined ? { close: f.close } : {}), ...(f.force !== undefined ? { force: f.force } : {}), ...(f.keyEmpty === true ? { keyEmpty: true } : {}) };
     try {
       const r = await host.sessionArchive(args, origin(f.sessionKey));
       // `seq` and `replayed` only with an honoured `opId` (client.opId), as for every frame.
@@ -338,7 +338,7 @@ export async function answerMethod(
   if (f.type === 'session.close') {
     if (!host.sessionClose) return { ok: false, code: 'unsupported', message: 'session.close is not supported by this server' };
     try {
-      return await host.sessionClose({ sessionKey: f.sessionKey, ...(f.force !== undefined ? { force: f.force } : {}) }, origin(f.sessionKey));
+      return await host.sessionClose({ sessionKey: f.sessionKey, ...(f.force !== undefined ? { force: f.force } : {}), ...(f.keyEmpty === true ? { keyEmpty: true } : {}) }, origin(f.sessionKey));
     } catch (e) {
       return { ok: false, code: 'internal', message: (e as Error).message };
     }

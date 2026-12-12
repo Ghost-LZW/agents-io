@@ -303,7 +303,7 @@ local ends (as the local principal)
                                                                        busy agent is tried again); nothing is deleted;
                                                                        --session: the owner retires a session by key; exit 0 retired or handing
                                                                        off, 65 handoff_required/children_running/unknown_recipient, 77 forbidden)
-  aio archive   <session key>… [--keep-open] [--force] [--dry-run]    (put sessions away: out of aio sessions and a display's list, never deleted;
+  aio archive   <session key>… | --key-empty [--keep-open] [--force] [--dry-run]    (put sessions away: out of aio sessions and a display's list, never deleted;
   aio unarchive <session key>… [--dry-run]                              unarchive, or a message to it, puts it back; 65 not_found, 77 not allowed;
                                                                        a session whose agent runs in a terminal: its agent ends (and a tab
                                                                        agents-io opened closes, a person's too once only its shell is left)
@@ -725,6 +725,7 @@ export function parseCli(argv: string[]): CliArgs {
         native: { type: 'boolean' },
         'keep-open': { type: 'boolean' },
         force: { type: 'boolean' },
+        'key-empty': { type: 'boolean' },
         under: { type: 'boolean' },
         before: { type: 'string' },
         'pane-required': { type: 'boolean' },
@@ -1477,6 +1478,7 @@ async function input(a: CliArgs): Promise<number> {
   const text = a.rest.join(' ').trim();
   if (!text) throw new ConfigError('input: nothing to send');
   const sessionKey = str(a, 'session') ?? c.local.session;
+  if (sessionKey.trim() === '') throw new ConfigError('input: --session must not be empty or blank (bad_request: sessionKey)');
   const limit = str(a, 'timeout');
   const timeoutMs = a.values.wait && limit !== undefined ? parseDuration(limit) : undefined;
   const client = await LocalClient.connect(str(a, 'socket') ?? (cliTenant ? undefined : process.env.AIO_SOCKET) ?? c.socketPath);
@@ -4272,7 +4274,9 @@ async function fsCmd(a: CliArgs): Promise<number> {
  */
 async function archiveCmd(a: CliArgs, archived: boolean): Promise<number> {
   const name = archived ? 'archive' : 'unarchive';
-  const keys = a.rest.filter((k) => k.trim() !== '');
+  const keyEmpty = a.values['key-empty'] === true;
+  const keys = keyEmpty ? [''] : a.rest.filter((k) => k.trim() !== '');
+  if (keyEmpty && a.rest.length) throw new ConfigError(`aio ${name} --key-empty: takes no session key (it names the session whose key is empty)`);
   if (!keys.length) throw new ConfigError(`aio ${name} <session key>… (aio sessions${archived ? '' : ' --archived'} lists them)`);
   const client = await LocalClient.connect(await socketOf(a));
   try {
@@ -4282,7 +4286,7 @@ async function archiveCmd(a: CliArgs, archived: boolean): Promise<number> {
     for (const key of keys) {
       try {
         // Feature `session.close`: archiving also closes the herdr tab agents-io opened for it, unless --keep-open.
-        const r = await client.archive(key, archived, undefined, archived ? { close: a.values['keep-open'] !== true, ...(a.values.force ? { force: true } : {}) } : {});
+        const r = await client.archive(key, archived, undefined, { ...(archived ? { close: a.values['keep-open'] !== true, ...(a.values.force ? { force: true } : {}) } : {}), ...(keyEmpty ? { keyEmpty: true } : {}) });
         answers.push(r);
         if (!a.values.json) console.log(r.archived ? `archived ${r.sessionKey} (aio unarchive ${r.sessionKey} puts it back; a message to it does too)${archiveCloseLine(r)}` : `unarchived ${r.sessionKey}`);
       } catch (e) {
@@ -4353,8 +4357,10 @@ function archiveCloseLine(r: SessionArchiveAnswer): string {
  * not allowed; 2 no key. The first failure's code when several keys are given.
  */
 async function closeCmd(a: CliArgs): Promise<number> {
-  const keys = a.rest.filter((k) => k.trim() !== '');
-  if (!keys.length) throw new ConfigError('aio close <session key>… [--force] (aio sessions lists them)');
+  const keyEmpty = a.values['key-empty'] === true;
+  const keys = keyEmpty ? [''] : a.rest.filter((k) => k.trim() !== '');
+  if (keyEmpty && a.rest.length) throw new ConfigError('aio close --key-empty: takes no session key (it names the session whose key is empty)');
+  if (!keys.length) throw new ConfigError('aio close <session key>… [--force] [--key-empty] (aio sessions lists them)');
   const client = await LocalClient.connect(await socketOf(a));
   try {
     if (a.values['dry-run']) return await dryRunKeys(a, client, keys, 'close');
@@ -4362,7 +4368,7 @@ async function closeCmd(a: CliArgs): Promise<number> {
     const answers: unknown[] = [];
     for (const key of keys) {
       try {
-        const r = await client.closeSession(key, a.values.force ? { force: true } : {});
+        const r = await client.closeSession(key, { ...(a.values.force ? { force: true } : {}), ...(keyEmpty ? { keyEmpty: true } : {}) });
         answers.push(r);
         const where = r.pane ? `herdr ${r.pane.server && r.pane.server !== 'default' ? `${r.pane.server} ` : ''}${r.pane.id}` : 'its herdr tab';
         const kept = r.tab === 'kept';
@@ -4428,6 +4434,7 @@ function wholeOption(a: CliArgs, k: string, max?: number): number | undefined {
  */
 async function sessionCmd(a: CliArgs): Promise<number> {
   const [sub, arg, ...extra] = a.rest;
+  if ((sub === 'history' || sub === 'read') && arg !== undefined && arg.trim() === '') throw new ConfigError(`aio session ${sub}: the session key must not be empty or blank (bad_request: sessionKey)`);
   if (sub === 'history' && arg !== undefined && !extra.length) {
     const beforeStr = str(a, 'before');
     const before = beforeStr !== undefined ? Number(beforeStr) : undefined;
@@ -5216,7 +5223,7 @@ function listenErrorExit(e: CommandError, a?: CliArgs): number {
 async function tellCmd(a: CliArgs): Promise<number> {
   const [target, ...words] = a.rest;
   const line = words.join(' ').trim();
-  if (!target || !line) throw new ConfigError('usage: aio tell <target> <line…> [--body <text>] [--from <session>] [--id <id>] [--kind problem] [--json]');
+  if (!target || !target.trim() || !line) throw new ConfigError('usage: aio tell <target> <line…> [--body <text>] [--from <session>] [--id <id>] [--kind problem] [--json]');
   const letterKind = str(a, 'kind');
   if (letterKind !== undefined) {
     if (!(LETTER_KINDS as readonly string[]).includes(letterKind)) {
@@ -5311,7 +5318,7 @@ export function retireLine(r: SessionRetireAnswer): string {
 async function askCmd(a: CliArgs): Promise<number> {
   const [target, ...words] = a.rest;
   const line = words.join(' ').trim();
-  if (!target || !line) throw new ConfigError('usage: aio ask <target> <line…> [--body <text>] [--from <session>] [--waiter <person|session>] [--id <id>] [--json]');
+  if (!target || !target.trim() || !line) throw new ConfigError('usage: aio ask <target> <line…> [--body <text>] [--from <session>] [--waiter <person|session>] [--id <id>] [--json]');
   const hopStr = str(a, 'hop');
   const hop = hopStr !== undefined ? Number(hopStr) : undefined;
   if (hop !== undefined && (!Number.isInteger(hop) || hop < 0)) throw new ConfigError('--hop must be a non-negative integer');
@@ -6847,7 +6854,7 @@ export function formatExplainNotes(r: ExplainResult): string[] {
 
 async function explain(a: CliArgs): Promise<number> {
   const id = a.rest[0];
-  if (!id) throw new ConfigError('usage: aio explain <inputId | operationId> [--chain]');
+  if (id === undefined || id.trim() === '') throw new ConfigError('usage: aio explain <inputId | operationId> [--chain]');
   const client = await hostClient(a);
   try {
     const r = await client.explain(id, a.values.chain === true ? { chain: true } : {});
@@ -7027,7 +7034,9 @@ async function consoleLink(a: CliArgs): Promise<number> {
 
 /** `--session`, else the config's local session (as `aio input`). */
 async function sessionOf(a: CliArgs): Promise<string> {
-  return str(a, 'session') ?? (await configAsync(a, { channels: false })).local.session;
+  const key = str(a, 'session') ?? (await configAsync(a, { channels: false })).local.session;
+  if (key.trim() === '') throw new ConfigError('--session must not be empty or blank (bad_request: sessionKey)');
+  return key;
 }
 
 /** A refusal the CLI's way: the code first on stderr (a script reads the first word), then the exit code. */

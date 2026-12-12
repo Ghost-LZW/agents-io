@@ -726,8 +726,8 @@ export class LocalClient {
    * true); `opId` (default: none) makes a retry answer the first. A refusal throws a `CommandError`
    * with its code and `detail`.
    */
-  async archive(sessionKey: string, archived = true, opId?: string, o: { close?: boolean; force?: boolean } = {}): Promise<SessionArchiveAnswer> {
-    const r = (await this.request({ type: 'session.archive', sessionKey, archived, ...(opId !== undefined ? { opId } : {}), ...(o.close !== undefined ? { close: o.close } : {}), ...(o.force ? { force: true } : {}) })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+  async archive(sessionKey: string, archived = true, opId?: string, o: { close?: boolean; force?: boolean; keyEmpty?: boolean } = {}): Promise<SessionArchiveAnswer> {
+    const r = (await this.request({ type: 'session.archive', sessionKey, archived, ...(opId !== undefined ? { opId } : {}), ...(o.close !== undefined ? { close: o.close } : {}), ...(o.force ? { force: true } : {}), ...(o.keyEmpty ? { keyEmpty: true } : {}) })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
     if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
     return r.value as SessionArchiveAnswer;
   }
@@ -970,8 +970,8 @@ export class LocalClient {
    * (`session.close`, feature `session.close`): `force` stops a running turn first and closes over typed text. A
    * refusal throws a `CommandError` with its code and `detail`.
    */
-  async closeSession(sessionKey: string, o: { force?: boolean } = {}): Promise<SessionCloseAnswer> {
-    const r = (await this.request({ type: 'session.close', sessionKey, ...(o.force ? { force: true } : {}) })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+  async closeSession(sessionKey: string, o: { force?: boolean; keyEmpty?: boolean } = {}): Promise<SessionCloseAnswer> {
+    const r = (await this.request({ type: 'session.close', sessionKey, ...(o.force ? { force: true } : {}), ...(o.keyEmpty ? { keyEmpty: true } : {}) })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
     if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
     return r.value as SessionCloseAnswer;
   }
