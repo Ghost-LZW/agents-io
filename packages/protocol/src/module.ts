@@ -1352,6 +1352,7 @@ export interface KernelContext {
    * notices. Enforces ID-10 origin checks for external modules (requires owner standing via `ownerBy`).
    */
   readonly notices?: {
+    deliverLetter?(eventId: string, text: string): void;
     read(origin: Origin, opts?: { all?: boolean; after?: number; limit?: number }): Promise<{ ok: true; value: NoticesReadResult } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
     /** Read notices across all owner feed groups (`ownerFeedGroups()`), ordered by `seq` ascending, each tagged with its group (`person`). */
     readGroups?(origin: Origin, opts?: { all?: boolean; after?: number; limit?: number }): Promise<{ ok: true; value: OwnerGroupsNoticesReadResult } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;

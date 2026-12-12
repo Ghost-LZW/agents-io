@@ -2806,6 +2806,10 @@ export class Gateway {
       noticesReadGroups: async (origin, opts) =>
         gw().noticesReadOwnerGroups(origin, opts) as Awaited<ReturnType<NonNullable<KernelBackend['noticesReadGroups']>>>,
       noticesAck: async (origin, opts) => gw().noticesAckOwner(origin, opts) as Awaited<ReturnType<KernelBackend['noticesAck']>>,
+      deliverLetter: (eventId, text) => gw().feedDeliverer.onOwnerNotice({
+        seq: 0, at: Date.now(), wait: null, source: 'notice', eventId, event: 'notice', child: '', final: false, read: false,
+        block: { event: 'notice', code: 'mail', text },
+      }, { syntheticNoInbox: true }),
       onNoticeChange: (origin, fn) => gw().onOwnerNotice(origin, fn),
       onNoticeGroupChange: (origin, fn) => gw().onOwnerGroupNotice(origin, fn),
       deliveriesList: async (origin, opts) => gw().deliveriesList(opts ?? {}, origin) as Awaited<ReturnType<KernelBackend['deliveriesList']>>,

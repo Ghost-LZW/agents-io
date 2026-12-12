@@ -138,7 +138,10 @@ export class Mailbox implements MailboxCore {
   async start(): Promise<void> {
     this.adapter.bind(this);
     this.store.pruneLetters(this.now() - this.settings.keepDays * 86_400_000);
-    for (const pal of this.store.pals()) this.discardOrphans(pal);
+    for (const pal of this.store.pals()) {
+      this.discardOrphans(pal);
+      if (pal.state === 'request') this.announcePair(pal);
+    }
     if (this.isOn()) await this.on();
     restoreEach(
       this.store.lettersInPhase('received'),
@@ -840,6 +843,7 @@ export class Mailbox implements MailboxCore {
     this.store.dropOutbox(pal.id);
     this.stopPoller(pal.id);
     this.notifyPal(pal, true);
+    this.announcePair(pal);
     const answer: PairAnswer = { v: 1, request: pal.request!, token: theirs, me: this.card(), addrs: this.addrs(), state: 'pending' };
     return { status: 202, body: answer };
   }
@@ -1368,6 +1372,16 @@ export class Mailbox implements MailboxCore {
       at: l.at,
       ...(l.draft ? { draft: l.draft.text } : {}),
     };
+  }
+
+  private announcePair(pal: PalRow): void {
+    if (!pal.request) return;
+    try {
+      this.kernel.notices?.deliverLetter?.(`pair:${pal.id}:${pal.request}`,
+        `Pair request (${pal.mode} mode) from ${pal.name} (${pal.mailboxId})${pal.bio ? `: ${pal.bio}` : ''} · aio mail pals`);
+    } catch {
+      this.kernel.log('warn', 'mailbox: could not route pairing notice');
+    }
   }
 
   private notifyPal(p: PalRow, waits = false): void {

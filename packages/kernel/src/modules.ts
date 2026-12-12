@@ -1269,6 +1269,7 @@ export interface KernelBackend {
   noticesReadGroups?(origin: Origin, opts?: { all?: boolean; after?: number; limit?: number }): Promise<{ ok: true; value: OwnerGroupsNoticesReadResult } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.notices.ack`: ack rows in the owner's (or specified owner group's) durable feed. */
   noticesAck(origin: Origin, opts: { upTo?: number; seq?: number; person?: string }): Promise<{ ok: true; value: { acked: number; unread: number } } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  deliverLetter?(eventId: string, text: string): void;
   /** `KernelContext.notices.onChange`: subscribe to new rows and read transitions in the owner's durable feed. */
   onNoticeChange(origin: Origin, fn: (notice: WaitNotice) => void): () => void;
   /** `KernelContext.notices.onGroupChange`: subscribe to new rows and read transitions across all owner feed groups. */
@@ -1876,6 +1877,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
       },
     },
     notices: {
+      ...(builtin ? { deliverLetter: (eventId: string, text: string) => live().deliverLetter?.(`${id}:${eventId}`, text) } : {}),
       read: async (origin, opts) => {
         if (!isObject(origin)) throw new Error(`module ${id}: notices.read takes the caller's origin`);
         if (!builtin) {

@@ -2713,7 +2713,7 @@ export class FeedDeliverer {
   private classifyNotice(notice: WaitNotice, opts?: OwnerNoticeDeliveryOptions): FeedDeliveryCategory | undefined {
     const b = notice.block;
     if (b.event === 'notice') {
-      if (b.code === 'tell') return 'letter';
+      if (b.code === 'tell' || b.code === 'mail') return 'letter';
       if (b.code === 'session.stalled') return 'stalled';
       if (b.code === 'turn.failed' || b.code === 'delivery_uncertain' || b.code === 'turn_cut') return 'failed';
       if (

@@ -3,7 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
 import { MailboxStore } from '@agents-io/channel-mailbox';
 import { cli } from './cli-helpers.js';
-import { daemon, type World } from './helpers.js';
+import { daemon, until, type World } from './helpers.js';
 import { mcpCall, mcpTools } from './output-tools-helpers.js';
 
 /*
@@ -61,6 +61,29 @@ async function untilAsync<T>(get: () => Promise<T | undefined | false>, ms = 15_
 const read = async (w: World, thread: string) => (await json<{ letters: Letter[] }>(w, 'read', thread)).letters;
 
 describe('aio mail: two daemons on one machine', () => {
+  it('routes incoming pair requests through letter channels without a second inbox notice', async () => {
+    const raw = { ...listen().raw, rules: [{
+      id: 'owner-letters', on: ['letter'], steps: [
+        { target: { kind: 'inbox' }, standing: 'observe' },
+        { target: { kind: 'channel', channel: 'fake', account: 'default', conversationId: 'owner-dm' }, standing: 'observe' },
+      ],
+    }] };
+    const host = await daemon({ raw });
+    const peer = await daemon(listen());
+    await mail(peer, 'name', 'Maple');
+    const invite = await json<{ link: string }>(host, 'invite');
+    const joined = await json<{ request: string }>(peer, 'join', invite.link);
+    await until(() => host.chat.sent.length > 0);
+    expect(host.chat.sent).toHaveLength(1);
+    expect(host.chat.sent[0]!.route.conversationId).toBe('owner-dm');
+    expect(host.chat.sent[0]!.msg.text).toContain('Pair request (draft mode) from Maple');
+    expect((await (await host.client()).noticesRead({})).notices).toHaveLength(0);
+    await host.stop();
+    const restarted = await daemon({ raw, dir: host.dir });
+    expect((await mail(restarted, 'decline', joined.request)).code).toBe(0);
+    expect(restarted.chat.sent).toHaveLength(0);
+  });
+
   it('pair by invite link and one approve; a letter from the CLI; the receiver drafts in the pal session; the reply goes out with one command', async () => {
     const a = await daemon(listen());
     const b = await daemon(listen());

@@ -617,6 +617,12 @@ Sent by the module through `kernel.send` to `ownerRoute`, operation ids `mail:no
 
 ### 10.2 Cards
 
+For a pending pair request the mailbox store is the source of truth. The built-in module uses
+`kernel.notices.deliverLetter` to notify the channel destinations of `letter` rules without writing
+a second, wait-free inbox row. The event id includes the pal and request ids, so replaying pending
+requests at startup does not send another copy to the same destination. This channel notification
+is informational; decide the request through the mailbox CLI or an owner display.
+
 Action ids `aio:mail:<letter or request>:<action>`; only a click whose origin has the `owner` label
 counts (as `strangers.ts:232`); after a tap the card is edited to say who decided and what happened,
 and the same decision from the CLI edits it too. The first decision wins; a later one answers "already
