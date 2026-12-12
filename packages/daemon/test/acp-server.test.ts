@@ -132,6 +132,8 @@ describe('ACP server: sessions as ACP agents', () => {
       .connect(ndJsonStream(Writable.toWeb(child.stdin) as WritableStream<Uint8Array>, Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>));
     const init = await conn.agent.request(methods.agent.initialize, { protocolVersion: 1, clientCapabilities: {} });
     expect(init).toMatchObject({ protocolVersion: 1, agentCapabilities: { loadSession: true, promptCapabilities: { image: true, audio: false } }, agentInfo: { name: 'agents-io' }, authMethods: [] });
+    await expect(conn.agent.request(methods.agent.session.load, { sessionId: '  ', cwd: '/tmp', mcpServers: [] })).rejects.toMatchObject({ code: -32602 });
+    await expect(conn.agent.request(methods.agent.session.prompt, { sessionId: '', prompt: [{ type: 'text', text: 'hello' }] })).rejects.toMatchObject({ code: -32602 });
     const s = await conn.agent.request(methods.agent.session.new, { cwd: '/tmp', mcpServers: [] });
     expect(s.sessionId).toMatch(/^acp-server:zed:[0-9a-f-]{36}$/);
     const r = await conn.agent.request(methods.agent.session.prompt, { sessionId: s.sessionId, prompt: [{ type: 'text', text: 'hello there' }] });

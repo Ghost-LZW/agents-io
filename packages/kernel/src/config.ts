@@ -2,6 +2,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { Type, type Static, type TObject, type TSchema } from '@sinclair/typebox';
+import { blankSessionKeyField } from './session-key-check.js';
 import {
   APPOINTMENT_ID_PATTERN,
   AppointmentMaxRisk,
@@ -1714,6 +1715,9 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
   const envOwners = tenant ? [] : (env.AGENTS_IO_OWNERS ?? '').split(',').map((s) => s.trim()).filter(Boolean);
   const owners = [...(c.policy?.owners ?? []), ...envOwners];
   const ownerSessionKey = c.policy?.ownerSessionKey;
+  for (const [field, key] of Object.entries({ 'local.session': c.local?.session, 'policy.ownerSessionKey': ownerSessionKey, 'policy.defaultFrontSession': c.policy?.defaultFrontSession })) {
+    if (key !== undefined && !key.trim()) fail(`${field} must not be empty or blank`);
+  }
   // Off unless asked for (principle 2, decision 13: the default was true before 2026-10-11).
   const outputTools = c.outputTools ?? false;
   // The modules of this config: the registry's own, then the ones its `modules` entries loaded, where the entries are.
@@ -2564,6 +2568,8 @@ function checkTable(o: {
 }): void {
   let table: BindingTable | undefined;
   try {
+    const blank = blankSessionKeyField({ table: o.table }, 'bindings.put');
+    if (blank) fail(`${blank} must not be empty or blank`);
     checkIdentities(o.identities);
     table = configTable({
       defaultAgent: o.defaultAgent,

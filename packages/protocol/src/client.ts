@@ -636,9 +636,7 @@ export const ClientFrame = Type.Union([
     v: V,
     type: Type.Literal('session.archive'),
     id: Type.String(),
-    /** Never empty or blank (`bad_request`), unless `keyEmpty` (the way to put away a session created with the key ""). */
     sessionKey: Type.String(),
-    keyEmpty: Type.Optional(Type.Boolean()),
     archived: Type.Optional(Type.Boolean()),
     opId: Type.Optional(OpId),
     /**
@@ -1038,7 +1036,7 @@ export const ClientFrame = Type.Union([
    * `input_pending`, `herdr_unavailable`, `close_failed` (`detail.step`: `process` | `tab`),
    * `unreachable` (its machine is away: refused, never queued).
    */
-  Type.Object({ v: V, type: Type.Literal('session.close'), id: Type.String(), sessionKey: Type.String(), keyEmpty: Type.Optional(Type.Boolean()), force: Type.Optional(Type.Boolean()) }),
+  Type.Object({ v: V, type: Type.Literal('session.close'), id: Type.String(), sessionKey: Type.String(), force: Type.Optional(Type.Boolean()) }),
   /**
    * Open a hand-opened terminal agent's host session now (feature `session.adopt`, docs/design/
    * observe-only §15.2), idempotently: the host already follows every bound terminal as soon as it is

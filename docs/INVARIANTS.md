@@ -2248,6 +2248,13 @@
 - **测试**：标签 `#SI-12`；`packages/daemon/test/role-handover.test.ts`；`packages/protocol/test/aio-skill.test.ts`（技能文字写了角色地址与交接）。
 - **状态**：已覆盖。
 
+### SI-13 A supplied session key must contain a non-whitespace character
+
+- **承诺**：Omitting an optional key may select a default or generate a key. Supplying an empty or whitespace-only key must fail before opening a lane, recording a session or starting a turn. `aio doctor` reports legacy blank keys without changing them.
+- **实现**：`packages/kernel/src/session-key-check.ts`, `packages/kernel/src/gateway.ts`, `packages/kernel/src/modules.ts`, `packages/protocol/src/session-key-cli.ts`, `packages/daemon/src/cli.ts`.
+- **测试**：标签 `#SI-13`；`packages/daemon/test/empty-session-key.test.ts`, `console.test.ts`, `ag-ui.test.ts`.
+- **状态**：已覆盖。
+
 ---
 
 ## 14e. Feed Channel Delivery (FD)

@@ -163,7 +163,7 @@ export const acpServerModule: ModuleManifest<AcpServerConfig> = {
           lastRefusedLog = Date.now();
           return { ok: false, code: 'unauthorized', message: 'unknown client, or not its token' };
         }
-        if (h.session !== undefined && (typeof h.session !== 'string' || !h.session)) return { ok: false, code: 'invalid', message: 'session must be a session key' };
+        if (h.session !== undefined && (typeof h.session !== 'string' || !h.session.trim())) return { ok: false, code: 'invalid', message: 'session must be a non-blank session key' };
         const client = cfg.clients.find((x) => x.name === c.name)!;
         const link = new AcpLink(kernel, cfg, client, conn, prompts, h.session);
         links.add(link);
@@ -321,6 +321,7 @@ class AcpLink {
   }
 
   private async load(sessionId: string, cx: AgentContext): Promise<Record<string, never>> {
+    if (!sessionId.trim()) throw new RequestError(-32602, 'sessionId must not be empty or blank');
     if (!this.k.sessions.known(sessionId) || !mayRead(this.c, ENDPOINT, sessionId)) throw RequestError.sessionNotFound(sessionId);
     const had = this.sessions.get(sessionId);
     if (had) this.unbind(had, new RequestError(-32603, 'the session was loaded again'));
@@ -497,6 +498,7 @@ class AcpLink {
   }
 
   private async prompt(sessionId: string, blocks: ContentBlock[]): Promise<{ stopReason: 'end_turn' | 'cancelled' | 'refusal' | 'max_tokens' | 'max_turn_requests' }> {
+    if (!sessionId.trim()) throw new RequestError(-32602, 'sessionId must not be empty or blank');
     const b = this.bound(sessionId);
     try {
       if (!mayInput(this.c, ENDPOINT, b.key)) throw new PeerRefusal('forbidden', `session ${b.key} is not in your input scope`);
@@ -630,12 +632,12 @@ function readClientToken(path: string): string {
 /** `aio acp`: ACP on stdio, piped to the daemon's ACP server over its local socket. */
 async function acpCli(a: ModuleCliArgs): Promise<number> {
   try {
+    const session = typeof a.options.session === 'string' ? a.options.session : undefined;
     const client = typeof a.options.client === 'string' ? a.options.client : a.env.AIO_ACP_CLIENT;
     if (!client) throw new AcpCliError(2, 'acp: --client <name> is required (a client of acpServer.clients; or $AIO_ACP_CLIENT)');
     const file = typeof a.options['token-file'] === 'string' ? a.options['token-file'] : undefined;
     const token = file !== undefined ? readClientToken(file) : a.env.AIO_ACP_TOKEN;
     if (!token) throw new AcpCliError(2, 'acp: the client token: --token-file <path> (its acpServer.clients.<name>.tokenFile) or $AIO_ACP_TOKEN');
-    const session = typeof a.options.session === 'string' ? a.options.session : undefined;
     return await acpPipe({ socket: a.socket(), client, token, ...(session !== undefined ? { session } : {}), input: process.stdin, output: process.stdout });
   } catch (e) {
     if (e instanceof AcpCliError) {

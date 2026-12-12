@@ -58,6 +58,21 @@ function echo(seen: { k?: KernelContext; conns: ModuleConnection[] }): ModuleMan
 }
 
 describe('module.connect: a module takes a local socket connection', () => {
+  it('rejects blank session keys before handing off a connection or opening a lane', async () => {
+    const seen: { k?: KernelContext; conns: ModuleConnection[] } = { conns: [] };
+    const world = await daemon({ moduleRegistry: new ModuleRegistry([...builtinModules.modules, { manifest: echo(seen), origin: 'module' }], { fields: Object.fromEntries(builtinModules.fields) }) });
+    const client = await world.client();
+    for (const sessionKey of ['', '\t ']) {
+      const result = await client.exchange({ type: 'module.connect', module: 'echo', hello: { ok: true, sessionKey } });
+      expect(result).toMatchObject({ ok: false, error: { code: 'bad_request' } });
+      expect(seen.conns).toHaveLength(0);
+      await expect(async () => seen.k!.lanes.open(sessionKey)).rejects.toMatchObject({ code: 'bad_request' });
+      const origin = { kind: 'human' as const, principal: { id: 'me', labels: ['owner'] }, evidence: 'device_only' as const, via: 'local', adapter: 'local' };
+      expect(await world.gw.callMethod('session.create', { sessionKey, opId: 'create' }, origin)).toMatchObject({ ok: false, code: 'bad_request' });
+    }
+    expect(world.gw.sessions()).toEqual([]);
+  });
+
   it('accepted: the result first, then the module\'s values both ways (also what came before the answer); refused, it stays a client connection; after host.hello it is refused; an id no running module takes is unsupported', async () => {
     const seen: { k?: KernelContext; conns: ModuleConnection[] } = { conns: [] };
     const w = await daemon({ moduleRegistry: new ModuleRegistry([...builtinModules.modules, { manifest: echo(seen), origin: 'module' }], { fields: Object.fromEntries(builtinModules.fields) }) });

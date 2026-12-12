@@ -7,7 +7,7 @@ import { constants as osConstants, homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { retireAnswerLine, retireParkFields } from '@agents-io/protocol/lite';
+import { blankSessionArgument, retireAnswerLine, retireParkFields } from '@agents-io/protocol/lite';
 import type { HarnessSettingsSchema, ListenNextResult, MachineProvider, ProviderCandidate, SettingUse } from '@agents-io/protocol';
 import type { AppointedDecision, AppointedDecisionsListAnswer, AppointedDecisionsListQuery, Attention, BodyOf, ClientKeyBounds, ClientKeyScope, Decision, DeliveriesListAnswer, DeliveriesListQuery, DiffFilePatch, DispatchRecord, DispatchedQuery, FeedDelivery, ExplainResult, GitDiffScope, InputSource, IoEventKind, IoItemKind, IoRule, IoRuleCondition, IoRuleDraft, IoRuleKind, LetterKind, IoRuleStanding, IoRuleStep, IoRuleTarget, IoRuleTestSample, ItemsListAnswer, ItemsListQuery, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PaneStartupPolicy, PlacementMachine, RenderedMessage, ReplyRoute, RequestKind, RequestOverturnArgs, RequestOverturnResult, RequestRiskLevel, RequestsListAnswer, RouteExplanation, RulesListResult, RulesTestResult, RunEnded, RunStart, Preset, PresetsAnswer, RefTarget, SessionArchiveAnswer, SessionRetireAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView, SessionRenameAnswer, HostStatusAnswer, SessionRoleHandoverAnswer } from '@agents-io/protocol';
 // A command loads only what it uses: the static imports below are the light entries (`…/lite`: no
@@ -118,6 +118,7 @@ daemon
                                                                (read, update, or clear pane startup prompt policy for local or an agent)
 
 local ends (as the local principal)
+  aio doctor    [--json]                                              (list empty or blank session keys, including archived sessions)
   aio attach    [--session <key>] [--tier full|card|headline|final] [--from <seq>] [--verbose]
   aio tui       [--session <key>]                                   (the harness's own terminal UI on the session: Codex over unix, Claude Code)
   aio input     [--session <key>] [--mode queue|steer|interrupt] [--wait [--timeout 2m]] [--notify] [--input-id <id>] [--json] <text…>
@@ -314,7 +315,7 @@ local ends (as the local principal)
                                                                        --session: the owner retires (--done marks a parked one done) or parks a
                                                                        session by key; exit 0 retired, parked or handing off, 65
                                                                        handoff_required/children_running/unknown_recipient, 77 forbidden)
-  aio archive   <session key>… | --key-empty [--keep-open] [--force] [--dry-run]    (put sessions away: out of aio sessions and a display's list, never deleted;
+  aio archive   <session key>… [--keep-open] [--force] [--dry-run]    (put sessions away: out of aio sessions and a display's list, never deleted;
   aio unarchive <session key>… [--dry-run]                              unarchive, or a message to it, puts it back; 65 not_found, 77 not allowed;
                                                                        a session whose agent runs in a terminal: its agent ends (and a tab
                                                                        agents-io opened closes, a person's too once only its shell is left)
@@ -737,7 +738,6 @@ export function parseCli(argv: string[]): CliArgs {
         native: { type: 'boolean' },
         'keep-open': { type: 'boolean' },
         force: { type: 'boolean' },
-        'key-empty': { type: 'boolean' },
         under: { type: 'boolean' },
         before: { type: 'string' },
         'pane-required': { type: 'boolean' },
@@ -829,6 +829,8 @@ export function parseCli(argv: string[]): CliArgs {
   }
   const { values, positionals } = parsed;
   const [cmd = 'help', ...rest] = positionals;
+  const blank = blankSessionArgument(cmd, rest, values);
+  if (blank) throw new ConfigError(`${cmd}: ${blank} must not be empty or blank (bad_request: sessionKey)`);
   if (values.tier !== undefined && !TIERS.includes(values.tier)) throw new ConfigError(`--tier must be one of ${TIERS.join(', ')}`);
   if (values.from !== undefined && cmd !== 'tell' && cmd !== 'ask' && cmd !== 'presets' && cmd !== 'role' && !/^\d+$/.test(values.from)) throw new ConfigError(cmd === 'tail' ? '--from must be a cursor number' : '--from must be a seq number');
   if (values.mode !== undefined && !['queue', 'steer', 'interrupt'].includes(values.mode)) throw new ConfigError('--mode must be queue, steer or interrupt');
@@ -2229,6 +2231,21 @@ async function tui(a: CliArgs): Promise<number> {
   });
 }
 
+async function doctor(a: CliArgs): Promise<number> {
+  if (a.rest.length) throw new ConfigError('usage: aio doctor [--json]');
+  const client = await LocalClient.connect(await socketOf(a));
+  try {
+    const sessions = await client.sessions({ archived: 'include', includeChildren: true });
+    const invalidSessionKeys = sessions.filter((session) => !session.sessionKey.trim()).map((session) => session.sessionKey);
+    if (a.values.json) print({ invalidSessionKeys });
+    else if (!invalidSessionKeys.length) console.log('No blank session keys.');
+    else for (const key of invalidSessionKeys) console.log(`Blank session key: ${JSON.stringify(key)}`);
+    return invalidSessionKeys.length ? 1 : 0;
+  } finally {
+    client.close();
+  }
+}
+
 async function sessions(a: CliArgs): Promise<number> {
   if (a.values.past) return pastSessions(a);
   if (a.values.archived && a.values.all) throw new ConfigError('aio sessions: --archived or --all, not both');
@@ -3386,6 +3403,8 @@ async function runRulesCommand(argv: string[]): Promise<number> {
   }
   const values = parsed.values;
   const [, sub = 'list', ...rest] = parsed.positionals;
+  const blank = blankSessionArgument('rules', [], values);
+  if (blank) throw new ConfigError(`rules: ${blank} must not be empty or blank (sessionKey)`);
   const usage =
     'usage:\n' +
     '  aio rules [list] [--all] [--json]\n' +
@@ -4290,9 +4309,7 @@ async function fsCmd(a: CliArgs): Promise<number> {
  */
 async function archiveCmd(a: CliArgs, archived: boolean): Promise<number> {
   const name = archived ? 'archive' : 'unarchive';
-  const keyEmpty = a.values['key-empty'] === true;
-  const keys = keyEmpty ? [''] : a.rest.filter((k) => k.trim() !== '');
-  if (keyEmpty && a.rest.length) throw new ConfigError(`aio ${name} --key-empty: takes no session key (it names the session whose key is empty)`);
+  const keys = a.rest;
   if (!keys.length) throw new ConfigError(`aio ${name} <session key>… (aio sessions${archived ? '' : ' --archived'} lists them)`);
   const client = await LocalClient.connect(await socketOf(a));
   try {
@@ -4302,7 +4319,7 @@ async function archiveCmd(a: CliArgs, archived: boolean): Promise<number> {
     for (const key of keys) {
       try {
         // Feature `session.close`: archiving also closes the herdr tab agents-io opened for it, unless --keep-open.
-        const r = await client.archive(key, archived, undefined, { ...(archived ? { close: a.values['keep-open'] !== true, ...(a.values.force ? { force: true } : {}) } : {}), ...(keyEmpty ? { keyEmpty: true } : {}) });
+        const r = await client.archive(key, archived, undefined, { ...(archived ? { close: a.values['keep-open'] !== true, ...(a.values.force ? { force: true } : {}) } : {}) });
         answers.push(r);
         if (!a.values.json) console.log(r.archived ? `archived ${r.sessionKey} (aio unarchive ${r.sessionKey} puts it back; a message to it does too)${archiveCloseLine(r)}` : `unarchived ${r.sessionKey}`);
       } catch (e) {
@@ -4373,10 +4390,8 @@ function archiveCloseLine(r: SessionArchiveAnswer): string {
  * not allowed; 2 no key. The first failure's code when several keys are given.
  */
 async function closeCmd(a: CliArgs): Promise<number> {
-  const keyEmpty = a.values['key-empty'] === true;
-  const keys = keyEmpty ? [''] : a.rest.filter((k) => k.trim() !== '');
-  if (keyEmpty && a.rest.length) throw new ConfigError('aio close --key-empty: takes no session key (it names the session whose key is empty)');
-  if (!keys.length) throw new ConfigError('aio close <session key>… [--force] [--key-empty] (aio sessions lists them)');
+  const keys = a.rest;
+  if (!keys.length) throw new ConfigError('aio close <session key>… [--force] (aio sessions lists them)');
   const client = await LocalClient.connect(await socketOf(a));
   try {
     if (a.values['dry-run']) return await dryRunKeys(a, client, keys, 'close');
@@ -4384,7 +4399,7 @@ async function closeCmd(a: CliArgs): Promise<number> {
     const answers: unknown[] = [];
     for (const key of keys) {
       try {
-        const r = await client.closeSession(key, { ...(a.values.force ? { force: true } : {}), ...(keyEmpty ? { keyEmpty: true } : {}) });
+        const r = await client.closeSession(key, { ...(a.values.force ? { force: true } : {}) });
         answers.push(r);
         const where = r.pane ? `herdr ${r.pane.server && r.pane.server !== 'default' ? `${r.pane.server} ` : ''}${r.pane.id}` : 'its herdr tab';
         const kept = r.tab === 'kept';
@@ -4450,7 +4465,6 @@ function wholeOption(a: CliArgs, k: string, max?: number): number | undefined {
  */
 async function sessionCmd(a: CliArgs): Promise<number> {
   const [sub, arg, ...extra] = a.rest;
-  if ((sub === 'history' || sub === 'read') && arg !== undefined && arg.trim() === '') throw new ConfigError(`aio session ${sub}: the session key must not be empty or blank (bad_request: sessionKey)`);
   if (sub === 'history' && arg !== undefined && !extra.length) {
     const beforeStr = str(a, 'before');
     const before = beforeStr !== undefined ? Number(beforeStr) : undefined;
@@ -6773,6 +6787,7 @@ export function redispatchRequest(a: CliArgs): { cursor: number; agent?: string;
     if (['main', 'per-conversation', 'per-thread', 'topic'].includes(s)) session = s as SessionScope;
     else if (s.trimStart().startsWith('{')) session = json<SessionScope>(s, '--session');
     else session = { key: s };
+    if (session && typeof session === 'object' && 'key' in session && typeof session.key === 'string' && !session.key.trim()) throw new ConfigError('--session key must not be empty or blank');
   }
   const env = parseEnvPairs(list(a, 'env'));
   const cwd = str(a, 'cwd');
@@ -7611,7 +7626,7 @@ const skillCmd = async (a: CliArgs): Promise<number> =>
     ...(cliTenant ? { tenant: cliTenant } : {}),
   });
 
-const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, skill: skillCmd, attach, tui, input, new: newSession, models, providers: providersCmd, settings: settingsCmd, presets: presetsCmd, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, role: roleCmd, info: infoCmd, files: filesCmd, item: itemCmd, diff: diffCmd, git: gitCmd, fs: fsCmd, requests: requestsCmd, rules: rulesCmd, deliveries: deliveriesCmd, items: itemsCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, retire: retireCmd, listen: listenCmd, timer: timerCmd, timers: timersCmd, whoami: whoamiCmd, agents: agentsCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, status: statusCmd, machine: machineCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
+const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, doctor, tenant: tenantCmd, skill: skillCmd, attach, tui, input, new: newSession, models, providers: providersCmd, settings: settingsCmd, presets: presetsCmd, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, role: roleCmd, info: infoCmd, files: filesCmd, item: itemCmd, diff: diffCmd, git: gitCmd, fs: fsCmd, requests: requestsCmd, rules: rulesCmd, deliveries: deliveriesCmd, items: itemsCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, retire: retireCmd, listen: listenCmd, timer: timerCmd, timers: timersCmd, whoami: whoamiCmd, agents: agentsCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, status: statusCmd, machine: machineCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
 
 /** A command of the CLI's own (its help and the pointers to elsewhere included): known without loading any module. */
 export function isOwnCommand(name: string): boolean {
@@ -7697,6 +7712,7 @@ async function runModuleCommand(name: string, c: ModuleCliCommand, argv: string[
     return 0;
   }
   const positionals = parsed.positionals.slice(1);
+  if (typeof values.session === 'string' && !values.session.trim()) throw new ConfigError(`${name}: --session must not be empty or blank`);
   const a: CliArgs = { cmd: name, values, rest: positionals };
   const { loadConfig } = await import('./defaults.js');
   return c.run({ options: values, positionals, env: await cliEnv(), socket: () => socketWithout(a, process.env) ?? socketFrom(loadConfig, a, process.env) });

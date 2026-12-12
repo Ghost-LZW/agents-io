@@ -84,6 +84,12 @@ async function sse(res: Response, n: number): Promise<{ id: string; data: Record
 }
 
 describe('AG-UI endpoint: off by default, loopback, tokens, origins', () => {
+  it('refuses a blank thread before opening a session #SI-13', async () => {
+    const { url, w } = await world();
+    for (const key of ['', ' \t']) expect((await post(url, input(key), { authorization: `Bearer ${TOKENS.web}` })).status).toBe(400);
+    expect(w.gw.sessions()).toEqual([]);
+  });
+
   it('is off without agUi: nothing listens and hello does not advertise ag-ui; it listens on a loopback address only #SE-5', async () => {
     const off = await daemon();
     expect(off.gw.adminStatus().modules!.find((m) => m.id === 'ag-ui')).toEqual({ id: 'ag-ui', origin: 'builtin', enabled: false });

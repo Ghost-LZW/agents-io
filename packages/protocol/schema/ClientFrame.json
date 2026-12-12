@@ -1784,9 +1784,6 @@
         "sessionKey": {
           "type": "string"
         },
-        "keyEmpty": {
-          "type": "boolean"
-        },
         "archived": {
           "type": "boolean"
         },
@@ -3777,9 +3774,6 @@
         },
         "sessionKey": {
           "type": "string"
-        },
-        "keyEmpty": {
-          "type": "boolean"
         },
         "force": {
           "type": "boolean"

@@ -45,6 +45,7 @@ export function parseWatchSpec(tokens: string[], target: string, now = Date.now(
       kv.set(k, [t.slice(eq + 1), ...tokens.slice(i + 1)].join(' ').trim());
       break;
     }
+    if (k === 'session' && !t.slice(eq + 1).trim()) throw new WatchSpecError('session must not be empty or blank');
     kv.set(k, t.slice(eq + 1));
   }
   const known = new Set(['channel', 'account', 'conversation', 'kind', 'senders', 'keywords', 'mentions', 'self', 'mode', 'every', 'max', 'expires', 'id', 'note', 'session']);
@@ -78,7 +79,7 @@ export function parseWatchSpec(tokens: string[], target: string, now = Date.now(
       ...(kv.get('senders') ? { senders: list(kv.get('senders')!) } : {}),
     },
     ...(Object.keys(filter).length ? { filter } : {}),
-    target: { sessionKey: kv.get('session') || target },
+    target: { sessionKey: kv.get('session') ?? target },
     mode,
     ...(digest ? { digest } : {}),
     ...(kv.get('expires') ? { expiresAt: now + parseDuration(kv.get('expires')!) } : {}),

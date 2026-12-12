@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { blankSessionKeyField } from '../../kernel/src/session-key-check.js';
+import { exitCodeFor } from '../src/cli.js';
+import { cli } from './cli-helpers.js';
 import { daemon } from './helpers.js';
 
 const raw = () => ({
@@ -20,10 +22,10 @@ async function refusal(f: () => Promise<unknown>): Promise<{ code: string; messa
 }
 
 describe('an empty or blank session key is refused (bad_request, named field)', () => {
-  it('names the field in a raw frame', () => {
+  it('names the field in a raw frame #SI-13', () => {
     expect(blankSessionKeyField({ type: 'session.archive', sessionKey: '' })).toBe('sessionKey');
     expect(blankSessionKeyField({ type: 'session.archive', sessionKey: '  ' })).toBe('sessionKey');
-    expect(blankSessionKeyField({ type: 'session.archive', sessionKey: '', keyEmpty: true })).toBeUndefined();
+    expect(blankSessionKeyField({ type: 'session.archive', sessionKey: '', keyEmpty: true })).toBe('sessionKey');
     expect(blankSessionKeyField({ type: 'session.archive', sessionKey: ' ', keyEmpty: true })).toBe('sessionKey');
     expect(blankSessionKeyField({ type: 'input', sessionKey: 'a' })).toBeUndefined();
     expect(blankSessionKeyField({ type: 'command', command: { type: 'input', sessionKey: '' } })).toBe('command.sessionKey');
@@ -32,10 +34,37 @@ describe('an empty or blank session key is refused (bad_request, named field)', 
     expect(blankSessionKeyField({ type: 'session.retire', line: 'x' })).toBeUndefined();
   });
 
-  it('input, interrupt, archive, close, role, config, read, tell, ask are refused with bad_request; keyEmpty reaches the host for archive and close only', async () => {
+  it('returns CLI usage before connecting, even for a blank key late in a batch #SI-13', async () => {
+    for (const key of ['', '\t \u3000']) {
+      for (const args of [
+        ['input', '--session', key, '--mode', 'steer', 'hello'], ['attach', `--session=${key}`], ['stop', '--session', key],
+        ['new', '--by', key], ['tell', key, 'hello'], ['ask', 'valid', '--from', key, 'hello'], ['wait', '--child', key, 'list'],
+        ['rules', 'test', '--session', key], ['role', 'clear', key], ['session', 'read', key], ['archive', 'valid', key], ['close', key],
+      ]) {
+        await expect(cli([...args, '--socket', '/no/such/socket']), args.join(' ')).rejects.toSatisfy((error: unknown) => exitCodeFor(error) === 2 && /blank/.test(String(error)));
+      }
+    }
+  });
+
+  it('rejects commands and nested keys before creation or module handoff #SI-13', async () => {
     const w = await daemon({ raw: raw() });
     const c = await w.client();
-    for (const key of ['', '   ']) {
+    for (const key of ['', ' \t\u3000']) {
+      for (const frame of [
+        { type: 'session.create', opId: 'create', sessionKey: key },
+        { type: 'session.create', opId: 'create', dispatcher: { session: key } },
+        { type: 'session.archive', sessionKey: key, keyEmpty: true },
+        { type: 'session.close', sessionKey: key, keyEmpty: true },
+        { type: 'session.ask', target: 'valid', waiter: { session: key } },
+        { type: 'session.role.handover', to: key },
+        { type: 'module.connect', module: 'acp-server', hello: { session: key } },
+        { type: 'module.connect', module: 'example', hello: { op: 'create', sessionKey: key } },
+        { type: 'watch.add', watch: { target: { sessionKey: key } } },
+        { type: 'listen.add', children: ['valid', key] },
+        { type: 'schedule.put', schedule: { target: { sessionKey: key } } },
+        { type: 'bindings.put', table: { bindings: [{ session: { key } }] } },
+        { type: 'rules.add', rule: { steps: [{ target: { sessionKey: key } }] } },
+      ]) expect(await c.exchange(frame), frame.type).toMatchObject({ ok: false, error: { code: 'bad_request' } });
       for (const [name, f] of [
         ['input', () => c.input(key, 'hello', 'steer')],
         ['archive', () => c.archive(key)],
@@ -47,10 +76,34 @@ describe('an empty or blank session key is refused (bad_request, named field)', 
       }
     }
     expect(w.gw.sessions().map((s) => s.sessionKey)).toEqual([]);
-    // The escape passes the check: the host answers about the session ("" is not one: not_found), not bad_request.
-    const e = await refusal(() => c.archive('', true, undefined, { keyEmpty: true }));
-    expect(e !== 'accepted' && e.code).toBe('not_found');
-    const e2 = await refusal(() => c.closeSession('', { keyEmpty: true }));
-    expect(e2 !== 'accepted' && e2.code).not.toBe('bad_request');
+    expect(w.gw.hub.log.sessions()).toEqual([]);
+  });
+
+  it('validates session-token calls before defaulting a target or scheduling work #SI-13', async () => {
+    const world = await daemon({ raw: raw() });
+    const client = await world.client();
+    await client.input('worker', 'hello');
+    const { token } = world.gw.sessionTokens.mint({ hostId: 'h_aaaaaaaaaaaaaaaa', sessionKey: 'worker', agent: 'coder', machineId: null, bid: null });
+    const context = { machineId: null };
+    expect(await world.gw.handleSessionRpc(token, 'listen.add', { target: '  ' }, context)).toMatchObject({ ok: false, code: 'bad_request', detail: { fields: ['target'] } });
+    expect(await world.gw.handleSessionRpc(token, 'schedule.put', { schedule: { target: { sessionKey: '' } } }, context)).toMatchObject({ ok: false, code: 'bad_request', detail: { fields: ['schedule.target.sessionKey'] } });
+    expect(world.gw.sessions().map((session) => session.sessionKey)).toEqual(['worker']);
+  });
+
+  it('doctor lists archived legacy keys without touching their logs #SI-13 #PL-11', async () => {
+    const world = await daemon({ raw: raw() });
+    const args = ['doctor', '--socket', world.config.socketPath, '--json'];
+    expect((await cli(args)).code).toBe(0);
+    const log = world.gw.hub.log;
+    const keys = ['', '  ', 'valid'];
+    for (const key of keys) log.append(key, {
+      ts: Date.now(), harness: 'cc', level: 'primary', audience: 'status', durability: 'durable',
+      body: { t: 'session.archived', archived: true, by: 'me' },
+    });
+    const before = keys.map((key) => log.read(key, 0));
+    const result = await cli(args);
+    expect(result.code).toBe(1);
+    expect(JSON.parse(result.out)).toEqual({ invalidSessionKeys: ['', '  '] });
+    expect(keys.map((key) => log.read(key, 0))).toEqual(before);
   });
 });

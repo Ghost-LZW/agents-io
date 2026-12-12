@@ -1,3 +1,4 @@
+import { blankSessionKeyField } from './session-key-check.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { homedir, hostname as osHostname } from 'node:os';
@@ -4097,6 +4098,8 @@ export class Gateway {
    */
   async callMethod(name: string, params: Record<string, unknown>, origin: Origin, signal?: AbortSignal): Promise<MethodAnswer> {
     if (!methodEntry(name)) return fail('unknown_method', `${name} is not a method of this daemon`);
+    const blank = blankSessionKeyField(params, name);
+    if (blank) return refusal('bad_request', `${blank} must not be empty or blank`, { fields: [blank] });
     const p = parseClientFrame({ ...params, v: PROTOCOL_VERSION, type: name, id: 'call' });
     if (!p.ok) return fail('invalid_frame', p.error);
     try {
@@ -4676,6 +4679,7 @@ export class Gateway {
 
   /** `lane`, after a close of the key's previous lane finishes: one writer lane per key (LN-2). */
   async laneAfterClose(sessionKey: string, agentName?: string, launch?: SessionLaunch): Promise<Lane> {
+    if (!sessionKey.trim()) throw new LaneUnavailableError('bad_request', 'sessionKey must not be empty or blank');
     for (let c = this.closingLanes.get(sessionKey); c; c = this.closingLanes.get(sessionKey)) await c;
     if (
       !this.stopped &&
@@ -4781,6 +4785,7 @@ export class Gateway {
   }
 
   lane(sessionKey: string, agentName?: string, launch?: SessionLaunch): Lane {
+    if (!sessionKey.trim()) throw new LaneUnavailableError('bad_request', 'sessionKey must not be empty or blank');
     // Before the live-lane shortcut: a conflicting launch must not pass silently.
     let fresh: SessionLaunch | undefined;
     if (launch !== undefined) {
@@ -9404,10 +9409,9 @@ ${a.summary}` }],
    * `ts` is `archivedAt`; the index folds it), with `within` in the same transaction (an op's
    * receipt); the same state again writes nothing and answers what it is. Never a deletion.
    */
-  archiveSession(key: string, archived: boolean, origin: Origin, opts: { within?: (answer: Outcome, seq: number) => void; retention?: { reason: RetentionRule; why: string }; keyEmpty?: boolean } = {}): Outcome & { seq?: number } {
+  archiveSession(key: string, archived: boolean, origin: Origin, opts: { within?: (answer: Outcome, seq: number) => void; retention?: { reason: RetentionRule; why: string } } = {}): Outcome & { seq?: number } {
     if (this.stopped) return fail('stopped', 'daemon is stopping');
-    // `keyEmpty`: the way to put away a session created with the key "" before that was refused.
-    if (typeof key !== 'string' || (!key.trim() && !(opts.keyEmpty === true && key === ''))) return refusal('bad_request', 'sessionKey must not be empty or blank', { fields: ['sessionKey'] });
+    if (typeof key !== 'string' || !key.trim()) return refusal('bad_request', 'sessionKey must not be empty or blank', { fields: ['sessionKey'] });
     if (key.startsWith('run:')) return refusal('unsupported', `${key} is a task run's session; a run is listed by aio runs and ends by itself`, { sessionKey: key });
     // A key with only topic bookkeeping (a topic whose session never opened) is no session yet.
     if (!this.isOurSession(key) || !this.sessionExists(key)) return refusal('not_found', `no session ${key}`, { sessionKey: key });
@@ -9680,13 +9684,13 @@ ${a.summary}` }],
    * back and started it again in a new tab, which an old request must not end (`aio close` closes
    * it on purpose).
    */
-  async sessionArchive(args: { sessionKey: string; archived?: boolean; opId?: string; close?: boolean; force?: boolean; keyEmpty?: boolean }, origin: Origin): Promise<Outcome & { seq?: number; replayed?: true }> {
+  async sessionArchive(args: { sessionKey: string; archived?: boolean; opId?: string; close?: boolean; force?: boolean }, origin: Origin): Promise<Outcome & { seq?: number; replayed?: true }> {
     if (this.stopped) return fail('stopped', 'daemon is stopping');
     const archived = args.archived ?? true;
-    const opts = { ...(args.close !== undefined ? { close: args.close } : {}), ...(args.force ? { force: true } : {}), ...(args.keyEmpty ? { keyEmpty: true } : {}) };
-    if (args.opId === undefined) return this.withArchiveClose(this.archiveSession(args.sessionKey, archived, origin, { ...(args.keyEmpty ? { keyEmpty: true } : {}) }), args.sessionKey, archived, origin, opts);
+    const opts = { ...(args.close !== undefined ? { close: args.close } : {}), ...(args.force ? { force: true } : {}) };
+    if (args.opId === undefined) return this.withArchiveClose(this.archiveSession(args.sessionKey, archived, origin), args.sessionKey, archived, origin, opts);
     const r = await this.clientOps.run({ principal: origin.principal?.id ?? 'local', opId: args.opId, frameType: 'session.archive', sessionKey: args.sessionKey }, async (op) =>
-      this.archiveSession(args.sessionKey, archived, origin, { within: (answer, seq) => op.settle(answer, seq), ...(args.keyEmpty ? { keyEmpty: true } : {}) }),
+      this.archiveSession(args.sessionKey, archived, origin, { within: (answer, seq) => op.settle(answer, seq) }),
     );
     if (r.replayed) return r;
     return this.withArchiveClose(r, args.sessionKey, archived, origin, opts);
@@ -10138,7 +10142,7 @@ ${a.summary}` }],
     if (this.stopped) return fail('stopped', 'daemon is stopping');
     const old = typeof args.sessionKey === 'string' ? args.sessionKey : '';
     if (!this.ownerOrHost(origin, this.ownerPrincipals())) return refusal('forbidden', 'continuing a session on another harness is the owner\'s or a host\'s', { sessionKey: old });
-    if (!old || old.startsWith('run:')) return refusal('bad_request', `${old || '(none)'} is no session that can be continued`, { sessionKey: old });
+    if (!old.trim() || old.startsWith('run:')) return refusal('bad_request', `${old || '(none)'} is no session that can be continued`, { sessionKey: old });
     if (!this.isOurSession(old) || !this.sessionExists(old)) return refusal('not_found', `no session ${old}`, { sessionKey: old });
     if (this.retiring.has(old)) return refusal('already_retiring', `${old} is already handing off to ${this.retiring.get(old)!.to}`, { sessionKey: old });
     const place = this.placement(old);
@@ -10794,13 +10798,13 @@ ${a.summary}` }],
    * same way and keeps that tab (`tab: "kept"`, decision 68). Only while the session is archived now
    * (a message may have put it back meanwhile).
    */
-  async withArchiveClose<R extends Outcome>(r: R, key: string, archived: boolean, origin: Origin, o: { close?: boolean; force?: boolean; keyEmpty?: boolean }): Promise<R> {
+  async withArchiveClose<R extends Outcome>(r: R, key: string, archived: boolean, origin: Origin, o: { close?: boolean; force?: boolean }): Promise<R> {
     if (!r.ok || !archived || o.close === false || this.index.archivedAt(key) === undefined) return r;
     // A session whose agent never ran in a terminal: nothing to say (the answer is as before).
     if (!this.terminalBinding(key)) return r;
     let close: SessionArchiveClose;
     {
-      const c = await this.closeSession(key, { why: 'archive', ...(o.force ? { force: true } : {}), ...(o.keyEmpty ? { keyEmpty: true } : {}) }, origin);
+      const c = await this.closeSession(key, { why: 'archive', ...(o.force ? { force: true } : {}) }, origin);
       if (c.ok) {
         const v = c.value as SessionCloseAnswer;
         close = { state: v.state, ...(v.pane ? { pane: v.pane } : {}), ...(v.tab ? { tab: v.tab } : {}) };
@@ -10838,9 +10842,9 @@ ${a.summary}` }],
    * `unreachable` (its machine is away: never queued), and the executor's (`session_busy`,
    * `input_pending`, `herdr_unavailable`, `close_failed`).
    */
-  async closeSession(key: string, o: { force?: boolean; why?: 'close' | 'archive'; skipTokenRevoke?: boolean; keyEmpty?: boolean; keepRules?: boolean }, origin: Origin): Promise<Outcome> {
+  async closeSession(key: string, o: { force?: boolean; why?: 'close' | 'archive'; skipTokenRevoke?: boolean; keepRules?: boolean }, origin: Origin): Promise<Outcome> {
     if (this.stopped) return fail('stopped', 'daemon is stopping');
-    if (typeof key !== 'string' || (!key.trim() && !(o.keyEmpty === true && key === ''))) return refusal('bad_request', 'sessionKey must not be empty or blank', { fields: ['sessionKey'] });
+    if (typeof key !== 'string' || !key.trim()) return refusal('bad_request', 'sessionKey must not be empty or blank', { fields: ['sessionKey'] });
     if (key.startsWith('run:')) return refusal('unsupported', `${key} is a task run's session; it runs in no herdr tab`, { sessionKey: key, reason: 'headless' });
     if (!this.isOurSession(key) || !this.sessionExists(key)) return refusal('not_found', `no session ${key}`, { sessionKey: key });
     const owners = this.ownerPrincipals();
@@ -10870,8 +10874,8 @@ ${a.summary}` }],
   }
 
   /** The `session.close` frame (LocalHost). */
-  sessionClose(args: { sessionKey: string; force?: boolean; keyEmpty?: boolean }, origin: Origin): Promise<Outcome> {
-    return this.closeSession(args.sessionKey, { why: 'close', ...(args.force ? { force: true } : {}), ...(args.keyEmpty ? { keyEmpty: true } : {}) }, origin);
+  sessionClose(args: { sessionKey: string; force?: boolean }, origin: Origin): Promise<Outcome> {
+    return this.closeSession(args.sessionKey, { why: 'close', ...(args.force ? { force: true } : {}) }, origin);
   }
 
   /** What retiring a session acts as when the session itself asked (PL-13): the daemon, on the session's word. */
@@ -14356,6 +14360,8 @@ ${a.summary}` }],
     if (this.stopped) return { ok: false, code: 'host_unreachable', message: 'daemon is stopping', retryable: true };
     const who = this.callerOf(auth, ctx);
     if (!who.ok) return who;
+    const blank = blankSessionKeyField(body, op);
+    if (blank) return refusal('bad_request', `${blank} must not be empty or blank`, { fields: [blank] });
     return this.serveSessionRpc(who.caller, op, body, ctx);
   }
 
@@ -14406,7 +14412,7 @@ ${a.summary}` }],
 
     const as = req.as!;
     const S = as.session;
-    if (!S) {
+    if (typeof S !== 'string' || !S.trim()) {
       return { ok: false, code: 'bad_request', message: 'witnessed session RPC requires a non-empty session', retryable: false };
     }
     // The process proves itself (`as`) on its machine: a session of a module's agent, or one placed there that a
@@ -16395,6 +16401,7 @@ ${a.summary}` }],
    * interrupt with an op id, PR-3): its answer is kept with the event that decides it.
    */
   async command(cmd: ClientCommand, origin: Origin, op?: Op): Promise<Outcome> {
+    if (!cmd.sessionKey?.trim()) return refusal('bad_request', 'sessionKey must not be empty or blank', { fields: ['sessionKey'] });
     if (this.stopped) return fail('stopped', 'gateway is stopping');
     // CK-3 defense-in-depth: a scoped client key may only issue commands against sessions it created and still holds.
     const cmdClientId = clientKeyIdOfOrigin(origin);
@@ -17449,6 +17456,8 @@ ${a.summary}` }],
     opts?: { onSessionReady?: (sessionKey: string) => void },
   ): Promise<Outcome> {
     if (this.stopped) return Promise.resolve(fail('stopped', 'daemon is stopping'));
+    const blank = blankSessionKeyField(args, 'session.create');
+    if (blank) return Promise.resolve(refusal('bad_request', `${blank} must not be empty or blank`, { fields: [blank] }));
     const principal = origin.principal?.id ?? 'local';
     return this.clientOps.run({ principal, opId: args.opId, frameType: 'session.create', sessionKey: '' }, () => this.createOnce(args, origin, principal, opts), CREATE_UNDECIDED);
   }
