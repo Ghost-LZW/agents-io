@@ -16,7 +16,7 @@ import { READ_PAGE_LIMIT_MAX } from './constants.js';
  * `d_…` ref). A hosted session needs no machine: the host knows where it runs.
  */
 export const RefTarget = Type.Union([
-  Type.Object({ session: Type.String({ minLength: 1, maxLength: 512 }) }),
+  Type.Object({ session: Type.String({ maxLength: 512 }) }),
   Type.Object({ machine: Type.String({ minLength: 1, maxLength: 128 }), kind: Type.String({ minLength: 1, maxLength: 64 }), nativeId: Type.String({ minLength: 1, maxLength: 256 }) }),
   Type.Object({ machine: Type.String({ minLength: 1, maxLength: 128 }), pane: Type.Object({ server: Type.Optional(Type.String({ maxLength: 256 })), id: Type.String({ minLength: 1, maxLength: 256 }) }) }),
   Type.Object({ machine: Type.String({ minLength: 1, maxLength: 128 }), observed: Type.String({ minLength: 1, maxLength: 128 }) }),

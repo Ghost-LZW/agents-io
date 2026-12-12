@@ -1145,7 +1145,7 @@ $ aio exec models clear      # 去掉
 
 ### 4.25 把会话收起来（归档）与放回去（feature `session.archive`；INVARIANTS PL-11）
 
-Session keys cannot be empty or whitespace-only. Omit an optional key to use the default. An explicit blank is a usage error, including in an archive or close batch; `--key-empty` no longer bypasses validation. `aio doctor` lists legacy blank keys without changing them, including archived sessions. It exits 1 if any are found, otherwise 0. `aio doctor --json` returns `{ "invalidSessionKeys": [...] }`.
+New session keys and input targets cannot be empty or whitespace-only. Omit an optional key to use the default; an explicit blank `--session` is a usage error. Existing blank keys remain readable and listable. The owner can use the exact positional key, e.g. `aio archive ''` or `aio close '  '` (two spaces). `aio doctor` lists legacy blank keys and their archive commands without changing them, including archived sessions. It exits 1 if any are found, otherwise 0. `aio doctor --json` returns `{ "invalidSessionKeys": [...] }`.
 
 显示端的会话列表会被做完的对话与脚本跑出来的会话塞满。原先唯一的办法是不看它们；现在一个人可以把一个会话**收起来**，他用它的每个地方（显示端、`aio sessions`、聊天）一起不再列它，之后再**放回去**。收起来从不是删除：会话的日志、索引里的行、harness 自己的会话文件都留着，`sessions.past` 照样列它（标出来）。
 

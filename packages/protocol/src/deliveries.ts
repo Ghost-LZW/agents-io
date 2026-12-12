@@ -76,7 +76,7 @@ export { DELIVERIES_LIMIT_DEFAULT, DELIVERIES_LIMIT_MAX } from './constants.js';
 
 export const DeliveriesListQueryFields = {
   itemKey: Type.Optional(Type.String({ minLength: 1 })),
-  sessionKey: Type.Optional(Type.String({ minLength: 1 })),
+  sessionKey: Type.Optional(Type.String()),
   requestId: Type.Optional(Type.String({ minLength: 1 })),
   noticeSeq: Type.Optional(Type.Integer({ minimum: 0 })),
   limit: Type.Optional(Type.Integer({ minimum: 1, maximum: DELIVERIES_LIMIT_MAX })),

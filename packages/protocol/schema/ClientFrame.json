@@ -1079,7 +1079,6 @@
           "type": "string"
         },
         "sessionKey": {
-          "minLength": 1,
           "type": "string"
         }
       }
@@ -1603,7 +1602,6 @@
           "type": "string"
         },
         "sessionKey": {
-          "minLength": 1,
           "type": "string"
         }
       }
@@ -1983,7 +1981,6 @@
               "type": "string"
             },
             "sessionKey": {
-              "minLength": 1,
               "type": "string"
             }
           }
@@ -2052,7 +2049,6 @@
           "type": "string"
         },
         "sessionKey": {
-          "minLength": 1,
           "type": "string"
         },
         "turnId": {
@@ -2085,7 +2081,6 @@
           "type": "string"
         },
         "sessionKey": {
-          "minLength": 1,
           "type": "string"
         },
         "itemId": {
@@ -2138,7 +2133,6 @@
           "type": "string"
         },
         "sessionKey": {
-          "minLength": 1,
           "type": "string"
         },
         "itemId": {
@@ -2196,7 +2190,6 @@
           "type": "string"
         },
         "sessionKey": {
-          "minLength": 1,
           "type": "string"
         },
         "itemId": {
@@ -2238,7 +2231,6 @@
           "type": "string"
         },
         "sessionKey": {
-          "minLength": 1,
           "type": "string"
         },
         "path": {
@@ -2289,7 +2281,6 @@
           "type": "string"
         },
         "sessionKey": {
-          "minLength": 1,
           "type": "string"
         },
         "includeParked": {
@@ -2497,7 +2488,6 @@
           "type": "string"
         },
         "sessionKey": {
-          "minLength": 1,
           "type": "string"
         },
         "appointmentId": {
@@ -2505,7 +2495,6 @@
           "type": "string"
         },
         "delegateSessionKey": {
-          "minLength": 1,
           "type": "string"
         },
         "since": {
@@ -3513,7 +3502,6 @@
           "type": "string"
         },
         "sessionKey": {
-          "minLength": 1,
           "type": "string"
         },
         "limit": {
@@ -3551,7 +3539,6 @@
           "type": "string"
         },
         "sessionKey": {
-          "minLength": 1,
           "type": "string"
         },
         "path": {
@@ -3614,7 +3601,6 @@
           "type": "string"
         },
         "sessionKey": {
-          "minLength": 1,
           "type": "string"
         },
         "path": {
@@ -3660,7 +3646,6 @@
           "type": "string"
         },
         "sessionKey": {
-          "minLength": 1,
           "type": "string"
         },
         "path": {
@@ -3714,7 +3699,6 @@
           "type": "string"
         },
         "sessionKey": {
-          "minLength": 1,
           "type": "string"
         },
         "query": {
@@ -3860,7 +3844,6 @@
           "type": "string"
         },
         "sessionKey": {
-          "minLength": 1,
           "type": "string"
         },
         "before": {
@@ -3927,7 +3910,6 @@
               ],
               "properties": {
                 "session": {
-                  "minLength": 1,
                   "maxLength": 512,
                   "type": "string"
                 }
@@ -4474,7 +4456,6 @@
           "type": "string"
         },
         "target": {
-          "minLength": 1,
           "maxLength": 512,
           "type": "string"
         },
@@ -4747,7 +4728,6 @@
           "type": "string"
         },
         "target": {
-          "minLength": 1,
           "maxLength": 512,
           "type": "string"
         },
@@ -5414,7 +5394,6 @@
           "type": "string"
         },
         "sessionKey": {
-          "minLength": 1,
           "type": "string"
         },
         "requestId": {
@@ -5546,7 +5525,6 @@
           }
         },
         "sessionKey": {
-          "minLength": 1,
           "type": "string"
         },
         "addressee": {

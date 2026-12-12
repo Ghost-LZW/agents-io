@@ -1461,11 +1461,11 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
     return k;
   };
   const flag = (name: string) => `module:${id}:${name}`;
-  const text = (v: unknown, what: string): string => {
+  const text = (v: unknown, what = 'sessionKey'): string => {
     if (typeof v !== 'string') throw new Error(`module ${id}: ${what} must be a string`);
     return v;
   };
-  const keyOf = (value: unknown, what = 'sessionKey'): string => {
+  const writeKey = (value: unknown, what = 'sessionKey'): string => {
     const key = text(value, what);
     if (!key.trim()) throw Object.assign(new Error(`module ${id}: ${what} must not be empty or blank`), { code: 'bad_request' });
     return key;
@@ -1475,19 +1475,19 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
     if (blank) throw Object.assign(new Error(`module ${id}: ${operation}: ${blank} must not be empty or blank`), { code: 'bad_request' });
   };
   return {
-    ...(k.hasChecked ? { [EXTERNAL_HAS_CHECKED]: (sessionKey: string) => live().hasChecked!(keyOf(sessionKey)) } : {}),
+    ...(k.hasChecked ? { [EXTERNAL_HAS_CHECKED]: (sessionKey: string) => live().hasChecked!(text(sessionKey)) } : {}),
     id,
     log: (level, msg, data) => k.log(level, `module ${id}: ${msg}`, data),
     ...(k.reportRestoreFailure ? { reportRestoreFailure: (f: RestoreFailure) => live().reportRestoreFailure?.(f) } : {}),
-    events: (sessionKey, fromSeq) => live().events(keyOf(sessionKey), fromSeq ?? 0),
-    head: (sessionKey) => live().head(keyOf(sessionKey)),
+    events: (sessionKey, fromSeq) => live().events(text(sessionKey), fromSeq ?? 0),
+    head: (sessionKey) => live().head(text(sessionKey)),
     subscribe: (sessionKey, o) => {
       const fromSeq = o?.fromSeq;
       if (fromSeq !== undefined && (typeof fromSeq !== 'number' || !Number.isInteger(fromSeq) || fromSeq < 0)) throw new Error(`module ${id}: subscribe: fromSeq must be a seq (an integer, 0 or more)`);
-      return live().subscribe(keyOf(sessionKey, 'subscribe: sessionKey'), fromSeq);
+      return live().subscribe(text(sessionKey, 'subscribe: sessionKey'), fromSeq);
     },
     subscribeExternal: (sessionKey, o) => {
-      const key = keyOf(sessionKey, 'subscribeExternal: sessionKey');
+      const key = text(sessionKey, 'subscribeExternal: sessionKey');
       const fromSeq = o?.fromSeq ?? 0;
       if (typeof fromSeq !== 'number' || !Number.isInteger(fromSeq) || fromSeq < 0) throw new Error(`module ${id}: subscribeExternal: fromSeq must be a seq (an integer, 0 or more)`);
       const tail = o?.tail;
@@ -1521,7 +1521,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
       };
     },
     historyExternal: (sessionKey, o) => {
-      const key = keyOf(sessionKey, 'historyExternal: sessionKey');
+      const key = text(sessionKey, 'historyExternal: sessionKey');
       const before = o?.before;
       const limit = o?.limit;
       if (before !== undefined && (typeof before !== 'number' || !Number.isInteger(before) || before < 0)) {
@@ -1566,9 +1566,9 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
     ...(k.statSessionBlob && k.readSessionBlobChunk
       ? {
           sessionBlobs: {
-            stat: (sessionKey, ref) => live().statSessionBlob!(keyOf(sessionKey, 'sessionBlobs.stat: sessionKey'), text(ref, 'sessionBlobs.stat: ref')),
+            stat: (sessionKey, ref) => live().statSessionBlob!(text(sessionKey, 'sessionBlobs.stat: sessionKey'), text(ref, 'sessionBlobs.stat: ref')),
             readChunk: (sessionKey, ref, offset, length) => {
-              const key = keyOf(sessionKey, 'sessionBlobs.readChunk: sessionKey');
+              const key = text(sessionKey, 'sessionBlobs.readChunk: sessionKey');
               const r = text(ref, 'sessionBlobs.readChunk: ref');
               if (typeof offset !== 'number' || !Number.isInteger(offset) || offset < 0) {
                 throw new Error(`module ${id}: sessionBlobs.readChunk: offset must be a non-negative integer`);
@@ -1594,8 +1594,8 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         live()
           .sessions(opts?.includeChildren === true)
           .filter((s) => !isInternalStreamKey(s.sessionKey)),
-      known: (sessionKey) => !isInternalStreamKey(sessionKey) && live().knownSession(keyOf(sessionKey)),
-      agentOf: (sessionKey) => live().agentOf(keyOf(sessionKey)),
+      known: (sessionKey) => !isInternalStreamKey(sessionKey) && live().knownSession(text(sessionKey)),
+      agentOf: (sessionKey) => live().agentOf(text(sessionKey)),
       create: (args, origin) => {
         if (!isObject(args) || !nonEmpty((args as { opId?: unknown }).opId)) throw new Error(`module ${id}: sessions.create takes { opId, … }`);
         return live().createSession(args, origin);
@@ -1609,7 +1609,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         if (typeof archived !== 'boolean') throw new Error(`module ${id}: sessions.archive takes (sessionKey, archived: boolean, origin)`);
         if (!isObject(origin)) throw new Error(`module ${id}: sessions.archive takes the caller's origin`);
         const o = isObject(opts) ? opts : {};
-        return live().archiveSession(keyOf(sessionKey, 'sessions.archive: sessionKey'), archived, origin, { ...(typeof o.close === 'boolean' ? { close: o.close } : {}), ...(o.force === true ? { force: true } : {}) });
+        return live().archiveSession(text(sessionKey, 'sessions.archive: sessionKey'), archived, origin, { ...(typeof o.close === 'boolean' ? { close: o.close } : {}), ...(o.force === true ? { force: true } : {}) });
       },
       rename: async (sessionKey, title, origin, opts) => {
         if (title !== null && typeof title !== 'string') throw new Error(`module ${id}: sessions.rename takes (sessionKey, title: string | null, origin)`);
@@ -1619,7 +1619,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
           if (refused) throw new Error(`module ${id}: sessions.rename refused origin (${refused})`);
         }
         const o = isObject(opts) ? opts : {};
-        return live().renameSession(keyOf(sessionKey, 'sessions.rename: sessionKey'), title, origin, { ...(typeof o.opId === 'string' ? { opId: o.opId } : {}) });
+        return live().renameSession(writeKey(sessionKey, 'sessions.rename: sessionKey'), title, origin, { ...(typeof o.opId === 'string' ? { opId: o.opId } : {}) });
       },
       setUpstream: async (sessionKey, role, origin) => {
         if (!isObject(origin) || (role !== null && typeof role !== 'string')) throw new Error(`module ${id}: invalid sessions.setUpstream arguments`);
@@ -1627,7 +1627,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
           const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
           if (refused) throw new Error(`module ${id}: sessions.setUpstream refused origin (${refused})`);
         }
-        return live().setSessionUpstream?.(keyOf(sessionKey, 'sessions.setUpstream: sessionKey'), role, origin) ?? { ok: false, code: 'unsupported', message: 'cannot set upstream' };
+        return live().setSessionUpstream?.(writeKey(sessionKey, 'sessions.setUpstream: sessionKey'), role, origin) ?? { ok: false, code: 'unsupported', message: 'cannot set upstream' };
       },
       setRole: async (sessionKey, role, origin, opts) => {
         if (role !== null && typeof role !== 'string') throw new Error(`module ${id}: sessions.setRole takes (sessionKey, role: string | null, origin)`);
@@ -1639,7 +1639,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         const fn = live().setSessionRole;
         if (!fn) return { ok: false as const, code: 'unsupported', message: 'session roles are not supported by this host' };
         const o = isObject(opts) ? opts : {};
-        return fn.call(live(), keyOf(sessionKey, 'sessions.setRole: sessionKey'), role, origin, { ...(typeof o.opId === 'string' ? { opId: o.opId } : {}) });
+        return fn.call(live(), writeKey(sessionKey, 'sessions.setRole: sessionKey'), role, origin, { ...(typeof o.opId === 'string' ? { opId: o.opId } : {}) });
       },
       info: async (q, origin) => {
         if (!isObject(q)) throw new Error(`module ${id}: sessions.info takes ({ sessionKey } | { machine, kind, nativeId }, origin)`);
@@ -1648,7 +1648,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
           const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
           if (refused) throw new Error(`module ${id}: sessions.info refused origin (${refused})`);
         }
-        if ('sessionKey' in q) keyOf(q.sessionKey);
+        if ('sessionKey' in q) text(q.sessionKey);
         return live().sessionInfoQuery(q as SessionInfoQuery, origin);
       },
       files: async (sessionKey, origin, opts) => {
@@ -1658,7 +1658,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
           if (refused) throw new Error(`module ${id}: sessions.files refused origin (${refused})`);
         }
         const o = isObject(opts) && typeof opts.turnId === 'string' && opts.turnId ? { turnId: opts.turnId } : undefined;
-        return live().sessionFiles(keyOf(sessionKey, 'sessions.files: sessionKey'), origin, o);
+        return live().sessionFiles(text(sessionKey, 'sessions.files: sessionKey'), origin, o);
       },
       itemDiff: async (q, origin) => {
         if (!isObject(q)) throw new Error(`module ${id}: sessions.itemDiff takes (query, origin)`);
@@ -1667,7 +1667,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
           const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
           if (refused) throw new Error(`module ${id}: sessions.itemDiff refused origin (${refused})`);
         }
-        if ('sessionKey' in q) keyOf(q.sessionKey);
+        if ('sessionKey' in q) text(q.sessionKey);
         return live().sessionItemDiff(q as SessionItemDiffQuery, origin);
       },
       diffFile: async (q, origin) => {
@@ -1677,7 +1677,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
           const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
           if (refused) throw new Error(`module ${id}: sessions.diffFile refused origin (${refused})`);
         }
-        if ('sessionKey' in q) keyOf(q.sessionKey);
+        if ('sessionKey' in q) text(q.sessionKey);
         return live().sessionDiffFile(q as SessionDiffFileQuery, origin);
       },
       gitStatus: async (q, origin) => {
@@ -1687,7 +1687,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
           const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
           if (refused) throw new Error(`module ${id}: sessions.gitStatus refused origin (${refused})`);
         }
-        if ('sessionKey' in q) keyOf(q.sessionKey);
+        if ('sessionKey' in q) text(q.sessionKey);
         return live().sessionGitStatus(q as SessionGitStatusQuery, origin);
       },
       gitDiff: async (q, origin) => {
@@ -1697,7 +1697,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
           const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
           if (refused) throw new Error(`module ${id}: sessions.gitDiff refused origin (${refused})`);
         }
-        if ('sessionKey' in q) keyOf(q.sessionKey);
+        if ('sessionKey' in q) text(q.sessionKey);
         return live().sessionGitDiff(q as SessionGitDiffQuery, origin);
       },
       fsList: async (q, origin) => {
@@ -1707,7 +1707,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
           const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
           if (refused) throw new Error(`module ${id}: sessions.fsList refused origin (${refused})`);
         }
-        if ('sessionKey' in q) keyOf(q.sessionKey);
+        if ('sessionKey' in q) text(q.sessionKey);
         return live().sessionFsList(q as SessionFsListQuery, origin);
       },
       fsRead: async (q, origin) => {
@@ -1717,7 +1717,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
           const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
           if (refused) throw new Error(`module ${id}: sessions.fsRead refused origin (${refused})`);
         }
-        if ('sessionKey' in q) keyOf(q.sessionKey);
+        if ('sessionKey' in q) text(q.sessionKey);
         return live().sessionFsRead(q as SessionFsReadQuery, origin);
       },
       fsFind: async (q, origin) => {
@@ -1727,12 +1727,12 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
           const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
           if (refused) throw new Error(`module ${id}: sessions.fsFind refused origin (${refused})`);
         }
-        if ('sessionKey' in q) keyOf(q.sessionKey);
+        if ('sessionKey' in q) text(q.sessionKey);
         return live().sessionFsFind(q as SessionFsFindQuery, origin);
       },
       close: (sessionKey, opts, origin) => {
         if (!isObject(origin)) throw new Error(`module ${id}: sessions.close takes (sessionKey, { force? }, origin)`);
-        return live().closeSession(keyOf(sessionKey, 'sessions.close: sessionKey'), { ...(isObject(opts) && opts.force === true ? { force: true } : {}) }, origin);
+        return live().closeSession(text(sessionKey, 'sessions.close: sessionKey'), { ...(isObject(opts) && opts.force === true ? { force: true } : {}) }, origin);
       },
       adopt: async (args, origin) => {
         if (!isObject(args)) throw new Error(`module ${id}: sessions.adopt takes ({ ref?, machine?, pane?, nativeId? }, origin)`);
@@ -1757,7 +1757,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
       },
     },
     placement: {
-      of: (sessionKey) => live().placementOf(keyOf(sessionKey, 'placement.of: sessionKey')),
+      of: (sessionKey) => live().placementOf(text(sessionKey, 'placement.of: sessionKey')),
       machines: () => live().machines(),
     },
     requests: {
@@ -1769,7 +1769,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         }
         const o = isObject(opts) ? opts : {};
         const reqOpts: { sessionKey?: string; includeParked?: boolean } = {};
-        if (o.sessionKey !== undefined) reqOpts.sessionKey = keyOf(o.sessionKey);
+        if (o.sessionKey !== undefined) reqOpts.sessionKey = text(o.sessionKey);
         if (o.includeParked === true) reqOpts.includeParked = true;
         return live().requestsList(origin, Object.keys(reqOpts).length > 0 ? reqOpts : undefined);
       },
@@ -2107,12 +2107,8 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         if (!isObject(origin)) throw new Error(`module ${id}: waits.list takes the caller's origin`);
         if (filter !== undefined) {
           if (!isObject(filter)) throw new Error(`module ${id}: waits.list filter must be an object`);
-          if (filter.child !== undefined && (typeof filter.child !== 'string' || !filter.child.trim())) {
-            throw new Error(`module ${id}: waits.list filter.child must be a non-empty string`);
-          }
-          if (filter.waiter !== undefined && (typeof filter.waiter !== 'string' || !filter.waiter.trim())) {
-            throw new Error(`module ${id}: waits.list filter.waiter must be a non-empty string`);
-          }
+          if (filter.child !== undefined) text(filter.child, 'waits.list filter.child');
+          if (filter.waiter !== undefined) text(filter.waiter, 'waits.list filter.waiter');
         }
         if (!builtin) {
           const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
@@ -2120,8 +2116,8 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
           if (origin.kind !== 'human') throw new Error(`module ${id}: waits.list requires an owner origin`);
         }
         return live().waitsList(origin, {
-          ...(filter?.child ? { child: filter.child } : {}),
-          ...(filter?.waiter ? { waiter: filter.waiter } : {}),
+          ...(filter?.child !== undefined ? { child: filter.child } : {}),
+          ...(filter?.waiter !== undefined ? { waiter: filter.waiter } : {}),
         });
       },
     },
@@ -2154,24 +2150,24 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
       return live().db();
     },
     topics: {
-      bySession: (sessionKey) => live().topic(keyOf(sessionKey)),
-      siblings: (sessionKey) => live().siblings(keyOf(sessionKey)),
+      bySession: (sessionKey) => live().topic(text(sessionKey)),
+      siblings: (sessionKey) => live().siblings(text(sessionKey)),
       titleSource: (topicId) => live().titleSource(topicId),
       setAutoTitle: async (topicId, expected, title, turnId) => live().setAutoTitle(topicId, expected, title, typeof turnId === 'string' ? turnId : undefined),
       // Only what the module may say (strings): its untyped code passes nothing else on.
       rotate: async (sessionKey, turnId, a) =>
-        live().rotateTopic(keyOf(sessionKey), turnId, { title: text(a?.title, 'topics.rotate: title'), summary: text(a?.summary, 'topics.rotate: summary'), operationId: text(a?.operationId, 'topics.rotate: operationId') }),
-      switch: async (sessionKey, turnId, a) => live().switchTopic(keyOf(sessionKey), turnId, { topicId: text(a?.topicId, 'topics.switch: topicId'), operationId: text(a?.operationId, 'topics.switch: operationId') }),
+        live().rotateTopic(writeKey(sessionKey), turnId, { title: text(a?.title, 'topics.rotate: title'), summary: text(a?.summary, 'topics.rotate: summary'), operationId: text(a?.operationId, 'topics.rotate: operationId') }),
+      switch: async (sessionKey, turnId, a) => live().switchTopic(writeKey(sessionKey), turnId, { topicId: text(a?.topicId, 'topics.switch: topicId'), operationId: text(a?.operationId, 'topics.switch: operationId') }),
     },
     watches: {
-      add: async (sessionKey, draft) => live().addWatch(keyOf(sessionKey), draft),
-      remove: async (sessionKey, wid) => live().removeWatch(keyOf(sessionKey), wid),
-      list: (sessionKey) => live().listWatches(keyOf(sessionKey)),
+      add: async (sessionKey, draft) => live().addWatch(writeKey(sessionKey), draft),
+      remove: async (sessionKey, wid) => live().removeWatch(writeKey(sessionKey), wid),
+      list: (sessionKey) => live().listWatches(text(sessionKey)),
     },
     schedules: {
-      add: async (sessionKey, draft, turnId) => live().addSchedule(keyOf(sessionKey), draft, typeof turnId === 'string' ? turnId : undefined),
-      remove: async (sessionKey, sid) => live().removeSchedule(keyOf(sessionKey), sid),
-      list: (sessionKey) => live().listSchedules(keyOf(sessionKey)),
+      add: async (sessionKey, draft, turnId) => live().addSchedule(writeKey(sessionKey), draft, typeof turnId === 'string' ? turnId : undefined),
+      remove: async (sessionKey, sid) => live().removeSchedule(writeKey(sessionKey), sid),
+      list: (sessionKey) => live().listSchedules(text(sessionKey)),
       // As lanes.input: a module acts as a peer, or as the owner only when `ownerBy` matches `origin.by` (ID-10).
       addAs: async (origin, draft) => {
         const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
@@ -2240,7 +2236,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
           if (draft.fireAt !== undefined && (typeof draft.fireAt !== 'number' || !Number.isFinite(draft.fireAt) || draft.fireAt < 0)) {
             throw Object.assign(new Error(`module ${id}: timers.add: fireAt must be a non-negative finite number`), { code: 'bad_request' });
           }
-          return requireTimers().add(keyOf(sessionKey, 'timers.add: sessionKey'), {
+          return requireTimers().add(writeKey(sessionKey, 'timers.add: sessionKey'), {
             ...(draft.delayMs !== undefined ? { delayMs: draft.delayMs } : {}),
             ...(draft.fireAt !== undefined ? { fireAt: draft.fireAt } : {}),
             note: text(draft.note, 'timers.add: note'),
@@ -2249,17 +2245,17 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         },
         list: (sessionKey, opts) => {
           const o = isObject(opts) ? opts : {};
-          return requireTimers().list(keyOf(sessionKey, 'timers.list: sessionKey'), {
+          return requireTimers().list(text(sessionKey, 'timers.list: sessionKey'), {
             ...(o.includeEnded === true ? { includeEnded: true } : {}),
           });
         },
         cancel: async (sessionKey, timerId) =>
-          requireTimers().cancel(keyOf(sessionKey, 'timers.cancel: sessionKey'), text(timerId, 'timers.cancel: timerId')),
+          requireTimers().cancel(writeKey(sessionKey, 'timers.cancel: sessionKey'), text(timerId, 'timers.cancel: timerId')),
         listAll: (origin, filter) => {
           requireTimerOwner('listAll', origin);
           const f = isObject(filter) ? filter : {};
           return requireTimers().listAll(origin, {
-            ...(f.sessionKey !== undefined ? { sessionKey: keyOf(f.sessionKey) } : {}),
+            ...(f.sessionKey !== undefined ? { sessionKey: text(f.sessionKey) } : {}),
             ...(f.includeEnded === true ? { includeEnded: true } : {}),
           });
         },
@@ -2323,10 +2319,10 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
     live: {
       join: async (sessionKey, turnId, a) => {
         const opt = (k: 'channel' | 'instructions' | 'voice') => (typeof a?.[k] === 'string' ? { [k]: a[k] } : {});
-        return live().joinLive(keyOf(sessionKey), turnId, { target: text(a?.target, 'live.join: target'), ...opt('channel'), ...opt('instructions'), ...opt('voice') });
+        return live().joinLive(writeKey(sessionKey), turnId, { target: text(a?.target, 'live.join: target'), ...opt('channel'), ...opt('instructions'), ...opt('voice') });
       },
-      say: async (sessionKey, said, a) => live().sayLive(keyOf(sessionKey), said, { operationId: text(a?.operationId, 'live.say: operationId'), turnId: text(a?.turnId, 'live.say: turnId') }),
-      leave: async (sessionKey) => live().leaveLive(keyOf(sessionKey)),
+      say: async (sessionKey, said, a) => live().sayLive(writeKey(sessionKey), said, { operationId: text(a?.operationId, 'live.say: operationId'), turnId: text(a?.turnId, 'live.say: turnId') }),
+      leave: async (sessionKey) => live().leaveLive(writeKey(sessionKey)),
       channels: () => [...live().liveChannels()],
       running: () => [...live().liveSessions()],
     },
@@ -2364,16 +2360,16 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
       record: (e) => live().record(e),
     },
     lanes: {
-      has: (sessionKey) => live().hasLane(keyOf(sessionKey)),
-      open: (sessionKey, agent, opts) => live().openLane(keyOf(sessionKey, 'lanes.open: sessionKey'), agent, opts),
-      workerPid: (sessionKey) => live().laneWorkerPid?.(keyOf(sessionKey)),
+      has: (sessionKey) => live().hasLane(text(sessionKey)),
+      open: (sessionKey, agent, opts) => live().openLane(writeKey(sessionKey, 'lanes.open: sessionKey'), agent, opts),
+      workerPid: (sessionKey) => live().laneWorkerPid?.(text(sessionKey)),
       close: async (sessionKey, reason) => {
-        await live().closeLane?.(keyOf(sessionKey, 'lanes.close: sessionKey'), reason);
+        await live().closeLane?.(text(sessionKey, 'lanes.close: sessionKey'), reason);
       },
       setInstructions: async (sessionKey, instructions) => {
         const fn = live().setSessionInstructions;
         if (!fn) throw Object.assign(new Error('per-session instructions are not supported by this kernel'), { code: 'unsupported' });
-        await fn(keyOf(sessionKey, 'lanes.setInstructions: sessionKey'), instructions === null ? null : String(instructions));
+        await fn(writeKey(sessionKey, 'lanes.setInstructions: sessionKey'), instructions === null ? null : String(instructions));
       },
       command: async (cmd, origin) => {
         // As lanes.input: a module acts as a peer, or as the owner only when `ownerBy` matches `origin.by` (ID-10).
@@ -2395,7 +2391,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         } else {
           source = asOwner ? { kind: 'owner_device' } : { kind: 'a2a' };
         }
-        return live().laneInput(keyOf(sessionKey, 'lanes.input: sessionKey'), { ...input, source, channelContext }, mode ?? 'queue');
+        return live().laneInput(writeKey(sessionKey, 'lanes.input: sessionKey'), { ...input, source, channelContext }, mode ?? 'queue');
       },
       withdraw: async (sessionKey, inputIds, origin) => {
         // As lanes.input: a module takes back only its own queued inputs (CT-1), as a peer or owner matching `ownerBy` (ID-10).
@@ -2403,10 +2399,10 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         if (refused) throw new Error(`module ${id}: lanes.withdraw takes a peer's origin (${refused})`);
         const principal = origin.principal!.id;
         if (!Array.isArray(inputIds) || !inputIds.every((x) => typeof x === 'string')) throw new Error(`module ${id}: lanes.withdraw: inputIds must be strings`);
-        return live().laneWithdraw(keyOf(sessionKey, 'lanes.withdraw: sessionKey'), [...inputIds], principal, origin.kind === 'human' ? 'human' : 'peer');
+        return live().laneWithdraw(writeKey(sessionKey, 'lanes.withdraw: sessionKey'), [...inputIds], principal, origin.kind === 'human' ? 'human' : 'peer');
       },
       harness: (sessionKey) => {
-        const lane = live().laneHarness(keyOf(sessionKey), id);
+        const lane = live().laneHarness(text(sessionKey), id);
         if (!lane) return undefined;
         // Only what the module may say (a turn and text): its untyped code passes nothing else on.
         return {
@@ -2421,12 +2417,12 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
       },
     },
     runConfig: {
-      get: (sessionKey) => live().sessionRun(keyOf(sessionKey)),
-      set: (sessionKey, o, origin) => live().setSessionRun(keyOf(sessionKey), runOverrides(id, o), typeof origin?.principal?.id === 'string' ? origin.principal.id : `module:${id}`),
-      config: (sessionKey) => live().sessionConfig(keyOf(sessionKey)),
+      get: (sessionKey) => live().sessionRun(text(sessionKey)),
+      set: (sessionKey, o, origin) => live().setSessionRun(writeKey(sessionKey), runOverrides(id, o), typeof origin?.principal?.id === 'string' ? origin.principal.id : `module:${id}`),
+      config: (sessionKey) => live().sessionConfig(text(sessionKey)),
       change: (sessionKey, set, origin) => {
         if (!isObject(set)) throw new Error(`module ${id}: runConfig.change takes an object`);
-        return live().changeSessionConfig(keyOf(sessionKey), set, origin);
+        return live().changeSessionConfig(writeKey(sessionKey), set, origin);
       },
       presets: () => live().presets(),
       offering: (cap) => {
@@ -2442,7 +2438,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
     hold: (route, a) =>
       live().hold(route, {
         operationId: text(a?.operationId, 'hold: operationId'),
-        sessionKey: keyOf(a?.sessionKey, 'hold: sessionKey'),
+        sessionKey: writeKey(a?.sessionKey, 'hold: sessionKey'),
         ...(a?.external !== undefined ? { external: a.external } : {}),
         ...(a?.reason !== undefined ? { reason: text(a.reason, 'hold: reason') } : {}),
       }),
@@ -2457,7 +2453,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
       return live().redispatch(item, o);
     },
     causeOf: (sessionKey, turnId) => {
-      const c = live().causeOf(keyOf(sessionKey, 'causeOf: sessionKey'), text(turnId, 'causeOf: turnId'));
+      const c = live().causeOf(text(sessionKey, 'causeOf: sessionKey'), text(turnId, 'causeOf: turnId'));
       return c ? { hop: c.hop, chain: c.chain } : undefined;
     },
     sentBy: (channel, providerMessageId) => {
@@ -2477,13 +2473,13 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
       isToken: (token) => live().isHostToken(token),
     },
     ...(k.agentRpc ? { agentRpc: (req) => live().agentRpc!(req) } : {}),
-    ...(k.mintSessionToken ? { mintSessionToken: (args) => live().mintSessionToken!({ ...args, sessionKey: keyOf(args.sessionKey) }) } : {}),
+    ...(k.mintSessionToken ? { mintSessionToken: (args) => live().mintSessionToken!({ ...args, sessionKey: writeKey(args.sessionKey) }) } : {}),
     ...(k.bindSessionTokenEsid ? { bindSessionTokenEsid: (tokenHash, esid) => live().bindSessionTokenEsid!(tokenHash, esid) } : {}),
-    ...(k.hasActiveSessionToken ? { hasActiveSessionToken: (sessionKey, bid) => live().hasActiveSessionToken!(keyOf(sessionKey), bid) } : {}),
+    ...(k.hasActiveSessionToken ? { hasActiveSessionToken: (sessionKey, bid) => live().hasActiveSessionToken!(text(sessionKey), bid) } : {}),
     ...(k.revokeMachineTokens ? { revokeMachineTokens: (machineId) => live().revokeMachineTokens!(machineId) } : {}),
     ...(k.revokeBindingTokens ? { revokeBindingTokens: (bid) => live().revokeBindingTokens!(bid) } : {}),
     ...(k.retryDeferredListen ? { retryDeferredListen: () => live().retryDeferredListen!() } : {}),
-    ...(k.reopenDrivenPane ? { reopenDrivenPane: (sessionKey) => live().reopenDrivenPane!(keyOf(sessionKey)) } : {}),
+    ...(k.reopenDrivenPane ? { reopenDrivenPane: (sessionKey) => live().reopenDrivenPane!(writeKey(sessionKey)) } : {}),
     ...(k.http
       ? {
           http: {

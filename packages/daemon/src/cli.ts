@@ -2239,7 +2239,7 @@ async function doctor(a: CliArgs): Promise<number> {
     const invalidSessionKeys = sessions.filter((session) => !session.sessionKey.trim()).map((session) => session.sessionKey);
     if (a.values.json) print({ invalidSessionKeys });
     else if (!invalidSessionKeys.length) console.log('No blank session keys.');
-    else for (const key of invalidSessionKeys) console.log(`Blank session key: ${JSON.stringify(key)}`);
+    else for (const key of invalidSessionKeys) console.log(`Blank session key: ${JSON.stringify(key)} — aio archive '${key}'`);
     return invalidSessionKeys.length ? 1 : 0;
   } finally {
     client.close();
@@ -2574,7 +2574,7 @@ async function infoCmd(a: CliArgs): Promise<number> {
     const [machine, kind, nativeId] = a.rest as [string, string, string];
     query = { machine, kind, nativeId };
   } else {
-    if (a.rest.length !== 1 || !a.rest[0]?.trim()) throw new ConfigError('usage: aio info (<session key> | --native <machine> <kind> <native id>) [--json]');
+    if (a.rest.length !== 1) throw new ConfigError('usage: aio info (<session key> | --native <machine> <kind> <native id>) [--json]');
     query = { sessionKey: a.rest[0]! };
   }
   const client = await LocalClient.connect(await socketOf(a));
@@ -3860,7 +3860,7 @@ async function rulesCmd(a: CliArgs): Promise<number> {
  */
 async function itemCmd(a: CliArgs): Promise<number> {
   const [sessionKey, itemId, ...extra] = a.rest;
-  if (!sessionKey || !itemId || extra.length > 0) throw new ConfigError('usage: aio item <session key> <item id> [--part result|input|text] [--steps [--offset n] [--limit n]] [--json]');
+  if (sessionKey === undefined || !itemId || extra.length > 0) throw new ConfigError('usage: aio item <session key> <item id> [--part result|input|text] [--steps [--offset n] [--limit n]] [--json]');
   const part = str(a, 'part');
   if (part !== undefined && part !== 'result' && part !== 'input' && part !== 'text') throw new ConfigError('--part must be result, input or text');
   const client = await LocalClient.connect(await socketOf(a));
@@ -3914,7 +3914,7 @@ async function itemCmd(a: CliArgs): Promise<number> {
 }
 
 async function filesCmd(a: CliArgs): Promise<number> {
-  if (a.rest.length !== 1 || !a.rest[0]?.trim()) throw new ConfigError('usage: aio files <session key> [--turn <turnId>] [--json]');
+  if (a.rest.length !== 1) throw new ConfigError('usage: aio files <session key> [--turn <turnId>] [--json]');
   const sessionKey = a.rest[0]!;
   const turnId = str(a, 'turn');
   const client = await LocalClient.connect(await socketOf(a));
@@ -3950,7 +3950,7 @@ async function filesCmd(a: CliArgs): Promise<number> {
  * Exit codes: 0; 2 usage; 65 refused (`not_found`, `outside_scope`, `invalid_frame`); 69 older/no daemon; 75 away; 77 forbidden.
  */
 async function diffCmd(a: CliArgs): Promise<number> {
-  const sessionKey = a.rest[0]?.trim();
+  const sessionKey = a.rest[0];
   const itemId = str(a, 'item');
   const gitPath = str(a, 'git');
   const gitStatus = a.values['git-status'] === true;
@@ -3961,7 +3961,7 @@ async function diffCmd(a: CliArgs): Promise<number> {
   const cursor = str(a, 'cursor');
   const maxLines = posIntOpt(a, 'max-lines');
   const maxBytes = posIntOpt(a, 'max-bytes');
-  if (!sessionKey) {
+  if (sessionKey === undefined) {
     throw new ConfigError('usage: aio diff <session key> (--item <itemId> [--path <p>] | <path> [--turn <turnId>] | --git <path> | --git-status) [--cursor <c>] [--max-lines <n>] [--max-bytes <n>] [--json]');
   }
   if (a.rest.length > 2) {
@@ -4196,11 +4196,11 @@ async function runGitDiff(a: CliArgs, sessionKey: string, path: string): Promise
 async function gitCmd(a: CliArgs): Promise<number> {
   const [sub, sessionKey, path, ...extra] = a.rest;
   if (sub === 'status') {
-    if (!sessionKey || path !== undefined) throw new ConfigError('usage: aio git status <session key> [--limit <n>] [--cursor <c>] [--json]');
+    if (sessionKey === undefined || path !== undefined) throw new ConfigError('usage: aio git status <session key> [--limit <n>] [--cursor <c>] [--json]');
     return runGitStatus(a, sessionKey);
   }
   if (sub === 'diff') {
-    if (!sessionKey || !path || extra.length > 0) throw new ConfigError('usage: aio git diff <session key> <path> [--scope head|staged|unstaged] [--cursor <c>] [--max-lines <n>] [--max-bytes <n>] [--json]');
+    if (sessionKey === undefined || !path || extra.length > 0) throw new ConfigError('usage: aio git diff <session key> <path> [--scope head|staged|unstaged] [--cursor <c>] [--max-lines <n>] [--max-bytes <n>] [--json]');
     return runGitDiff(a, sessionKey, path);
   }
   throw new ConfigError('usage: aio git (status <session key> | diff <session key> <path>) […] [--json]');
@@ -4213,7 +4213,7 @@ async function gitCmd(a: CliArgs): Promise<number> {
  */
 async function fsCmd(a: CliArgs): Promise<number> {
   const [sub, sessionKey, arg3, ...extra] = a.rest;
-  if (!sub || !sessionKey) {
+  if (!sub || sessionKey === undefined) {
     throw new ConfigError('usage: aio fs (ls <key> [<path>] | read <key> <path> | find <key>) […] [--json]');
   }
   if (a.values.ignored === true && a.values['no-ignored'] === true) {
@@ -4321,7 +4321,10 @@ async function archiveCmd(a: CliArgs, archived: boolean): Promise<number> {
         // Feature `session.close`: archiving also closes the herdr tab agents-io opened for it, unless --keep-open.
         const r = await client.archive(key, archived, undefined, { ...(archived ? { close: a.values['keep-open'] !== true, ...(a.values.force ? { force: true } : {}) } : {}) });
         answers.push(r);
-        if (!a.values.json) console.log(r.archived ? `archived ${r.sessionKey} (aio unarchive ${r.sessionKey} puts it back; a message to it does too)${archiveCloseLine(r)}` : `unarchived ${r.sessionKey}`);
+        if (!a.values.json) {
+          if (!r.sessionKey.trim()) console.log(`archived ${JSON.stringify(r.sessionKey)}${archiveCloseLine(r)}`);
+          else console.log(r.archived ? `archived ${r.sessionKey} (aio unarchive ${r.sessionKey} puts it back; a message to it does too)${archiveCloseLine(r)}` : `unarchived ${r.sessionKey}`);
+        }
       } catch (e) {
         if (!(e instanceof CommandError)) throw e;
         let c: number;

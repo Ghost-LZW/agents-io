@@ -9426,6 +9426,12 @@ ${a.summary}` }],
     return isHostOrigin(origin) || (origin.principal?.labels ?? []).includes(OWNER_LABEL) || (principal !== undefined && owners.includes(principal));
   }
 
+  private validCleanupKey(key: string, origin: Origin, cleanup = true): boolean {
+    if (typeof key !== 'string') return false;
+    if (key.trim()) return true;
+    return cleanup && this.ownerOrHost(origin, this.ownerPrincipals()) && this.isOurSession(key);
+  }
+
   /**
    * Feature `session.archive` (PL-11): put a session away (`archived: true`) or back (`false`), as
    * `origin`. Who may: an owner's or a host's call any session; any other principal only a session
@@ -9438,7 +9444,7 @@ ${a.summary}` }],
    */
   archiveSession(key: string, archived: boolean, origin: Origin, opts: { within?: (answer: Outcome, seq: number) => void; retention?: { reason: RetentionRule; why: string } } = {}): Outcome & { seq?: number } {
     if (this.stopped) return fail('stopped', 'daemon is stopping');
-    if (typeof key !== 'string' || !key.trim()) return refusal('bad_request', 'sessionKey must not be empty or blank', { fields: ['sessionKey'] });
+    if (!this.validCleanupKey(key, origin, archived)) return refusal('bad_request', 'expected an existing session key for owner cleanup', { fields: ['sessionKey'] });
     if (key.startsWith('run:')) return refusal('unsupported', `${key} is a task run's session; a run is listed by aio runs and ends by itself`, { sessionKey: key });
     // A key with only topic bookkeeping (a topic whose session never opened) is no session yet.
     if (!this.isOurSession(key) || !this.sessionExists(key)) return refusal('not_found', `no session ${key}`, { sessionKey: key });
@@ -10921,7 +10927,7 @@ ${a.summary}` }],
    */
   async closeSession(key: string, o: { force?: boolean; why?: 'close' | 'archive'; skipTokenRevoke?: boolean; keepRules?: boolean }, origin: Origin): Promise<Outcome> {
     if (this.stopped) return fail('stopped', 'daemon is stopping');
-    if (typeof key !== 'string' || !key.trim()) return refusal('bad_request', 'sessionKey must not be empty or blank', { fields: ['sessionKey'] });
+    if (!this.validCleanupKey(key, origin)) return refusal('bad_request', 'expected an existing session key for owner cleanup', { fields: ['sessionKey'] });
     if (key.startsWith('run:')) return refusal('unsupported', `${key} is a task run's session; it runs in no herdr tab`, { sessionKey: key, reason: 'headless' });
     if (!this.isOurSession(key) || !this.sessionExists(key)) return refusal('not_found', `no session ${key}`, { sessionKey: key });
     const owners = this.ownerPrincipals();
@@ -14753,8 +14759,8 @@ ${a.summary}` }],
         if (raw.waiter !== undefined && raw.waiter !== S) {
           return { ok: false, code: 'forbidden', message: `session ${S} may only list waits for ${S}`, retryable: false };
         }
-        if (raw.child !== undefined && (typeof raw.child !== 'string' || !raw.child)) {
-          return { ok: false, code: 'bad_request', message: 'wait.list child must be a non-empty string', retryable: false };
+        if (raw.child !== undefined && typeof raw.child !== 'string') {
+          return { ok: false, code: 'bad_request', message: 'wait.list child must be a string', retryable: false };
         }
         return nonRetryable(
           this.waits.list(origin, {

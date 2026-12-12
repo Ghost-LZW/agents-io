@@ -5,7 +5,6 @@
   "type": "object",
   "properties": {
     "sessionKey": {
-      "minLength": 1,
       "type": "string"
     },
     "appointmentId": {
@@ -13,7 +12,6 @@
       "type": "string"
     },
     "delegateSessionKey": {
-      "minLength": 1,
       "type": "string"
     },
     "since": {

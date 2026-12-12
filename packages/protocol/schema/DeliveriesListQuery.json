@@ -9,7 +9,6 @@
       "type": "string"
     },
     "sessionKey": {
-      "minLength": 1,
       "type": "string"
     },
     "requestId": {

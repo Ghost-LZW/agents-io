@@ -216,7 +216,8 @@ describe('host protocol', () => {
     const { CLIENT_FRAME_TYPES, ClientFrame, ItemDetail, SessionEvent, SessionFilesAnswer } = await import('../src/index.js');
     expect(CLIENT_FRAME_TYPES).toContain('session.files');
     expect(errors(ClientFrame, { v: 1, type: 'session.files', id: 'f1', sessionKey: 'main' })).toEqual([]);
-    expect(check(ClientFrame, { v: 1, type: 'session.files', id: 'f1', sessionKey: '' })).toBe(false);
+    expect(check(ClientFrame, { v: 1, type: 'session.files', id: 'f1', sessionKey: '' })).toBe(true);
+    expect(check(ClientFrame, { v: 1, type: 'session.files', id: 'f1' })).toBe(false);
     expect(check(ClientFrame, { v: 1, type: 'session.files', id: 'f1', sessionKey: 'main', extra: true })).toBe(false);
 
     expect(
