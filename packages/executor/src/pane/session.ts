@@ -146,6 +146,11 @@ export interface PaneOpenOption {
   follow?: PaneFollow;
   /** Step 1c: it exited; the next `startTurn` starts it again with `--resume <nativeId>` in one new tab. */
   again?: { nativeId: string };
+  /**
+   * A first tab that continues a conversation another provider's session held (`open.resume`): its first
+   * launch is `--resume <nativeId>` (not a new id), with the same steps as any first launch.
+   */
+  resume?: string;
 }
 
 export interface PacePane {
@@ -712,6 +717,7 @@ export class PaneSession implements HarnessSession {
     this.where = o.tab ? paneWhere(o.server, o.tab.pane, o.tab) : 'a new herdr tab';
     this.again = o.again;
     if (o.again !== undefined) this.uuid = o.again;
+    else if (o.opt.resume !== undefined) this.uuid = o.opt.resume;
     let real = o.args.cwd;
     try {
       real = realpathSync(o.args.cwd);
@@ -952,6 +958,24 @@ export class PaneSession implements HarnessSession {
     this.wake?.();
   }
 
+  /**
+   * A model, effort or mode chosen from here, typed into its idle terminal now (`applyRun` command, executor
+   * feature `run.apply`) instead of before the next message: `applied`, or `deferred` while it is not up, a
+   * turn is open, a message is being typed, a card waits or the screen does not take typing right now (it is
+   * then typed before the next message, as without this).
+   */
+  async applyRunNow(run: Partial<Pick<RunSpec, 'model' | 'effort' | 'mode'>>): Promise<'applied' | 'deferred'> {
+    if (this.phase !== 'ready' || !this.o.opt.input || this.hasOpenTurn) return 'deferred';
+    try {
+      await this.input.applyRun(run);
+      this.lastActivityAt = Date.now();
+      return 'applied';
+    } catch (e) {
+      if ((e as { code?: string }).code === 'agent_blocked') return 'deferred';
+      throw e;
+    }
+  }
+
   async steer(_inputs: InputRecord[], _expectedTurnId: string): Promise<SteerResult> {
     return 'not_steerable';
   }
@@ -1002,7 +1026,7 @@ export class PaneSession implements HarnessSession {
     this.lastActivityAt = Date.now();
     const attachDir = this.ensureAttachDir();
     // A start again resumes the session's native id (step 1c); a first launch mints one only when driver preassigns it.
-    const resume = this.again;
+    const resume = this.again ?? this.o.opt.resume;
     const uuid = resume ?? (this.driver.preassignsId ? randomUUID() : undefined);
     const effectiveRun = run ?? args.run;
     const launchId = randomId('l');

@@ -660,6 +660,14 @@ export interface ModulePlacement {
    */
   paneClose?(machine: string, sessionKey: string, instance: string, o: { why: 'archive' | 'close' | 'clean'; by?: string; force?: boolean }): Promise<Record<string, unknown>>;
   /**
+   * Executor feature `run.apply`: type a model, effort or mode chosen from here into the terminal the
+   * session runs in now (the executor command `applyRun`, on that binding's command order), where it is
+   * idle; `{ state: "deferred" }` while a turn is open or the terminal takes no typing now (it is typed
+   * before the next message, as without this). Rejects with `{ code, message }` (`unreachable`,
+   * `unsupported` with `detail.reason: "executor_too_old"`, or the executor's refusal). Never queued.
+   */
+  applyRun?(machine: string, sessionKey: string, instance: string, run: { model?: string; effort?: string; mode?: 'default' | 'plan' }): Promise<{ state: 'applied' | 'deferred' }>;
+  /**
    * Feature `session.adopt` (docs/design/observe-only §15.2): open a hand-opened terminal agent's
    * host session now, by `ref`, `(machine, pane)` or `(machine?, nativeId)`, idempotently (a bound
    * terminal is already followed once listed, decision 68: this re-opens a forgotten one or binds a

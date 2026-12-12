@@ -1192,7 +1192,27 @@ export const ExecPaneCloseCmd = cmd('paneClose', {
 });
 export type ExecPaneCloseCmd = Static<typeof ExecPaneCloseCmd>;
 
-export const ExecCmd = Type.Union([ExecOpenCmd, ExecStartTurnCmd, ExecInterruptCmd, ExecCloseCmd, ExecRespondCmd, ExecPaneCloseCmd]);
+/**
+ * Feature `run.apply`: type a model, effort or mode chosen from the host into the binding's terminal UI
+ * now, as the harness's own slash commands, instead of before the next message (a terminal agents-io
+ * started in a tab, or one a person opened and it follows: decision 68). `run` is the run the session
+ * has now; only what differs from what the terminal was last asked is typed. Answered
+ * `ExecApplyRunValue`: `applied`, or `deferred` while a turn is open, a message or card is pending or
+ * its screen takes no typing right now (it is typed before the next message as without this command).
+ * Refused `input_unavailable` (no live terminal for the binding, the terminal takes no
+ * input from here, the model or effort is not one it takes). Only to an executor whose `hello` lists
+ * `run.apply`.
+ */
+export const ExecApplyRunCmd = cmd('applyRun', {
+  run: Type.Object({
+    model: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
+    effort: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+    mode: Type.Optional(Type.Union([Type.Literal('default'), Type.Literal('plan')])),
+  }),
+});
+export type ExecApplyRunCmd = Static<typeof ExecApplyRunCmd>;
+
+export const ExecCmd = Type.Union([ExecOpenCmd, ExecStartTurnCmd, ExecInterruptCmd, ExecCloseCmd, ExecRespondCmd, ExecPaneCloseCmd, ExecApplyRunCmd]);
 export type ExecCmd = Static<typeof ExecCmd>;
 export type ExecOp = ExecCmd['op'];
 
@@ -1209,6 +1229,8 @@ export const execCid = {
   respond: (requestId: string, scope?: string) => (scope ? `r:${scope}:${requestId}` : `r:${requestId}`),
   /** One close request (its `opId`, or a fresh id): a copy of it gets the stored answer. */
   paneClose: (id: string) => `c:${id}`,
+  /** One change typed now (a fresh id per change: it is never replayed). */
+  applyRun: (id: string) => `a:${id}`,
 } as const satisfies Record<ExecOp, (...a: never[]) => string>;
 
 /**
@@ -1305,6 +1327,10 @@ export const ExecPaneCloseValue = Type.Object({
 });
 export type ExecPaneCloseValue = Static<typeof ExecPaneCloseValue>;
 
+/** `applyRun` answers this (feature `run.apply`). */
+export const ExecApplyRunValue = Type.Object({ state: Type.Union([Type.Literal('applied'), Type.Literal('deferred')]) });
+export type ExecApplyRunValue = Static<typeof ExecApplyRunValue>;
+
 /**
  * One tab `pane.tabs` lists (feature `pane.close`, session-placement §5.7): a tab this executor's
  * journal says it opened, and what it is now. `state`: `running` (the agent it launched runs
@@ -1371,7 +1397,7 @@ export type ExecRes = Static<typeof ExecRes>;
  * host tells whether any terminal UI there runs from that list alone; an older executor's list has
  * only the ones it did not start.
  */
-export const EXEC_FEATURES = { query: 'query', pane: 'pane', paneStartupPolicy: 'pane.startupPolicy', models: 'models', respond: 'respond', respondDriven: 'respond.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', itemFull: 'item.full', workspace: 'workspace', agentRpc: 'agent.rpc', update: 'update', updatePrestage: 'update.prestage', observeReliable: 'observe.reliable', observeChoose: 'observe.choose', observePanes: 'observe.panes', aliases: 'run.aliases', settings: 'run.settings', providers: 'providers', providerCandidates: 'providers.candidates', provider: 'run.provider', skills: 'skills' } as const;
+export const EXEC_FEATURES = { query: 'query', pane: 'pane', paneStartupPolicy: 'pane.startupPolicy', models: 'models', respond: 'respond', respondDriven: 'respond.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', itemFull: 'item.full', workspace: 'workspace', agentRpc: 'agent.rpc', update: 'update', updatePrestage: 'update.prestage', observeReliable: 'observe.reliable', observeChoose: 'observe.choose', observePanes: 'observe.panes', aliases: 'run.aliases', settings: 'run.settings', providers: 'providers', providerCandidates: 'providers.candidates', provider: 'run.provider', skills: 'skills', applyRun: 'run.apply', resumeCarry: 'resume.carry' } as const;
 
 /**
  * Host features (`welcome.features`) an executor checks before it declares what needs them.

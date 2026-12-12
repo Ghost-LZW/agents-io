@@ -298,6 +298,40 @@ describe('an adopted terminal agent in a herdr pane takes typed input (observe-o
     expect(sent()).toEqual(['first', '/model claude-opus-4', '/effort high', 'second', 'third', '/model gemini-4-neon[1m]', 'fourth']);
   }, 30_000);
 
+  it('the applyRun command types a model, effort or mode chosen from here into its idle pane at once, without a message; a pane that is busy defers it (typed before the next message as before); only to an executor that lists run.apply #PL-4 #OV-4', async () => {
+    const m = await machine();
+    expect((await m.host.hello()).exec?.features).toEqual(expect.arrayContaining(['run.apply', 'resume.carry']));
+    let n = 1;
+    let quiet = false;
+    m.herdr.onEnter = (_pane, text) => {
+      const cmd = /^(\/[a-z]+)(?: (.*))?$/.exec(text);
+      if (!cmd) return quiet ? undefined : void writeTurn(m.c.dir, m.s.work, SESSION, text, `echo: ${text}`, { n: ++n });
+      const ts = new Date().toISOString();
+      const k = ++n;
+      const line = (content: string, u: string) => JSON.stringify({ type: 'user', message: { role: 'user', content }, uuid: u, timestamp: ts, sessionId: SESSION, cwd: m.s.work, isSidechain: false, entrypoint: 'cli' });
+      appendFileSync(m.transcript, `${line(`<command-name>${cmd[1]}</command-name>`, `u-${k}-cmd`)}\n${line(`<local-command-stdout>Set ${cmd[1]!.slice(1)} to ${cmd[2]}</local-command-stdout>`, `u-${k}-out`)}\n`);
+    };
+    expect(await m.host.cmd(open)).toMatchObject({ ok: true, value: { mode: 'opened' } });
+    await m.host.waitFor(() => m.host.evs(B).find((e) => e.e.body.t === 'session.bound'));
+    const sent = () => m.herdr.sent.map((x) => x.text.replaceAll('\x1b[200~', '').replaceAll('\x1b[201~', ''));
+    const apply = (n: number, r: Record<string, string>) => ({ cid: execCid.applyRun(`a${n}`), n, op: 'applyRun' as const, bid: B, gen: 1, he: 1, run: r });
+
+    // Idle: typed at once, no message.
+    expect(await m.host.cmd(apply(2, { model: 'claude-opus-4', effort: 'high' }))).toMatchObject({ ok: true, value: { state: 'applied' } });
+    expect(sent()).toEqual(['/model claude-opus-4', '/effort high']);
+    // The same again: nothing more is typed.
+    expect(await m.host.cmd(apply(3, { model: 'claude-opus-4', effort: 'high' }))).toMatchObject({ ok: true, value: { state: 'applied' } });
+    expect(sent()).toEqual(['/model claude-opus-4', '/effort high']);
+
+    // A message in flight (its receipt never comes): the change is deferred, nothing typed, and typed before the next message as before.
+    quiet = true;
+    expect(await m.host.cmd(turn(4, 'turn_1', 'first'))).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    expect(await m.host.cmd(apply(5, { model: 'claude-sonnet-4' }))).toMatchObject({ ok: true, value: { state: 'deferred' } });
+    expect(sent()).toEqual(['/model claude-opus-4', '/effort high', 'first']);
+    // A binding that is not there: refused, nothing typed.
+    expect(await m.host.cmd({ ...apply(2, { model: 'x' }), bid: bid('z') })).toMatchObject({ ok: false, error: { code: 'input_unavailable' } });
+  }, 30_000);
+
   it('a model chosen for it before its first message from here is typed into its pane before that message (decision 68: one kind of terminal session) #PL-4 #OV-4', async () => {
     const m = await machine();
     let n = 1;

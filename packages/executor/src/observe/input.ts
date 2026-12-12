@@ -650,7 +650,7 @@ export class PaneInput {
    * agent's default differs from what a person runs.
    * Throws as `start` refuses (`agent_blocked`, `input_unavailable`); what was typed stays applied.
    */
-  async applyRun(run: RunSpec | undefined): Promise<void> {
+  async applyRun(run: Partial<Pick<RunSpec, 'model' | 'effort' | 'mode'>> | undefined): Promise<void> {
     if (!run) return;
     const cmds = this.o.controls;
     const asked = (this.asked ??= { ...(run.model ? { model: run.model } : {}), ...(run.effort ? { effort: run.effort } : {}) });

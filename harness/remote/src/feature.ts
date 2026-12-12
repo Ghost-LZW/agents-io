@@ -845,6 +845,15 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
         if (row.machine_id !== m.machine_id) return Promise.reject(Object.assign(new Error(`${sessionKey} ran on an earlier enrolment of ${machine}: its executor there cannot be asked; nothing was closed (aio panes clean --on ${machine} lists what agents-io opened there)`), { code: 'unreachable', detail: { machine } }));
         return closeOnMachine(host, machine, row.bid, o);
       },
+      // Executor feature `run.apply`: a model, effort or mode chosen here, typed into the session's idle terminal now.
+      applyRun: (machine: string, sessionKey: string, instance: string, run: { model?: string; effort?: string; mode?: 'default' | 'plan' }) => {
+        if (!host) return Promise.reject(Object.assign(new Error('the executors module is not running'), { code: 'unavailable' }));
+        const m = host.machine(machine);
+        if (!m || m.state !== 'approved') return Promise.reject(Object.assign(new Error(`no approved machine ${machine}`), { code: 'machine_unknown', detail: { machine } }));
+        const row = host.bindingOf(sessionKey, instance);
+        if (!row || row.machine_id !== m.machine_id) return Promise.reject(Object.assign(new Error(`${sessionKey} has no binding on ${machine}`), { code: 'unreachable', detail: { machine } }));
+        return applyRunOnMachine(host, machine, row.bid, run);
+      },
       // Feature `session.adopt` (observe-only §15.2): adopt an observed terminal agent on demand.
       adopt: (args: SessionAdoptArgs & { by?: string }) => {
         if (!host) return Promise.resolve({ ok: false as const, code: 'unavailable', message: 'the executors module is not running' });
@@ -972,6 +981,31 @@ export async function closeOnMachine(host: ExecutorHost, machine: string, bid: s
   }
   if (!r.ok) throw no(r.error?.code ?? 'close_failed', r.error?.message ?? 'refused', r.error?.detail);
   return (r.value && typeof r.value === 'object' ? r.value : {}) as Record<string, unknown>;
+}
+
+/**
+ * Executor feature `run.apply`: the command `applyRun` on a binding's command order, waited for. Refused,
+ * never queued, while the machine is away or its executor is older (`unsupported`, `executor_too_old`).
+ * No answer in time: `deferred` (the change is typed before the next message as it is without this command).
+ */
+export async function applyRunOnMachine(host: ExecutorHost, machine: string, bid: string, run: { model?: string; effort?: string; mode?: 'default' | 'plan' }, ms = 20_000): Promise<{ state: 'applied' | 'deferred' }> {
+  const no = (code: string, message: string, detail?: Record<string, unknown>) => Object.assign(new Error(message), { code, ...(detail ? { detail } : {}) });
+  const m = host.machine(machine);
+  if (!m || m.state !== 'approved') throw no('machine_unknown', `no approved machine ${machine}`, { machine });
+  if (!host.isLive(m.machine_id)) throw no('unreachable', `${machine} is away`, { machine });
+  if (!(host.execInfo(m.machine_id)?.features ?? []).includes(EXEC_FEATURES.applyRun)) throw no('unsupported', `${machine}'s aio-exec is older: it types no change into a terminal at once (update it there)`, { reason: 'executor_too_old', machine });
+  const cid = execCid.applyRun(randomUUID());
+  const answer = host.result(cid, ms);
+  host.enqueue(bid, 'applyRun', cid, { gen: host.lastGen(bid), run });
+  host.pump();
+  const r = await answer;
+  if (!r) {
+    host.abandonCommand(bid, cid);
+    return { state: 'deferred' };
+  }
+  if (!r.ok) throw no(r.error?.code ?? 'input_unavailable', r.error?.message ?? 'refused', r.error?.detail);
+  const state = (r.value as { state?: unknown } | undefined)?.state;
+  return { state: state === 'applied' ? 'applied' : 'deferred' };
 }
 
 /** One line of `aio panes clean` (session-placement §5.7). */

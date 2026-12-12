@@ -320,7 +320,7 @@ describe('open with pane, through aio-exec run #PL-9', () => {
   it('opens one new tab in the checked directory, waits for its shell, then the first turn launches Claude Code there on the executor uuid and the model, with the executor environment; it binds and becomes ready; its first turn is the host turn (consumed once); a second input is typed into the pane #OV-4', async () => {
     const t = await start();
     const hello = await t.host.hello();
-    expect(hello.exec?.features).toEqual(['query', 'pane', 'pane.startupPolicy', 'models', 'respond', 'respond.driven', 'past', 'pane.close', 'origin', 'pane.tab', 'listen.line', 'past.info', 'item.diff', 'item.diff.outside', 'item.full', 'workspace', 'agent.rpc', 'update', 'update.prestage', 'observe.reliable', 'run.aliases', 'run.settings', 'providers', 'providers.candidates', 'run.provider', 'skills']);
+    expect(hello.exec?.features).toEqual(['query', 'pane', 'pane.startupPolicy', 'models', 'respond', 'respond.driven', 'past', 'pane.close', 'origin', 'pane.tab', 'listen.line', 'past.info', 'item.diff', 'item.diff.outside', 'item.full', 'workspace', 'agent.rpc', 'update', 'update.prestage', 'observe.reliable', 'run.aliases', 'run.settings', 'providers', 'providers.candidates', 'run.provider', 'skills', 'run.apply', 'resume.carry']);
     const opened = await t.host.cmd({ ...paneOpen(1, 1), cwd: t.app });
     expect(opened).toMatchObject({ ok: true, value: { mode: 'opened', hosting: 'pane', pane: { mux: 'herdr', server: 'default', id: 'w1:p2' }, cwd: realpathSync(t.app), paneStart: { state: 'pending' } } });
     expect(t.herdr.tabs).toEqual([{ server: 'default', cwd: realpathSync(t.app), label: 'Fix the README', pane: 'w1:p2' }]);
@@ -543,13 +543,13 @@ describe('open with pane, through aio-exec run #PL-9', () => {
   it('without process.execve the executor does not list pane and a pane open is pane_unsupported; headless sessions run as before', async () => {
     const t = await start({ execve: false });
     const hello = t.host.link.frames.find((f) => f.t === 'hello');
-    expect(hello.exec.features).toEqual(['query', 'models', 'respond', 'respond.driven', 'past', 'origin', 'past.info', 'item.diff', 'item.diff.outside', 'item.full', 'workspace', 'agent.rpc', 'update', 'update.prestage', 'observe.reliable', 'run.aliases', 'run.settings', 'providers', 'providers.candidates', 'run.provider', 'skills']);
+    expect(hello.exec.features).toEqual(['query', 'models', 'respond', 'respond.driven', 'past', 'origin', 'past.info', 'item.diff', 'item.diff.outside', 'item.full', 'workspace', 'agent.rpc', 'update', 'update.prestage', 'observe.reliable', 'run.aliases', 'run.settings', 'providers', 'providers.candidates', 'run.provider', 'skills', 'run.apply', 'resume.carry']);
     expect(await t.host.cmd(paneOpen(1, 1))).toMatchObject({ ok: false, error: { code: 'pane_unsupported', detail: { reason: 'executor_too_old' } } });
     expect(t.logs.join('\n')).toContain('panes are off');
     expect(t.herdr.tabs).toEqual([]);
   });
 
-  it('refuses before any tab: herdr not running, not installed, an unknown server, herdr off; a kind that cannot run in a pane; a resume', async () => {
+  it('refuses before any tab: herdr not running, not installed, an unknown server, herdr off; a kind that cannot run in a pane', async () => {
     const down = await start({ herdr: { running: false } });
     expect(await down.host.cmd(paneOpen(1, 1))).toMatchObject({ ok: false, error: { code: 'herdr_unavailable', retryable: false, detail: { reason: 'not_running' } } });
     expect(down.herdr.tabs).toEqual([]);
@@ -558,11 +558,33 @@ describe('open with pane, through aio-exec run #PL-9', () => {
     const other = await start();
     expect(await other.host.cmd(paneOpen(1, 1, { pane: { start: 'turn', server: 'nope' } }))).toMatchObject({ ok: false, error: { code: 'herdr_unavailable', detail: { reason: 'server_unknown', server: 'nope' } } });
     expect(await other.host.cmd(paneOpen(2, 2, { harness: 'fake' }))).toMatchObject({ ok: false, error: { code: 'pane_unsupported', detail: { reason: 'kind', kind: 'bridge' } } });
-    expect(await other.host.cmd(paneOpen(3, 3, { resume: 'u-0' }))).toMatchObject({ ok: false, error: { code: 'pane_unsupported', detail: { reason: 'resume' } } });
     expect(other.herdr.tabs).toEqual([]);
     const off = await start({ config: { observe: { enabled: false, herdr: 'off' } } });
     expect(await off.host.cmd(paneOpen(1, 1))).toMatchObject({ ok: false, error: { code: 'herdr_unavailable', detail: { reason: 'off' } } });
     expect(off.herdr.tabs).toEqual([]);
+  }, 20_000);
+
+  it('a first tab that resumes a conversation (open.resume, another provider\'s session continued here) launches --resume <id> at the first message, and the transcript the other home holds is copied into this home first, never moved #PL-9', async () => {
+    const dir = tmp('aio-pane-carry-');
+    const other = join(dir, 'other-home');
+    const id = 'c0ffee00-aaaa-4bbb-8ccc-0123456789ab';
+    const slug = '-srv-work-app';
+    mkdirSync(join(other, 'projects', slug, id), { recursive: true });
+    writeFileSync(join(other, 'projects', slug, `${id}.jsonl`), `${JSON.stringify({ type: 'user', message: { role: 'user', content: 'earlier' }, uuid: 'u-1', timestamp: new Date().toISOString(), sessionId: id, cwd: '/srv/work/app' })}\n`);
+    writeFileSync(join(other, 'projects', slug, id, 'tool-result.txt'), 'kept');
+    writeFileSync(join(other, '.credentials.json'), '{"secret":"never copied"}');
+    const t = await start({ config: { observe: { enabled: false, claudeConfigDirs: [other] } } });
+    expect(await t.host.cmd({ ...paneOpen(1, 1), cwd: t.app, resume: id })).toMatchObject({ ok: true, value: { mode: 'opened', hosting: 'pane', paneStart: { state: 'pending' } } });
+    // Copied (transcript and its folder), the original kept, no credential.
+    expect(readFileSync(join(t.claudeDir, 'projects', slug, `${id}.jsonl`), 'utf8')).toContain('earlier');
+    expect(readFileSync(join(t.claudeDir, 'projects', slug, id, 'tool-result.txt'), 'utf8')).toBe('kept');
+    expect(existsSync(join(other, 'projects', slug, `${id}.jsonl`))).toBe(true);
+    expect(existsSync(join(t.claudeDir, '.credentials.json'))).toBe(false);
+    expect(t.herdr.lines).toEqual([]);
+    expect(await t.host.cmd(turn(2, 'turn_1', 'go on'))).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    const st = t.herdr.starts[0]!;
+    expect(flag(st.argv, '--resume')).toBe(id);
+    expect(st.argv).not.toContain('--session-id');
   }, 20_000);
 
   it('a tab create that times out is pane_start_failed tab and is never asked again: not by a copy of the open, not by a later open of the binding', async () => {
@@ -1602,7 +1624,7 @@ describe('closing what it opened (session-placement §5.7; PL-9 as amended) #PL-
 
   it('pane.tabs lists the tabs its journal says it opened with their state now, read only; hello lists pane.close', async () => {
     const t = await up();
-    expect((await t.host.hello()).exec?.features).toEqual(['query', 'pane', 'pane.startupPolicy', 'models', 'respond', 'respond.driven', 'past', 'pane.close', 'origin', 'pane.tab', 'listen.line', 'past.info', 'item.diff', 'item.diff.outside', 'item.full', 'workspace', 'agent.rpc', 'update', 'update.prestage', 'observe.reliable', 'run.aliases', 'run.settings', 'providers', 'providers.candidates', 'run.provider', 'skills']);
+    expect((await t.host.hello()).exec?.features).toEqual(['query', 'pane', 'pane.startupPolicy', 'models', 'respond', 'respond.driven', 'past', 'pane.close', 'origin', 'pane.tab', 'listen.line', 'past.info', 'item.diff', 'item.diff.outside', 'item.full', 'workspace', 'agent.rpc', 'update', 'update.prestage', 'observe.reliable', 'run.aliases', 'run.settings', 'providers', 'providers.candidates', 'run.provider', 'skills', 'run.apply', 'resume.carry']);
     const ask = async (qid: string) => {
       t.host.send({ t: 'q', qid, op: 'pane.tabs', args: {} });
       return (await t.host.waitFor(() => t.host.link.frames.find((f) => f.t === 'qr' && f.qid === qid))).value.tabs;

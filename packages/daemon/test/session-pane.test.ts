@@ -50,10 +50,13 @@ function boxA(
     closeErrors?: Error[];
     closeValue?: Record<string, unknown>;
     pendingFirst?: boolean;
+    /** The executor's `applyRun` (feature `run.apply`): absent = answers `applied`; `off` = an older executor (no such command); an Error = refuses. */
+    applyRun?: 'off' | 'deferred' | Error;
   } = {},
 ) {
   const asked: Record<string, unknown>[] = [];
   const closed: Array<{ machine: string; sessionKey: string; instance: string; opts: unknown }> = [];
+  const applied: Array<{ machine: string; sessionKey: string; instance: string; run: unknown }> = [];
   let kernel: KernelContext | undefined;
   const opened: { args: HarnessOpenArgs; pane: { label?: string } | undefined }[] = [];
   const mode = o.mode ?? 'started';
@@ -159,6 +162,15 @@ function boxA(
             ...(matchedModel ? { model: { name: matchedModel.name, harness: matchedModel.harness, ready: matchedModel.ready ?? true }, process: matchedModel.process ?? 'same' } : {}),
           };
         },
+        ...(o.applyRun === 'off'
+          ? {}
+          : {
+              applyRun: async (mName: string, sessionKey: string, instance: string, run: unknown) => {
+                applied.push({ machine: mName, sessionKey, instance, run });
+                if (o.applyRun instanceof Error) throw o.applyRun;
+                return { state: o.applyRun === 'deferred' ? 'deferred' : 'applied' };
+              },
+            }),
         paneClose: async (mName: string, sessionKey: string, instance: string, opts: unknown) => {
           closed.push({ machine: mName, sessionKey, instance, opts });
           const first = o.closeErrors?.shift();
@@ -169,7 +181,7 @@ function boxA(
       },
     }),
   };
-  return { module, asked, closed, opened, machine, fake, kernel: () => kernel! };
+  return { module, asked, closed, applied, opened, machine, fake, kernel: () => kernel! };
 }
 
 async function frame(c: { exchange(f: Record<string, unknown>): Promise<ClientResultFrame> }, f: Record<string, unknown>): Promise<ClientResultFrame> {
@@ -799,6 +811,39 @@ describe('pane-kinds part 3: event-started pane.default, paneCaps, pending senti
       ok: true,
       value: { modelId: 'claude-opus-4', effort: 'low', mode: 'plan', applies: 'next_turn', harness: { plan: true, compact: true } },
     });
+  });
+
+  it('a model, effort or mode chosen from here is sent to the executor to type into its idle terminal at once; a deferral, a refusal or an older executor never fails the change (it is typed before the next message as before); a change that changes nothing, or a reopen, sends nothing #PL-4 #PL-9', async () => {
+    const paneCaps = { modelSwitch: 'turn' as const, effortSwitch: 'turn' as const, efforts: ['low', 'medium', 'high'], compact: '/compact', plan: true };
+    const box = boxA({ mode: 'input', pane: { ...READY, default: 'pane' }, paneCaps });
+    const w = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
+    const c = await w.client();
+    const key = (await c.createSession({ machine: 'box-a', pane: true, input: hi })).sessionKey;
+    await until(() => w.gw.hub.log.read(key, 0).some((e) => e.body.t === 'turn.completed'));
+    const set = (opId: string, f: Record<string, unknown>) => frame(c, { type: 'session.config.set', opId, sessionKey: key, ...f });
+    expect(await set('a-1', { model: 'id:claude-opus-4', effort: 'high' })).toMatchObject({ ok: true, value: { applies: 'next_turn' } });
+    await until(() => box.applied.length === 1);
+    expect(box.applied[0]).toMatchObject({ machine: 'box-a', sessionKey: key, instance: '@box-a/claude', run: { model: 'claude-opus-4', effort: 'high' } });
+    expect(await set('a-2', { mode: 'plan' })).toMatchObject({ ok: true });
+    await until(() => box.applied.length === 2);
+    expect(box.applied[1]).toMatchObject({ run: { model: 'claude-opus-4', effort: 'high', mode: 'plan' } });
+    // Nothing changes: nothing written, nothing sent.
+    expect(await set('a-3', { effort: 'high' })).toMatchObject({ ok: true });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(box.applied).toHaveLength(2);
+
+    // The executor refuses, defers or is older: the change is written all the same.
+    for (const [name, applyRun] of [['refuses', Object.assign(new Error('read only'), { code: 'input_unavailable' })], ['defers', 'deferred'], ['older', 'off']] as const) {
+      const b = boxA({ mode: 'input', pane: { ...READY, default: 'pane' }, paneCaps, applyRun });
+      const w2 = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, b.module]) });
+      const c2 = await w2.client();
+      const k2 = (await c2.createSession({ machine: 'box-a', pane: true, input: hi })).sessionKey;
+      await until(() => w2.gw.hub.log.read(k2, 0).some((e) => e.body.t === 'turn.completed'));
+      expect(await frame(c2, { type: 'session.config.set', opId: `n-${name}`, sessionKey: k2, model: 'id:claude-opus-4' }), name).toMatchObject({ ok: true, value: { modelId: 'claude-opus-4', applies: 'next_turn' } });
+      expect(w2.gw.hub.log.read(k2, 0).some((e) => e.body.t === 'config.changed' && (e.body as { modelId?: string }).modelId === 'claude-opus-4'), name).toBe(true);
+      if (applyRun !== 'off') await until(() => b.applied.length === 1);
+      else expect(b.applied).toEqual([]);
+    }
   });
 
   it('pending:<launchId> sentinel on session.bound does not pollute SessionIndex natives, topics.nativeId, or Gateway.nativeIdOf, while preserving observe/pane startup state #PL-9', async () => {

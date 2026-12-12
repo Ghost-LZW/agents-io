@@ -1553,6 +1553,80 @@
               "type": "string"
             }
           }
+        },
+        {
+          "type": "object",
+          "required": [
+            "t",
+            "cid",
+            "n",
+            "op",
+            "bid",
+            "gen",
+            "he",
+            "run"
+          ],
+          "properties": {
+            "t": {
+              "const": "cmd",
+              "type": "string"
+            },
+            "cid": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "n": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "op": {
+              "const": "applyRun",
+              "type": "string"
+            },
+            "bid": {
+              "pattern": "^b_[a-z2-7]{26}$",
+              "type": "string"
+            },
+            "gen": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "esid": {
+              "pattern": "^e_[a-z2-7]{26}$",
+              "type": "string"
+            },
+            "he": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "run": {
+              "type": "object",
+              "properties": {
+                "model": {
+                  "minLength": 1,
+                  "maxLength": 256,
+                  "type": "string"
+                },
+                "effort": {
+                  "minLength": 1,
+                  "maxLength": 64,
+                  "type": "string"
+                },
+                "mode": {
+                  "anyOf": [
+                    {
+                      "const": "default",
+                      "type": "string"
+                    },
+                    {
+                      "const": "plan",
+                      "type": "string"
+                    }
+                  ]
+                }
+              }
+            }
+          }
         }
       ]
     },

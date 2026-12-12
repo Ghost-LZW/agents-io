@@ -715,6 +715,36 @@ export class ObserveSession implements HarnessSession {
 
   /** Typed into its herdr pane (§5.3 steps 1-4; the rest follows on its own), or refused with actionable words. */
   async startTurn(turnId: string, inputs: InputRecord[], run?: RunSpec): Promise<void> {
+    await this.typeable();
+    // A changed model, effort or mode first, as its own slash commands (the same typed-input path as a pane session's).
+    await this.input!.applyRun(run);
+    // What the transcript holds now: the receipt is looked for after it.
+    if (this.tail) this.drain();
+    await this.input!.start(turnId, inputs, this.tail?.offset ?? 0);
+    this.wake?.();
+  }
+
+  /**
+   * A model, effort or mode chosen from here, typed into its idle terminal now (`applyRun` command,
+   * executor feature `run.apply`) instead of before the next message: `applied`, or `deferred` while
+   * a turn is open, a message is being typed, a card waits or the terminal does not take typing right
+   * now (it is then typed before the next message, as without this).
+   */
+  async applyRunNow(run: Partial<Pick<RunSpec, 'model' | 'effort' | 'mode'>>): Promise<'applied' | 'deferred'> {
+    if (this.parser.turnOpen || this.input?.busy === true || this.cards?.card !== undefined) return 'deferred';
+    try {
+      await this.typeable();
+      await this.input!.applyRun(run);
+      return 'applied';
+    } catch (e) {
+      const code = (e as { code?: string }).code;
+      if (code === 'agent_blocked') return 'deferred';
+      throw e;
+    }
+  }
+
+  /** Whether its terminal takes typed input now: a fresh scan, its conversation held; throws as `startTurn` refuses. */
+  private async typeable(): Promise<void> {
     if (this.switchedTo !== undefined) {
       throw coded(
         'input_unavailable',
@@ -801,12 +831,6 @@ export class ObserveSession implements HarnessSession {
       if (this.o.herdr && t?.entry.where.mux === 'herdr' && (!t.herdr || !t.entry.where.pane)) throw this.notNow(t.entry.note ?? 'herdr did not answer for its pane');
       throw this.readOnly();
     }
-    // A changed model, effort or mode first, as its own slash commands (the same typed-input path as a pane session's).
-    await this.input.applyRun(run);
-    // What the transcript holds now: the receipt is looked for after it.
-    if (this.tail) this.drain();
-    await this.input.start(turnId, inputs, this.tail?.offset ?? 0);
-    this.wake?.();
   }
 
   /**

@@ -41,6 +41,7 @@ import {
   type ExecObservedFrame,
   type ExecOpenCmd,
   type ExecPaneCloseCmd,
+  type ExecApplyRunCmd,
   type ExecPaneTab,
   type ExecQuery,
   type ExecQueryError,
@@ -101,6 +102,7 @@ import { harnessOf, procChildren, procStat, procState } from './observe/discover
 import type { ObservedKind } from './observe/bind.js';
 import { paneDriverFor, type PaneDriver } from './pane/drivers.js';
 import { transcriptLocator, type TranscriptLocator } from './transcripts.js';
+import { carryTranscript, targetHomeOf } from './transcript-copy.js';
 import { alive as pidAlive, PANE_OPTION, PaneHarness, type PaneDeps, type PaneEndHow, type PaneFollow, type PaneHolder, type PaneOpenOption, type PaneSession } from './pane/session.js';
 import { isConversationEndNotice } from './observe/conversation.js';
 import { aliveNotZombie, closeHeldPane, closePane, endProcess, launcherRuns, liveOurs, ownCheck, type CloseDeps, type CloseTarget, type Own } from './pane/close.js';
@@ -1314,6 +1316,25 @@ export class HostRuntime {
       .proveProcess({ pid, startSec, dirs, inst, herdr: this.paneDeps!.herdr, ...(server?.ok ? { server: server.server, paneId: t.pane } : {}) })
       .catch(() => undefined);
     return proof?.nativeId !== undefined;
+  }
+
+  /**
+   * `applyRun` (feature `run.apply`): a model, effort or mode chosen from the host, typed into the binding's
+   * idle terminal now (observed or pane-hosted: one kind of session, decision 68). `deferred` while a turn is
+   * open or the terminal takes no typing right now: it is typed before the next message, as without this.
+   */
+  private async applyRunNow(c: ExecApplyRunCmd, b: BindingState | undefined): Promise<ExecRes> {
+    const live = b ? this.live.get(b.bid) : undefined;
+    if (!b || !live) return { t: 'res', cid: c.cid, ok: false, error: execError('input_unavailable', `binding ${c.bid} has no live terminal on this machine; nothing was typed`) };
+    const session = (this.paneSessionOf(b.bid) ?? this.servers.get(live.instance)?.server.sessionOf(b.bid)) as { applyRunNow?: (run: ExecApplyRunCmd['run']) => Promise<'applied' | 'deferred'> } | undefined;
+    if (!session?.applyRunNow) return this.result(b, c, { ok: false, error: execError('input_unavailable', `${b.harness} runs in no terminal this executor types into; nothing was typed`) });
+    try {
+      return this.result(b, c, { ok: true, value: { state: await session.applyRunNow(c.run) } });
+    } catch (err) {
+      const code = (err as { code?: string }).code;
+      const detail = (err as { detail?: Record<string, unknown> }).detail;
+      return this.result(b, c, { ok: false, error: execError(code === 'input_unavailable' ? 'input_unavailable' : 'agent_blocked', err instanceof Error ? err.message : String(err), detail) });
+    }
   }
 
   /** The live pane session of a binding, if this process follows one. */
@@ -2702,6 +2723,31 @@ export class HostRuntime {
       });
   }
 
+  /**
+   * An open that resumes a native conversation under a config home that does not hold it (a conversation
+   * continued under another provider of the same harness kind): its transcript is copied there first
+   * (`transcript-copy.ts`), from whichever home on this machine holds it, the providers' homes included.
+   * Best effort: a copy that fails is logged and the open goes on as it would without the file.
+   */
+  private carryConversation(inst: Instance, args: Omit<HarnessOpenArgs, 'sessionKey' | 'generation'>, pane: boolean): void {
+    if (args.resume === undefined || inst.mode === 'observe' || (inst.kind !== 'claude-code' && inst.kind !== 'codex')) return;
+    const nativeId = args.resume;
+    try {
+      const target = targetHomeOf(inst.kind, inst, pane ? {} : args.run, this.env ?? process.env);
+      if (!target) return;
+      const homes = findProviders(providerContextOf(this.cfg, this.stateDir, this.env))
+        .filter((p) => p.report.kind === inst.kind)
+        .map((p) => p.homeAbs);
+      const dirs = inst.kind === 'claude-code' ? { claudeConfigDirs: homes } : { codexHomes: homes };
+      const wide = transcriptLocator({ ...(this.cfg.pane ?? {}), ...dirs }, this.env ?? process.env, () => this.cfg.instances.values());
+      const r = carryTranscript({ kind: inst.kind, nativeId, cwd: args.cwd, targetHome: target, locate: (id, kind, cwd) => this.transcripts(id, kind, cwd) ?? wide(id, kind, cwd) });
+      if (r.state === 'copied') this.log('info', `conversation ${nativeId}: its transcript copied into ${shortenHome(r.to!)} for the provider it continues under`);
+      else if (r.state === 'none') this.log('warn', `conversation ${nativeId}: its transcript was not carried to the provider's home (${r.why})`);
+    } catch (e) {
+      this.log('warn', `conversation ${nativeId}: carrying its transcript failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
   /** `planOpen` with the run's provider applied (feature `run.provider`): found again in this machine's files now. */
   private planOpen(body: Parameters<typeof planOpen>[0]): ReturnType<typeof planOpen> {
     const first = planOpen(body, this.cfg);
@@ -2916,6 +2962,10 @@ export class HostRuntime {
           EXEC_FEATURES.provider,
           // `skills`: it installs the host's skill set (`skills.set`) where it installs the aio skill, and says what became of it.
           ...(this.getSkillSet ? [EXEC_FEATURES.skills] : []),
+          // `run.apply`: it types a changed model, effort or mode into an idle terminal at once (`applyRun`).
+          EXEC_FEATURES.applyRun,
+          // `resume.carry`: an `open` that resumes a conversation of another provider's home copies its transcript there first.
+          EXEC_FEATURES.resumeCarry,
         ],
       },
       inventory: await this.inventory(),
@@ -3038,6 +3088,8 @@ export class HostRuntime {
         return this.respond(c, b);
       case 'paneClose':
         return this.paneClose(c, b);
+      case 'applyRun':
+        return this.applyRunNow(c, b);
       case 'close': {
         if (!b) return { t: 'res', cid: c.cid, ok: true };
         await this.closeLive(b.bid, c.reason);
@@ -3303,6 +3355,7 @@ export class HostRuntime {
         if (!w.ok) return fail(w.error);
         ({ instance: inst, args } = w);
       }
+      this.carryConversation(inst, args, c.pane !== undefined);
       if (c.pane) return await this.openPane(c, b, inst, args, fail, resolution);
       if (plan.value.instance.mode === 'observe' && args.resume !== undefined) {
         const drivenOwner = this.liveNonObserveForNative(args.resume, c.bid);
@@ -3446,8 +3499,6 @@ export class HostRuntime {
         },
       });
     }
-    // A conversation to resume in a first tab (not this binding's own) is not taken yet.
-    if (c.resume !== undefined) return fail(execError('pane_unsupported', 'resuming another conversation in a new tab is not built; nothing was opened', { reason: 'resume' }));
     // Its first launch (now, or at the first startTurn): with this machine's launch material.
     const lm = await this.withLaunchMaterial(inst, args, 'pane');
     if (!lm.ok) return fail(lm.error);
@@ -3458,6 +3509,8 @@ export class HostRuntime {
     const opt: PaneOpenOption = {
       pane: c.pane!,
       instance: inst,
+      // A conversation another provider's session held, continued in this first tab (`--resume`).
+      ...(c.resume !== undefined ? { resume: c.resume } : {}),
       hooks: {
         ...this.paneHooks(c.bid, c.cid, inst.kind),
         launch: (l, cid = c.cid) => {

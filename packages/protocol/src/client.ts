@@ -355,6 +355,8 @@ export const SessionContinueArgs = Type.Object({
   effort: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
   pane: Type.Optional(Type.Boolean()),
   retire: Type.Optional(Type.Boolean()),
+  /** `false`: never resume the old conversation (a new one with the brief, as for another harness kind). */
+  resume: Type.Optional(Type.Boolean()),
   title: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
 });
 export type SessionContinueArgs = Static<typeof SessionContinueArgs>;
@@ -367,6 +369,13 @@ export interface SessionContinueAnswer {
   cwd?: string;
   /** The brief given as the first message: how many of the old session's turns it covers; `read: false` when it could not be read. */
   brief: { turns: number; read: boolean };
+  /**
+   * `true`: the new session resumes the old session's own conversation under the other provider of the same
+   * harness kind (no brief was sent; its transcript is copied into the other provider's home on the machine
+   * when it opens). `false` with `notResumed`: why it did not (a new conversation with the brief).
+   */
+  resumed: boolean;
+  notResumed?: { code: string; message: string };
   role?: string;
   handedOver?: boolean;
   retired: boolean;

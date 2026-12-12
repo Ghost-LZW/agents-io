@@ -458,6 +458,8 @@ const HANDOVER_FLAG = 'handover:';
 const PROVIDERS_FIRST_WAIT_MS = 3_000;
 /** `records` flag of a session that continues another (`sessions.continue`): the session it continues, whose upstream it answers to. */
 const CONTINUES_FLAG = 'continues:';
+/** A session created to continue another's conversation under another provider: the native id its first open resumes (`{ instance?, nativeId }`). */
+const RESUMES_FLAG = 'resumes:';
 /** `records` flag of a role's card (`session.role.card`, SI-12): `{ scope?, handoff?, by, at }`, keyed by the cleaned label. */
 const ROLE_CARD_FLAG = 'rolecard:';
 import { checkLaunch, launchView, sameLaunch, type LaunchCheck } from './launch.js';
@@ -4938,7 +4940,7 @@ export class Gateway {
       },
       // An explicit `lanes.open(..., { resume })` (a module following a terminal's conversation) is authoritative
       // over any stale `session.bound` recorded during a prior ended life of that session; it follows later binds.
-      resumeFor: (id) => this.moduleResume.get(sessionKey) ?? this.nativeIdOf(sessionKey, id),
+      resumeFor: (id) => this.moduleResume.get(sessionKey) ?? this.nativeIdOf(sessionKey, id) ?? this.continuedNativeOf(sessionKey, id),
       // Feature `session.caps`: kept per session, so a session whose lane closed still says what it can do.
       onCaps: (caps, harnessId, assumed, version) => this.keepCaps(sessionKey, caps, harnessId, assumed, version),
       // Feature `session.info` (SI-3): record `session.started` when this open differs from the last.
@@ -8863,7 +8865,32 @@ ${a.summary}` }],
     else if (hasContext && ((modelChanged && caps?.modelSwitch === 'reopen') || (effortChanged && caps?.effortSwitch === 'reopen'))) applies = 'next_turn_reopen';
     // Feature `models`: a catalog name whose process settings differ from what the binding runs reopens it (`resume`).
     else if (hasContext && a.reopen) applies = 'next_turn_reopen';
-    return this.writeRun(key, next, applies, a);
+    const written = this.writeRun(key, next, applies, a);
+    // A terminal the session is typed into, idle: the change is typed there at once (executor feature `run.apply`), not only before the next message.
+    const modeChanged = o.mode !== undefined && o.mode !== (before?.mode ?? 'default');
+    if (terminalLive && applies === 'next_turn' && (modelChanged || effortChanged || modeChanged)) {
+      void this.typeChangeNow(key, { ...(after.model ? { model: after.model } : {}), ...(after.effort ? { effort: after.effort } : {}), ...(after.mode ? { mode: after.mode } : {}) });
+    }
+    return written;
+  }
+
+  /**
+   * Best effort, after `changeRun` wrote a model, effort or mode change for a session whose terminal is live: ask the
+   * machine's executor to type it into the terminal now where it is idle (`ModulePlacement.applyRun`, executor feature
+   * `run.apply`). Never fails the change: a busy terminal (`deferred`), a refusal, an older executor or a machine that is away
+   * is logged, and the change is typed before the next message from here, as before.
+   */
+  private async typeChangeNow(key: string, run: { model?: string; effort?: string; mode?: 'default' | 'plan' }): Promise<void> {
+    try {
+      const placed = this.terminalBinding(key);
+      const provider = this.modules.placementProvider();
+      if (!placed || !provider?.applyRun) return;
+      const v = await provider.applyRun(placed.machine, key, placed.instance, run);
+      this.log('info', `${key}: ${v.state === 'applied' ? 'a change typed into its terminal now' : 'a change waits for its terminal (typed before the next message)'}`);
+    } catch (e) {
+      const err = e as { code?: string; message?: string };
+      this.log('info', `${key}: a change was not typed into its terminal now (${err.code ?? 'error'}: ${err.message ?? String(e)}); it is typed before the next message`);
+    }
   }
 
   /**
@@ -10020,6 +10047,19 @@ ${a.summary}` }],
     return { ok: true, itemId: enq.item.id };
   }
 
+  /** The native conversation a session created by `continueSession` resumes on `harnessId` until it has bound one of its own. */
+  private continuedNativeOf(sessionKey: string, harnessId: string): string | undefined {
+    const v = this.records.flag(`${RESUMES_FLAG}${sessionKey}`);
+    if (v === undefined) return undefined;
+    try {
+      const r = JSON.parse(v) as { instance?: unknown; nativeId?: unknown };
+      if (typeof r.nativeId !== 'string' || !r.nativeId) return undefined;
+      return typeof r.instance === 'string' && r.instance !== harnessId ? undefined : r.nativeId;
+    } catch {
+      return undefined;
+    }
+  }
+
   /** The session the old holder of a role handed it to (`session.role.handover`), when it did. */
   private handedTo(sessionKey: string): string | undefined {
     const v = this.records.flag(`${HANDOVER_FLAG}${sessionKey}`);
@@ -10043,9 +10083,15 @@ ${a.summary}` }],
    * the old one dispatched answer to the new one (the handover record `resolveSessionUpstream` follows); a role the old
    * one holds is handed over (`session.role.handover`, which retires the old one); else the old one retires when
    * `retire` says so. A refusal of the create is the answer, nothing linked.
+   *
+   * Another provider of the same harness kind (`provider` named, not the old one's; Persona's rule): the new session
+   * resumes the old one's own conversation instead (no brief, no first message), the transcript copied into the other
+   * provider's home by the executor that runs it (executor feature `resume.carry`); the answer says `resumed`, and
+   * `notResumed` with why when it was not (`resume: false` asks for a new conversation). Never one conversation in two
+   * processes: while the old session's agent runs, `session_busy` (close its terminal first), unless `retire` closes it.
    */
   async continueSession(
-    args: { sessionKey: string; opId: string; harness?: string; provider?: string; model?: string; effort?: string; pane?: boolean; retire?: boolean; title?: string },
+    args: { sessionKey: string; opId: string; harness?: string; provider?: string; model?: string; effort?: string; pane?: boolean; retire?: boolean; resume?: boolean; title?: string },
     origin: Origin,
   ): Promise<Outcome> {
     if (this.stopped) return fail('stopped', 'daemon is stopping');
@@ -10069,6 +10115,40 @@ ${a.summary}` }],
     const before = this.sessionRun(old);
     const role = this.index.get(old)?.role;
     const title = args.title ?? this.index.get(old)?.title;
+    // Another provider of the same harness kind: the same conversation goes on (its transcript is copied into the other
+    // provider's home where it runs); another kind, or the same provider, gets a new conversation with the brief.
+    let resumeNative: string | undefined;
+    let notResumed: { code: string; message: string } | undefined;
+    let retiredEarly = false;
+    // `harness` names an instance of the machine (`aio models` lists them): its kind is what has to match.
+    const targetKind = args.harness === undefined ? undefined : (() => {
+      const x = this.machineList().find((m) => m.name === machine)?.instances?.find((t) => t.target === args.harness) ?? this.o.config.harnesses[args.harness];
+      return x ? (acpInstanceFlavor(x) ?? x.kind) : undefined;
+    })();
+    const sameKind = args.harness === undefined || targetKind === before.kind;
+    if (args.provider !== undefined && args.resume !== false) {
+      const row = this.index.get(old);
+      const oldInstance = this.placement(old)?.harness?.instance ?? this.placeRecord(old)?.instance;
+      const native = this.placement(old)?.nativeId ?? row?.observeNative ?? (oldInstance ? row?.natives[oldInstance] : undefined) ?? Object.values(row?.natives ?? {})[0];
+      const features = this.machineList().find((m) => m.name === machine)?.features ?? [];
+      if (!sameKind) notResumed = { code: 'other_harness', message: `${args.harness} (${targetKind ?? 'unknown kind'}) cannot continue a ${before.kind} conversation: a new conversation with the brief` };
+      else if (args.provider === this.runOverride(old).provider) notResumed = { code: 'same_provider', message: 'that is the session\'s own provider: a new conversation with the brief (change its model with session.config.set to keep this one)' };
+      else if (native === undefined || native.startsWith('pending:')) notResumed = { code: 'no_native_session', message: `${old} has no conversation of its own on ${machine} to resume: a new conversation with the brief` };
+      else if (!features.includes(EXEC_FEATURES.resumeCarry)) notResumed = { code: 'executor_too_old', message: `${machine}'s aio-exec is older: it cannot carry the transcript to the other provider (update it there): a new conversation with the brief` };
+      else resumeNative = native;
+    }
+    if (resumeNative !== undefined && this.lanes.get(old)?.harnessOpen() === true) {
+      // Never one conversation in two processes: its agent must be closed first (what `retire` does).
+      const busy = (why: string) => refusal('session_busy', `${old}'s agent still runs${this.terminalBinding(old) ? ' in its terminal' : ''} and holds the conversation ${why}: close its terminal first, or continue on a new conversation (resume: false)`, { sessionKey: old, reason: 'conversation_held' });
+      if (args.retire !== true) return busy('');
+      const r = await this.retireNow(old, { origin });
+      retiredEarly = true;
+      const closeState = r.close?.state;
+      // A headless agent has no terminal to close: its lane ends here.
+      const lane = this.lanes.get(old);
+      if (lane?.harnessOpen() === true && !this.terminalBinding(old)) await this.closeLane(old, lane, 'continued on another provider').catch((e) => this.log('warn', `${old}: closing its agent failed: ${(e as Error).message}`));
+      if (this.lanes.get(old)?.harnessOpen() === true && closeState !== 'closed' && closeState !== 'not_running') return busy(`(retiring it did not end it yet: ${closeState ?? 'no answer'})`);
+    }
     const text = [
       `You continue the work of session ${old} (${before.kind}${before.model ? `, ${before.model}` : ''}${cwd ? `, in ${cwd}` : ''}), which ran on another harness or model. Take over where it stopped: read the brief below, check the state of the files and work in this directory, and go on with what was left.`,
       role !== undefined ? `It held the role ${JSON.stringify(role)}; the role is handed over to you with this session.` : undefined,
@@ -10088,13 +10168,15 @@ ${a.summary}` }],
         ...(args.effort !== undefined ? { effort: args.effort } : {}),
         ...((args.pane ?? (place?.hosting === 'pane' || place?.hosting === 'terminal')) ? { pane: true } : {}),
         ...(title ? { title: title.slice(0, 200) } : {}),
-        input: { content: [{ type: 'text', text }] },
+        // A resumed conversation needs no brief: it is the same conversation.
+        ...(resumeNative === undefined ? { input: { content: [{ type: 'text', text }] } } : {}),
       } as SessionCreateArgs & { opId: string },
       origin,
     );
     if (!created.ok) return created;
     const v = created.value as { sessionKey: string };
     const to = v.sessionKey;
+    if (resumeNative !== undefined) this.records.setFlag(`${RESUMES_FLAG}${to}`, JSON.stringify({ ...(this.placeRecord(to)?.instance !== undefined ? { instance: this.placeRecord(to)!.instance } : {}), nativeId: resumeNative }));
     // Linked: the new one answers to the old one's upstream; what the old one dispatched answers to the new one.
     this.records.setFlag(`${CONTINUES_FLAG}${to}`, old);
     let handedOver = false;
@@ -10107,7 +10189,7 @@ ${a.summary}` }],
     if (!handedOver) {
       if (this.handedTo(old) === undefined) this.records.setFlag(`${HANDOVER_FLAG}${old}`, JSON.stringify({ to, at: Date.now(), continued: true }));
       if (args.retire === true) {
-        await this.retireNow(old, { origin });
+        if (!retiredEarly) await this.retireNow(old, { origin });
         retired = true;
       }
     }
@@ -10120,7 +10202,9 @@ ${a.summary}` }],
         from: old,
         machine,
         ...(cwd !== undefined ? { cwd } : {}),
-        brief: { turns: brief?.turns ?? 0, read: brief !== undefined },
+        brief: { turns: brief?.turns ?? 0, read: resumeNative === undefined && brief !== undefined },
+        resumed: resumeNative !== undefined,
+        ...(notResumed ? { notResumed } : {}),
         ...(role !== undefined ? { role, handedOver } : {}),
         retired,
       },
