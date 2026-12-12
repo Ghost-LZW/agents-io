@@ -228,10 +228,11 @@ function madeBySelf(target: string, by: string | undefined): boolean {
 
 /**
  * A link's name as xm takes one (1 to 64 bytes of UTF-8; no control or format character, no line or paragraph
- * separator, no `/` or `:`, no space at either end): what may follow the last `@` of a far address (RF-25).
+ * separator, no `/` or `:`, no space at either end), and without `@`, so that `<from>@<link>` splits back the same
+ * way: what may follow the last `@` of a far address (RF-25).
  */
 function linkName(s: string): boolean {
-  return s.length > 0 && Buffer.byteLength(s, 'utf8') <= 64 && s.trim() === s && !/[/:\p{Cc}\p{Cf}\u2028\u2029]/u.test(s);
+  return s.length > 0 && Buffer.byteLength(s, 'utf8') <= 64 && s.trim() === s && !/[/:@\p{Cc}\p{Cf}\u2028\u2029]/u.test(s);
 }
 
 /** `<target>@<link>` split at its last `@`, when what follows is a link's name and something precedes it. */
@@ -889,7 +890,7 @@ export class KernelListen {
    */
   async receiveFar(link: string, call: FarCall): Promise<FarOutcome> {
     const bad = (m: string): FarOutcome => ({ ok: false, code: 'bad_request', message: m });
-    if (typeof link !== 'string' || !linkName(link)) return bad('a link\'s name is 1 to 64 bytes, without "/", ":" or control characters');
+    if (typeof link !== 'string' || !linkName(link)) return bad('a link\'s name is 1 to 64 bytes, without "/", ":", "@" or control characters');
     if (!call || typeof call !== 'object') return bad('a far call is an object');
     const str = (x: unknown, max: number) => typeof x === 'string' && x.trim().length > 0 && x.length <= max;
     if (!str(call.target, 512) || !str(call.from, 400) || !str(call.line, 20_000)) return bad('a far call names target, from and line');
@@ -914,7 +915,8 @@ export class KernelListen {
         event: call.event,
         summary: cleanOneLine(call.line, 200) || call.event,
         clientId: `far:${call.clientId}`,
-        skipRateCheck: true,
+        // Unlike a local wait's event, the far side says it: counted as any item from there (a refusal for a rate is
+        // retryable, and the far side tries again).
       });
       if (!res.ok) return this.refused(res);
       return ok({ delivery: 'queued', itemId: res.item.id });

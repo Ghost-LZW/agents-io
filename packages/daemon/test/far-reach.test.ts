@@ -141,6 +141,12 @@ describe('a tell or an ask to <target>@<link> reaches another deployment (reach.
     expect(await home.gw.listen.receiveFar('company', { kind: 'tell', target: 's:c@elsewhere', from: 's:a', line: 'x' })).toMatchObject({ ok: true, value: { delivery: 'unknown_recipient' } });
     expect(sent.length).toBe(before);
     expect(await home.gw.listen.receiveFar('company', { kind: 'tell', target: 'owner', from: 's:a', line: 'x' })).toMatchObject({ ok: false, code: 'forbidden' });
+    // A link's name has no @: what follows the last @ of `s:b@x@y` is the link "y"; a far side never takes one with it.
+    expect(await home.gw.listen.receiveFar('a@b', { kind: 'tell', target: 's:b', from: 's:a', line: 'x' })).toMatchObject({ ok: false, code: 'bad_request' });
+    // An answer is counted as any item from there: past the rates it is refused, retryably.
+    const answers = [];
+    for (let i = 0; i < 12; i++) answers.push(await home.gw.listen.receiveFar('company', { kind: 'answer', target: 's:b', from: 's:x', event: 'turn', line: `a${i}`, clientId: `w${i}` }));
+    expect(answers.at(-1)).toMatchObject({ ok: false, retryable: true });
     // A session whose own name has an @ in it stays local.
     await co.createSession({ sessionKey: 's:local@home' });
     expect(await a.tell({ target: 's:local@home', line: 'here' })).toMatchObject({ delivery: 'delivered' });
