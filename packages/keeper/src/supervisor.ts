@@ -53,6 +53,7 @@ import {
   computeSlotKeeperFingerprint,
   evaluateKeeperRestart,
 } from './fingerprint.js';
+import { describeKeeperEnd, KeeperExitRecorder } from './exit-record.js';
 import { HOST_SLOT_PROFILE, type SlotProgramProfile } from './profile.js';
 import {
   checkStepBackCompatibility,
@@ -768,6 +769,10 @@ export class KeeperSupervisor {
   private signalCleanup: (() => void) | null = null;
   private backgroundOp: Promise<void> = Promise.resolve();
   private mutatingOp: string | null = null;
+  /** `keeper-last.json` on the slots volume: what this keeper did last and why it ended. */
+  private readonly exitRecorder: KeeperExitRecorder;
+  /** How the keeper before this one ended, from its `keeper-last.json` (`describeKeeperEnd`). */
+  private previousKeeper: string | undefined;
 
   constructor(opts: KeeperSupervisorOptions) {
     this.opts = opts;
@@ -794,6 +799,34 @@ export class KeeperSupervisor {
         },
       },
     );
+    this.exitRecorder = new KeeperExitRecorder(this.slotsDir, {
+      keeperVersion: this.keeperVersion,
+      // Never once the slots dir or keeper.sock is another keeper's: its record is its own.
+      canWrite: () => this.ownerGoneReason === undefined && this.started && this.server.ownershipGone() === undefined,
+    });
+  }
+
+  /** Note a step in `keeper-last.json`, with the state it leaves the keeper in. */
+  private noteStep(what: string, key?: string): void {
+    const pending = this.keeperState?.pending;
+    this.exitRecorder.step(
+      what,
+      {
+        state: this.state,
+        activeSlot: this.activeSlot,
+        pending: pending ? { slot: pending.slot, version: pending.version, at: pending.at } : undefined,
+      },
+      key,
+    );
+  }
+
+  /**
+   * Say, in `keeper-last.json` on the slots volume, why this keeper is ending; the first reason given stands.
+   * `stop({ why })` says it too; the caller uses this for ends that do not go through `stop()` (an uncaught
+   * exception, the process exiting).
+   */
+  noteExit(why: string, err?: unknown): void {
+    this.exitRecorder.exit(why, err);
   }
 
   /** The slots dir or `keeper.sock` is gone or someone else's: stop the serve child and this keeper. */
@@ -821,6 +854,10 @@ export class KeeperSupervisor {
       this.started = false;
       throw err;
     }
+    // This keeper owns the slots dir now: file the previous keeper's record and start its own.
+    const previous = this.exitRecorder.begin();
+    this.previousKeeper = previous ? describeKeeperEnd(previous) : undefined;
+    this.noteStep(`keeper started (pid ${process.pid})`);
 
     try {
       if (this.opts.installSignalHandlers !== false) {
@@ -879,8 +916,18 @@ export class KeeperSupervisor {
       }
 
       // 4. Reconcile `pending` and `slots/current`.
-      const decision = await settle(this.slotsDir, reapOpts);
+      const decision = await settle(this.slotsDir, {
+        ...reapOpts,
+        ...(this.previousKeeper ? { previousKeeper: this.previousKeeper } : {}),
+      });
       this.keeperState = decision.state;
+      this.noteStep(
+        `settled: ${decision.action}${decision.slot ? ` on slot ${decision.slot}` : ''}${
+          decision.action === 'start_steady' && decision.failedPending
+            ? ` (v${decision.failedPending.version} was on probation when the keeper before died: marked failed)`
+            : ''
+        }`,
+      );
 
       if (decision.action === 'degraded') {
         this.enterDegraded(decision.reason, decision.backupPath);
@@ -911,9 +958,14 @@ export class KeeperSupervisor {
     }
   }
 
-  /** Gracefully drain active daemon, close & unlink `keeper.sock`. */
-  async stop(): Promise<void> {
+  /**
+   * Gracefully drain active daemon, close & unlink `keeper.sock`. `why` (e.g. `SIGTERM received`) goes into
+   * `keeper-last.json` before anything is stopped, so it is there even if the process is killed while draining.
+   */
+  async stop(opts: { why?: string } = {}): Promise<void> {
     if (this.stopping) return;
+    this.noteExit(opts.why ?? 'stopped');
+    this.noteStep(`stopping (${opts.why ?? 'stopped'})${this.probation ? ': the probation ends unfinished' : ''}`);
     this.stopping = true;
 
     this.stopSteadyHealthLoop();
@@ -957,6 +1009,7 @@ export class KeeperSupervisor {
       writeKeeperState(this.slotsDir, this.keeperState);
     }
 
+    this.noteStep('stopped: serve child drained');
     await this.server.close();
     await this.backgroundOp.catch(() => {});
   }
@@ -1058,6 +1111,7 @@ export class KeeperSupervisor {
     if (this.keeperState.superseded) status.superseded = this.keeperState.superseded;
     if (this.degradedReason) status.degradedReason = this.degradedReason;
     if (this.backupPath) status.backupPath = this.backupPath;
+    if (this.previousKeeper) status.previousKeeper = this.previousKeeper;
     return status;
   }
 
@@ -1172,7 +1226,9 @@ export class KeeperSupervisor {
   }
 
   private setState(next: SlotState): void {
+    const prev = this.state;
     this.state = next;
+    if (prev !== next) this.noteStep(`state ${prev} -> ${next}${this.activeSlot ? ` (active slot ${this.activeSlot})` : ''}`);
     this.syncStatusToDaemon();
   }
 
@@ -2538,6 +2594,16 @@ export class KeeperSupervisor {
 
     let released = false;
     this.mutatingOp = req.cmd;
+    const source = (req as { source?: unknown }).source;
+    this.noteStep(`${req.cmd} asked${typeof source === 'string' ? ` (${source})` : ''}`);
+    const callerCtx = ctx;
+    ctx = {
+      ...callerCtx,
+      emit: (progress) => {
+        this.noteStep(progress.message ?? progress.event, `emit:${progress.event}`);
+        callerCtx.emit(progress);
+      },
+    };
     const releaseOp = () => {
       if (released) return;
       released = true;
@@ -2806,7 +2872,7 @@ export class KeeperSupervisor {
               return {
                 ok: false,
                 code: 'version_failed',
-                error: `version ${quarantined.version} failed earlier (${quarantined.stage}: ${quarantined.reason} at ${new Date(quarantined.at).toISOString()})`,
+                error: `version ${quarantined.version} failed earlier (${quarantined.stage}: ${quarantined.reason} at ${new Date(quarantined.at).toISOString()}${quarantined.detail ? `; ${quarantined.detail}` : ''})`,
                 exitCode: 65,
                 hint: `fix the issue or pass --retry: ${hintCmd} update ${req.source} --retry`,
                 status: this.getStatus(),
@@ -3785,6 +3851,7 @@ export class KeeperSupervisor {
     const keepArgs = this.opts.originalKeepArgs ?? ['--slots-dir', this.slotsDir];
     // POSIX `execve(file, argv, env)` maps `argv[0]` to the program name (`command`).
     try {
+      this.noteExit(`keeper-reload: replaced by the keeper of slot ${currentSlot}`);
       execveFn(command, [command, ...prefixArgs, ...this.profile.keepArgs(keepArgs)], {
         ...process.env,
         AIO_SLOT_DIR: nextSlotDir,
@@ -3804,6 +3871,7 @@ export class KeeperSupervisor {
         delete this.keeperState.activePid;
         this.persistKeeperState();
       }
+      this.exitRecorder.exit('keeper-reload failed to exec the new keeper', err, { replace: true });
       this.opts.onFatalReloadError?.(err instanceof Error ? err : new Error(String(err)));
       throw err;
     }

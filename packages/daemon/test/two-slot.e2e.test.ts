@@ -2574,4 +2574,81 @@ export function createChannel(init) {
     expect(JSON.parse(check.stdout).AIO_SLOT_DIR).toBeTruthy();
     await keeper.stop();
   }, 60_000);
+
+  it('14. a keeper stopped from outside mid-probation (SIGTERM, as the kubelet evicting its pod) leaves why and what it did last on the slots volume; one killed outright leaves its last step; the next keeper cites either where it marks the release failed', async () => {
+    const root = makeTmpDir('aio2s-t14-');
+    const dataDir = join(root, 'data');
+    const slotsDir = join(root, 'slots');
+    const harnessMod = writeFakeHarnessModule(root);
+    const cfgPath = writeBaseConfig(root, { dataDir, harnessMod, harnessConfig: { ledgerPath: join(root, 'harness-ledger.jsonl') } });
+    const slotASrc = makeSlotDir(root, 'src-a', { version: '0.1.0' });
+    const slotBSrc = makeSlotDir(root, 'src-b', { version: '0.2.0' });
+    const slotCSrc = makeSlotDir(root, 'src-c', { version: '0.2.1' });
+    const keepArgs = ['--slots-dir', slotsDir, '--config', cfgPath, '--probation', '60s'];
+    const readLast = () => JSON.parse(readFileSync(join(slotsDir, 'keeper-last.json'), 'utf8')) as {
+      pid: number;
+      state?: string;
+      pending?: { version: string };
+      steps: Array<{ what: string }>;
+      exit?: { why: string };
+    };
+    const updateOnProbation = async (src: string) => {
+      const upd = await runCli(DAEMON_CLI_DIST, ['host', 'update', src, '--slots-dir', slotsDir, '--probation', '60s', '--wait', '--json']);
+      expect(upd.exitCode, upd.stderr + upd.stdout).toBe(0);
+      expect(parseJsonStdout<{ status: HostSlotsStatus }>(upd).status.state).toBe('probation');
+    };
+    const steadyOnA = () =>
+      until(async () => {
+        const s = await queryHostStatus(slotsDir);
+        return s.state === 'steady' && s.activeSlot === 'a' ? s : false;
+      }, 20_000);
+
+    // 14a: SIGTERM to the keeper while 0.2.0 is on probation.
+    const keeper1 = startKeeper(join(slotASrc, 'bin', 'aio'), [...keepArgs, '--seed', slotASrc], slotsDir);
+    await steadyOnA();
+    await updateOnProbation(slotBSrc);
+    const during = readLast();
+    expect(during.pid).toBe(keeper1.proc.pid);
+    expect(during.state).toBe('probation');
+    expect(during.pending?.version).toBe('0.2.0');
+    expect(during.exit).toBeUndefined();
+
+    keeper1.proc.kill('SIGTERM');
+    await waitExit(keeper1.proc.pid!, 10_000);
+    expect(keeper1.proc.exitCode).toBe(0);
+    const ended = readLast();
+    expect(ended.exit?.why).toBe('SIGTERM received');
+    expect(ended.pending?.version).toBe('0.2.0');
+    expect(ended.steps.some((s) => /state handing_over -> probation/.test(s.what))).toBe(true);
+    expect(ended.steps.at(-1)?.what).toBe('stopped: serve child drained');
+
+    const keeper2 = startKeeper(join(slotASrc, 'bin', 'aio'), keepArgs, slotsDir);
+    const st2 = await steadyOnA();
+    const failed = st2.failed.find((f) => f.version === '0.2.0');
+    expect(failed?.reason).toBe('keeper_died_during_probation');
+    expect(failed?.detail).toMatch(new RegExp(`^keeper pid ${keeper1.proc.pid} v0\\.1\\.0 ended: SIGTERM received at .*; last: stopped: serve child drained`));
+    expect(st2.previousKeeper).toBe(failed?.detail);
+    const statusText = await runCli(DAEMON_CLI_DIST, ['host', 'status', '--slots-dir', slotsDir]);
+    expect(statusText.stdout).toContain('keeper_died_during_probation (keeper pid');
+    expect(statusText.stdout).toContain('previous keeper: keeper pid');
+    // The refusal of the same release again says it too.
+    const again = await runCli(DAEMON_CLI_DIST, ['host', 'update', slotBSrc, '--slots-dir', slotsDir, '--json']);
+    expect(again.exitCode).toBe(65);
+    expect(again.stdout + again.stderr).toContain('SIGTERM received');
+    const history = readFileSync(join(slotsDir, 'keeper-history.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l) as { pid: number; exit?: { why: string } });
+    expect(history.at(-1)).toMatchObject({ pid: keeper1.proc.pid, exit: { why: 'SIGTERM received' } });
+
+    // 14b: SIGKILL (out of memory, the node gone): no reason, but the last step is there and the next keeper says so.
+    await updateOnProbation(slotCSrc);
+    await keeper2.sigkill();
+    const killed = readLast();
+    expect(killed.exit).toBeUndefined();
+    expect(killed.pending?.version).toBe('0.2.1');
+    const keeper3 = startKeeper(join(slotASrc, 'bin', 'aio'), keepArgs, slotsDir);
+    const st3 = await steadyOnA();
+    expect(st3.failed.find((f) => f.version === '0.2.1')?.detail).toMatch(
+      new RegExp(`^keeper pid ${keeper2.proc.pid} v0\\.1\\.0 ended without a word \\(killed outright.*\\); last: .*probation`),
+    );
+    await keeper3.stop();
+  }, 120_000);
 });

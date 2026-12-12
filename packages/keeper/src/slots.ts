@@ -430,6 +430,7 @@ function parseFailed(raw: unknown): FailedVersion[] {
         at: item.at,
         stage: item.stage,
         reason: item.reason,
+        ...(typeof item.detail === 'string' && item.detail.length > 0 ? { detail: item.detail } : {}),
       });
     }
   }
@@ -1395,6 +1396,8 @@ export async function reapRecordedOrphans(
 export interface SettleOptions extends ReapOrphanOptions {
   /** Override clock for tests. */
   now?: () => number;
+  /** How the keeper before this one ended (`describeKeeperEnd`): kept with a release marked failed because it died. */
+  previousKeeper?: string;
 }
 
 export type SettleDecision =
@@ -1463,6 +1466,7 @@ export async function settle(slotsDir: string, opts: SettleOptions = {}): Promis
         at: nowFn(),
         stage: 'probation',
         reason: 'keeper_died_during_probation',
+        ...(opts.previousKeeper ? { detail: opts.previousKeeper } : {}),
       });
       state.lastHandover = {
         at: nowFn(),

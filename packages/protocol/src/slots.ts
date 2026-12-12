@@ -76,6 +76,8 @@ export const FailedVersion = Type.Object({
   at: Type.Number(),
   stage: Type.String({ minLength: 1 }),
   reason: Type.String({ minLength: 1 }),
+  /** What else is known, in words: for `keeper_died_during_probation`, how that keeper ended and what it did last. */
+  detail: Type.Optional(Type.String()),
 });
 export type FailedVersion = Static<typeof FailedVersion>;
 
@@ -223,6 +225,11 @@ export const HostSlotsStatus = Type.Object({
   startup: Type.Optional(StartupProgress),
   degradedReason: Type.Optional(Type.String()),
   backupPath: Type.Optional(Type.String()),
+  /**
+   * How the keeper before this one ended and what it did last (from `keeper-last.json` on the slots volume),
+   * e.g. `keeper pid 1 v0.1.x ended: SIGTERM received at ...; last: probation on slot b at ...`.
+   */
+  previousKeeper: Type.Optional(Type.String()),
 });
 export type HostSlotsStatus = Static<typeof HostSlotsStatus>;
 

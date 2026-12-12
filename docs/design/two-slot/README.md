@@ -299,6 +299,7 @@ In Node.js, ESM module graphs are permanently cached per process and may hold mu
   2. When the restarted keeper boots `settle()`, it inspects `activePid` and `pending.pid` from `keeper.json` before spawning anything. For any recorded PID still alive (`process.kill(pid, 0)`), `settle()` polls up to `5s` for its self-drain exit, then escalates `SIGTERM` (wait `3s`) → `process.kill(-orphanPid, 'SIGKILL')`, verifying the PID is gone before launching the target slot.
 - **Normal (reversible) update**: `slots/current` still points to the previous slot. After reaping any orphan, `settle()` sees `pending.slot !== currentSlot`, verifies `dbMinReaderVersion <= currentSlot.schemaVersion`, marks `pending.version` failed (`reason: 'keeper_died_during_probation'`), clears `pending`, and starts the proven previous slot. (If the DB's `min_reader_version` exceeds `currentSlot.schemaVersion`, `settle()` halts in `degraded` with backup instructions rather than boot-looping.)
 - **Irreversible update (`--allow-irreversible-migration`)**: Because `slots/current` was flipped at cutover, a crash mid-probation restarts the new slot (not incompatible Slot A); after reaping any orphan, `settle()` sees `pending.slot === currentSlot` and resumes probation on the new slot.
+- **Why the keeper ended survives it**: the keeper rewrites `<slotsDir>/keeper-last.json` at each step (state change, control command, progress event) and, when it ends, writes `exit.why` *before* it stops anything: `SIGTERM received` (a pod eviction, `systemctl stop`), `uncaught exception` (with the error), `process exited (code n)`, `keeper-reload: replaced by ...`. A keeper killed outright (`SIGKILL`, OOM, node lost) leaves the record without `exit`, its last step intact. The next keeper files that record into `keeper-history.jsonl`, shows it as `previousKeeper` in `aio host status`, and puts it in `detail` of the `keeper_died_during_probation` entry it records (`keeper pid 1 v… ended: SIGTERM received at …; last: …` or `… ended without a word (killed outright …); last: …`). Container logs and kubelet events expire; the slots volume does not.
 
 **Post-probation crash-loop rescue (`TS-9`):**
 - In `steady`, the keeper polls `health` every `30s`.
@@ -351,6 +352,8 @@ Default `<slotsDir>` is `<dataDir>/slots` (overridable with `--slots-dir` or `$A
 ├── current -> a               Atomic symlink (current.tmp + rename; flipped on confirm, or at cutover if irreversible)
 ├── keeper.json                (0600, atomic rename) active, pending, dbMinReaderVersion, failed[], served{}, lastHandover
 ├── keeper.sock                (0600) Control Unix socket (also single-keeper liveness lock)
+├── keeper-last.json           (0600, atomic rename) this keeper: pid, version, last 30 steps, state, pending, and `exit.why` once it ends
+├── keeper-history.jsonl       (0600) earlier keepers' `keeper-last.json`, last 50, filed by the next keeper at start
 └── .lock                      (0600) O_EXCL staging/promotion lock (with PID/age stale recovery)
 
 <dataDir>/                     (0700, shared across slots)

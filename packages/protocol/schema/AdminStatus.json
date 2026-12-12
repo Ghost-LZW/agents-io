@@ -802,6 +802,9 @@
               "reason": {
                 "minLength": 1,
                 "type": "string"
+              },
+              "detail": {
+                "type": "string"
               }
             }
           }
@@ -963,6 +966,9 @@
           "type": "string"
         },
         "backupPath": {
+          "type": "string"
+        },
+        "previousKeeper": {
           "type": "string"
         }
       }

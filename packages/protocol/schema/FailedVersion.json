@@ -23,6 +23,9 @@
     "reason": {
       "minLength": 1,
       "type": "string"
+    },
+    "detail": {
+      "type": "string"
     }
   }
 }

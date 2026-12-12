@@ -698,3 +698,52 @@ describe('a slow machine is not a failed update', () => {
     expect(res.reason).toContain('5s');
   });
 });
+
+describe('a stage leaves nothing behind in the temp dir (aio-keeper-died)', () => {
+  // The home host's pod was evicted mid-probation on 2026-12-12: its 256Mi `/tmp` held one Node compile cache per
+  // stage, because each stage probes the release where it was unpacked (`.stage.<slot>.<pid>.<rand>/`) and Node
+  // keys the cache by path.
+  it('the version probe of a stage writes no compile cache, while a run from the slot itself still caches', async () => {
+    const saved = { TMPDIR: process.env.TMPDIR, NODE_COMPILE_CACHE: process.env.NODE_COMPILE_CACHE, NODE_DISABLE_COMPILE_CACHE: process.env.NODE_DISABLE_COMPILE_CACHE };
+    const tmp = makeTempDir('aio-stage-tmp-');
+    const cacheDir = join(tmp, 'node-compile-cache');
+    const cacheFiles = (): string[] =>
+      existsSync(cacheDir) ? execFileSync('find', [cacheDir, '-type', 'f'], { encoding: 'utf8' }).split('\n').filter(Boolean) : [];
+    process.env.TMPDIR = tmp;
+    delete process.env.NODE_COMPILE_CACHE;
+    delete process.env.NODE_DISABLE_COMPILE_CACHE;
+    try {
+      const slotsDir = makeTempDir('aio-slots-');
+      const makeRelease = (version: string): string => {
+        const dir = makeTempDir(`aio-src-${version}-`);
+        const dist = join(dir, 'packages', 'daemon', 'dist');
+        mkdirSync(dist, { recursive: true });
+        // Like the real CLI: enable the cache (in os.tmpdir()), then load the rest.
+        writeFileSync(
+          join(dist, 'cli.js'),
+          `require('node:module').enableCompileCache?.();\nrequire('./lib.js').main(${JSON.stringify(version)});\n`,
+        );
+        writeFileSync(
+          join(dist, 'lib.js'),
+          `exports.main = (version) => {\n  if (process.argv[2] === 'host' && process.argv[3] === 'version') {\n    console.log(JSON.stringify({ version, schemaVersion: 1, minReaderVersion: 1 }));\n  }\n};\n`,
+        );
+        return dir;
+      };
+      for (const v of ['0.1.0', '0.1.1', '0.1.2']) {
+        expect((await stageSlot(slotsDir, 'b', makeRelease(v))).version).toBe(v);
+      }
+      expect(cacheFiles()).toEqual([]);
+
+      // The same program run from the slot (as `serve` is) does cache: the probe above was really kept out of it.
+      execFileSync(process.execPath, [join(slotDir(slotsDir, 'b'), 'packages', 'daemon', 'dist', 'cli.js'), 'host', 'version'], {
+        env: { ...process.env, TMPDIR: tmp },
+      });
+      expect(cacheFiles().length).toBeGreaterThan(0);
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+});

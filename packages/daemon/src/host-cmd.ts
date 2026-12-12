@@ -246,11 +246,14 @@ function formatHumanStatus(s: HostSlotsStatus): string {
   if (s.failed.length > 0) {
     lines.push('failed versions:');
     for (const f of s.failed) {
-      lines.push(`  - v${f.version} (${f.stage}): ${f.reason}`);
+      lines.push(`  - v${f.version} (${f.stage}): ${f.reason}${f.detail ? ` (${f.detail})` : ''}`);
     }
   }
   if (s.degradedReason) {
     lines.push(`degraded: ${s.degradedReason}`);
+  }
+  if (s.previousKeeper) {
+    lines.push(`previous keeper: ${s.previousKeeper}`);
   }
   if (s.backupPath) {
     lines.push(`backup: ${s.backupPath}`);
@@ -397,6 +400,10 @@ async function runKeep(args: string[], env: NodeJS.ProcessEnv): Promise<number> 
       resolveRunExit?.(1);
     },
   });
+  // Every end leaves its reason in <slots>/keeper-last.json, which outlives the process, its pod and its logs:
+  // a crash says what threw, any other exit its code. A signal says itself (shutdown below).
+  process.on('uncaughtExceptionMonitor', (err) => supervisor.noteExit('uncaught exception', err));
+  process.on('exit', (code) => supervisor.noteExit(`process exited (code ${code})`));
 
   try {
     await supervisor.start();
@@ -429,7 +436,7 @@ async function runKeep(args: string[], env: NodeJS.ProcessEnv): Promise<number> 
       stopping = true;
       console.error(`[keeper] ${sig}: draining active daemon and stopping`);
       void supervisor
-        .stop()
+        .stop({ why: `${sig} received` })
         .then(() => resolveExit(sig === 'SIGINT' ? 130 : 0))
         .catch((err: Error) => {
           console.error(`[keeper] error during shutdown: ${err.message}`);
@@ -861,7 +868,8 @@ async function runPreflight(args: string[], env: NodeJS.ProcessEnv): Promise<num
       const res = await defaultCommandRunner(command, childArgs, {
         cwd: inspected.dir,
         timeoutMs,
-        env: { ...env, AIO_SLOT_DIR: inspected.dir },
+        // A release unpacked under a fresh temp dir: its compile cache would be keyed by a path never seen again.
+        env: { ...env, AIO_SLOT_DIR: inspected.dir, NODE_DISABLE_COMPILE_CACHE: '1' },
       });
       if (res.exitCode === 124 && !res.stdout.trim()) {
         const timeoutPayload: HostPreflightResult = {

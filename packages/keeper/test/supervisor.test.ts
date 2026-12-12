@@ -24,6 +24,8 @@ import {
   KeeperControlError,
   KeeperSupervisor,
   readCurrentSlot,
+  readKeeperHistory,
+  readKeeperLast,
   readKeeperState,
   readSlotMeta,
   resolveKeeperTimingConfig,
@@ -2301,5 +2303,81 @@ describe('KeeperSupervisor takes a newer update during a probation (supersede)',
     expect(readCurrentSlot(slotsDir)).toBe('a');
     expect(st.failed).toEqual([]);
     expect(st.lastHandover).toMatchObject({ from: '0.2.0', to: '0.3.0', outcome: 'confirmed' });
+  });
+});
+
+describe('a keeper that ends mid-probation leaves why on the slots volume (aio-keeper-died)', () => {
+  async function onProbation() {
+    const base = makeShortTempDir();
+    const slotsDir = join(base, 's');
+    const dataDir = join(base, 'd');
+    const srcA = makeFakeDaemonRelease(join(base, 'src-a'), { version: '0.1.0', dataDir });
+    const srcB = makeFakeDaemonRelease(join(base, 'src-b'), { version: '0.2.0', dataDir });
+    const keeper = new KeeperSupervisor({ slotsDir, dataDir, seedDir: srcA, keeperVersion: '0.1.0', ...fastTimings({ probationMs: 60_000 }) });
+    activeKeepers.push(keeper);
+    await keeper.start();
+    const resp = await new KeeperControlClient(keeper.socketPath).update({ source: srcB, wait: true });
+    expect(resp.status?.state).toBe('probation');
+    return { slotsDir, dataDir, keeper };
+  }
+
+  it('stopped by a signal: keeper-last.json says why before the drain and what it did last; the next keeper files it and cites it in the failed release', async () => {
+    const { slotsDir, dataDir, keeper } = await onProbation();
+    const during = readKeeperLast(slotsDir)!;
+    expect(during).toMatchObject({ pid: process.pid, keeperVersion: '0.1.0', state: 'probation', activeSlot: 'b', pending: { slot: 'b', version: '0.2.0' } });
+    expect(during.exit).toBeUndefined();
+    expect(during.steps.map((s) => s.what)).toEqual(
+      expect.arrayContaining([expect.stringMatching(/^update asked/), expect.stringMatching(/^staging /), 'state handing_over -> probation (active slot b)']),
+    );
+
+    await keeper.stop({ why: 'SIGTERM received' }); // what `aio host keep` does on SIGTERM
+    const ended = readKeeperLast(slotsDir)!;
+    expect(ended.exit?.why).toBe('SIGTERM received');
+    expect(ended.pending?.version).toBe('0.2.0');
+    expect(ended.steps.at(-2)?.what).toBe('stopping (SIGTERM received): the probation ends unfinished');
+    expect(ended.steps.at(-1)?.what).toBe('stopped: serve child drained');
+
+    const next = new KeeperSupervisor({ slotsDir, dataDir, keeperVersion: '0.1.1', ...fastTimings() });
+    activeKeepers.push(next);
+    await next.start();
+    const st = next.getStatus();
+    expect(st.activeSlot).toBe('a');
+    const failed = st.failed.find((f) => f.version === '0.2.0');
+    expect(failed?.reason).toBe('keeper_died_during_probation');
+    expect(failed?.detail).toMatch(/^keeper pid \d+ v0\.1\.0 ended: SIGTERM received at \S+; last: stopped: serve child drained at /);
+    expect(readKeeperState(slotsDir).failed.find((f) => f.version === '0.2.0')?.detail).toBe(failed?.detail);
+    expect(st.previousKeeper).toBe(failed?.detail);
+    expect(errors(HostSlotsStatusSchema, st)).toEqual([]);
+    expect(readKeeperHistory(slotsDir).at(-1)?.exit?.why).toBe('SIGTERM received');
+    const own = readKeeperLast(slotsDir)!;
+    expect(own.keeperVersion).toBe('0.1.1');
+    expect(own.exit).toBeUndefined();
+    expect(own.steps.map((s) => s.what)).toEqual(
+      expect.arrayContaining([expect.stringMatching(/^settled: start_steady on slot a \(v0\.2\.0 was on probation when the keeper before died: marked failed\)/)]),
+    );
+  });
+
+  it('killed outright: no reason is left, but its last step is, and the next keeper says it ended without a word', async () => {
+    const { slotsDir, dataDir, keeper } = await onProbation();
+    // What a SIGKILL leaves: the record as of the last step, without `exit`.
+    const asKilled = readFileSync(join(slotsDir, 'keeper-last.json'), 'utf8');
+    await keeper.stop();
+    writeFileSync(join(slotsDir, 'keeper-last.json'), asKilled);
+
+    const next = new KeeperSupervisor({ slotsDir, dataDir, keeperVersion: '0.1.0', ...fastTimings() });
+    activeKeepers.push(next);
+    await next.start();
+    const detail = next.getStatus().failed.find((f) => f.version === '0.2.0')?.detail;
+    expect(detail).toMatch(/^keeper pid \d+ v0\.1\.0 ended without a word \(killed outright: SIGKILL, out of memory, or its pod or machine went away\); last: /);
+  });
+
+  it('a second keeper refused on the same slots dir leaves the running keeper\'s record alone', async () => {
+    const { slotsDir, keeper } = await onProbation();
+    const before = readFileSync(join(slotsDir, 'keeper-last.json'), 'utf8');
+    const duplicate = new KeeperSupervisor({ slotsDir, ...fastTimings() });
+    await expect(duplicate.start()).rejects.toMatchObject({ code: 'keeper_already_running' });
+    expect(readFileSync(join(slotsDir, 'keeper-last.json'), 'utf8')).toBe(before);
+    expect(existsSync(join(slotsDir, 'keeper-history.jsonl'))).toBe(false);
+    await keeper.stop({ why: 'SIGTERM received' });
   });
 });

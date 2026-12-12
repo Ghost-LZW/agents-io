@@ -414,7 +414,11 @@ export async function probeSlotVersion(
     res = await run(command, [...prefixArgs, ...versionArgs], {
       cwd: resolvedRoot,
       timeoutMs: opts.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS,
-      env: { ...process.env, ...opts.env, AIO_SLOT_DIR: resolvedRoot },
+      // No compile cache: a stage probes the release where it was unpacked (`.stage.<slot>.<pid>.<rand>/`), a
+      // path no later run uses, and Node keys its cache by path, so each stage would leave ~12 MB in
+      // `os.tmpdir()/node-compile-cache` for good; on the home host that filled the 256Mi `/tmp` and the pod
+      // was evicted mid-probation (2026-12-12).
+      env: { ...process.env, ...opts.env, AIO_SLOT_DIR: resolvedRoot, NODE_DISABLE_COMPILE_CACHE: '1' },
     });
   } catch (err) {
     throw new StageError(
