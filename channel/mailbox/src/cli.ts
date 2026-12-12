@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { encodeFrame, PROTOCOL_VERSION, type ModuleCliArgs } from '@agents-io/protocol';
 import { mintLetterId } from './ids.js';
+import type { Group, Post } from './wire.js';
+import type { Invitation } from './groups.js';
 import type { LetterView, PalView, WaitingItem, WatchEvent } from './mailbox.js';
 
 /*
@@ -16,6 +18,12 @@ import type { LetterView, PalView, WaitingItem, WatchEvent } from './mailbox.js'
 type Outcome = { ok: true; value: unknown } | { ok: false; code: string; message: string };
 
 const USAGE = `usage:
+  aio mail group [list]                                       groups and invitations
+  aio mail group create <name>
+  aio mail group add|remove <group> <pal>
+  aio mail group join|leave <group>
+  aio mail group post <group> [--text <t>|stdin] [--id <id>]
+  aio mail group read <group>
   aio mail [list] [--pal <pal>] [--waiting] [--json]           threads, newest first, with states
   aio mail read <thread|letter> [--pal <pal>] [--json]         a thread's letters
   aio mail send <pal>[,<pal>…] --subject <s> [--text <t>|stdin] [--kind ask|task|note] [--thread <t>] [--id <id>]
@@ -59,6 +67,30 @@ export async function mailCli(a: ModuleCliArgs): Promise<number> {
   const out = (v: unknown, text: string) => process.stdout.write(json ? `${JSON.stringify(v)}\n` : text.endsWith('\n') || !text ? text : `${text}\n`);
   try {
     switch (verb) {
+      case 'group': {
+        const [action = 'list', group, target] = args;
+        if (action === 'list' && !group) {
+          const result = await call({ op: 'groups' }) as { groups: Group[]; invites: Invitation[] };
+          out(result, [...result.groups.map(entry => `${entry.id}\t${entry.name}\t${entry.members.map(person => person.name).join(', ')}`), ...result.invites.map(waitingLine)].join('\n') || 'no groups');
+          return 0;
+        }
+        if (!group || args.length !== (action === 'add' || action === 'remove' ? 3 : 2)) return usage();
+        if (action === 'read') {
+          const result = await call({ op: 'group.history', group }) as { posts: Post[] };
+          out(result, result.posts.map(post => `${post.seq}\t${post.author.person}\t${post.text}`).join('\n'));
+        } else if (action === 'post') {
+          const text = typeof o.text === 'string' ? o.text : await stdinText();
+          if (!text) return usage('give the post with --text, or on stdin');
+          const result = await call({ op: 'group.post', group, text, id: o.id }) as { post?: Post; id?: string };
+          out(result, result.post ? `posted ${result.post.id} (#${result.post.seq})` : `queued ${result.id}`);
+        } else if (action === 'join' || action === 'leave') {
+          out(await call({ op: `group.${action}`, group }), `${action === 'join' ? 'joining' : 'left'} ${group}`);
+        } else if (action === 'create' || action === 'add' || action === 'remove') {
+          const result = await call(action === 'create' ? { op: 'group.create', name: group } : { op: `group.${action}`, group, pal: target }) as { group: Group };
+          out(result, `${result.group.id}\t${result.group.name}${action === 'add' ? `\tinvited ${target}` : ''}`);
+        } else return usage();
+        return 0;
+      }
       case 'list': {
         if (args.length) return usage('list takes no arguments');
         if (o.waiting === true) return printWaiting(await call({ op: 'waiting' }), json);
@@ -238,6 +270,8 @@ function printWaiting(v: unknown, json: boolean, quietWhenEmpty = false): number
 
 function waitingLine(i: WaitingItem): string {
   switch (i.type) {
+    case 'group.invite':
+      return `invitation to ${i.name} from ${i.home}: aio mail group join ${i.group}`;
     case 'request':
       return `pair request ${i.request} from ${i.name}${i.bio ? ` (${i.bio})` : ''}: aio mail approve ${i.request}`;
     case 'draft':
@@ -249,6 +283,12 @@ function waitingLine(i: WaitingItem): string {
 
 function eventLine(e: WatchEvent): string {
   switch (e.type) {
+    case 'group.invite':
+      return `${e.seq}\t${waitingLine(e)}`;
+    case 'group':
+      return `${e.seq}\tgroup ${e.group.id}\t${e.group.name}`;
+    case 'post':
+      return `${e.seq}\t${e.post.group} #${e.post.seq}\t${e.post.author.person}\t${e.post.text}`;
     case 'letter':
       return `${e.seq}\t${e.letter.dir === 'in' ? 'from' : 'to'} ${e.letter.palName}\t${e.letter.kind}\t"${e.letter.subject}"\t${e.letter.state}\t${e.letter.id}`;
     case 'pal':

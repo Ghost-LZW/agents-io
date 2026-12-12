@@ -1,7 +1,8 @@
 import { join } from 'node:path';
+import { globSync, readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
-import { MailboxStore } from '@agents-io/channel-mailbox';
+import { mailAsk, MailboxStore, type Group, type Post } from '@agents-io/channel-mailbox';
 import { cli } from './cli-helpers.js';
 import { daemon, until, type World } from './helpers.js';
 import { mcpCall, mcpTools } from './output-tools-helpers.js';
@@ -59,6 +60,57 @@ async function untilAsync<T>(get: () => Promise<T | undefined | false>, ms = 15_
 }
 
 const read = async (w: World, thread: string) => (await json<{ letters: Letter[] }>(w, 'read', thread)).letters;
+
+it('three owners share one ordered log across sleep; a removed member cannot post #MB-8', async () => {
+  const home = await daemon(listen());
+  const laptop = await daemon(listen({ listen: false }));
+  const tablet = await daemon(listen({ listen: false }));
+  await pair(home, laptop, ['Host', 'First']);
+  await pair(home, tablet, ['Host', 'Second']);
+  const { group } = await json<{ group: Group }>(home, 'group', 'create', 'Release');
+  expect(group.id).toMatch(/^g_[a-z2-7]{16}$/);
+  const directory = (world: World) => json<{ groups: Group[] }>(world, 'group', 'list');
+  const history = async (world: World, count: number) => untilAsync(async () => {
+    const { posts } = await json<{ posts: Post[] }>(world, 'group', 'read', group.id);
+    return posts.length >= count && posts;
+  });
+  for (const [pal, world] of [['first', laptop], ['second', tablet]] as const) {
+    await json(home, 'group', 'add', group.id, pal);
+    expect(await json(world, 'wait', '--timeout', '5')).toMatchObject({ type: 'group.invite', group: group.id });
+    await json(world, 'group', 'join', group.id);
+  }
+  for (const world of [home, laptop, tablet]) await untilAsync(async () => (await directory(world)).groups[0]?.members.length === 3 || false);
+  const post = (world: World, text: string) => json(world, 'group', 'post', group.id, '--text', text);
+  const results = await Promise.all([home, laptop, tablet].map((world, index) => mailAsk(world.config.socketPath, { op: 'group.post', group: group.id, text: `concurrent ${index}` })));
+  expect(results.every(result => result.ok)).toBe(true);
+  const first = await history(home, 3);
+  expect(first.map(entry => entry.seq)).toEqual([1, 2, 3]);
+  expect(new Set(first.map(entry => entry.author.person))).toEqual(new Set((await directory(home)).groups[0]!.members.map(entry => entry.id)));
+  expect(await history(laptop, 3)).toEqual(first);
+  expect(await history(tablet, 3)).toEqual(first);
+  await tablet.stop();
+  await post(laptop, 'during sleep');
+  await post(home, 'also during sleep');
+  const full = await history(home, 5);
+  expect(full.map(entry => entry.seq)).toEqual([1, 2, 3, 4, 5]);
+  const restarted = await daemon({ ...listen({ listen: false }), dir: tablet.dir });
+  expect(await history(restarted, 5)).toEqual(full);
+  expect(await history(laptop, 5)).toEqual(full);
+  await json(home, 'group', 'remove', group.id, 'second');
+  await untilAsync(async () => (await directory(restarted)).groups.length === 0);
+  expect((await mail(restarted, 'group', 'post', group.id, '--text', 'late')).code).toBe(1);
+  const file = globSync('**/tokens.json', { cwd: tablet.dir })[0]!;
+  const token = JSON.parse(readFileSync(join(tablet.dir, file), 'utf8')).host;
+  const { link } = await json<{ link: string }>(home, 'invite');
+  const response = await fetch(`${new URL(link).origin}/mailbox/v1/events`, {
+    method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ events: [{ type: 'group', action: 'submit', invitation: 3, group: group.id, post: { ...first[0], id: `lt_${'a'.repeat(26)}` } }] }),
+  });
+  expect(await response.json()).toMatchObject({ results: [{ error: { code: 'not_member', status: 403 } }] });
+  expect(await history(home, 5)).toEqual(full);
+  await json(laptop, 'group', 'leave', group.id);
+  await untilAsync(async () => (await directory(home)).groups[0]?.members.length === 1 || false);
+}, 90_000);
 
 describe('aio mail: two daemons on one machine', () => {
   it('routes incoming pair requests through letter channels without a second inbox notice', async () => {

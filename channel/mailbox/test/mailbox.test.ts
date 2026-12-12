@@ -32,6 +32,100 @@ async function poll(s: Side, token: string, q = 'wait=0') {
 /** `b`'s letter id `id` as `a` placed it. */
 const placedOf = (a: Side, id: string) => a.placed.find((p) => p.env.id.endsWith(`/${id}`));
 
+describe('group relay', () => {
+  it('an offline home stamps queued submissions only after restart; a different pal cannot forge a copy #MB-8', async () => {
+    const home = await side();
+    const peer = await side();
+    const other = await side();
+    const { aSeesB } = await paired(home, peer);
+    const extra = await paired(peer, other);
+    const { group } = home.box.groups.create('Release');
+    home.box.groups.add(group.id, aSeesB);
+    await until(() => peer.box.groups.list().invites[0]);
+    peer.box.groups.join(group.id);
+    await until(() => peer.box.groups.list().groups[0]);
+    const port = Number(new URL(home.url()).port);
+    await home.stop();
+    const draft = { text: 'waiting', id: mintLetterId() };
+    const forged = { ...draft, mentions: [], seq: 1, author: { person: group.home }, hop: 1, chain: 'fake', sentAt: Date.now() };
+    const reply = await push(peer, tokenOf(other, extra.bSeesA), [{ type: 'group', action: 'post', invitation: 1, group: group.id, post: forged }]);
+    expect(reply.body).toMatchObject({ results: [{ error: { code: 'not_member' } }] });
+    expect(peer.box.groups.post(group.id, draft)).toEqual({ queued: true, id: draft.id });
+    expect(peer.box.groups.history(group.id).posts).toEqual([]);
+    const restarted = await side({ listen: { host: '127.0.0.1', port } }, { dir: home.dir, db: home.db });
+    await until(() => peer.box.groups.history(group.id).posts.length === 1);
+    const history = restarted.box.groups.history(group.id);
+    expect(history.posts).toMatchObject([{ ...draft, seq: 1, author: { person: peer.box.card().id } }]);
+    expect(peer.box.groups.history(group.id)).toEqual(history);
+  });
+
+  it('only the home stamps a member post, once, from its token, never from the submission #MB-8', async () => {
+    const home = await side();
+    const peer = await side();
+    const { aSeesB, bSeesA } = await paired(home, peer);
+    const groups = home.box.groups;
+    const { group } = groups.create('Release');
+    const token = tokenOf(peer, bSeesA);
+    const person = peer.box.pals().me.id;
+    const submit = { type: 'group', action: 'submit', group: group.id, invitation: 1,
+      post: { id: mintLetterId(), text: 'hello', mentions: [group.home], author: { person: group.home, agent: 'robot' }, seq: 42, hop: 9, chain: 'fake', sentAt: 1 } };
+    const refused = { results: [{ error: { status: 403, code: 'not_member' } }] };
+    expect((await push(home, token, [submit])).body).toMatchObject(refused);
+    groups.add(group.id, aSeesB);
+    await until(() => peer.box.groups.list().invites[0]);
+    expect((await push(home, token, [submit])).body).toMatchObject(refused);
+    peer.box.groups.join(group.id);
+    await until(() => peer.box.groups.list().groups[0]);
+    const notices: unknown[] = [];
+    peer.box.watch(undefined, event => { if (event.type === 'post') notices.push(event); });
+    const reply = await push(home, token, [submit, submit]);
+    const [post] = groups.history(group.id).posts;
+    expect(post).toMatchObject({ seq: 1, group: group.id, text: 'hello', mentions: [group.home], hop: 1 });
+    expect(post!.author).toEqual({ person });
+    expect(post!.chain).not.toBe('fake');
+    expect(post!.sentAt).toBeGreaterThan(1);
+    expect(reply.body).toEqual({ results: [{ post }, { post }] });
+    expect((await push(home, token, [{ ...submit, action: 'post', post }])).body).toMatchObject(refused);
+    await until(() => notices.length === 1);
+    expect(notices).toEqual([{ type: 'post', seq: expect.stringMatching(/^w_/), post }]);
+    expect(peer.box.groups.history(group.id).posts).toEqual([post]);
+    expect(peer.placed).toHaveLength(0);
+    expect(() => groups.post(group.id, { text: 'é'.repeat(8193) })).toThrow('16 KiB');
+    expect(() => groups.post(group.id, { text: 'hello', mentions: ['p_aaaaaaaaaaaaaaaa'] })).toThrow('members only');
+    groups.remove(group.id, aSeesB);
+    expect((await push(home, token, [{ ...submit, action: 'join' }])).body).toMatchObject(refused);
+    expect((await push(home, token, [submit])).body).toMatchObject(refused);
+    expect(groups.history(group.id).posts).toEqual([post]);
+  });
+
+  it('a full outbox rolls back the log and sequence; retries after recovery leave no gaps #MB-8', async () => {
+    const home = await side({ outbox: { perPal: { events: 2 } } });
+    const peer = await side({ listen: false });
+    const { aSeesB } = await paired(home, peer);
+    const groups = home.box.groups;
+    const { group } = groups.create('Release');
+    groups.add(group.id, aSeesB);
+    await until(() => peer.box.groups.list().invites[0]);
+    peer.box.groups.join(group.id);
+    await until(() => peer.box.groups.list().groups[0]);
+    await until(() => home.box.store.outboxSize(aSeesB).events === 0);
+    await peer.stop();
+    groups.post(group.id, { text: 'one' });
+    groups.post(group.id, { text: 'two' });
+    expect(() => groups.post(group.id, { text: 'three' })).toThrow('outbox full');
+    expect(groups.list().groups[0]!.seq).toBe(2);
+    expect(groups.history(group.id).posts.map(post => post.seq)).toEqual([1, 2]);
+    expect(home.box.store.outboxSize(aSeesB).events).toBe(2);
+    const restarted = await side({ listen: false }, { dir: peer.dir, db: peer.db });
+    await until(() => home.box.store.outboxSize(aSeesB).events === 0);
+    expect(groups.post(group.id, { text: 'three' })).toMatchObject({ post: { seq: 3 } });
+    await until(() => restarted.box.groups.history(group.id).posts.length === 3);
+    expect(restarted.box.groups.history(group.id, 3, 1).posts.map(post => post.seq)).toEqual([2]);
+    home.box.remove(aSeesB, false);
+    expect(groups.list().groups[0]!.members).toEqual(group.members);
+  });
+});
+
 describe('pairing by invite link and one approve', () => {
   it('invite, join: a pending token may poll (pal events only), not push; approve: both list the other; decline; block; a reset invite refuses the old code #MB-5', async () => {
     const a = await side();

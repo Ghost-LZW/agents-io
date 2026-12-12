@@ -1,4 +1,5 @@
 import { hostname } from 'node:os';
+import { Groups, type GroupNotice, type Invitation } from './groups.js';
 import { restoreDetached, restoreEach, routeKey, type BodyOf, type InboundEnvelope, type InboundItem, type InputRecord, type KernelContext, type KernelOutcome, type Origin, type RenderedMessage, type ReplyRoute, type Resolver, type SendOp, type SendResult, type SessionEvent, type TurnContext } from '@agents-io/protocol';
 import { MAILBOX, MailboxSendRefused, type MailboxAdapter, type MailboxCore, type MailboxSettings } from './channel.js';
 import { httpClient, MailboxListener, PeerError } from './http.js';
@@ -69,12 +70,14 @@ export interface LetterView {
 
 /** What waits for the owner (`aio mail wait`, `/mail`). */
 export type WaitingItem =
+  | Invitation
   | { type: 'request'; request: string; pal: string; name: string; bio: string }
   | { type: 'draft'; id: string; pal: string; palName: string; thread: string; subject: string; draft: string; failed?: true }
   | { type: 'approval'; request: string; session: string; pal: string; letter: string | null; summary: string };
 
 /** One event of the watch feed (`aio mail wait --follow`). */
 export type WatchEvent = { seq: string; waits?: boolean } & (
+  | GroupNotice
   | { type: 'letter'; letter: LetterView }
   | { type: 'pal'; pal: PalView }
   | { type: 'approval'; request: string; session: string; pal: string; summary: string }
@@ -96,6 +99,7 @@ const jitter = (ms: number) => Math.round(ms * (0.8 + Math.random() * 0.4));
 
 export class Mailbox implements MailboxCore {
   readonly store: MailboxStore;
+  readonly groups: Groups;
   private readonly tokens: TokenFile;
   private readonly settings: MailboxSettings;
   private readonly account: string;
@@ -128,6 +132,8 @@ export class Mailbox implements MailboxCore {
     this.settings = adapter.settings;
     this.account = adapter.account;
     this.now = o.now ?? Date.now;
+    this.groups = new Groups(kernel.db, this.store, this.settings.outbox, () => this.card(), this.now,
+      pal => this.wake(pal), notice => this.emit(notice, notice.type === 'group.invite'));
     this.backoff = o.backoff ?? { firstMs: 2000, maxMs: 60_000 };
     this.pollWaitS = o.pollWaitS ?? 25;
   }
@@ -138,6 +144,7 @@ export class Mailbox implements MailboxCore {
   async start(): Promise<void> {
     this.adapter.bind(this);
     this.store.pruneLetters(this.now() - this.settings.keepDays * 86_400_000);
+    this.groups.prune(this.now() - this.settings.keepDays * 86_400_000);
     for (const pal of this.store.pals()) {
       this.discardOrphans(pal);
       if (pal.state === 'request') this.announcePair(pal);
@@ -226,6 +233,7 @@ export class Mailbox implements MailboxCore {
       this.store.setMe('addrs', addrs);
       if (announced) for (const p of this.store.pals()) if (p.state === 'approved') this.store.enqueue(p.id, { type: 'pal', state: 'updated', me: this.card(), addrs: this.addrs() }, this.now());
     }
+    this.expireOutbox();
     restoreEach(
       this.store.pals(),
       (p) => {
@@ -234,7 +242,6 @@ export class Mailbox implements MailboxCore {
       },
       { kind: 'mailbox_pal', keyOf: (p) => p.id, log: (lv, m) => this.kernel.log(lv, m) },
     );
-    this.expireOutbox();
   }
 
   // ---- this side ----------------------------------------------------------------------------
@@ -343,6 +350,7 @@ export class Mailbox implements MailboxCore {
       createdAt: prior?.createdAt ?? t,
       updatedAt: t,
     };
+    if (prior) this.groups.unpair(prior);
     this.tokens.set(id, ans.token);
     this.store.putPal(pal);
     this.startPoller(id);
@@ -391,6 +399,7 @@ export class Mailbox implements MailboxCore {
     const token = this.tokens.get(pal.id);
     const base = this.baseOf(pal);
     const next: PalRow = { ...pal, state: block ? 'blocked' : 'removed', tokenHash: null, updatedAt: this.now() };
+    this.groups.unpair(pal);
     this.store.putPal(next);
     this.store.dropOutbox(pal.id);
     this.stopPoller(pal.id);
@@ -538,7 +547,7 @@ export class Mailbox implements MailboxCore {
 
   /** What waits for the owner now, and the feed position to watch from (`aio mail wait`). */
   waiting(): { items: WaitingItem[]; seq: string } {
-    const items: WaitingItem[] = [];
+    const items: WaitingItem[] = this.groups.list().invites;
     const names = new Map(this.store.pals().map((p) => [p.id, p.name]));
     for (const p of this.store.pals()) if (p.state === 'request' && p.request) items.push({ type: 'request', request: p.request, pal: p.id, name: p.name, bio: p.bio });
     for (const l of this.store.letters()) if (l.dir === 'in' && (l.state === 'draft' || l.state === 'failed') && l.draft) items.push({ type: 'draft', id: l.id, pal: l.pal, palName: names.get(l.pal) ?? l.pal, thread: l.thread, subject: l.subject, draft: l.draft.text, ...(l.state === 'failed' ? { failed: true as const } : {}) });
@@ -838,6 +847,7 @@ export class Mailbox implements MailboxCore {
       createdAt: base?.createdAt ?? t,
       updatedAt: t,
     };
+    if (base) this.groups.unpair(base);
     this.tokens.set(pal.id, b.token);
     this.store.putPal(pal);
     this.store.dropOutbox(pal.id);
@@ -924,6 +934,9 @@ export class Mailbox implements MailboxCore {
     const pal = this.store.pal(palId);
     if (!pal) throw new WireError(401, 'unauthorized', 'unknown pal');
     switch (ev.type) {
+      case 'group':
+        if (pal.state !== 'approved') throw new WireError(403, 'pending', 'the pairing is not approved yet');
+        return this.groups.receive(pal, ev);
       case 'letter': {
         if (pal.state !== 'approved') throw new WireError(403, 'pending', 'the pairing is not approved yet');
         return this.receive(pal, ev.letter);
@@ -942,6 +955,7 @@ export class Mailbox implements MailboxCore {
         else if (ev.state === 'removed') next = { ...base, state: 'removed' };
         this.store.putPal(next);
         if (next.state === 'declined' || next.state === 'removed') {
+          this.groups.unpair(pal);
           this.discardOrphans(next);
           this.stopPoller(pal.id);
           this.store.dropOutbox(pal.id);
@@ -1116,6 +1130,10 @@ export class Mailbox implements MailboxCore {
 
   private enqueue(pal: string, ev: MailEvent): void {
     this.store.enqueue(pal, ev, this.now());
+    this.wake(pal);
+  }
+
+  private wake(pal: string): void {
     this.waiters.get(pal)?.();
     this.kick(pal);
   }
@@ -1178,10 +1196,10 @@ export class Mailbox implements MailboxCore {
       }
       let again = false;
       for (const [i, r] of rows.entries()) {
-        const res = (results[i] ?? {}) as { state?: string; ok?: boolean; error?: { status?: number; retryAfter?: number } };
+        const res = (results[i] ?? {}) as { state?: string; ok?: boolean; error?: { code?: string; status?: number; retryAfter?: number } };
         const status = res.error?.status;
         if (status === undefined) this.acked(palId, r.seq);
-        else if (status === 400 || status === 413) this.acked(palId, r.seq, true);
+        else if (status === 400 || status === 413 || res.error?.code === 'not_member') this.acked(palId, r.seq, true);
         else {
           // 403 pending, 429, 503: kept, tried again.
           this.retry(palId, s, res.error?.retryAfter);
@@ -1206,6 +1224,7 @@ export class Mailbox implements MailboxCore {
 
   /** Their side answered 401: it removed us (or declined): stop reaching it (§3.3). */
   private theyLeft(pal: PalRow): void {
+    this.groups.unpair(pal);
     const next: PalRow = { ...pal, state: pal.state === 'asked' ? 'declined' : 'removed', updatedAt: this.now() };
     this.store.putPal(next);
     this.store.dropOutbox(pal.id);
@@ -1264,7 +1283,7 @@ export class Mailbox implements MailboxCore {
           acks.push(seq);
         } catch (e) {
           // A bad event never blocks the queue; one not taken now (pending, unavailable) comes again.
-          if (e instanceof WireError && (e.status === 400 || e.status === 413)) acks.push(seq);
+          if (e instanceof WireError && (e.status === 400 || e.status === 413 || e.code === 'not_member')) acks.push(seq);
         }
       }
     }

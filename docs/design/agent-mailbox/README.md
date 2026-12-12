@@ -786,10 +786,29 @@ way brings its own path, outside the core.
 | `remove` | `{pal, block?}` | `{}` |
 | `threads` | `{pal?, before?, limit?}` | `{threads, more}` |
 | `history` | `{thread, before?, limit?}` | `{letters, more}` |
+| `groups` | — | `{groups, invites}` |
+| `group.create` | `{name}` | `{group}`; turns the mailbox on, this daemon is home |
+| `group.add` / `group.remove` | `{group, pal}` | `{group}`; home invites an approved pal or revokes access |
+| `group.join` / `group.leave` | `{group}` | `{joining: true}` / `{left: true}`; leave also declines an invite |
+| `group.post` | `{group, text, id?, mentions?, replyTo?}` | `{post}` at home, otherwise `{queued: true, id}` until the stamped `post` event |
+| `group.history` | `{group, before?, limit?}` | `{posts}` in ascending sequence, latest 100 by default, `before` is an exclusive sequence |
 | `send` | `{id, to, kind, subject, body, thread?}` (`id` minted by the caller, §4.2) | `{letters}` |
 | `decide` | `{id, action, text?}` | `{state}` |
 | `waiting` | — | `{items}`: what `/mail` and `aio mail wait` print |
 | `watch` | `{after?}` | the connection stays open and carries events (below), each with a `seq`; `after` resumes |
+
+People-only groups (MB-8) use the paired outbox in both directions, not letter turns. Run `aio mail group create <name>`,
+then `aio mail group add <group> <pal>` at home. The invited owner sees `group.invite` in `aio mail wait` or
+`aio mail group list` and accepts with `aio mail group join <group>`. Only then does the home share the roster and
+subsequent posts. `aio mail group post <group> --text <text>` and `aio mail group read <group>` write and read
+the `group:<id>` thread. `aio mail group leave <group>` leaves; the home stays and can `group remove <group> <pal>`.
+
+`group` in requests is a `g_` id (16 base32 characters). A group is `{id, name, home, members, seq}`. For people,
+`{id, kind: "person", name, daemon, addedBy}` uses the mailbox id for both `id` and `daemon`, a unique handle for
+`name` and the home's id for `addedBy`. A `group` watch notice signals a directory refresh. Each `post` notice is
+`{type: "post", seq: "w_…", post: {id, group, seq, author: {person}, text, mentions, replyTo?, hop, chain, sentAt}}`.
+The outer cursor is local; the post sequence is the home's. Post ids use letter syntax; retry with the same id.
+Mentions are member ids. Text is limited to 16 KiB. No agent is invoked.
 
 ```json
 {"seq":"w_412","type":"letter","letter":{"id":"lt_c7m2…","thread":"release-date","pal":"bob","dir":"in","kind":"ask",

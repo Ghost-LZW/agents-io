@@ -37,9 +37,50 @@ export interface Card {
 export type LetterState = 'queued' | 'delivered' | 'held' | 'context' | 'answering' | 'draft' | 'answered' | 'ignored' | 'expired' | 'failed';
 
 export type MailEvent =
+  | GroupEvent
   | { type: 'letter'; letter: Letter }
   | { type: 'state'; id: string; state: LetterState; at: number }
   | { type: 'pal'; state: 'approved' | 'declined' | 'removed' | 'updated'; me: Card; addrs: string[] };
+
+export interface Member {
+  id: string;
+  kind: 'person';
+  name: string;
+  daemon: string;
+  addedBy: string;
+}
+
+export interface Group {
+  id: string;
+  name: string;
+  home: string;
+  members: Member[];
+  seq: number;
+}
+
+export interface Submission {
+  id: string;
+  group: string;
+  text: string;
+  mentions: string[];
+  replyTo?: string;
+}
+
+export interface Post extends Submission {
+  seq: number;
+  author: { person: string };
+  hop: number;
+  chain: string;
+  sentAt: number;
+}
+
+export type GroupEvent = { type: 'group'; group: string; invitation: number } & (
+  | { action: 'invite'; name: string }
+  | { action: 'join' | 'leave' | 'removed' }
+  | { action: 'roster'; members: Member[]; revision: number; last: number }
+  | { action: 'submit'; post: Submission }
+  | { action: 'post'; post: Post }
+);
 
 export interface PairRequestBody {
   v: 1;
@@ -89,6 +130,47 @@ export class WireError extends Error {
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 const str = (v: unknown, max: number): v is string => typeof v === 'string' && v.length <= max;
 
+const positive = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) > 0;
+const person = (value: unknown): value is string => typeof value === 'string' && MAILBOX_ID.test(value);
+const label = (value: unknown): value is string => str(value, LIMITS.name) && !!value.trim();
+
+export function submission(group: string, raw: unknown): Submission {
+  if (!isObj(raw) || typeof raw.id !== 'string' || !LETTER_ID.test(raw.id) || typeof raw.text !== 'string' || !raw.text.trim()
+    || !Array.isArray(raw.mentions) || !raw.mentions.every(person) || (raw.replyTo !== undefined && (typeof raw.replyTo !== 'string' || !LETTER_ID.test(raw.replyTo))))
+    throw new WireError(400, 'bad_post', 'expected a post id, text, member ids and optional replyTo');
+  if (Buffer.byteLength(raw.text) > LIMITS.body) throw new WireError(413, 'too_large', 'post exceeds 16 KiB');
+  return { group, id: raw.id, text: raw.text, mentions: [...new Set<string>(raw.mentions)], ...(raw.replyTo ? { replyTo: raw.replyTo } : {}) };
+}
+
+function groupEvent(raw: Record<string, unknown>): GroupEvent {
+  const { group, invitation, action, post, members, revision, last } = raw;
+  const invalid = new WireError(400, 'bad_group', 'invalid group event');
+  if (typeof group !== 'string' || !/^g_[a-z2-7]{16}$/.test(group) || !positive(invitation)) throw invalid;
+  const base = { type: 'group' as const, group, invitation };
+  switch (action) {
+    case 'invite':
+      if (!label(raw.name)) throw invalid;
+      return { ...base, action, name: raw.name };
+    case 'join': case 'leave': case 'removed':
+      return { ...base, action };
+    case 'roster': {
+      if (!positive(revision) || !(last === 0 || positive(last)) || !Array.isArray(members)) throw invalid;
+      const roster = members.map((member: unknown): Member => {
+        if (!isObj(member) || !person(member.id) || member.daemon !== member.id || member.kind !== 'person' || !label(member.name) || !person(member.addedBy)) throw invalid;
+        return { id: member.id, daemon: member.id, kind: 'person', name: member.name, addedBy: member.addedBy };
+      });
+      if (new Set(roster.map(member => member.id)).size !== roster.length || new Set(roster.map(member => member.name)).size !== roster.length) throw invalid;
+      return { ...base, action, members: roster, revision, last };
+    }
+    case 'submit':
+      return { ...base, action, post: submission(group, post) };
+    case 'post':
+      if (!isObj(post) || !isObj(post.author) || !person(post.author.person) || !positive(post.seq) || post.hop !== 1 || !str(post.chain, 128) || !positive(post.sentAt)) throw invalid;
+      return { ...base, action, post: { ...submission(group, post), author: { person: post.author.person }, seq: post.seq, hop: 1, chain: post.chain, sentAt: post.sentAt } };
+    default: throw invalid;
+  }
+}
+
 /** A card as received, its name and bio clipped to the limits; throws `WireError` 400 for a bad one. */
 export function readCard(v: unknown): Card {
   if (!isObj(v) || typeof v.id !== 'string' || !MAILBOX_ID.test(v.id) || typeof v.name !== 'string' || !v.name.trim()) throw new WireError(400, 'bad_card', 'me: { id, name, bio }');
@@ -132,6 +214,8 @@ export function readEvent(v: unknown, now: number): MailEvent {
   if (!isObj(v)) throw new WireError(400, 'bad_event', 'an event is an object');
   if (JSON.stringify(v).length > LIMITS.event) throw new WireError(413, 'too_large', `an event is at most ${LIMITS.event} bytes`);
   switch (v.type) {
+    case 'group':
+      return groupEvent(v);
     case 'letter':
       return { type: 'letter', letter: readLetter(v.letter, now) };
     case 'state':

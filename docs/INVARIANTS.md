@@ -1596,6 +1596,13 @@
 - **测试**：标签 `#MB-7`；`channel/mailbox/test/mailbox-tools.test.ts` "an owner turn is one whose every input is the owner's; a letter, a stranger, a mix or none is not"、"an owner turn sees every pal and writes a letter the pal's agent gets; a retried call writes it once"、"a letter's turn sees only its pal, reads only that pal's threads, and writes no new letter; a stranger's turn sees nobody"、"every letter a tool writes passes the outbound check: denied and held ones are never queued"（`#DL-6`）；`packages/daemon/test/mailbox.e2e.test.ts` "an owner turn's agent lists its pals and writes with mailbox_send; the other owner sends the draft; the same agent reads the answer with mailbox_thread"（两个真的网关，经 MCP 端点调用）。
 - **状态**：有测试。信开的轮次想写的别的信还不能变成"发送 / 丢弃"卡片（§8.2 规则 2 的卡片随第 3、4 增量），现在直接拒绝。
 
+### MB-8 群消息的作者和顺序由群主机确定，非成员不能发言
+
+- **承诺**：群主机用已批准的配对令牌确定发件人，核对当前成员资格；邀请未接受或成员已退出、被移除时拒绝发言。主机忽略投稿自报的作者和序号，按群分配递增 `seq`，日志和给各成员的发件箱一起提交。成员仅接收主机盖章的消息，按 `(group, id)` 去重，按 `seq` 展示。
+- **实现**：`channel/mailbox/src/groups.ts` `receive`、`stamp`、`commit`；`channel/mailbox/src/wire.ts` `submission`；`channel/mailbox/src/mailbox.ts` `ingest`。
+- **测试**：标签 `#MB-8`；`channel/mailbox/test/mailbox.test.ts`（冒名、重试、队列满时回滚）；`packages/daemon/test/mailbox.e2e.test.ts`（三个守护进程、两端只轮询、离线重启、移除后拒绝）。
+- **状态**：有测试。本增量只支持人。
+
 ## 12e. 客户端界面（CL）
 
 `docs/design/client-session-api/`：客户端（CLI、聊天通道、控制台的 `/ws`、说客户端协议的界面）能依赖的东西。第 1 增量（§1.5）：会话能做什么（feature `session.caps`）与 `client.features`。历史分页、单条输出、未确认的发送、队列编辑（CL-2 到 CL-6）随后面的增量加入。

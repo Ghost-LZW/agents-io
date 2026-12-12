@@ -94,7 +94,7 @@ export function createMailboxModule(o: MailboxOptions = {}): ModuleManifest {
     cli: {
       mail: {
         usage:
-          '[list|read|send|reply|decide|wait|pals|invite|join|approve|decline|mode|rename|remove|name] …   (letters between people\'s agents: aio mail invite, then aio mail join <link> on the other side)',
+          '[list|read|send|reply|decide|wait|pals|invite|join|approve|decline|mode|rename|remove|name|group] …   (letters between people\'s agents: aio mail invite, then aio mail join <link> on the other side)',
         options: {
           pal: 'string',
           waiting: 'boolean',
@@ -206,6 +206,23 @@ async function operate(box: Mailbox, raw: unknown, conn: ModuleConnection): Prom
   const c = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
   const need = (k: string): string => str(c[k]) ?? (() => { throw new MailError('invalid', `${String(c.op)}: ${k} is missing`); })();
   switch (c.op) {
+    case 'groups':
+      return box.groups.list();
+    case 'group.create':
+      await box.ensureOn();
+      return box.groups.create(need('name'));
+    case 'group.add':
+      return box.groups.add(need('group'), need('pal'));
+    case 'group.join':
+      return box.groups.join(need('group'));
+    case 'group.leave':
+      return box.groups.leave(need('group'));
+    case 'group.remove':
+      return box.groups.remove(need('group'), need('pal'));
+    case 'group.post':
+      return box.groups.post(need('group'), c);
+    case 'group.history':
+      return box.groups.history(need('group'), num(c.before), num(c.limit));
     case 'pals':
       return box.pals();
     case 'name':
