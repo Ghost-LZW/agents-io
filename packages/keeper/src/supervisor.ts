@@ -58,6 +58,7 @@ import { HOST_SLOT_PROFILE, type SlotProgramProfile } from './profile.js';
 import {
   checkStepBackCompatibility,
   clearFailedVersion,
+  clearFailedVersionsUpTo,
   defaultInspectPid,
   DEFAULT_LOCK_STALE_MS,
   DEFAULT_ORPHAN_SELF_DRAIN_MS,
@@ -2308,7 +2309,7 @@ export class KeeperSupervisor {
     this.keeperState.active = prob.slot;
     this.keeperState.activePid = child.pid;
     this.keeperState.served[prob.version] = now;
-    clearFailedVersion(this.keeperState, prob.version);
+    clearFailedVersionsUpTo(this.keeperState, prob.version);
 
     if (prob.fromRescue && prob.fromVersion && prob.fromVersion !== 'none') {
       recordFailedVersion(this.keeperState, {

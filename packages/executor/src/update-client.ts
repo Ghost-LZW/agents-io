@@ -158,7 +158,14 @@ export class ExecutorUpdateClient {
     const status = preloadedStatus ?? (await this.queryKeeperStatus());
     const activeSlot = status?.activeSlot ?? undefined;
     const keeperRestartNeeded = status?.keeperRestartNeeded;
-    const failed = status?.failed ?? [];
+    // A quarantine of a version at or below the running one is stale (a later version passed probation).
+    const failed = (status?.failed ?? []).filter((f) => {
+      try {
+        return compareSemver(f.version, this.o.activeVersion) > 0;
+      } catch {
+        return true;
+      }
+    });
 
     let quarantinedVersion: string | undefined;
     for (const { release } of this.offers.values()) {

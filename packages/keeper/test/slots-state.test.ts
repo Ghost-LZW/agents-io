@@ -14,6 +14,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   acquireSlotsLock,
+  clearFailedVersionsUpTo,
   checkStepBackCompatibility,
   defaultInspectPid,
   findFailedVersion,
@@ -677,5 +678,14 @@ describe('slots state, locking, and crash settlement', () => {
     } finally {
       process.env.PATH = prevPath;
     }
+  });
+});
+
+describe('clearFailedVersionsUpTo', () => {
+  it('a version that passed probation clears quarantines of older versions, keeps newer ones', () => {
+    const f = (version: string) => ({ version, stage: 'probation', reason: 'x', at: 1 });
+    const state = { failed: [f('0.1.0'), f('0.2.0'), f('0.9.0')] } as unknown as Parameters<typeof clearFailedVersionsUpTo>[0];
+    clearFailedVersionsUpTo(state, '0.2.0');
+    expect(state.failed.map((x) => x.version)).toEqual(['0.9.0']);
   });
 });

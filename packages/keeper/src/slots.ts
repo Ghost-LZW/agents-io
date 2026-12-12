@@ -21,7 +21,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import type { FailedVersion, HandoverMetrics, SlotId, SupersededProbation } from '@agents-io/protocol';
+import { compareSemver, type FailedVersion, type HandoverMetrics, type SlotId, type SupersededProbation } from '@agents-io/protocol';
 
 export const KEEPER_STATE_VERSION = 1;
 export const DEFAULT_LOCK_STALE_MS = 30_000;
@@ -585,6 +585,20 @@ export function recordFailedVersion(state: KeeperState, entry: FailedVersion): v
 /** Remove a version from `state.failed` (e.g., once it confirms probation). */
 export function clearFailedVersion(state: KeeperState, version: string): void {
   state.failed = state.failed.filter((f) => f.version !== version);
+}
+
+/**
+ * A version that passed probation supersedes every quarantine of an older (or equal) version: the host runs newer
+ * code than the one that failed, so keeping the old record would show a stale quarantine forever.
+ */
+export function clearFailedVersionsUpTo(state: KeeperState, version: string): void {
+  state.failed = state.failed.filter((f) => {
+    try {
+      return compareSemver(f.version, version) > 0;
+    } catch {
+      return f.version !== version;
+    }
+  });
 }
 
 /** Look up a quarantined version in `state.failed`. */
@@ -1513,7 +1527,7 @@ export async function settle(slotsDir: string, opts: SettleOptions = {}): Promis
     } else {
       // `slots/current` already points to `pending.slot` on a reversible update (crash right after swap).
       state.served[pending.version] = nowFn();
-      clearFailedVersion(state, pending.version);
+      clearFailedVersionsUpTo(state, pending.version);
       delete state.pending;
     }
   }

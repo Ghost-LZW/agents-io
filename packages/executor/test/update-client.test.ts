@@ -907,3 +907,25 @@ describe('a release staged ahead of the host switch (EU-7)', () => {
     expect(reports.filter((r) => r.state === 'failed')).toEqual([]);
   });
 });
+
+describe('stale quarantine after a later version passed probation', () => {
+  it('buildReport reports no quarantinedVersion for a failed version older than the running one', async () => {
+    const { client } = makeClient();
+    const status = (failedVersion: string) =>
+      ({
+        keeperVersion: '0.1.0',
+        keeperProtocol: 1,
+        keeperPid: process.pid,
+        keeperRestartNeeded: false,
+        state: 'steady',
+        activeSlot: 'a',
+        currentSymlink: 'a',
+        dbMinReaderVersion: 1,
+        slots: {},
+        failed: [{ version: failedVersion, stage: 'probation', reason: 'boom', at: 1 }],
+      }) as unknown as Parameters<typeof client.buildReport>[0];
+    // Running 0.1.0: a failed 0.0.9 is stale, a failed 0.2.0 is still quarantined.
+    expect((await client.buildReport(status('0.0.9')))?.quarantinedVersion).toBeUndefined();
+    expect((await client.buildReport(status('0.2.0')))?.quarantinedVersion).toBe('0.2.0');
+  });
+});
