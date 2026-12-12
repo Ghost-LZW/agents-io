@@ -140,11 +140,16 @@ beforeAll(async () => {
   mkdirSync(bin);
   const herdrBin = shim(join(bin, 'herdr'), join(FIX, 'herdr.mjs'));
   const claudeBin = shim(join(bin, 'claude'), join(FIX, 'claude-stub.mjs'));
+  const resolver = join(bin, 'resolver.mjs');
+  writeFileSync(resolver, `console.log(JSON.stringify(process.argv[2] === 'list'
+    ? [{ name: 'alternate', harness: 'claude-code', model: 'alternate-model' }]
+    : { harness: 'claude-code', env: { GW_BASE: 'alternate' }, args: ['--model', 'alternate-model'] }));`);
   const configPath = join(execBase, 'config.json');
   writeFileSync(
     configPath,
     JSON.stringify({
       hosts: {},
+      models: { list: [process.execPath, resolver, 'list'], resolve: [process.execPath, resolver, 'resolve', '{name}'] },
       harnesses: { claude: { use: 'claude-code', executable: claudeBin, configDir: claudeDir, run: { model: 'claude-e2e-model' }, env: { STUB_RECORD: record } } },
       cwdRoots: [work],
       defaultCwd: work,
@@ -255,4 +260,22 @@ describe('closing what agents-io opened in herdr (session-placement §5.7)', () 
     expect(person.exitCode).toBeNull();
     expect((await cli(['panes', 'clean', '--dry-run'])).out.trim()).toBe('no herdr tabs agents-io opened are left');
   }, 180_000);
+
+  it('a catalog process change closes and resumes the pane before the next input #PL-4 #PL-9', async () => {
+    const r = await cli(['new', '--on', 'box-a', '--cwd', join(work, 'app'), '--model', 'instance:claude', '--pane', '--timeout', '60s', 'before']);
+    expect(r.code, r.out + r.err + logs()).toBe(0);
+    const key = r.out.trim().split('\n')[0]!.split(/\s+/)[0]!;
+    const first = starts().at(-1)!;
+    const uuid = first.argv[first.argv.indexOf('--session-id') + 1]!;
+    const change = await cli(['model', 'alternate', '--session', key]);
+    expect(change.code, change.err + logs()).toBe(0);
+    const next = await cli(['input', '--config', join(dir, 'aio.config.json'), '--session', key, '--wait', '--timeout', '45s', 'after']);
+    expect(next.code, next.out + next.err + logs()).toBe(0);
+    expect(next.out).toContain('echo: after');
+    expect(ended().some(e => e.pid === first.pid)).toBe(true);
+    const resumed = starts().at(-1)!;
+    expect(resumed.argv.slice(0, 4)).toEqual(['--resume', uuid, '--model', 'alternate-model']);
+    expect(events(key).filter(e => e.body.t === 'turn.completed')).toHaveLength(2);
+    await cli(['close', key]);
+  }, 150_000);
 });

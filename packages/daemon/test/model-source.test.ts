@@ -311,7 +311,7 @@ describe('model names from this daemon\'s own resolver (the models section)', ()
     const secret = `gw-secret-${randomUUID()}`;
     const stub = stubResolver(catalog(secret));
     const logs: string[] = [];
-    const w = await daemon({ raw: { ...raw(), models: stub.models }, script: bound, declares: OPEN, gateway: { logger: (_l, m, d) => logs.push(`${m} ${d === undefined ? '' : JSON.stringify(d)}`) } });
+    const w = await daemon({ raw: { ...raw(), models: stub.models }, script: bound, harnessOptions: { caps: { resume: true } }, declares: OPEN, gateway: { logger: (_l, m, d) => logs.push(`${m} ${d === undefined ? '' : JSON.stringify(d)}`) } });
     const c = await w.client();
     const listed = (await frame(c, { type: 'models' })).value as ModelsAnswer;
     expect(listed.sources).toEqual([{ source: 'config', state: 'ok' }, { source: 'catalog', state: 'ok' }]);

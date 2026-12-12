@@ -370,6 +370,8 @@ export interface LaneOptions {
    * and opened again on the same native session (`resumeFor` keys on the id).
    */
   harnessFor?: (name: string, run?: RunSpec) => HarnessAdapter;
+  /** End an external terminal process before replacing its proxy. */
+  beforeReplace?: (instance: string) => Promise<void>;
   /** Native id to resume when opening this adapter id (with `harnessFor`; wins over `resume`). */
   resumeFor?: (harnessId: string) => string | undefined;
   /**
@@ -2917,6 +2919,9 @@ export class Lane {
   private async ensureSession(run: RunSpec, opts?: { eager?: boolean }): Promise<HarnessSession> {
     const adapter = this.o.harnessFor ? this.o.harnessFor(run.harness, run) : this.o.harness;
     if (this.session && adapter !== this.adapter) {
+      // Closing a proxy alone leaves its terminal process running. Do this inside
+      // the lane, after the previous turn and before handing over any input.
+      if (this.o.beforeReplace) await this.o.beforeReplace(this.adapter.id);
       // The turn names another harness (or the same one in a new process: its model changed, PL-4): end this binding, the next one opens below.
       const old = this.session;
       this.unsubItemDiff?.();

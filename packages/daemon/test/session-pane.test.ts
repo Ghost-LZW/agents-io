@@ -710,7 +710,7 @@ describe('pane-kinds part 3: event-started pane.default, paneCaps, pending senti
     expect(unsupported.asked.some((q) => q.pane === true)).toBe(false);
   });
 
-  it('SessionCaps, session.config.set, and session.compact work on origin: pane with paneCaps, refuse process: differs early on live pane; a hand-opened terminal goes by its paneCaps the same way (frozen without them) #CL-1 #PL-4 #PL-9', async () => {
+  it('SessionCaps, session.config.set, and session.compact work on origin: pane with paneCaps, restart a live pane when process settings differ; a hand-opened terminal goes by its paneCaps the same way (frozen without them) #CL-1 #PL-4 #PL-9', async () => {
     const box = boxA({
       mode: 'input',
       pane: { ...READY, default: 'pane' },
@@ -759,16 +759,13 @@ describe('pane-kinds part 3: event-started pane.default, paneCaps, pending senti
     const setSame = await frame(c, { type: 'session.config.set', opId: 'cfg-2', sessionKey: key, model: 'catalog:same-proc' });
     expect(setSame).toMatchObject({ ok: true, value: { model: 'same-proc', applies: 'next_turn' } });
 
-    // Catalog model with process: 'differs' on a live pane session refuses early with model_unavailable (reason: 'pane').
     const setDiff = await frame(c, { type: 'session.config.set', opId: 'cfg-3', sessionKey: key, model: 'catalog:diff-proc' });
-    expect(setDiff).toMatchObject({
-      ok: false,
-      error: {
-        code: 'model_unavailable',
-        message: expect.stringContaining('different process settings'),
-        detail: { reason: 'pane' },
-      },
-    });
+    expect(setDiff).toMatchObject({ ok: true, value: { applies: 'next_turn_reopen' } });
+    await c.input(key, 'keep going');
+    await until(() => box.opened.length === 2);
+    expect(box.closed).toHaveLength(1);
+    expect(box.opened[1]?.args).toMatchObject({ sessionKey: key, resume: 'uuid-on-box-a' });
+    expect(w.gw.hub.log.read(key, 0).some(e => e.body.t === 'notice' && e.body.code === 'runtime_restart')).toBe(true);
 
     // When paneCaps says plan: false and modelSwitch: 'none', plan & model changes are refused unsupported.
     const roBox = boxA({

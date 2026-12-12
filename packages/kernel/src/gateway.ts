@@ -4887,8 +4887,9 @@ export class Gateway {
         placedOpened.set(name, { named, adapter: base });
         return base;
       }
+      // Leaving a catalog for a plain id must also drop its process environment.
       if (cur.named === named) return cur.adapter;
-      if (named !== undefined && this.remoteReopen.get(sessionKey) === named) {
+      if (named === undefined || this.remoteReopen.get(sessionKey) === named) {
         this.remoteReopen.delete(sessionKey);
         const next = sameAdapter(base);
         placedOpened.set(name, { named, adapter: next });
@@ -4977,6 +4978,15 @@ export class Gateway {
         if (m && m.instance === name && hasProcessSettings(m.settings)) return withRunSettings(name, run, modelAdapter(name, m.settings));
         if (parsePlacedInstance(name)) return withRunSettings(name, run, placedAdapter(name));
         return withRunSettings(name, run, !run || !this.reopensLocally(name) ? wrapAdapter(name) : reopenAdapter(name, run));
+      },
+      beforeReplace: async (instance) => {
+        const placed = parsePlacedInstance(instance);
+        if (!placed || !this.placeRecord(sessionKey)?.pane) return;
+        const provider = this.modules.placementProvider();
+        if (!provider?.paneClose) throw new Error('executor cannot restart this terminal');
+        const result = await provider.paneClose(placed.machine, sessionKey, instance, { why: 'close', by: 'model switch' });
+        if (result.state !== 'closed' && result.state !== 'not_running')
+          throw new Error('the previous terminal is still closing; retry once it has stopped');
       },
       // An explicit `lanes.open(..., { resume })` (a module following a terminal's conversation) is authoritative
       // over any stale `session.bound` recorded during a prior ended life of that session; it follows later binds.
@@ -8877,8 +8887,16 @@ ${a.summary}` }],
       (this.providedOf(key) !== undefined && (o.preset !== undefined || o.model !== undefined || o.named !== undefined || o.effort !== undefined));
     if (frozen && requestedChange)
       no('unsupported', `session ${key} takes no run-config change: ${why}`, { sessionKey: key });
-    if (terminalLive && a.reopen === true)
-      no('model_unavailable', 'that model needs different process settings than the terminal tab was started with; close and resume or start a new session for it', { reason: 'pane' });
+    const leavesCatalog = cur.named?.source === 'catalog' && next.named?.source !== 'catalog';
+    const restart = a.reopen || leavesCatalog || !sameInstance;
+    if (restart && terminalLive && (!this.placeRecord(key)?.pane || !this.modules.placementProvider()?.paneClose))
+      no('resume_refused', 'this executor cannot relaunch the terminal it follows', { reason: 'terminal' });
+    if (restart && harnessLive && a.newContext !== true && before?.kind === after.kind) {
+      if (!this.index.get(key)?.natives?.[before.harness] && !this.continuedNativeOf(key, before.harness))
+        no('resume_refused', 'the running harness has not reported a native conversation id to resume', { reason: 'no_native_session' });
+      if (!terminalLive && this.capsKnown(key, after.harness)?.resume === false)
+        no('resume_refused', 'the selected harness cannot resume an existing conversation', { reason: 'harness' });
+    }
     if (modelChanged && sameInstance && caps?.modelSwitch === 'none' && !startsAgain && (o.preset !== undefined || o.model !== undefined || o.named !== undefined))
       no('unsupported', `${after.harness} cannot change its model on this session (it neither switches in-process nor reopens on the same native session)`, { harness: after.harness });
     if (effortChanged && caps?.effortSwitch === 'none' && !startsAgain && typeof o.effort === 'string')
@@ -8891,9 +8909,14 @@ ${a.summary}` }],
     const natives = this.index.get(key)?.natives ?? {};
     const hasContext = Object.keys(natives).length > 0;
     const kindChanged = before !== undefined && before.kind !== after.kind;
-    // Another instance (of this kind or another) resumes its own native session when it has one (`resumeFor`), else starts one: the conversation so far is not in it.
+    // A compatible instance can resume this conversation on the same machine.
+    // Store only the native id, in the same transaction as config.changed.
     const losesContext = hasContext && !sameInstance && natives[after.harness] === undefined;
-    if (a.newContext === false && hasContext && (kindChanged || losesContext))
+    const carry = !sameInstance && !kindChanged && before && a.newContext !== true &&
+      (after.kind === 'claude-code' || after.kind === 'codex') &&
+      this.capsKnown(key, after.harness)?.resume !== false
+      ? natives[before.harness] ?? this.continuedNativeOf(key, before.harness) : undefined;
+    if (a.newContext === false && hasContext && (kindChanged || (losesContext && !carry)))
       no(
         'model_other_harness',
         kindChanged
@@ -8902,11 +8925,11 @@ ${a.summary}` }],
         { kind: after.kind, sessionKind: before!.kind, harness: after.harness },
       );
     let applies: RunConfigApplies = 'next_turn';
-    if (hasContext && (kindChanged || !sameInstance)) applies = natives[after.harness] !== undefined ? 'next_turn_reopen' : 'next_turn_new_context';
+    if (hasContext && (kindChanged || !sameInstance)) applies = carry || natives[after.harness] !== undefined ? 'next_turn_reopen' : 'next_turn_new_context';
     else if (hasContext && ((modelChanged && caps?.modelSwitch === 'reopen') || (effortChanged && caps?.effortSwitch === 'reopen'))) applies = 'next_turn_reopen';
     // Feature `models`: a catalog name whose process settings differ from what the binding runs reopens it (`resume`).
-    else if (hasContext && a.reopen) applies = 'next_turn_reopen';
-    const written = this.writeRun(key, next, applies, a);
+    else if (hasContext && restart) applies = 'next_turn_reopen';
+    const written = this.writeRun(key, next, applies, a, carry ? { instance: after.harness, nativeId: carry } : undefined);
     // A terminal the session is typed into, idle: the change is typed there at once (executor feature `run.apply`), not only before the next message.
     const modeChanged = o.mode !== undefined && o.mode !== (before?.mode ?? 'default');
     if (terminalLive && applies === 'next_turn' && (modelChanged || effortChanged || modeChanged)) {
@@ -8972,8 +8995,9 @@ ${a.summary}` }],
   }
 
   /** What `changeRun` decided, written with its `config.changed` in one transaction. */
-  private writeRun(key: string, next: RunOverride, applies: RunConfigApplies, a: { by: string; within?: (applies: RunConfigApplies, seq: number) => void }): { applies: RunConfigApplies; seq: number } {
+  private writeRun(key: string, next: RunOverride, applies: RunConfigApplies, a: { by: string; within?: (applies: RunConfigApplies, seq: number) => void }, resume?: { instance: string; nativeId: string }): { applies: RunConfigApplies; seq: number } {
     return this.hub.batch(() => {
+      if (resume) this.records.setFlag(`${RESUMES_FLAG}${key}`, JSON.stringify(resume));
       this.records.setFlag(`run:${key}`, Object.keys(next).length ? JSON.stringify(next) : undefined);
       let v: Pick<SessionConfig, 'model' | 'modelSource' | 'profile' | 'modelId' | 'effort' | 'mode' | 'preset'>;
       try {
@@ -10826,7 +10850,7 @@ ${a.summary}` }],
    */
   private terminalBinding(key: string): { machine: string; instance: string } | undefined {
     const place = this.placeRecord(key);
-    const instance = place?.pane ? place.instance : this.index.get(key)?.observe !== undefined ? (place?.instance ?? this.hub.snapshot(key).harness) : undefined;
+    const instance = place?.pane ? (this.lanes.get(key)?.harnessId ?? place.instance) : this.index.get(key)?.observe !== undefined ? (place?.instance ?? this.hub.snapshot(key).harness) : undefined;
     const placed = instance !== undefined ? parsePlacedInstance(instance) : undefined;
     return placed ? { machine: placed.machine, instance: instance! } : undefined;
   }

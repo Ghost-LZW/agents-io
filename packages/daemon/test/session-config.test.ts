@@ -147,19 +147,30 @@ describe('session.config', () => {
     expect(await frame(c, { type: 'session.config.set', opId: 'x3', sessionKey: 's', model: 'nope' })).toMatchObject({ ok: false, error: { code: 'model_unknown' } });
   });
 
-  it('another instance of the same kind that has no native session of this one starts its conversation anew: model_other_harness (detail.harness) unless newContext; back to an instance that has one resumes it #PL-4', async () => {
-    const w = await daemon({ raw: { ...raw(), harnesses: { ...raw().harnesses, cc2: { use: 'claude-code' } } }, script: script() });
+  it.each(['claude-code', 'codex'])('resumes the native conversation on another %s instance #PL-4', async (use) => {
+    const w = await daemon({ raw: { ...raw(), harnesses: { ...raw().harnesses, cc: { use }, cc2: { use } } }, script: script(), declares: probing({ resume: true }) });
     const c = await w.client();
     await c.input('s', 'hi');
     await settled(w, 's');
-    expect(await frame(c, { type: 'session.config.set', opId: 'i1', sessionKey: 's', model: 'instance:cc2' })).toMatchObject({ ok: false, error: { code: 'model_other_harness', detail: { kind: 'claude-code', sessionKind: 'claude-code', harness: 'cc2' } } });
-    expect(changes(w, 's')).toHaveLength(0);
-    expect(await frame(c, { type: 'session.config.set', opId: 'i2', sessionKey: 's', model: 'instance:cc2', newContext: true })).toMatchObject({ ok: true, value: { harness: { instance: 'cc2' }, applies: 'next_turn_new_context' } });
+    expect(await frame(c, { type: 'session.config.set', opId: 'i1', sessionKey: 's', model: 'instance:cc2' })).toMatchObject({ ok: true, value: { applies: 'next_turn_reopen' } });
     await c.input('s', 'on cc2');
     await until(() => runs(w, 's').length === 2);
     await settled(w, 's');
+    expect(w.harness.sessions.at(-1)!.args.resume).toBe('native-1');
     // cc has a native session of s: going back resumes it, no new context needed.
     expect(await frame(c, { type: 'session.config.set', opId: 'i3', sessionKey: 's', model: 'instance:cc' })).toMatchObject({ ok: true, value: { applies: 'next_turn_reopen' } });
+  });
+
+  it('refuses an instance known not to resume before changing the active configuration #PL-4', async () => {
+    const w = await daemon({ raw: { ...raw(), harnesses: { ...raw().harnesses, cc2: { use: 'claude-code' } } }, script: script(), declares: probing({ resume: false }) });
+    const c = await w.client();
+    const other = await c.createSession({ model: 'instance:cc2' });
+    await c.input(other.sessionKey, 'probe');
+    await settled(w, other.sessionKey);
+    await c.input('s', 'hi');
+    await settled(w, 's');
+    expect(await frame(c, { type: 'session.config.set', opId: 'refuse', sessionKey: 's', model: 'instance:cc2' })).toMatchObject({ ok: false, error: { code: 'resume_refused' } });
+    expect(changes(w, 's')).toHaveLength(0);
   });
 
   it('until the next turn binds a preset\'s instance, its caps check a change and session.config says them #PL-4 #CL-1', async () => {
