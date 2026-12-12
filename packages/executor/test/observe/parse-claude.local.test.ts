@@ -302,6 +302,13 @@ describe('Claude Code transcript parser (observe-only §4.3)', () => {
     expect(q.end('conversation_cleared').map(brief).at(-1)).toBe('turn.completed o:p-0001 interrupted conversation_cleared');
   });
 
+  it('an exit after the last message ended the turn (no idle signal came, no tool open) completes it: a worker that finished is not [unfinished]', () => {
+    const lines = parse('older.jsonl', (p) => p.end('process_exited')).map(brief);
+    const done = lines.filter((l) => l.startsWith('turn.'));
+    expect(done.at(-1)).toBe('turn.completed o:p-0402 completed');
+    expect(lines.some((l) => l.includes('ambiguous'))).toBe(false);
+  });
+
   it('is deterministic: the same lines give the same ids, and a turn read again from its start by a fresh parser gets the same ids', () => {
     expect(parse('typed-turn.jsonl')).toEqual(parse('typed-turn.jsonl'));
     const typed = (uuid: string, ids: Record<string, string>) => ({ type: 'user', promptSource: 'typed', origin: { kind: 'human' }, message: { role: 'user', content: 'hi' }, uuid, ...ids });

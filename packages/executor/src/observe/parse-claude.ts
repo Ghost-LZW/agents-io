@@ -523,7 +523,10 @@ export class ClaudeTranscriptParser {
   end(why: 'process_exited' | 'conversation_cleared'): HarnessEvent[] {
     this.out = [];
     this.ts = (this.o.now ?? Date.now)();
-    if (why === 'process_exited') this.complete('ambiguous', { code: 'process_exited', retryable: false, message: 'the terminal agent exited' });
+    // An agent that finished its last message (`end_turn`, no tool open) and exited before the idle signal came (a
+    // short-lived worker, e.g. one a muster flow runs) ended its turn: it is completed, not cut off.
+    if (why === 'process_exited' && this.turn && this.tools.size === 0 && (this.turn.lastStop === 'end_turn' || this.turn.lastStop === 'refusal')) this.complete('completed');
+    else if (why === 'process_exited') this.complete('ambiguous', { code: 'process_exited', retryable: false, message: 'the terminal agent exited' });
     else this.complete('interrupted', { code: 'conversation_cleared', retryable: false, message: 'the conversation was cleared in the terminal' });
     return this.out;
   }
