@@ -2118,7 +2118,7 @@ export class Gateway {
       isSessionWatched: (key) => this.waits.dispatcher.registry.list({ child: key, state: 'active' }).length > 0,
       hasNonOwnerWaiter: (key) => this.hasNonOwnerWaiter(key),
       isCallerWaiting: (key) => this.isCallerWaiting(key),
-      resolveSessionUpstream: (key) => this.resolveSessionUpstream(key),
+      resolveSessionUpstream: (key, opts) => this.resolveSessionUpstream(key, opts),
       isSessionOwnerEligible: (key) => this.sessionOwnerEligible(key),
       agentOfSession: (key) => this.agentOfSession(key),
       bindingOfSession: (key, ctx) => this.bindingOfSessionForRules(key, ctx),
@@ -11745,7 +11745,7 @@ ${a.summary}` }],
    *    resolve the same way (decision 68): nobody dispatched or waits on it, so whoever started it is upstream,
    *    and for a terminal that is the person at it. Isolated, shared and non-owner-held sessions -> `none`.
    */
-  resolveSessionUpstream(sessionKey: string, opts?: { ignoreCallerWaiting?: boolean; listing?: { observedChildIds: ReadonlySet<string> } }): IoNoticeUpstream {
+  resolveSessionUpstream(sessionKey: string, opts?: { ignoreCallerWaiting?: boolean; liveOnly?: boolean; listing?: { observedChildIds: ReadonlySet<string> } }): IoNoticeUpstream {
     const up = this.resolveDirectUpstream(sessionKey, opts);
     if (up.kind !== 'agent') return up;
     // An upstream that handed its role over (`session.role.handover`, SI-12): its successor, followed to the live one.
@@ -11759,7 +11759,7 @@ ${a.summary}` }],
   }
 
   /** `resolveSessionUpstream` before a handover is followed: who waits on it, its parent, who dispatched it, who started it. */
-  private resolveDirectUpstream(sessionKey: string, opts?: { ignoreCallerWaiting?: boolean; listing?: { observedChildIds: ReadonlySet<string> } }): IoNoticeUpstream {
+  private resolveDirectUpstream(sessionKey: string, opts?: { ignoreCallerWaiting?: boolean; liveOnly?: boolean; listing?: { observedChildIds: ReadonlySet<string> } }): IoNoticeUpstream {
     const owners = new Set(this.ownerPrincipals());
 
     // 1. Active waits
@@ -11803,7 +11803,8 @@ ${a.summary}` }],
       isSessionEnded,
       (d) => d.kind !== 'request',
     );
-    const chosen = dispatches.find((d) => d.state === 'active' || d.state === 'orphaned') ?? dispatches[0];
+    // `liveOnly` (who may answer a request now): a dispatch still active, never one that settled.
+    const chosen = dispatches.find((d) => d.state === 'active' || d.state === 'orphaned') ?? (opts?.liveOnly ? undefined : dispatches[0]);
     if (chosen) {
       if (chosen.orphaned || chosen.state === 'orphaned') {
         return { kind: 'none', reason: 'orphaned' };

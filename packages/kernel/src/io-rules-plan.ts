@@ -466,6 +466,8 @@ export function validateRuleDraft(draft: IoRuleDraft, opts: ValidateRuleDraftOpt
   const expireAfterList: number[] = [];
   const defaultAnswerAfterList: number[] = [];
   let hasAgentAnswerStep = false;
+  /** A step that asks the agent above the session (it needs no scope: each session's own upstream). */
+  let hasUpstreamAnswerStep = false;
 
   for (let i = 0; i < draft.steps.length; i++) {
     const rawStep = draft.steps[i]!;
@@ -503,6 +505,20 @@ export function validateRuleDraft(draft: IoRuleDraft, opts: ValidateRuleDraftOpt
         target: { kind: 'inbox' },
         ...(standing !== undefined ? { standing } : {}),
       });
+      continue;
+    }
+
+    if (target.kind === 'upstream' && rawStep.standing === 'answer') {
+      hasUpstreamAnswerStep = true;
+      // A request goes first to the agent above its session (its dispatcher): answered as an agent answers
+      // (`standing: "answer"`, with its time), and its later steps still reach the person.
+      if (!hasRequestEvent) return bad(`${where}: an upstream answer step requires a request event in rule.on`);
+      if (afterMs > 0) return bad(`${where}.after must be 0 for upstream target`);
+      const timeoutMs = parseRuleDuration(rawStep.timeout ?? DEFAULT_AGENT_TIMEOUT_MS);
+      if (timeoutMs === undefined || timeoutMs < MIN_AGENT_TIMEOUT_MS || timeoutMs > MAX_AGENT_TIMEOUT_MS) {
+        return bad(`${where}.timeout must be in [${MIN_AGENT_TIMEOUT_MS}, ${MAX_AGENT_TIMEOUT_MS}] ms`);
+      }
+      normalizedSteps.push({ after: 0, target: { kind: 'upstream' }, standing: 'answer', timeout: timeoutMs });
       continue;
     }
 
@@ -712,6 +728,16 @@ export function validateRuleDraft(draft: IoRuleDraft, opts: ValidateRuleDraftOpt
       if (defMs >= earliestExpire) {
         return bad(`default_answer.after (${defMs}ms) must be strictly less than expire.after (${earliestExpire}ms)`);
       }
+    }
+  }
+
+  // 8a. An upstream answer step: what only a person answers is never put to the agent above (RQ-6).
+  if (hasUpstreamAnswerStep && !hasAgentAnswerStep) {
+    if (normalizedWhen?.kinds?.includes('permissions')) {
+      return bad('request kind "permissions" is forbidden on agent answer rules (human-only, RQ-6)');
+    }
+    if (normalizedWhen?.maxRisk === 'high') {
+      return { ok: false, code: 'high_risk_human_only', message: 'when.maxRisk "high" is forbidden on agent answer rules (high-risk requests are human-only, RQ-6)' };
     }
   }
 
@@ -973,6 +999,9 @@ export function buildDefaultRules(opts: BuildDefaultRulesOptions = {}): IoRule[]
     priority: 0,
     on: ['request'],
     steps: [
+      // A dispatched session's request goes first to the agent that dispatched it; the person's inbox has it at once
+      // too, held while that agent may answer, and the person answers it alone once it is passed up or its time is up.
+      { after: 0, target: { kind: 'upstream' }, standing: 'answer' },
       { after: 0, target: { kind: 'inbox' }, standing: 'answer' },
       { after: DEFAULT_REQUEST_WAIT_POLICY.questionDefaultAfterMs, target: { kind: 'default_answer' } },
       { after: DEFAULT_REQUEST_WAIT_POLICY.expireAfterMs, target: { kind: 'expire' } },
@@ -1781,11 +1810,26 @@ export function planIoEvent(
       const effectiveRuleMaxRisk: 'low' | 'medium' = rule.when?.maxRisk === 'medium' ? 'medium' : 'low';
 
       for (let idx = 0; idx < rule.steps.length; idx++) {
-        const step = rule.steps[idx]!;
-        if (step.target.kind !== 'agent' || step.standing !== 'answer') continue;
+        const raw = rule.steps[idx]!;
+        if (raw.standing !== 'answer' || (raw.target.kind !== 'agent' && raw.target.kind !== 'upstream')) continue;
+        // The agent above the session (its dispatcher, or the session it was spawned from): none, or the owner, and
+        // the step is not for this request (its inbox step reaches the person).
+        if (raw.target.kind === 'upstream') {
+          if (effectiveUpstream.kind !== 'agent') {
+            if (rule.source !== 'default') {
+              recordSkip(rule.id, idx, raw.target, 'answer', 'no_upstream', `no agent above this session (${effectiveUpstream.kind === 'owner' ? 'the owner' : (effectiveUpstream.reason ?? 'no_upstream')})`);
+            }
+            continue;
+          }
+        }
+        const target: Extract<IoRuleTarget, { kind: 'agent' }> =
+          raw.target.kind === 'agent' ? raw.target : { kind: 'agent', sessionKey: (effectiveUpstream as Extract<IoNoticeUpstream, { kind: 'agent' }>).sessionKey };
+        const step: IoRuleStep & { target: Extract<IoRuleTarget, { kind: 'agent' }> } = { ...raw, target };
+        // The built-in upstream step says nothing when it does not apply: the inbox step after it is the request's way.
+        const skipStep: typeof recordSkip = rule.source === 'default' && raw.target.kind === 'upstream' ? () => {} : recordSkip;
 
         if (winningAgentAnswerRuleId !== undefined && winningAgentAnswerRuleId !== rule.id) {
-          recordSkip(
+          skipStep(
             rule.id,
             idx,
             step.target,
@@ -1796,27 +1840,27 @@ export function planIoEvent(
           continue;
         }
         if (runtimeChecks.requireHuman === true) {
-          recordSkip(rule.id, idx, step.target, 'answer', 'high_risk_human_only', 'requireHuman requests are human-only (CP-1)');
+          skipStep(rule.id, idx, step.target, 'answer', 'high_risk_human_only', 'requireHuman requests are human-only (CP-1)');
           continue;
         }
         if (sample.hasSecretQuestion === true) {
-          recordSkip(rule.id, idx, step.target, 'answer', 'high_risk_human_only', 'secret question requests are human-only (RQ-6)');
+          skipStep(rule.id, idx, step.target, 'answer', 'high_risk_human_only', 'secret question requests are human-only (RQ-6)');
           continue;
         }
         if (effectiveRequestKind === 'permissions') {
-          recordSkip(rule.id, idx, step.target, 'answer', 'high_risk_human_only', 'permissions requests are human-only (RQ-6)');
+          skipStep(rule.id, idx, step.target, 'answer', 'high_risk_human_only', 'permissions requests are human-only (RQ-6)');
           continue;
         }
         if (isHighRisk) {
-          recordSkip(rule.id, idx, step.target, 'answer', 'high_risk_human_only', 'high-risk requests are human-only (RQ-6)');
+          skipStep(rule.id, idx, step.target, 'answer', 'high_risk_human_only', 'high-risk requests are human-only (RQ-6)');
           continue;
         }
         if (answeredInTerminal) {
-          recordSkip(rule.id, idx, step.target, 'answer', 'answered_in_terminal', 'a request answered in its terminal only cannot be answered from here');
+          skipStep(rule.id, idx, step.target, 'answer', 'answered_in_terminal', 'a request answered in its terminal only cannot be answered from here');
           continue;
         }
         if (effectiveRequestKind !== undefined && !allowedKinds.includes(effectiveRequestKind)) {
-          recordSkip(
+          skipStep(
             rule.id,
             idx,
             step.target,
@@ -1827,7 +1871,7 @@ export function planIoEvent(
           continue;
         }
         if (effectiveRisk !== undefined && riskRank(effectiveRisk) > riskRank(effectiveRuleMaxRisk)) {
-          recordSkip(
+          skipStep(
             rule.id,
             idx,
             step.target,
@@ -1840,37 +1884,37 @@ export function planIoEvent(
 
         const delegateKey = agentTargetKey(step.target);
         if (delegateKey.startsWith('role:')) {
-          recordSkip(rule.id, idx, step.target, 'answer', 'no_role_holder', `no live session holds the role ${JSON.stringify(delegateKey.slice('role:'.length))}`);
+          skipStep(rule.id, idx, step.target, 'answer', 'no_role_holder', `no live session holds the role ${JSON.stringify(delegateKey.slice('role:'.length))}`);
           continue;
         }
         if (sample.sessionKey && delegateKey === sample.sessionKey) {
-          recordSkip(rule.id, idx, step.target, 'answer', 'self_target', 'agent cannot answer its own session request');
+          skipStep(rule.id, idx, step.target, 'answer', 'self_target', 'agent cannot answer its own session request');
           continue;
         }
         if (delegateKey.startsWith('run:')) {
-          recordSkip(rule.id, idx, step.target, 'answer', 'delegate_ineligible', 'task run sessions cannot answer requests');
+          skipStep(rule.id, idx, step.target, 'answer', 'delegate_ineligible', 'task run sessions cannot answer requests');
           continue;
         }
         const delegateCheck = runtimeChecks.checkDelegateSession?.(delegateKey, 'answer');
         if (delegateCheck) {
-          recordSkip(rule.id, idx, step.target, 'answer', delegateCheck.code, delegateCheck.reason);
+          skipStep(rule.id, idx, step.target, 'answer', delegateCheck.code, delegateCheck.reason);
           continue;
         }
         if (effectiveChain.includes(delegateKey)) {
           const detail = `delegation cycle detected (${[...effectiveChain, delegateKey].join(' -> ')})`;
-          recordSkip(rule.id, idx, step.target, 'answer', 'delegation_cycle', detail);
+          skipStep(rule.id, idx, step.target, 'answer', 'delegation_cycle', detail);
           escalationNotice ??= { code: 'delegation_cycle', detail };
           continue;
         }
         if (sample.sessionKey && runtimeChecks.hasPendingAgentPath?.(delegateKey, sample.sessionKey)) {
           const detail = `mutual delegation cycle detected between ${sample.sessionKey} and ${delegateKey}`;
-          recordSkip(rule.id, idx, step.target, 'answer', 'delegation_cycle', detail);
+          skipStep(rule.id, idx, step.target, 'answer', 'delegation_cycle', detail);
           escalationNotice ??= { code: 'delegation_cycle', detail };
           continue;
         }
         if (depthExceeded) {
           const detail = `delegation chain depth ${effectiveChain.length} reached limit ${maxDepth}`;
-          recordSkip(rule.id, idx, step.target, 'answer', 'delegation_depth_exceeded', detail);
+          skipStep(rule.id, idx, step.target, 'answer', 'delegation_depth_exceeded', detail);
           escalationNotice ??= { code: 'delegation_depth_exceeded', detail };
           continue;
         }
@@ -2042,6 +2086,8 @@ export function planIoEvent(
           continue;
         }
         if (isRequest) {
+          // An upstream answer step was planned (or found no agent above) with the agents' answers.
+          if (step.standing === 'answer') continue;
           recordSkip(rule.id, idx, step.target, 'observe', 'notice_only_target', 'upstream target applies only to notice events');
           continue;
         }

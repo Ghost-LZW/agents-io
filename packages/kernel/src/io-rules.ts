@@ -191,7 +191,7 @@ export interface IoRuleStoreDeps {
   /** Optional read-only owner-eligibility lookup for a live session (`undefined` if unknown). */
   isSessionOwnerEligible?: (sessionKey: string) => boolean | undefined;
   /** Optional read-only direct-upstream resolver for a live session. */
-  resolveSessionUpstream?: (sessionKey: string, opts?: { ignoreCallerWaiting?: boolean }) => IoNoticeUpstream;
+  resolveSessionUpstream?: (sessionKey: string, opts?: { ignoreCallerWaiting?: boolean; liveOnly?: boolean }) => IoNoticeUpstream;
   /** Optional read-only check of whether a session is ended or archived (deactivates its `session` rules, IR-6). */
   isSessionClosedOrArchived?: (sessionKey: string) => boolean;
   /** The sessions a `machine` event on `machine` concerns (`affected` targets), for a dry run that names none. */
@@ -899,12 +899,14 @@ export class IoRuleStore {
           extraNotes.push(`resolved callerWaiting=true for session ${effectiveSample.sessionKey}`);
         }
       }
-      if (
-        effectiveSample.upstream === undefined &&
-        effectiveSample.event !== 'request' &&
-        effectiveSample.event !== 'approval' &&
-        effectiveSample.event !== 'question'
-      ) {
+      const isRequestSample = effectiveSample.event === 'request' || effectiveSample.event === 'approval' || effectiveSample.event === 'question';
+      if (effectiveSample.upstream === undefined && isRequestSample && this.d.resolveSessionUpstream) {
+        // A request goes first to the agent above its session (`default:request-lifecycle`'s upstream answer step).
+        const up = answeringUpstream(this.d, effectiveSample.sessionKey);
+        if (up !== undefined) effectiveSample.upstream = up;
+        extraNotes.push(`resolved upstream=${up === undefined ? 'none (none the owner holds)' : up.kind === 'agent' ? `agent:${up.sessionKey}` : up.kind} for session ${effectiveSample.sessionKey}`);
+      }
+      if (effectiveSample.upstream === undefined && !isRequestSample) {
         if (effectiveSample.event === 'letter') {
           effectiveSample.upstream = { kind: 'owner', basis: 'letter' };
         } else if (effectiveSample.callerWaiting === true) {
@@ -1127,12 +1129,12 @@ export class IoRuleStore {
     if (effectiveSample.callerWaiting === undefined && this.d.isCallerWaiting) {
       if (this.d.isCallerWaiting(sessionKey)) effectiveSample.callerWaiting = true;
     }
-    if (
-      effectiveSample.upstream === undefined &&
-      effectiveSample.event !== 'request' &&
-      effectiveSample.event !== 'approval' &&
-      effectiveSample.event !== 'question'
-    ) {
+    const isRequestSample = effectiveSample.event === 'request' || effectiveSample.event === 'approval' || effectiveSample.event === 'question';
+    if (effectiveSample.upstream === undefined && isRequestSample && this.d.resolveSessionUpstream) {
+      const up = answeringUpstream(this.d, sessionKey);
+      if (up !== undefined) effectiveSample.upstream = up;
+    }
+    if (effectiveSample.upstream === undefined && !isRequestSample) {
       if (effectiveSample.event === 'letter') {
         effectiveSample.upstream = { kind: 'owner', basis: 'letter' };
       } else if (effectiveSample.callerWaiting === true) {
@@ -1223,8 +1225,8 @@ export interface IoRuleEngineDeps {
   hasNonOwnerWaiter?: (sessionKey: string) => boolean;
   /** Optional read-only check of whether a live blocking caller is currently waiting on this session. */
   isCallerWaiting?: (sessionKey: string) => boolean;
-  /** Direct-upstream resolver for session notices (shared by live routing, backfill, and rules.test). */
-  resolveSessionUpstream?: (sessionKey: string) => IoNoticeUpstream;
+  /** Direct-upstream resolver for session notices and requests (shared by live routing, backfill, and rules.test). */
+  resolveSessionUpstream?: (sessionKey: string, opts?: { ignoreCallerWaiting?: boolean; liveOnly?: boolean }) => IoNoticeUpstream;
   /** Optional owner-eligibility check for a session (`undefined` treated as owner-eligible). */
   isSessionOwnerEligible?: (sessionKey: string) => boolean | undefined;
   enqueueRuleItem?: (input: EnqueueRuleItemInput) => EnqueueItemResult;
@@ -1412,6 +1414,24 @@ function formatDecisionSummary(decision: Decision): string {
   }
 }
 
+/** The agent above a session that may be asked its request first (`default:request-lifecycle`'s upstream answer
+ *  step): its direct upstream while that tie is live (a session waiting on it, or a dispatch still active; a caller
+ *  waiting on it does not hide it), never a settled dispatch nor the session a harness spawned it from (that one is
+ *  inside a turn waiting on it), and only one the owner holds, as only an owner's own agent may answer in the owner's
+ *  place; with any other upstream, none is asked. */
+function answeringUpstream(
+  d: {
+    resolveSessionUpstream?: (sessionKey: string, opts?: { ignoreCallerWaiting?: boolean; liveOnly?: boolean }) => IoNoticeUpstream;
+    isSessionOwnerEligible?: (sessionKey: string) => boolean | undefined;
+  },
+  sessionKey: string,
+): IoNoticeUpstream | undefined {
+  const up = d.resolveSessionUpstream?.(sessionKey, { ignoreCallerWaiting: true, liveOnly: true });
+  if (up?.kind !== 'agent') return up;
+  if (up.basis === 'subagent_parent') return undefined;
+  return d.isSessionOwnerEligible?.(up.sessionKey) === true ? up : undefined;
+}
+
 function effectiveKindsForRule(rule: IoRule): RequestKind[] {
   const requestKinds = rule.when?.kinds ? requestKindsOf(rule.when.kinds) : [];
   if (requestKinds.length > 0) {
@@ -1559,6 +1579,9 @@ export class IoRuleEngine implements RequestScheduleDriver {
     const watched = this.sessionWatchedOf(query.sessionKey);
     const hasWaiter = this.sessionHasWaiterOf(query.sessionKey);
     const callerWaiting = this.sessionCallerWaitingOf(query.sessionKey);
+    // The agent above the session (its dispatcher, a session waiting on it, the one it was spawned from): a request
+    // goes to it first (`default:request-lifecycle`'s upstream answer step), the person when it does not answer.
+    const upstream = answeringUpstream(this.d, query.sessionKey);
 
     const sample: IoRuleTestSample = {
       event: requestEventForKind(query.request.kind),
@@ -1573,6 +1596,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
       hasSecretQuestion,
       ...(query.inTerminal === true ? { answeredInTerminal: true } : {}),
       hasDeclaredDefaults: query.declaredDefaults !== undefined,
+      ...(upstream !== undefined ? { upstream } : {}),
       isOwner: true,
     };
 
@@ -2393,12 +2417,15 @@ export class IoRuleEngine implements RequestScheduleDriver {
     const watched = this.sessionWatchedOf(ctx.sessionKey);
     const hasWaiter = this.sessionHasWaiterOf(ctx.sessionKey);
     const callerWaiting = this.sessionCallerWaitingOf(ctx.sessionKey);
+    // The agent above the session: `default:request-lifecycle` asks it first.
+    const upstream = answeringUpstream(this.d, ctx.sessionKey);
 
     const { plan } = planIoEvent(
       activeRules,
       {
         event: requestEventForKind(req.kind),
         sessionKey: ctx.sessionKey,
+        ...(upstream !== undefined ? { upstream } : {}),
         ...(agent !== undefined ? { agent } : {}),
         ...(bindingId !== undefined ? { bindingId } : {}),
         ...(watched !== undefined ? { watched } : {}),

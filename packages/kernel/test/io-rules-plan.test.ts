@@ -1993,6 +1993,57 @@ describe('io-rules-plan', () => {
     }
   });
 
+  it("a dispatched session's request goes first to the agent above it; the person's inbox keeps it, and risk stays human #IR-1 #RQ-8", () => {
+    const defaults = buildDefaultRules();
+    const lifecycle = defaults.find((r) => r.id === 'default:request-lifecycle')!;
+    expect(errors(IoRule, lifecycle)).toEqual([]);
+    expect(lifecycle.steps[0]).toEqual({ after: 0, target: { kind: 'upstream' }, standing: 'answer' });
+    const worker = { event: 'question' as const, requestKind: 'question', riskLevel: 'low' as const, isOwner: true, sessionKey: 's:worker', hasDeclaredDefaults: false };
+    const up = planIoEvent(defaults, { ...worker, upstream: { kind: 'agent', sessionKey: 's:lead', basis: 'dispatch' } });
+    expect(up.plan.agentAnswerSteps).toEqual([
+      expect.objectContaining({ ruleId: 'default:request-lifecycle', target: { kind: 'agent', sessionKey: 's:lead' }, standing: 'answer', timeoutMs: 120_000 }),
+    ]);
+    // The person's inbox has it too (held while the agent above may answer), and nothing default upgrades a headless turn.
+    expect(up.plan.inbox).toBe(true);
+    expect(up.plan.allowsHeadlessUpgrade).toBe(false);
+
+    // The owner above it, or nobody: the inbox alone, as before, and no skipped step said for the default rule.
+    for (const upstream of [{ kind: 'owner', basis: 'starter' }, { kind: 'none', reason: 'no_upstream' }] as const) {
+      const r = planIoEvent(defaults, { ...worker, upstream });
+      expect(r.plan.agentAnswerSteps).toEqual([]);
+      expect(r.plan.inbox).toBe(true);
+      expect(r.matched.find((m) => m.ruleId === 'default:request-lifecycle')?.skippedSteps?.filter((x) => x.targetKind === 'upstream') ?? []).toEqual([]);
+    }
+    expect(planIoEvent(defaults, worker).plan.agentAnswerSteps).toEqual([]);
+
+    // What only a person answers stays the person's: high risk, permissions, a secret, one answered in its terminal only.
+    const lead = { upstream: { kind: 'agent', sessionKey: 's:lead', basis: 'dispatch' } } as const;
+    for (const extra of [{ riskLevel: 'high' as const }, { event: 'approval' as const, requestKind: 'permissions' }, { hasSecretQuestion: true }, { answeredInTerminal: true }]) {
+      const r = planIoEvent(defaults, { ...worker, ...lead, ...extra });
+      expect(r.plan.agentAnswerSteps).toEqual([]);
+      expect(r.plan.inbox).toBe(true);
+    }
+    // Never itself.
+    expect(planIoEvent(defaults, { ...worker, upstream: { kind: 'agent', sessionKey: 's:worker', basis: 'dispatch' } }).plan.agentAnswerSteps).toEqual([]);
+
+    // An owner's rule may say so too; on a notice-only rule an upstream answer step is refused.
+    const ok = validateRuleDraft({ id: 'lead-first', on: ['question'], steps: [{ target: { kind: 'upstream' }, standing: 'answer', timeout: '5m' }, { target: { kind: 'inbox' } }] });
+    expect(ok.ok).toBe(true);
+    const bad = validateRuleDraft({ id: 'bad-lead', on: ['failed'], steps: [{ target: { kind: 'upstream' }, standing: 'answer' }] });
+    expect(bad.ok).toBe(false);
+    // What only a person answers is never put to the agent above.
+    expect(validateRuleDraft({ id: 'perm-lead', on: ['request'], when: { kinds: ['permissions'] }, steps: [{ target: { kind: 'upstream' }, standing: 'answer' }] }).ok).toBe(false);
+    expect(validateRuleDraft({ id: 'high-lead', on: ['request'], when: { maxRisk: 'high' }, steps: [{ target: { kind: 'upstream' }, standing: 'answer' }] }).ok).toBe(false);
+    // An owner's agent-answer rule that wins leaves no word of the built-in upstream step in a dry run.
+    const owners = validateRuleDraft({ id: 'appoint-x', on: ['question'], when: { agents: ['worker'] }, steps: [{ target: { kind: 'agent', sessionKey: 's:other' }, standing: 'answer' }] });
+    expect(owners.ok).toBe(true);
+    if (owners.ok) {
+      const r = planIoEvent([{ ...owners.value, enabled: true, priority: 0, source: 'runtime', createdBy: 'fake:alice', createdAt: 0 } as IoRule, ...defaults], { ...worker, agent: 'worker', upstream: { kind: 'agent', sessionKey: 's:lead', basis: 'dispatch' } });
+      expect(r.plan.agentAnswerSteps.map((x) => x.target)).toEqual([{ kind: 'agent', sessionKey: 's:other' }]);
+      expect(r.matched.find((m) => m.ruleId === 'default:request-lifecycle')?.skippedSteps?.filter((x) => x.stepIndex === 0) ?? []).toEqual([]);
+    }
+  });
+
   it('routes a machine going into maintenance by the default rule to the sessions it concerns and the owner only #IR-1', () => {
     const defaults = buildDefaultRules();
     const rule = defaults.find((r) => r.id === 'default:machine-maintenance')!;
