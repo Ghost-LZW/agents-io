@@ -74,7 +74,7 @@ import type { Watch } from './watch.js';
  *
  * In progress: the daemon reads the manifest (`id`, `kind`, `needs`, `config`, `features`,
  * `mcpTools`, `commands`, `runDefaults`, `cli`, `setup`) and, of the instance, `tools`, `offeredTools`, `commands`,
- * `features`, `status`, `connect`, `start`, `stop` and the hooks `onTurnCompleted`, `inputHint`, `onUndispatched`,
+ * `features`, `status`, `connect`, `start`, `stop` and the hooks `onTurnCompleted`, `inputProfile`, `inputHint`, `onUndispatched`,
  * `onAction`, `resolver`, `identities`, `statusLines`, `scheduledMessage` and `scheduledWake`, and
  * `admin`'s routes and schemas (the executors' approve buttons). The other `hooks`, `admin`'s
  * console keys and `mount`, and `localFrames` were sketched for the Claude Code terminal (G6 step
@@ -378,7 +378,7 @@ export type KernelUnscheduleResult = { ok: true; removed: boolean } | { ok: fals
 export type ModuleTurnStatus = Exclude<Extract<SessionEvent['body'], { t: 'turn.completed' }>['status'], 'not_started'>;
 
 /**
- * What a module hooks into. The daemon serves `onTurnCompleted`, `inputHint`, `onUndispatched`,
+ * What a module hooks into. The daemon serves `onTurnCompleted`, `inputProfile`, `inputHint`, `onUndispatched`,
  * `onAction`, `resolver`, `identities`, `statusLines`, `scheduledMessage` and `scheduledWake`; a module that sets any
  * other fails to set up, naming it (see the file comment). Each says which feature it is for.
  */
@@ -415,6 +415,7 @@ export interface ModuleHooks {
    * it): a throw or a rejected promise is logged, nothing else. Topic titles.
    */
   onTurnCompleted?(a: { sessionKey: string; turnId: string; status: ModuleTurnStatus }): void;
+  inputProfile?(sessionKey: string, input: InputRecord): 'restricted' | 'bypass' | undefined;
   /** A conversation's current topic changed. */
   onTopicChanged?(c: ModuleTopicChange): void;
   /**

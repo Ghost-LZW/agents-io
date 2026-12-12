@@ -605,7 +605,7 @@ interface Running {
 }
 
 /** Hook members the daemon serves (functions, but `onAction`: `{ prefix, handle }`): any other a module sets fails its setup. */
-const SERVED_HOOKS: readonly string[] = ['onTurnCompleted', 'inputHint', 'onUndispatched', 'onAction', 'resolver', 'identities', 'statusLines', 'scheduledMessage', 'scheduledWake'];
+const SERVED_HOOKS: readonly string[] = ['onTurnCompleted', 'inputProfile', 'inputHint', 'onUndispatched', 'onAction', 'resolver', 'identities', 'statusLines', 'scheduledMessage', 'scheduledWake'];
 
 /** What is wrong with what `setup` returned (the first thing), or undefined. */
 function badInstance(m: ModuleManifest<any>, i: ModuleInstance): string | undefined {
@@ -1036,6 +1036,23 @@ export class ModuleHost {
       }
     }
     return lines;
+  }
+
+  inputProfile(sessionKey: string, inputs: InputRecord[]): 'restricted' | 'bypass' | undefined {
+    for (const mod of this.active()) {
+      if (mod.r.origin !== 'builtin') continue;
+      const hook = mod.instance!.hooks?.inputProfile;
+      if (!hook) continue;
+      try {
+        const profiles = inputs.map(input => hook(sessionKey, input));
+        if (profiles.some(profile => profile !== undefined))
+          return profiles.every(profile => profile === 'bypass') ? 'bypass' : 'restricted';
+      } catch (error) {
+        this.o.log('warn', `module ${mod.r.manifest.id}: inputProfile failed: ${error}`);
+        return 'restricted';
+      }
+    }
+    return undefined;
   }
 
   /**

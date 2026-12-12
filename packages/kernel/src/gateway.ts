@@ -8362,9 +8362,10 @@ ${a.summary}` }],
         const remoteInst = this.remoteInstanceForSession(sessionKey, o, set, run.harness, agent);
         const sameAsAgent = useAgentDefaults && (!chosen || (agent !== undefined && remoteInst?.name === agent.harness) || (agent !== undefined && chosen.kind === this.agentKind(agent)));
         const agentDefaultProfile = agent?.profile ?? agent?.presetProfile;
-        const hostProfile = forcedIsolated
+        const inputProfile = this.modules.inputProfile(sessionKey, d.inputs);
+        const hostProfile = forcedIsolated || (inputProfile && (this.o.config.policy.agentOwner || this.o.policy?.plan) && run.profile === 'restricted')
           ? 'restricted'
-          : ((allOwner ? (o.profile ?? (set ? set.preset.profile : useAgentDefaults ? agentDefaultProfile : undefined)) : undefined) ?? run.profile);
+          : (inputProfile ?? (allOwner ? (o.profile ?? (set ? set.preset.profile : useAgentDefaults ? agentDefaultProfile : undefined)) : undefined) ?? run.profile);
         const remoteProfiles = remoteInst ? remoteLaunchOf(remoteInst)?.profiles : undefined;
         let rp = remoteProfiles && Object.hasOwn(remoteProfiles, hostProfile) ? remoteProfiles[hostProfile] : undefined;
         if (!rp && allSelfWake && remoteProfiles && hostProfile !== 'restricted') {
