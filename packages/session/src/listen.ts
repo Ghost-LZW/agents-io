@@ -213,7 +213,16 @@ export interface EnqueueItemInput {
   hop?: number;
   /** Internal kernel/timer/wait producers skip sender/pair rate caps. */
   skipRateCheck?: boolean;
+  /**
+   * The sender's standing as the producer authenticated it when it sent this (RF-24): `owner`, the item wakes its
+   * session on the owner's behalf; absent, as anyone else's (a restricted wake). Stored with the item and never
+   * derived from `from` (a name anyone's channel or principal may look like): `itemStanding`.
+   */
+  standing?: ItemStanding;
 }
+
+/** Who an item was sent with (RF-24): the owner's side (`owner`) or anyone else (`other`). */
+export type ItemStanding = 'owner' | 'other';
 
 export interface EnqueueRuleItemInput {
   target: string;
@@ -634,6 +643,8 @@ export class ListenManager {
     // A pane line carries no body: an item typed into a pane is delivered but not read until `listen.next` returns it.
     if (!itemCols.includes('typed_at')) this.db.exec('ALTER TABLE listen_items ADD COLUMN typed_at INTEGER');
     if (!itemCols.includes('read_at')) this.db.exec('ALTER TABLE listen_items ADD COLUMN read_at INTEGER');
+    // RF-24: the sender's standing when it was queued ('owner'; NULL: anyone else's, and every item older than this).
+    if (!itemCols.includes('standing')) this.db.exec('ALTER TABLE listen_items ADD COLUMN standing TEXT');
     this.db.exec('CREATE INDEX IF NOT EXISTS listen_items_typed_unread ON listen_items (target, seq) WHERE typed_at IS NOT NULL AND read_at IS NULL');
 
     const listenerCols = (this.db.prepare('PRAGMA table_info(listeners)').all() as { name: string }[]).map((c) => c.name);
@@ -672,6 +683,8 @@ export class ListenManager {
       ),
       iById: p('SELECT * FROM listen_items WHERE id = ?'),
       iRetarget: p("UPDATE listen_items SET target = ? WHERE id = ? AND state = 'pending'"),
+      iSetStanding: p('UPDATE listen_items SET standing = ? WHERE id = ?'),
+      iStanding: p('SELECT standing FROM listen_items WHERE id = ?'),
       iPendingCount: p("SELECT COUNT(*) AS n FROM listen_items WHERE target = ? AND state = 'pending'"),
       iPendingNoticeCount: p("SELECT COUNT(*) AS n FROM listen_items WHERE target = ? AND state = 'pending' AND expect = 'none' AND kind != 'timer' AND kind != 'request'"),
       iPendingCounts: p("SELECT target, COUNT(*) AS n FROM listen_items WHERE state = 'pending' GROUP BY target"),
@@ -1156,6 +1169,15 @@ export class ListenManager {
     return at !== undefined && this.now() - at < this.limits.pullGraceMs;
   }
 
+  /**
+   * The standing item `id` was queued with (RF-24): `owner` only when its producer said so as it queued it
+   * (`EnqueueItemInput.standing`); anything else, an unknown item included, is `other`.
+   */
+  itemStanding(id: string): ItemStanding {
+    const r = this.q.iStanding!.get(id) as { standing: string | null } | undefined;
+    return r?.standing === 'owner' ? 'owner' : 'other';
+  }
+
   /** The session's hold (`listen.hold`, RF-24), undefined when it is woken. */
   getHold(target: string): ListenHold | undefined {
     const r = this.q.hGet!.get(target) as { target: string; since: number; made_by: string } | undefined;
@@ -1395,6 +1417,7 @@ export class ListenManager {
         'pending',
         null,
       );
+      if (input.standing === 'owner') this.q.iSetStanding!.run('owner', id);
     });
 
     if (queueFull) {

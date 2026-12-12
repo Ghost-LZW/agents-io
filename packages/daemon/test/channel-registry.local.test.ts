@@ -58,8 +58,8 @@ const message = (f: () => unknown) => {
 describe('channel registry', () => {
   it('the built-in registry includes all built-in channel types; its ids and the daemon\'s are reserved; ConfigFile is its schema', () => {
     expect(builtinChannels.types).toEqual(['lark-bot', 'mail', 'http-webhook', 'provider', 'persona', 'bridge', 'module', 'mailbox', 'alertmanager']);
-    expect(CORE_CHANNEL_IDS).toEqual(['local', 'agent']);
-    expect(builtinChannels.reservedIds).toEqual(['lark-bot', 'mail', 'http-webhook', 'provider', 'persona', 'mailbox', 'alertmanager', 'local', 'agent']);
+    expect(CORE_CHANNEL_IDS).toEqual(['local', 'agent', 'role', 'host', 'session', 'cli', 'config', 'system', 'timer', 'run']);
+    expect(builtinChannels.reservedIds).toEqual(['lark-bot', 'mail', 'http-webhook', 'provider', 'persona', 'mailbox', 'alertmanager', ...CORE_CHANNEL_IDS]);
     // The agent mailbox runs idle on every deployment whose config writes no mailbox entry (CF-4).
     expect(builtinChannels.implicitEntries()).toEqual([{ type: 'mailbox', account: 'me' }]);
     expect(RESERVED_CHANNEL_IDS).toBe(builtinChannels.reservedIds);
@@ -104,9 +104,13 @@ describe('channel registry', () => {
   });
 
   it('a registered type\'s ids are reserved: a bridge cannot take one', () => {
-    expect(registry.reservedIds).toEqual(['chat', 'local', 'agent']);
+    expect(registry.reservedIds).toEqual(['chat', ...CORE_CHANNEL_IDS]);
     expect(message(() => resolve([{ type: 'bridge', command: 'peer', id: 'chat' }]))).toBe('channels[0]: bridge id "chat" is a built-in channel id; a bridge cannot use it');
     expect(message(() => resolve([{ type: 'bridge', command: 'peer', id: 'agent' }]))).toBe('channels[0]: bridge id "agent" is a built-in channel id; a bridge cannot use it');
+    // The names the daemon writes senders under (RF-24): a channel's route key must never read as one of them.
+    for (const id of ['host', 'role', 'session', 'cli', 'config', 'system', 'timer', 'run']) {
+      expect(message(() => resolve([{ type: 'bridge', command: 'peer', id }]))).toBe(`channels[0]: bridge id "${id}" is a built-in channel id; a bridge cannot use it`);
+    }
     // Not registered here, so not reserved here.
     expect(resolve([{ type: 'bridge', command: 'peer', id: 'mail' }]).channels).toHaveLength(1);
   });

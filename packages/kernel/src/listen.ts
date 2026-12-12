@@ -45,6 +45,7 @@ import {
   waitNoticeLine,
   type EnqueueItemResult,
   type EnqueueRuleItemInput,
+  type ItemStanding,
   type Hub,
   type ListenLimits,
   type ListenTimerChange,
@@ -163,11 +164,14 @@ export interface KernelListenDeps {
   /** Whether `target` has a turn running or input queued (a session event then waits for its pull: `aio wait` reads it in that turn). */
   isBusy?(target: string): boolean;
   /**
-   * RF-24: whether an item `from` (its sender as written: a session key, `role:<label>`, a principal) wakes its session on
-   * the owner's behalf (the owner, a host, a role's card, an owner's agent session with owner standing: decision 85)
-   * or as anyone else's (`other`: a restricted turn, as a `via: "input"` listener's wake). Absent: `other`.
+   * RF-24: the standing of who sends an item, decided as it is queued and stored with it (`EnqueueItemInput.standing`):
+   * `owner` when the authenticated sender is the owner's side (the owner, the local CLI as the owner, a host, the
+   * config, an agent session of the owner's that has owner standing at that moment: decision 85), so the item wakes
+   * its session on the owner's behalf; else `other` (a restricted turn, as a `via: "input"` listener's wake). `session`:
+   * an event of that session (its turn's end), sent with that session's standing. Never from an item's `from` text.
+   * Absent: `other`.
    */
-  wakeStanding?(from: string): 'owner' | 'other';
+  senderStanding?(sender: { origin: Origin } | { session: string }): ItemStanding;
   /** Read-only check whether `code` was echoed on `target`'s terminal pane screen (`pane.screen.check`). */
   checkPaneEcho(target: string, code: string): Promise<boolean>;
   mayOperate?(target: string, origin: Origin): Promise<boolean>;
@@ -527,6 +531,7 @@ export class KernelListen {
       kind: 'tell',
       expect: 'none',
       from,
+      standing: this.standingOf(origin),
       summary: f.line,
       ...(f.body !== undefined ? { body: f.body } : {}),
       ...(f.clientId !== undefined ? { clientId: f.clientId } : {}),
@@ -567,6 +572,7 @@ export class KernelListen {
       kind: 'tell',
       expect: 'none',
       from: self ?? f.from ?? madeBy(origin),
+      standing: this.standingOf(origin),
       summary: f.line,
       ...(f.body !== undefined ? { body: f.body } : {}),
       ...(f.clientId !== undefined ? { clientId: f.clientId } : {}),
@@ -681,6 +687,7 @@ export class KernelListen {
       kind: 'ask',
       expect: 'reply',
       from,
+      standing: this.standingOf(origin),
       summary: f.line,
       requestId,
       ...(f.body !== undefined ? { body: f.body } : {}),
@@ -1083,6 +1090,11 @@ export class KernelListen {
     return ok(res);
   }
 
+  /** RF-24: the standing an item `origin` sends is queued with (`senderStanding`; absent: `other`). */
+  private standingOf(origin: Origin): ItemStanding {
+    return this.d.senderStanding?.({ origin }) ?? 'other';
+  }
+
   // ---- Internal delivery & wait integration -------------------------------
 
   /**
@@ -1110,9 +1122,10 @@ export class KernelListen {
   private async handleWake(target: string, items: ListenItem[], markDelivered: (itemIds?: readonly string[]) => number): Promise<PushDeliveryOutcome> {
     if (this.d.isSharedSession(target)) return 'deferred';
     // What the owner's side sent goes in on the owner's behalf (the session keeps its owner standing); the rest as a
-    // restricted wake, each its own input, the owner's first.
-    const standing = (i: ListenItem) => this.d.wakeStanding?.(i.from) ?? 'other';
-    const groups = [items.filter((i) => standing(i) === 'owner'), items.filter((i) => standing(i) !== 'owner')];
+    // restricted wake, each its own input, the owner's first. Standing is what each item was queued with (its sender
+    // as authenticated then), never its `from` text nor the sender's standing now.
+    const owner = new Set(items.filter((i) => this.manager.itemStanding(i.id) === 'owner').map((i) => i.id));
+    const groups = [items.filter((i) => owner.has(i.id)), items.filter((i) => !owner.has(i.id))];
     for (const [n, group] of groups.entries()) {
       if (!group.length) continue;
       const ids = group.map((i) => i.id);
@@ -1395,6 +1408,7 @@ export class KernelListen {
       kind: 'session',
       expect: 'none',
       from: w.child.sessionKey,
+      standing: this.d.senderStanding?.({ session: w.child.sessionKey }) ?? 'other',
       child: w.child.sessionKey,
       event,
       summary,

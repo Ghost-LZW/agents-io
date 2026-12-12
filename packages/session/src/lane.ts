@@ -636,6 +636,12 @@ interface ActiveTurn {
    * them consumed or not: neither requeues them nor makes the turn ambiguous.
    */
   context: InputRecord[];
+  /**
+   * Messages typed into this turn's terminal while it ran (IN-11), once typed: the turn's inputs as policy hooks
+   * see them (`context().inputs`), as a steered input is, so what they carry (an inbox wake's hop, RF-24) holds for
+   * what the turn does next. Kept apart from `inputs` (their admission and consumption are the typed message's own).
+   */
+  typedAhead?: InputRecord[];
   /** U20: the turn is checked (its reply route was in scope as it started, or a checked route was added). */
   checked?: boolean;
   /** Set when an unanswered request expired and parked this turn (`RQ-7`). */
@@ -2094,10 +2100,10 @@ export class Lane {
   private context(turnId?: string): TurnContext {
     const t = this.turn && (!turnId || this.turn.turnId === turnId) ? this.turn : undefined;
     let delegationChain: string[] | undefined;
-    if (t?.inputs.length) {
+    if (t?.inputs.length || t?.typedAhead?.length) {
       const seen = new Set<string>();
       const chain: string[] = [];
-      for (const inp of t.inputs) {
+      for (const inp of [...t.inputs, ...(t.typedAhead ?? [])]) {
         if (!inp.delegationChain?.length) continue;
         for (const sk of inp.delegationChain) {
           if (typeof sk === 'string' && sk.length > 0 && !seen.has(sk)) {
@@ -2112,7 +2118,7 @@ export class Lane {
       sessionKey: this.sessionKey,
       turnId: t?.turnId ?? turnId ?? '',
       run: t?.run ?? this.lastRun ?? { harness: this.adapter.id, model: 'default', profile: 'restricted' },
-      inputs: t?.inputs ?? [],
+      inputs: t ? (t.typedAhead?.length ? [...t.inputs, ...t.typedAhead] : t.inputs) : [],
       replyRoute: t?.replyRoute ?? null,
       ...(t?.owner != null ? { owner: t.owner } : {}),
       deliveries: t ? [...t.deliveries] : [],
@@ -2382,6 +2388,7 @@ export class Lane {
     const timer = setTimeout(() => void this.serial(() => this.aheadLate(id)).catch(() => undefined), this.o.blockedRetryMs ?? BLOCKED_RETRY_MS);
     timer.unref?.();
     this.ahead = { id, inputs, into: t.turnId, run, consumed: false, late: false, timer };
+    (t.typedAhead ??= []).push(...inputs);
     const [first, ...rest] = inputs;
     this.admitting(first!, () => this.decide({ turnId: t.turnId, body: { t: 'input.admitted', inputId: first!.inputId, disposition: 'steer', ...pid(first!), input: first! } }, { ok: true, disposition: 'steer' }, decided));
     for (const i of rest) this.emit({ turnId: t.turnId, body: { t: 'input.admitted', inputId: i.inputId, disposition: 'steer', ...pid(i), input: i } });
@@ -2487,6 +2494,9 @@ export class Lane {
     this.clearAhead();
     if (a.consumed || b.status === 'completed') return;
     if (b.status === 'failed' && b.error?.retryable === true && !this.closed) {
+      // Refused before anything was typed: not the running turn's after all.
+      const t = this.turn;
+      if (t?.turnId === a.into && t.typedAhead) t.typedAhead = t.typedAhead.filter((i) => !a.inputs.includes(i));
       this.aheadHeld = true;
       const now = Date.now();
       this.queue.unshift(...a.inputs.map((input) => ({ input, attempts: 0, at: now })));

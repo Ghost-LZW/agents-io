@@ -3,10 +3,14 @@ import { AdminClaims, badAdmin } from './admin-contributions.js';
 
 /**
  * Channel ids the daemon itself gives out: local ends (`local`) and agent addresses
- * (`agent:<agent>:<sessionKey>` routes, the `agent` identity namespace the daemon stamps, ID-7).
- * No channel module declares them and no entry may use them.
+ * (`agent:<agent>:<sessionKey>` routes, the `agent` identity namespace the daemon stamps, ID-7),
+ * and the names the daemon writes senders and addresses under (`role:<label>`, `host`/`host:<id>`,
+ * `session:<key>`, `cli`, `config`, `system:<what>`, `timer:<id>`, `run:<id>`): a channel's route key
+ * `<channel>:<account>:<conversation>` names an outside sender (a routed input held for a role, RF-24
+ * and SI-12), and must never read as one of the daemon's own. No channel module declares them and no
+ * entry may use them.
  */
-export const CORE_CHANNEL_IDS: readonly string[] = ['local', 'agent'];
+export const CORE_CHANNEL_IDS: readonly string[] = ['local', 'agent', 'role', 'host', 'session', 'cli', 'config', 'system', 'timer', 'run'];
 
 /**
  * The evidence an entry gives without its own `evidence` grant (channel-stamping E3): `caps`, all

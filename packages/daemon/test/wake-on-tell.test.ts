@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { FakeTurnScript } from '@agents-io/testkit';
+import { FakeChannel, type FakeTurnScript } from '@agents-io/testkit';
 import { FEATURES, LocalClient } from '@agents-io/kernel';
 import { cleanups, daemon, until, type World } from './helpers.js';
 
@@ -261,6 +261,71 @@ describe('a tell, an ask, a role card reach a session that is not listening (rea
     await until(() => turnsDone(w, 's:hand') === 1);
     expect(wakes(w, 's:hand')[0]!.text).toContain('from=s:coord: you are the lead now');
     expect(pending(w, 's:hand')).toBe(0);
+  });
+
+  it('standing is stored with an item when it is queued, never read from its `from`: items named like the daemon\'s own senders (host:…, role:…, cli, config) queued without it wake restricted #RF-24', async () => {
+    const w = await daemon({ script: ok });
+    const owner = await w.client();
+    await owner.createSession({ sessionKey: 's:x' });
+    await owner.listenHold({ target: 's:x', hold: true });
+    for (const from of ['host:mallory:acct:conv', 'role:lead:acct:conv', 'host', 'cli', 'config']) {
+      expect(w.gw.listen.manager.enqueue({ target: 's:x', kind: 'tell', expect: 'none', from, summary: `from ${from}`, skipRateCheck: true }).ok).toBe(true);
+    }
+    await owner.listenHold({ target: 's:x', hold: false });
+    await until(() => turnsDone(w, 's:x') === 1);
+    expect(wakes(w, 's:x')).toHaveLength(1);
+    expect(wakes(w, 's:x')[0]).toMatchObject({ principal: 'system:listen' });
+    expect(wakes(w, 's:x')[0]!.text).toContain('from host:mallory:acct:conv');
+  });
+
+  it('a stranger on a channel whose id reads like a daemon sender ("host"), routed to a role nobody holds, wakes the holder restricted; the owner there, and the role card, as the owner #RF-24 #SI-12', async () => {
+    const hostLike = new FakeChannel('host');
+    const w = await daemon({
+      script: ok,
+      moreChannels: [hostLike],
+      raw: { policy: { owners: ['host:alice'] }, bindings: [{ id: 'to-lead', match: { channel: 'host' }, on: 'dispatch', session: { role: 'lead' } }] },
+    });
+    const owner = await w.client();
+    await hostLike.inject({ sender: { channelUserId: 'mallory', evidence: 'platform_signed' }, text: 'a stranger asks' });
+    await hostLike.inject({ sender: { channelUserId: 'alice', evidence: 'platform_signed' }, text: 'the owner asks' });
+    await until(() => pending(w, 'role:lead') === 2);
+    await owner.createSession({ sessionKey: 's:lead' });
+    await owner.setSessionRole('s:lead', 'lead');
+    await until(() => pending(w, 's:lead') === 0 && wakes(w, 's:lead').length > 0);
+    const ws = wakes(w, 's:lead');
+    const mine = ws.find((x) => x.text.includes('the owner asks'))!;
+    const theirs = ws.find((x) => x.text.includes('a stranger asks'))!;
+    expect(theirs).toMatchObject({ principal: 'system:listen' });
+    expect(theirs.text).not.toContain('the owner asks');
+    expect(mine).toMatchObject({ principal: 'me' });
+    expect(mine.text).toContain('You now hold the role "lead"');
+    expect(ws).toHaveLength(2);
+    await until(() => turnsDone(w, 's:lead') === 2);
+  });
+
+  it('standing is the sender\'s when it sent, not when it is delivered: a tell sent without owner standing and held goes in restricted, though the sender has it again by then #RF-24', async () => {
+    const w = await daemon({ script: ok });
+    const owner = await w.client();
+    for (const k of ['s:a', 's:b']) await owner.createSession({ sessionKey: k });
+    await owner.listenHold({ target: 's:b', hold: true });
+    const standing = (k: string) => (w.gw as unknown as { checkSessionOwnerStanding(k: string): { ok: boolean } }).checkSessionOwnerStanding(k).ok;
+    const host = { kind: 'system', principal: { id: 'host', labels: ['host'] }, evidence: 'device_only', via: 'host', adapter: 'host' } as const;
+    // s:a has no owner standing as it sends (put away; a restricted turn fails the same check, checkSessionOwnerStanding).
+    w.gw.archiveSession('s:a', true, host);
+    expect(standing('s:a')).toBe(false);
+    const a = await connectSession(w, 's:a');
+    expect(await a.tell({ target: 's:b', line: 'sent without standing' })).toMatchObject({ delivery: 'queued', reason: 'held_for_pull' });
+    // Back: it has owner standing again before the tell is delivered.
+    w.gw.archiveSession('s:a', false, host);
+    expect(standing('s:a')).toBe(true);
+    expect(await a.tell({ target: 's:b', line: 'sent with standing' })).toMatchObject({ delivery: 'queued', reason: 'held_for_pull' });
+    await owner.listenHold({ target: 's:b', hold: false });
+    await until(() => turnsDone(w, 's:b') === 2);
+    const ws = wakes(w, 's:b');
+    expect(ws).toHaveLength(2);
+    expect(ws.find((x) => x.text.includes('sent with standing'))).toMatchObject({ principal: 'me' });
+    expect(ws.find((x) => x.text.includes('sent without standing'))).toMatchObject({ principal: 'system:listen' });
+    expect(ws.find((x) => x.text.includes('sent without standing'))!.text).not.toContain('sent with standing');
   });
 
   it('a put-away session is not woken; what is sent stays for a pull #RF-24', async () => {

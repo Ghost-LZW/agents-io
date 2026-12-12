@@ -361,6 +361,7 @@ import {
   shortestMinutes,
   type Schedule,
   type TimerDeliveryOutcome,
+  type ItemStanding,
   WatchDispatcher,
   WatchRegistry,
   defaultPolicy,
@@ -1968,7 +1969,7 @@ export class Gateway {
         rl?.deliverPaneLine ? rl.deliverPaneLine(target, line, items, markDelivered) : this.deliverListenPaneLine(target, line, items, markDelivered),
       checkPaneEcho: (target, code) => (rl?.checkPaneEcho ? rl.checkPaneEcho(target, code) : this.checkListenPaneEcho(target, code)),
       wakeable: (target) => (rl?.wakeable ? rl.wakeable(target) : this.wakeableListenTarget(target)),
-      wakeStanding: (from) => this.listenWakeStanding(from),
+      senderStanding: (sender) => this.senderWakeStanding(sender),
       isBusy: (target) => this.listenTargetBusy(target),
       mayOperate: async (target, origin) => (await this.policy.control({ sessionKey: target, op: 'interrupt', origin })) === 'allow',
       onSelfWakeLimit: (target) => this.schedules.pauseAgentTurnSchedulesForSession(target, 'self_wake_limit').length,
@@ -9974,7 +9975,8 @@ ${a.summary}` }],
       ...(o.children?.length ? [`sessions now answering to you: ${o.children.join(', ')}`] : []),
       ...(o.changed ? [] : ['If a lead skill is installed where you run (a skill named lead), read it now: it says how a lead works, keeps its state in files and hands over.', `Messages to role:${role} reach you while you hold it; hand it on with: aio role handover "${role}" --to <session key> --handoff <pointer>`]),
     ].join('\n');
-    const enq = this.listen.manager.enqueue({ target: sessionKey, kind: 'tell', expect: 'none', from: roleAddress(role), summary, body, skipRateCheck: true });
+    // The card is the host's own (the role and its card are the owner's): it wakes the holder on the owner's behalf.
+    const enq = this.listen.manager.enqueue({ target: sessionKey, kind: 'tell', expect: 'none', from: roleAddress(role), standing: 'owner', summary, body, skipRateCheck: true });
     if (!enq.ok) {
       this.log('warn', `role ${JSON.stringify(role)}: card not sent to ${sessionKey}: ${enq.code}: ${enq.message}`);
       return undefined;
@@ -10044,6 +10046,8 @@ ${a.summary}` }],
       kind: 'tell',
       expect: 'none',
       from: origin.principal?.id ?? origin.via,
+      // Its sender's standing as the channel authenticated it (RF-24): the owner's words wake the holder as the owner's.
+      standing: this.senderWakeStanding({ origin }),
       summary: text,
       body: `${text}\n\n(routed to the role "${c.role}" from ${where}, input ${input.inputId}, while no session held it; reply on that conversation with aio send)`,
       clientId: input.inputId,
@@ -14624,16 +14628,27 @@ ${a.summary}` }],
   }
 
   /**
-   * RF-24 with decision 85: whether an item from `from` wakes its session on the owner's behalf: the owner (or the local
-   * CLI, a host, the config), a role's card (`role:<label>`, the host's), or an agent session of the owner's that has
-   * owner standing now. Anyone else's wakes it as a restricted turn.
+   * RF-24 with decision 85: the standing an item is queued with, from who sends it as authenticated at that moment
+   * (stored with the item; delivery reads only that): `owner` for a host, the config, a person who is the owner (the
+   * owner label or a configured owner principal: the local CLI, the owner on a channel), or an agent session of the
+   * owner's that has owner standing now (`checkSessionOwnerStanding`: not in a restricted turn, not a task run, …);
+   * `session`, an event of that session, with its standing. Anyone else (a stranger on a channel, a peer, an
+   * agent without standing) is `other`: its item wakes the session as a restricted turn. No name or prefix of an
+   * item's `from` grants anything.
    */
-  private listenWakeStanding(from: string): 'owner' | 'other' {
-    if (from.startsWith('role:') || from === 'config' || from === 'cli' || from === 'host' || from.startsWith('host:')) return 'owner';
-    if (from.startsWith('session:')) from = from.slice('session:'.length);
-    if (this.ownerPrincipals().includes(from)) return 'owner';
-    if (this.index.get(from) === undefined && !this.lanes.has(from)) return 'other';
-    return this.checkSessionOwnerStanding(from).ok ? 'owner' : 'other';
+  private senderWakeStanding(sender: { origin: Origin } | { session: string }): ItemStanding {
+    if ('session' in sender) return this.sessionWakeStanding(sender.session);
+    const o = sender.origin;
+    const self = agentSessionOf(o);
+    if (self !== undefined) return this.sessionWakeStanding(self);
+    if (isHostOrigin(o) || (o.kind === 'system' && o.adapter === 'config')) return 'owner';
+    if (o.kind !== 'human' || o.principal === null) return 'other';
+    return o.principal.labels.includes(OWNER_LABEL) || this.ownerPrincipals().includes(o.principal.id) ? 'owner' : 'other';
+  }
+
+  private sessionWakeStanding(sessionKey: string): ItemStanding {
+    if (this.index.get(sessionKey) === undefined && !this.lanes.has(sessionKey)) return 'other';
+    return this.checkSessionOwnerStanding(sessionKey).ok ? 'owner' : 'other';
   }
 
   /**

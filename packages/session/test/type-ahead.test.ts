@@ -101,6 +101,31 @@ describe('a terminal that takes input while it works gets a message at once (IN-
     expect(lane.queued()).toEqual([]);
   });
 
+  it('a message typed into the running turn is one of its inputs as policy sees them (an inbox wake\'s hop holds for what the turn sends next); refused before typing, it is not #IN-11 #RF-24', async () => {
+    const { lane, s, running } = await busy(true);
+    const wake: InputRecord = { ...input('[NOTICE (tell)] from=s:other: ping'), source: { kind: 'inbox_wake', hop: 3 } } as InputRecord;
+    expect(await lane.command({ type: 'input', sessionKey: 's1', input: wake, mode: 'queue' })).toEqual({ ok: true, disposition: 'steer' });
+    await until(() => s.starts.length === 2);
+    expect(lane.currentTurn()!.turnId).toBe(running);
+    expect(lane.currentTurn()!.inputs.map((i) => i.inputId)).toContain(wake.inputId);
+    expect(lane.currentTurn()!.inputs.find((i) => i.inputId === wake.inputId)!.source).toEqual({ kind: 'inbox_wake', hop: 3 });
+    // Delivered there: still the running turn's.
+    const ahead = s.starts[1]!.turnId;
+    s.push({ t: 'input.consumed', inputIds: [wake.inputId], turnId: ahead }, { turnId: ahead });
+    s.push({ t: 'turn.completed', turnId: ahead, status: 'completed' }, { turnId: ahead });
+    await sleep(30);
+    expect(lane.currentTurn()!.inputs.map((i) => i.inputId)).toContain(wake.inputId);
+    // One refused before anything was typed (a prompt showed) waits in the queue: not the running turn's.
+    const held = input('held at a prompt');
+    await lane.command({ type: 'input', sessionKey: 's1', input: held, mode: 'queue' });
+    await until(() => s.starts.length === 3);
+    expect(lane.currentTurn()!.inputs.map((i) => i.inputId)).toContain(held.inputId);
+    s.push({ t: 'turn.completed', turnId: s.starts[2]!.turnId, status: 'failed', error: refusal }, { turnId: s.starts[2]!.turnId });
+    await until(() => lane.queued().length === 1);
+    expect(lane.currentTurn()!.inputs.map((i) => i.inputId)).not.toContain(held.inputId);
+    expect(lane.currentTurn()!.inputs.map((i) => i.inputId)).toContain(wake.inputId);
+  });
+
   it('a busy pane at a prompt holds: refused before typing, the message waits in the queue (nothing more is typed in), and goes once the prompt is answered #IN-11 #IN-10', async () => {
     const { lane, s, events, running } = await busy(true);
     const i = input('also this');
