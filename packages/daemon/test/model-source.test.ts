@@ -760,7 +760,7 @@ describe('model names from this daemon\'s own resolver (the models section)', ()
     await w.stop();
   });
 
-  // m5max's shape (catalog-multi-harness): Codex's provider and Claude Code's gateway both list gpt-6.3-astra.
+  // A two-provider machine's shape (catalog-multi-harness): Codex's provider and Claude Code's gateway both list gpt-6.3-astra.
   // xm's own resolver lists it once on its default harness (Codex: the id's own name) and once more as
   // "gpt-6.3-astra:claude-code" for the other (docs/deploy.md, "agents-io"). `--harness codex --model
   // gpt-6.3-astra` must start Codex, not refuse harness_unavailable for a harness the id runs on there, just not
@@ -769,9 +769,9 @@ describe('model names from this daemon\'s own resolver (the models section)', ()
     const asked: { machine: string; namedModel: string | undefined; target: string | undefined }[] = [];
     const machines: PlacementMachine[] = [
       {
-        name: 'm5max',
+        name: 'laptop2',
         self: false,
-        hostname: 'm5max.example',
+        hostname: 'laptop2.example',
         state: 'ready',
         kinds: ['claude-code', 'codex'],
         defaultCwd: '~',
@@ -790,7 +790,7 @@ describe('model names from this daemon\'s own resolver (the models section)', ()
       { name: 'gpt-6.3-astra:claude-code', harness: 'claude-code', ready: true, model: 'gpt-6.3-astra' },
     ];
     const mod: ModuleManifest = {
-      id: 'm5max-multi-harness',
+      id: 'two-harness-machine',
       kind: 'feature',
       setup: () => ({
         placement: {
@@ -824,18 +824,18 @@ describe('model names from this daemon\'s own resolver (the models section)', ()
     const c = await w.client();
 
     // --harness codex names the harness the id's own name defaults to: the plain catalog entry, not the alt.
-    const rCodex = await c.createSession({ machine: 'm5max', harness: 'codex', model: 'gpt-6.3-astra' });
-    expect(rCodex.placement).toMatchObject({ machine: 'm5max', harness: { target: 'codex', kind: 'codex' } });
+    const rCodex = await c.createSession({ machine: 'laptop2', harness: 'codex', model: 'gpt-6.3-astra' });
+    expect(rCodex.placement).toMatchObject({ machine: 'laptop2', harness: { target: 'codex', kind: 'codex' } });
     expect(asked.at(-1)).toMatchObject({ namedModel: 'gpt-6.3-astra', target: 'codex' });
 
     // --harness claude-code: the model's own name still resolves, now to its alt there, not harness_unavailable.
-    const rClaude = await c.createSession({ machine: 'm5max', harness: 'claude', model: 'gpt-6.3-astra' });
-    expect(rClaude.placement).toMatchObject({ machine: 'm5max', harness: { target: 'claude', kind: 'claude-code' } });
+    const rClaude = await c.createSession({ machine: 'laptop2', harness: 'claude', model: 'gpt-6.3-astra' });
+    expect(rClaude.placement).toMatchObject({ machine: 'laptop2', harness: { target: 'claude', kind: 'claude-code' } });
     expect(asked.at(-1)).toMatchObject({ namedModel: 'gpt-6.3-astra:claude-code', target: 'claude' });
 
     // Without a harness: the default, Codex (the id's own name).
-    const rDefault = await c.createSession({ machine: 'm5max', model: 'gpt-6.3-astra' });
-    expect(rDefault.placement).toMatchObject({ machine: 'm5max', harness: { target: 'codex', kind: 'codex' } });
+    const rDefault = await c.createSession({ machine: 'laptop2', model: 'gpt-6.3-astra' });
+    expect(rDefault.placement).toMatchObject({ machine: 'laptop2', harness: { target: 'codex', kind: 'codex' } });
 
     await w.stop();
   });
