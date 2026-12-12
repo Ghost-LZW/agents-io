@@ -73,7 +73,7 @@ export interface Side {
 
 let n = 0;
 
-export async function side(entry: Partial<MailboxChannelEntry> = {}, o: { dir?: string; db?: DatabaseSync; ownerRoute?: ReplyRoute | null; owners?: string[]; ownerSession?: string; now?: () => number } = {}): Promise<Side> {
+export async function side(entry: Partial<MailboxChannelEntry> = {}, o: { dir?: string; db?: DatabaseSync; ownerRoute?: ReplyRoute | null; owners?: string[]; ownerSession?: string; now?: () => number; holders?: Map<string, string> } = {}): Promise<Side> {
   const refuse = { next: 0, tries: 0 };
   const explained: Side['explained'] = new Map();
   const undispatch = { on: true };
@@ -102,7 +102,11 @@ export async function side(entry: Partial<MailboxChannelEntry> = {}, o: { dir?: 
     head: (k: string) => rows.get(k)?.length ?? 0,
     owner: () => ({ principals: o.owners ?? ['fake:alice'], ...(o.ownerSession ? { sessionKey: o.ownerSession } : {}) }),
     ownerRoute: () => o.ownerRoute ?? null,
-    sessions: { agentOf: () => 'default' },
+    sessions: {
+      agentOf: () => 'default',
+      roles: () => Array.from(o.holders?.keys() ?? [], label => ({ label, machine: 'local' })),
+      roleHolder: (label: string) => o.holders?.get(label),
+    },
     agents: { names: () => ['default', 'helper'] },
     stopping: () => false,
     outbound: async () => verdict.next,
@@ -112,13 +116,13 @@ export async function side(entry: Partial<MailboxChannelEntry> = {}, o: { dir?: 
     },
     causeOf: (k: string, turnId: string) => (hops.has(`${k}/${turnId}`) ? { hop: hops.get(`${k}/${turnId}`)! + 1, chain: `chain-${turnId}` } : undefined),
     explain: (inputId: string) => (explained.has(inputId) ? { ok: true, value: { inputId, tableVersions: [], ...explained.get(inputId)! } } : { ok: false, code: 'unknown_input', message: 'no record' }),
-    redispatch: async (item: InboundItem, r: { session?: { key: string } | string; on?: 'dispatch' | 'context' }) => {
+    redispatch: async (item: InboundItem, r: { session?: { key: string } | { role: string } | string; on?: 'dispatch' | 'context' }) => {
       refuse.tries++;
       if (refuse.next > 0) {
         refuse.next--;
         return { ok: false as const, code: 'refused', message: 'agent_unavailable: the harness did not start' };
       }
-      const sessionKey = typeof r.session === 'object' ? r.session.key : 'x';
+      const sessionKey = typeof r.session !== 'object' ? 'x' : 'key' in r.session ? r.session.key : o.holders!.get(r.session.role)!;
       const inputId = `${item.input.inputId}~r${item.cursor}`;
       const dup = placed.some((p) => p.inputId === inputId);
       if (!dup) {

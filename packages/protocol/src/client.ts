@@ -2007,6 +2007,24 @@ export type SessionRenameAnswer = Static<typeof SessionRenameAnswer>;
 export const SESSION_ROLE_MAX = 40;
 
 /**
+ * Clean a `session.role.set` role (SI-11): strip control and bidi characters, collapse whitespace
+ * runs to one space, trim, and require 1..`SESSION_ROLE_MAX` characters.
+ */
+export function cleanRole(raw: string): { ok: true; role: string } | { ok: false; message: string; detail: Record<string, unknown> } {
+  const cleaned = raw
+    .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD')
+    .replace(/[\r\n\t\u2028\u2029]+/g, ' ')
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001F\u007F-\u009F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned.length) return { ok: false, message: 'role is empty: give a label such as "coordinator", or clear the role (null / aio role clear)', detail: { reason: 'empty', max: SESSION_ROLE_MAX } };
+  const n = [...cleaned].length;
+  if (n > SESSION_ROLE_MAX) return { ok: false, message: `role is too long (${n} > ${SESSION_ROLE_MAX} characters): a role is a short label such as "coordinator"`, detail: { reason: 'too_long', max: SESSION_ROLE_MAX } };
+  return { ok: true, role: cleaned };
+}
+
+/**
  * A role's card (feature `session.role.card`, INVARIANTS SI-12), kept on the host per role label: what the role leads
  * (`scope`, one line) and where its handoff is (`handoff`, a pointer such as `handoffs:xm.md@e594b28`). Every session
  * given the role is sent it once.

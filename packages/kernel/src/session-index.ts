@@ -1986,6 +1986,11 @@ export class SessionIndex {
     return typeof v === 'number' ? v : undefined;
   }
 
+  roleLabels(): string[] {
+    const rows = this.db.prepare('SELECT DISTINCT role FROM session_index WHERE role IS NOT NULL ORDER BY role').all();
+    return rows.map(row => String(row.role));
+  }
+
   /**
    * Feature `session.role.address` (SI-12): the sessions the owner gave the role `role` (exact, cleaned), with when
    * each was last active, ended and put away (one indexed read, not the rows).

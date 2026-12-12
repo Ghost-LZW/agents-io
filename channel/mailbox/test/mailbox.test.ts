@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { routeKey } from '@agents-io/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { letterIdOf, mintLetterId } from '../src/ids.js';
+import { agentName, readEvent } from '../src/wire.js';
 import { paired, runCleanups, side, tmp, until, type Side } from './helpers.js';
 
 /*
@@ -33,6 +34,13 @@ async function poll(s: Side, token: string, q = 'wait=0') {
 const placedOf = (a: Side, id: string) => a.placed.find((p) => p.env.id.endsWith(`/${id}`));
 
 describe('group relay', () => {
+  it('keeps configured names strict and accepts only canonical role keys on the wire #MB-8', () => {
+    const event = (agent: string) => readEvent({ type: 'group', action: 'agent.add', group: 'g_aaaaaaaaaaaaaaaa', invitation: 1, agent }, Date.now());
+    expect(agentName('role:review')).toBe(false);
+    expect(event('role:🧭 team')).toMatchObject({ agent: 'role:🧭 team' });
+    for (const invalid of ['a:b', 'role:', 'role: x', 'role:a  b', 'role:a\nb', 'role:a\u202eb', `role:${'🧭'.repeat(41)}`]) expect(() => event(invalid)).toThrow();
+  });
+
   it('only the local owner sets sender rules and drafts survive restart but not removal #MB-2 #MB-8', async () => {
     const home = await side();
     const peer = await side();

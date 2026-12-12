@@ -1229,6 +1229,8 @@ export interface KernelBackend {
   sessions(includeChildren?: boolean): AdminSession[];
   knownSession(sessionKey: string): boolean;
   agentOf(sessionKey: string): string | undefined;
+  roleHolder(label: string): string | undefined;
+  roles(): { label: string; machine: string }[];
   /** `KernelContext.placement.of`: a session's `Placement` (undefined for one the daemon does not know). */
   placementOf(sessionKey: string): Placement | undefined;
   /** `KernelContext.placement.machines`: the `machines` frame's answer. */
@@ -1596,6 +1598,8 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
           .filter((s) => !isInternalStreamKey(s.sessionKey)),
       known: (sessionKey) => !isInternalStreamKey(sessionKey) && live().knownSession(text(sessionKey)),
       agentOf: (sessionKey) => live().agentOf(text(sessionKey)),
+      roleHolder: (label) => live().roleHolder(label),
+      roles: () => live().roles(),
       create: (args, origin) => {
         if (!isObject(args) || !nonEmpty((args as { opId?: unknown }).opId)) throw new Error(`module ${id}: sessions.create takes { opId, … }`);
         return live().createSession(args, origin);

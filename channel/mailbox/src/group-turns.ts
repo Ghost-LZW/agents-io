@@ -1,12 +1,16 @@
 import type { InboundEnvelope, InputRecord, KernelContext, TurnContext } from '@agents-io/protocol';
 import type { Groups, GroupNotice, Rule } from './groups.js';
 import { mintLetterId } from './ids.js';
-import { memberId, WireError, type Post } from './wire.js';
+import { memberId, roleLabel, WireError, type Post } from './wire.js';
 
 export type GroupDraft = { type: 'group.draft'; group: string; agent: string; id: string; replyTo: string; draft: string };
 export type TurnNotice = GroupDraft | { type: 'group.decided'; group: string; id: string; state: 'answered' | 'ignored' };
 export type Precheck = (agent: string, post: Post) => boolean;
 type Pending = Rule & { group: string; agent: string; sender: string; post: string; seq: number; hop: number };
+
+function cursorKey(session: string, { agent, group }: { agent: string; group: string }): string {
+  return roleLabel(agent) ? JSON.stringify([session, agent, group]) : session;
+}
 
 export class GroupTurns {
   private readonly queries;
@@ -27,6 +31,7 @@ export class GroupTurns {
     this.queries = {
       add: db.prepare('INSERT INTO module_mailbox_group_inputs VALUES (?, ?, ?)'),
       get: db.prepare('SELECT data FROM module_mailbox_group_inputs WHERE session = ? AND id = ?'),
+      active: db.prepare('SELECT 1 FROM module_mailbox_group_inputs WHERE session = ? LIMIT 1'),
       remove: db.prepare('DELETE FROM module_mailbox_group_inputs WHERE session = ? AND id = ?'),
       cursor: db.prepare('SELECT seq FROM module_mailbox_group_cursors WHERE session = ?'),
       advance: db.prepare('INSERT INTO module_mailbox_group_cursors VALUES (?, ?) ON CONFLICT(session) DO UPDATE SET seq = max(seq, excluded.seq)'),
@@ -41,8 +46,12 @@ export class GroupTurns {
     return row && JSON.parse(row.data);
   }
 
+  active(session: string): boolean {
+    return !!this.queries.active.get(session);
+  }
+
   profile(session: string, input: InputRecord): Rule['profile'] | undefined {
-    if (!session.startsWith('group:') || input.origin.adapter !== 'mailbox') return undefined;
+    if (input.origin.adapter !== 'mailbox' || (!input.channelContext.group && !session.startsWith('group:'))) return undefined;
     const pending = this.pending(session, input.inputId);
     if (!pending || input.origin.kind !== 'agent' || input.origin.principal?.id !== `mailbox:${pending.sender}`) return 'restricted';
     return this.current(pending)?.profile === 'bypass' ? pending.profile : 'restricted';
@@ -57,9 +66,12 @@ export class GroupTurns {
   }
 
   scope(turn?: TurnContext): string | undefined {
-    if (!turn?.sessionKey.startsWith('group:') || !turn.inputs.length) return undefined;
-    const group = this.pending(turn.sessionKey, turn.inputs[0]!.inputId)?.group;
-    if (group && turn.inputs.every(input => this.pending(turn.sessionKey, input.inputId)?.group === group)) return group;
+    if (!turn?.inputs.length) return undefined;
+    const first = this.pending(turn.sessionKey, turn.inputs[0]!.inputId);
+    if (first && turn.inputs.every(input => {
+      const entry = this.pending(turn.sessionKey, input.inputId);
+      return entry?.group === first.group && entry.agent === first.agent;
+    })) return first.group;
     return undefined;
   }
 
@@ -72,13 +84,15 @@ export class GroupTurns {
     for (const setting of settings) {
       const { agent, listen } = setting;
       const target = memberId(this.mine(), agent);
-      if (target === sender || !agents.includes(agent) || !group.members.some(entry => entry.id === target)) continue;
+      const role = roleLabel(agent);
+      if (target === sender || (!role && !agents.includes(agent)) || !group.members.some(entry => entry.id === target)) continue;
       const mentioned = post.mentions.includes(target);
       const { profile, mode } = setting.senders[sender] ?? setting;
       if (listen === 'off' || (listen === 'mention' && !mentioned) || mode === 'context') continue;
       if (this.precheck && !this.precheck(agent, post)) continue;
-      const session = `group:${agent}:${group.id}`;
-      const cursor = this.queries.cursor.get(session) as { seq: number } | undefined;
+      const session = role ? this.kernel.sessions.roleHolder(role) : `group:${agent}:${group.id}`;
+      if (!session) continue;
+      const cursor = this.queries.cursor.get(cursorKey(session, { agent, group: group.id })) as { seq: number } | undefined;
       const history = this.groups.history(group.id, post.seq, 30).posts.filter(entry => entry.seq > (cursor?.seq ?? 0));
       const frame = (entry: Post) => {
         const id = memberId(entry.author.person, entry.author.agent);
@@ -106,7 +120,7 @@ export class GroupTurns {
       const key = `${id}~r0`;
       this.queries.add.run(session, key, JSON.stringify(pending));
       void this.kernel.redispatch({ cursor: 0, channelRef, account: env.account, bindingId: 'mailbox', input, envelope: env, receivedAt: Date.now() },
-        { by: 'mailbox', agent, session: { key: session }, on: 'dispatch' }).then(result => {
+        { by: 'mailbox', ...(role ? { session: { role } } : { agent, session: { key: session } }), on: 'dispatch' }).then(result => {
         if (!result.ok) throw new Error(result.message);
         const events = this.kernel.events(session, Math.max(0, this.kernel.head(session) - 200));
         for (const { body } of events) {
@@ -122,18 +136,21 @@ export class GroupTurns {
     }
   }
 
-  complete(session: string, consumed: Set<string>, text?: string): void {
+  complete(session: string, consumed: Set<string>, text?: string, observed = new Set<string>()): void {
     const taken: Pending[] = [];
     for (const id of consumed) {
       const pending = this.pending(session, id);
       if (!pending) continue;
       taken.push(pending);
       this.queries.remove.run(session, id);
-      this.queries.advance.run(session, pending.seq);
+      this.queries.advance.run(cursorKey(session, pending), pending.seq);
     }
     const parent = taken.sort((left, right) => right.hop - left.hop || right.seq - left.seq)[0];
-    if (!parent || !text || taken.length !== consumed.size) return;
+    if (!parent || !text) return;
     const { group, agent } = parent;
+    const expected = roleLabel(agent) ? consumed.size : [...consumed].filter(id => !observed.has(id)).length;
+    if (taken.length !== expected) return;
+    if (taken.some(entry => entry.group !== group || entry.agent !== agent)) return;
     if (!this.groups.local(group)?.settings.some(entry => entry.agent === agent)) return;
     const id = `gd_${mintLetterId().slice(3)}`;
     const draft: GroupDraft = { type: 'group.draft', id, group, agent, replyTo: parent.post, draft: text };
