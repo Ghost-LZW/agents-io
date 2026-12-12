@@ -1782,8 +1782,10 @@
           "type": "string"
         },
         "sessionKey": {
-          "minLength": 1,
           "type": "string"
+        },
+        "keyEmpty": {
+          "type": "boolean"
         },
         "archived": {
           "type": "boolean"
@@ -3766,8 +3768,10 @@
           "type": "string"
         },
         "sessionKey": {
-          "minLength": 1,
           "type": "string"
+        },
+        "keyEmpty": {
+          "type": "boolean"
         },
         "force": {
           "type": "boolean"
