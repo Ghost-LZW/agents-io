@@ -468,6 +468,7 @@ export interface MenuOption {
 
 export interface PaneMenu {
   kind: 'permission' | 'question';
+  codexWriteIn?: number;
   target?: 'file' | 'command' | 'url' | 'tool';
   trust?: boolean;
   /** Directory path named on an `add_dir` trust screen (extracted from the prompt body, never `cwd`). */
@@ -784,7 +785,23 @@ export function readMenu(kind: ScreenKind, text: string, opts?: ReadMenuOptions)
 
 export const readClaudeMenu = (text: string, opts?: ReadMenuOptions): ClaudeMenu | undefined => readHarnessMenu(GRAMMARS['claude-code'], text, opts);
 export const readAgyMenu = (text: string, opts?: ReadMenuOptions): PaneMenu | undefined => (isFeedbackPrompt('agy', text) ? undefined : readHarnessMenu(GRAMMARS.agy, text, opts));
-export const readCodexMenu = (text: string, opts?: ReadMenuOptions): PaneMenu | undefined => readHarnessMenu(GRAMMARS.codex, text, opts);
+export function readCodexMenu(text: string, opts?: ReadMenuOptions): PaneMenu | undefined {
+  const lines = tailLines(text).lines.map(line => line.trim()).filter(Boolean);
+  const headerAt = lines.findLastIndex(line => /^Question \d+\/\d+\b/.test(line));
+  if (headerAt >= 0 && /\benter to submit (?:answer|all)\b/.test(lines.at(-1) ?? '')) {
+    const header = lines[headerAt]!;
+    if (lines.at(-2) === '› Type your answer (optional)') {
+      const title = lines.slice(headerAt + 1, -2).join(' ');
+      if (!title || title.includes('›')) return undefined;
+      return { kind: 'question', header, title, options: [], cursor: 0, codexWriteIn: 0, denyKey: 'escape', fp: menuFingerprint('question', header, title, undefined, []) };
+    }
+    const menu = readHarnessMenu(GRAMMARS.codex, text, opts);
+    const other = menu?.options.find(option => option.held === 'free_text' && /^None of the above\b/.test(option.label));
+    if (menu?.kind === 'question' && menu.header === header && other && lines.at(-1)?.startsWith('tab to add notes')) menu.codexWriteIn = other.n;
+    return menu;
+  }
+  return readHarnessMenu(GRAMMARS.codex, text, opts);
+}
 
 function readHarnessMenu(grammar: ScreenGrammar, text: string, opts?: ReadMenuOptions): PaneMenu | undefined {
   const { raw: ansiRaw, lines: raw } = tailLines(text);

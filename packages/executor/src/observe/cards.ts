@@ -1,4 +1,6 @@
 import { randomBytes } from 'node:crypto';
+import { questionAnswer, questionCard } from '@agents-io/harness-codex';
+import { answerInEditor, confirmsNote, hasQuestionEditor, showsQuestions, type PaneQuestion } from './codex-questions.js';
 import type { Decision, HarnessEvent } from '@agents-io/protocol';
 import { shortenHome } from '../query.js';
 import type { InputPane, PaneKey } from './pane.js';
@@ -58,6 +60,7 @@ export interface OpenCard {
 export interface PaneCardsOptions {
   /** Which terminal UI's screen grammar to read (default `'claude-code'`). */
   kind?: ScreenKind;
+  questions?: () => Map<string, PaneQuestion> | undefined;
   /** The pane now; undefined: no read and no key now. */
   pane: () => InputPane | undefined;
   /** Journal a key (fsync) under its command's cid before it is pressed; throws: not pressed. Absent: nothing is ever pressed. */
@@ -125,7 +128,7 @@ export function cardBody(
   const offered = menu.options.filter((o) => !o.held);
   const roles = permission ? ORDER.filter((r) => offered.some((o) => o.role === r)) : [];
   // Options only the terminal takes go as data (`heldOptions`, a display words `why`), not as text in the preview.
-  const held = menu.options.filter((o) => o.held).map((o) => ({ label: o.label.slice(0, 200), why: HELD_WHY[o.held!] }));
+  const held = menu.options.filter((o) => o.held && o.n !== menu.codexWriteIn).map((o) => ({ label: o.label.slice(0, 200), why: HELD_WHY[o.held!] }));
   const baseAbout = [menu.header, menu.preview]
     .filter((x): x is string => !!x)
     .join('\n');
@@ -173,7 +176,7 @@ export function cardBody(
     risk.network = true;
   }
   if (menu.elevated) risk.elevated = true;
-  const allowedDecisions = permission ? roles : offered.length ? (menu.allowDeny === false ? ['answer'] : ['answer', 'deny']) : menu.allowDeny === false ? [] : ['deny'];
+  const allowedDecisions = permission ? roles : offered.length || menu.codexWriteIn !== undefined ? (menu.allowDeny === false ? ['answer'] : ['answer', 'deny']) : menu.allowDeny === false ? [] : ['deny'];
   return {
     t: 'request.opened',
     requestId,
@@ -357,6 +360,7 @@ export class PaneCards {
   private reading = false;
   private readOnce = false;
   private answering = false;
+  private missingQuestionsSince?: number;
   private closed = false;
 
   constructor(private readonly o: PaneCardsOptions) {
@@ -377,6 +381,7 @@ export class PaneCards {
 
   /** A card is open, or one was just answered: the choiceless request is not opened meanwhile. */
   get busy(): boolean {
+    if (this.pending().some(question => question.requestId)) return true;
     return this.open !== undefined || this.restored !== undefined || this.answering || (this.quiet !== undefined && Date.now() < this.quiet.until);
   }
 
@@ -468,6 +473,21 @@ export class PaneCards {
       .then((raw) => {
         if (this.closed || this.answering || raw === undefined) return;
         this.readOnce = true;
+        const queue = this.pending();
+        if (!queue.length || hasQuestionEditor(raw)) this.missingQuestionsSince = undefined;
+        if (watch && showsQuestions(raw, queue)) {
+          this.feedback = this.dialogUnrecognized = this.asksNothing = false;
+          this.question = this.unrecognized = undefined;
+          this.seen(undefined, watch, pane.where());
+          const turnId = this.o.turn();
+          for (const question of queue) {
+            if (question.requestId) continue;
+            this.o.beforeOpen?.();
+            question.requestId = `${this.o.base()}:question:${randomBytes(8).toString('hex')}`;
+            this.o.emit([{ ts: Date.now(), ...(turnId ? { turnId } : {}), level: 'primary', audience: 'status', durability: 'durable', body: questionCard(question.requestId, question) }]);
+          }
+          return;
+        }
         if (isFeedbackPrompt(this.kind, raw)) {
           this.feedback = true;
           this.unrecognized = undefined;
@@ -487,6 +507,16 @@ export class PaneCards {
         } else {
           // The harness's own navigation (a picker, a side pane, a completion list) is no question: it opens no request.
           const sc = readScreen(this.kind, raw);
+          if (queue.some(question => question.requestId) && !hasQuestionEditor(raw) && (sc.kind === 'idle' || sc.kind === 'working')) {
+            this.missingQuestionsSince ??= Date.now();
+            if (Date.now() - this.missingQuestionsSince >= this.pace.stableMs) {
+              for (const question of queue) {
+                if (!question.requestId) continue;
+                question.done = true;
+                this.resolve({ requestId: question.requestId, fp: question.id, turnId: this.o.turn() });
+              }
+            }
+          }
           const isDialog = sc.kind === 'dialog' && !sc.nav;
           this.dialogUnrecognized = isDialog;
           this.asksNothing = sc.kind === 'idle' || sc.kind === 'working' || (sc.kind === 'dialog' && sc.nav === true);
@@ -575,6 +605,10 @@ export class PaneCards {
     if (c) this.resolve(c);
   }
 
+  private pending(): PaneQuestion[] {
+    return [...(this.o.questions?.()?.values() ?? [])].filter(question => !question.done);
+  }
+
   /**
    * A decision for a card (§6 "Answer"): the menu's keys, one at a time, each right after a fresh
    * read that matches the card (the same menu, its cursor where the last key put it, the card's turn
@@ -582,6 +616,35 @@ export class PaneCards {
    * the card is replaced (closed; a menu still there gets a fresh card).
    */
   async respond(requestId: string, decision: Decision): Promise<void> {
+    const queue = this.pending();
+    const question = queue.find(entry => entry.requestId === requestId);
+    if (question) {
+      const pane = this.o.pane();
+      const turn = this.o.turn();
+      const journal = this.o.key;
+      if (this.answering || !pane || !journal) throw coded('stale_request', 'Codex question editor is unavailable');
+      this.answering = true;
+      try {
+        await answerInEditor({
+          pane, queue, question, answer: questionAnswer(decision),
+          current: () => {
+            const current = this.pending();
+            return !this.closed && turn === this.o.turn() && current.length === queue.length && current.every((entry, index) => entry === queue[index]);
+          },
+          journal: key => journal(`r:${requestId}`, key), settleMs: this.pace.keySettleMs ?? 800, pollMs: this.pace.keyPollMs ?? 40,
+        });
+        question.done = true;
+      } catch (error) {
+        if (!question.done) {
+          delete question.requestId;
+          this.stale({ requestId, fp: question.id, ...(turn ? { turnId: turn } : {}) }, pane.where(), 0, 'the Codex question changed or could not be answered');
+        }
+        throw error;
+      } finally {
+        this.answering = false;
+      }
+      return;
+    }
     const c = this.open && this.open.requestId === requestId ? this.open : this.restored?.requestId === requestId ? this.restored : undefined;
     if (!c) {
       if (!requestId.startsWith('m:')) throw coded('decision_unavailable', 'this request shows no choices to press: answer it in its terminal; nothing was pressed');
@@ -598,6 +661,7 @@ export class PaneCards {
       let prevCursor: number | undefined;
       let expect: number | undefined;
       let target: number | 'escape' | undefined;
+      let note: string | undefined;
       const settleMs = this.pace.keySettleMs ?? 800;
       const pollMs = this.pace.keyPollMs ?? 40;
       for (let step = 0; step < 12; step += 1) {
@@ -628,12 +692,31 @@ export class PaneCards {
         if (expect !== undefined && (!(await pane.holds()) || this.closed)) throw this.stale(c, where, pressed, this.closed ? 'the session closed' : 'the pane no longer holds the agent this session follows');
         if (target === undefined) {
           try {
-            target = optionOf(menu, decision, this.kind);
+            const value = decision.kind === 'answer' ? decision.answers.menu : undefined;
+            if (menu.codexWriteIn !== undefined && typeof value === 'string' && value.trim() && !menu.options.some(option => !option.held && option.label === value)) {
+              if (/[\x00-\x08\x0b-\x1f\x7f]/.test(value)) throw new Error('invalid answer text');
+              note = value;
+              target = menu.codexWriteIn;
+            } else target = optionOf(menu, decision, this.kind);
           } catch (e) {
             throw this.stale(c, where, pressed, e instanceof Error ? e.message.replace(/; nothing was pressed$/, '') : String(e), 'decision_unavailable');
           }
         }
         const key: PaneKey = target === 'escape' ? 'escape' : menu.cursor === target ? 'enter' : menu.cursor < target ? 'down' : 'up';
+        if (key === 'enter' && note) {
+          this.o.key(cid, 'paste');
+          pressed += 1;
+          if (!(await pane.paste(note))) throw this.stale(c, where, pressed, 'herdr did not confirm the paste');
+          const deadline = Date.now() + settleMs;
+          for (;;) {
+            if (this.closed || !(await pane.holds())) throw this.stale(c, where, pressed, 'the pane changed');
+            const screen = await pane.read(SCREEN_LINES);
+            if (this.closed || c.turnId !== this.o.turn() || mark !== this.o.mark?.()) throw this.stale(c, where, pressed, 'the question changed');
+            if (screen && confirmsNote(screen, menu, note)) break;
+            if (Date.now() >= deadline) throw this.stale(c, where, pressed, 'could not verify the answer draft');
+            await new Promise(resolve => setTimeout(resolve, pollMs));
+          }
+        }
         // On disk before the key (OV-5): a restart never presses it again.
         this.o.key(cid, key);
         pressed += 1;

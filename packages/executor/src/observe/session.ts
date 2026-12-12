@@ -625,6 +625,7 @@ export class ObserveSession implements HarnessSession {
     this.input?.followed(o.run);
     if (port)
       this.cards = new PaneCards({
+        questions: () => this.parser instanceof CodexTranscriptParser ? this.parser.asyncQueue : undefined,
         kind: interactiveKind,
         pane: () => (this.takesCards() ? this.inputPane() : undefined),
         key: port.key ? (cid, key) => port.key!(cid, key) : undefined,
