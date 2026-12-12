@@ -539,6 +539,7 @@ export class Mailbox implements MailboxCore {
       case 'discard': {
         if (!drafted) throw new MailError('already_decided', `${id} has no draft waiting (${row.state})`);
         this.discardDraft(row);
+        this.tellState(row.pal, row.id, 'ignored');
         return { state: 'ignored' };
       }
       case 'answer':

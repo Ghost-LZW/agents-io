@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { routeKey } from '@agents-io/protocol';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { letterIdOf, mintLetterId } from '../src/ids.js';
 import { paired, runCleanups, side, tmp, until, type Side } from './helpers.js';
 
@@ -345,6 +345,24 @@ describe('the reply, chosen at the end of the turn', () => {
     return { a, b, send };
   }
 
+  it('a poll-only sender sees draft then ignored on discard, without a reply #MB-3', async () => {
+    const receiver = await side();
+    const sender = await side({ listen: false });
+    await paired(receiver, sender);
+    const id = mintLetterId();
+    await sender.box.send({ id, to: ['alice'], kind: 'ask', subject: 'Release', body: 'When?' });
+    const placed = await until(() => placedOf(receiver, id));
+    const state = () => sender.box.store.letter('alice', id, 'out')?.state;
+    receiver.turn('mailbox:bob', [placed.inputId], { text: 'Private draft.' });
+    await until(() => state() === 'draft');
+
+    const enqueue = vi.spyOn(receiver.box.store, 'enqueue');
+    receiver.box.decide(id, 'discard');
+    await expect.poll(state, { timeout: 3000 }).toBe('ignored');
+    expect(enqueue.mock.calls).toEqual([['bob', { type: 'state', id, state: 'ignored', at: expect.any(Number) }, expect.any(Number)]]);
+    expect(sender.box.store.letters()).toHaveLength(1);
+  });
+
   it('removal discards every waiting reply, reports each decision and preserves correspondence #MB-3', async () => {
     const { a, b, send } = await asked();
     const sent = await send({ thread: 'sent' });
@@ -360,9 +378,11 @@ describe('the reply, chosen at the end of the turn', () => {
     a.box.watch(undefined, (event) => {
       if (event.type === 'letter' && event.letter.state === 'ignored' && !event.waits && !event.letter.draft) discarded.push(event.letter.id);
     });
+    const enqueue = vi.spyOn(a.box.store, 'enqueue');
     a.box.remove('bob', false);
     expect(discarded.sort()).toEqual([first.l.id, second.l.id].sort());
     a.turn('mailbox:bob', [late.p.inputId], { text: 'Too late.' });
+    expect(enqueue).not.toHaveBeenCalled();
     expect(a.box.waiting().items).toEqual([]);
     expect(a.box.threads({}).threads.every((thread) => !thread.waits)).toBe(true);
     for (const { l } of [first, second, late]) {
