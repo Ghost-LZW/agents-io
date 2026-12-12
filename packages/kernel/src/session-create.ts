@@ -203,8 +203,15 @@ export const catalogListed = (name: string, bare: ReadonlySet<string>): string =
  * `model_unknown` (`detail.sources`: the sources asked); a resolver that failed for a name no config
  * source has: its `model_source_failed` / `model_source_invalid`. A known name not ready there
  * resolves with `ready: false`; the caller refuses it `model_unavailable` after its other checks.
+ *
+ * `wantKind`: a harness kind named explicitly (`--harness`), to choose among catalog entries that
+ * share a name on more than one harness (catalog-multi-harness: a machine's providers may list the
+ * same model id on several). Undefined picks whichever entry the catalog lists first (its machine's
+ * own default for that id); given, an exact-name entry of that kind wins, else an alt the catalog
+ * names `<name>:<kind>` (xm's own convention for them), else the default still, so a harness that
+ * does not run it is refused by the caller (`harness_unavailable`), not here.
  */
-export function resolveName(raw: string, machine: string, names: readonly ConfigName[], catalog?: CatalogView): ResolvedName {
+export function resolveName(raw: string, machine: string, names: readonly ConfigName[], catalog?: CatalogView, wantKind?: string): ResolvedName {
   // A machine without a resolver (none there, or an executor too old to have one) is asked its config names only, as before.
   const asked = catalog && catalog.state !== 'too_old' && catalog.state !== 'none' ? ['config', 'catalog'] : ['config'];
   const unknown = (what: string, sources = asked) => refusal('model_unknown', `no model ${what} on ${machine} (aio models --on ${machine} lists them)`, { model: raw, machine, sources });
@@ -218,7 +225,10 @@ export function resolveName(raw: string, machine: string, names: readonly Config
     // A bare name is unknown there, as before (a misspelt config name is not blamed on the executor); a `catalog:` name is one it cannot resolve.
     if (catalog.state === 'too_old') return !raw.startsWith('catalog:') ? unknown(raw) : refusal('model_unavailable', `${machine}'s executor is too old to resolve model names; update it`, { model: raw, machine, reason: 'executor_too_old' });
     if (catalog.state === 'failed') return refusal(catalog.error.code, `${machine}: ${catalog.error.message}`, { ...catalog.error.detail, model: raw, machine });
-    const e = catalog.entries.find((x) => x.name === name);
+    const exact = catalog.entries.filter((x) => x.name === name);
+    let e = wantKind !== undefined ? exact.find((x) => x.harness === wantKind) : undefined;
+    if (!e && wantKind !== undefined) e = catalog.entries.find((x) => x.name === `${name}:${wantKind}`);
+    if (!e) e = exact[0];
     if (!e) return unknown(raw);
     return {
       ok: true,

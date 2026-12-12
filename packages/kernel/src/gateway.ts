@@ -17799,14 +17799,17 @@ ${a.summary}` }],
     if (m.maintenance) return refusal('machine_away', `${maintenanceText(machine, m.maintenance)}; start the session when it is back`, { machine, maintenance: m.maintenance });
     if (m.state === 'away') return refusal('machine_away', `${machine} is offline${m.lastSeen !== undefined ? ` since ${new Date(m.lastSeen).toISOString()}` : ''}; start the session when it is back`, { machine, ...(m.lastSeen !== undefined ? { lastSeen: m.lastSeen } : {}) });
     const local = machine === LOCAL_MACHINE;
-    // Agents-io's own names first; a name none of them has is asked of that machine's resolver (feature `models`).
-    const model = args.model !== undefined ? await this.resolveModel(args.model, machine) : undefined;
-    const catalogName = model?.ok ? model.catalog : undefined;
-    const modelKind = model?.ok ? model.kind : undefined;
-    // The harness there, decided now, refused after the directory (the order a person reads them in).
-    // This machine's are its config's instances (what `harness()` builds), never the local executor's targets.
+    // The harness there: this machine's config instances (what `harness()` builds), never the local executor's
+    // targets, computed now (before the model) so a named harness's kind can disambiguate a catalog name a machine's
+    // several providers list (catalog-multi-harness): the model name is resolved once more below, refused after the
+    // directory (the order a person reads them in).
     const targets = (m.instances ?? []).filter((x) => !local || c.harnesses[x.target] !== undefined);
     const { kinds, flavors, summary } = formatDrivenHarnesses(targets, 'nothing');
+    const harnessKindHint = args.harness !== undefined ? targets.find((x) => x.target === args.harness)?.kind : undefined;
+    // Agents-io's own names first; a name none of them has is asked of that machine's resolver (feature `models`).
+    const model = args.model !== undefined ? await this.resolveModel(args.model, machine, undefined, harnessKindHint) : undefined;
+    const catalogName = model?.ok ? model.catalog : undefined;
+    const modelKind = model?.ok ? model.kind : undefined;
     const noHarness = (why: string, extra: Record<string, unknown> = {}) =>
       refusal('harness_unavailable', `${why} on ${machine} (it drives ${summary})`, { machine, kinds, ...(flavors.length ? { flavors } : {}), ...extra });
     const findTargetOf = (want: string) => targets.find((x) => x.kind === want) ?? targets.find((x) => acpInstanceFlavor(x) === want);
@@ -18538,12 +18541,14 @@ ${a.summary}` }],
   /**
    * A model name on a machine (`resolveName`): agents-io's own config first; the machine's resolver
    * is asked only for a name no config source has (bare) or a `catalog:` one, so a config name never
-   * waits on a command (and works as before with or without a resolver).
+   * waits on a command (and works as before with or without a resolver). `wantKind`: a harness named
+   * explicitly (`placePlan`'s `args.harness`), to pick that one when the machine's catalog lists the
+   * name on more than one (catalog-multi-harness); undefined picks the machine's own default for it.
    */
-  private async resolveModel(raw: string, machine: string, names: readonly ConfigName[] = this.configNames(machine)): Promise<ResolvedName> {
-    const r = resolveName(raw, machine, names);
+  private async resolveModel(raw: string, machine: string, names: readonly ConfigName[] = this.configNames(machine), wantKind?: string): Promise<ResolvedName> {
+    const r = resolveName(raw, machine, names, undefined, wantKind);
     if (r.ok || !mayBeCatalog(raw)) return r;
-    return resolveName(raw, machine, names, await this.catalogOf(machine));
+    return resolveName(raw, machine, names, await this.catalogOf(machine), wantKind);
   }
 
   /**

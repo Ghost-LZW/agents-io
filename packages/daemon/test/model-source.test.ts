@@ -759,4 +759,84 @@ describe('model names from this daemon\'s own resolver (the models section)', ()
 
     await w.stop();
   });
+
+  // m5max's shape (catalog-multi-harness): Codex's provider and Claude Code's gateway both list gpt-6.3-astra.
+  // xm's own resolver lists it once on its default harness (Codex: the id's own name) and once more as
+  // "gpt-6.3-astra:claude-code" for the other (docs/deploy.md, "agents-io"). `--harness codex --model
+  // gpt-6.3-astra` must start Codex, not refuse harness_unavailable for a harness the id runs on there, just not
+  // by default; `--harness claude-code` must run the alt instead.
+  it("a model id two of a machine's harnesses list is one catalog model with two bindings; --harness picks the one it names, the default without one #PL-3", async () => {
+    const asked: { machine: string; namedModel: string | undefined; target: string | undefined }[] = [];
+    const machines: PlacementMachine[] = [
+      {
+        name: 'm5max',
+        self: false,
+        hostname: 'm5max.example',
+        state: 'ready',
+        kinds: ['claude-code', 'codex'],
+        defaultCwd: '~',
+        features: ['query', 'models'],
+        instances: [
+          { target: 'claude', kind: 'claude-code' },
+          { target: 'codex', kind: 'codex' },
+        ],
+        observed: [],
+      },
+    ];
+    // As `xm model list --for agents-io` lists a model two providers list (cmd/xm/model.go, aioAltName): the
+    // default under its own name, the other harness as "<name>:<harness>".
+    const catalog = [
+      { name: 'gpt-6.3-astra', harness: 'codex', ready: true, model: 'gpt-6.3-astra' },
+      { name: 'gpt-6.3-astra:claude-code', harness: 'claude-code', ready: true, model: 'gpt-6.3-astra' },
+    ];
+    const mod: ModuleManifest = {
+      id: 'm5max-multi-harness',
+      kind: 'feature',
+      setup: () => ({
+        placement: {
+          machines: () => machines,
+          adapterFor: (m, target): HarnessAdapter => {
+            const fake = new FakeHarness(bound);
+            const instKind = machines.find((x) => x.name === m)?.instances?.find((i) => i.target === target)?.kind ?? 'codex';
+            return {
+              id: `@${m}/${target}`,
+              probe: () => fake.probe(),
+              open: (args) => fake.open(args),
+              placeOf: (key): HarnessPlace => ({ machine: m, machineId: `m_${m}`, hostname: `${m}.example`, target, kind: instKind }),
+            };
+          },
+          query: async (m, op, args) => {
+            if (op === 'models.list') return { source: { state: 'ok' }, models: catalog };
+            asked.push({ machine: m, namedModel: args.namedModel as string | undefined, target: args.target as string | undefined });
+            const e = catalog.find((c) => c.name === args.namedModel);
+            return {
+              cwd: '~',
+              target: args.target,
+              kind: args.kind,
+              model: { name: args.namedModel, harness: e?.harness ?? args.kind, ready: true, envKeys: [] },
+            };
+          },
+        },
+      }),
+    };
+
+    const w = await daemon({ moduleRegistry: new ModuleRegistry([...builtinModules.modules, mod]) });
+    const c = await w.client();
+
+    // --harness codex names the harness the id's own name defaults to: the plain catalog entry, not the alt.
+    const rCodex = await c.createSession({ machine: 'm5max', harness: 'codex', model: 'gpt-6.3-astra' });
+    expect(rCodex.placement).toMatchObject({ machine: 'm5max', harness: { target: 'codex', kind: 'codex' } });
+    expect(asked.at(-1)).toMatchObject({ namedModel: 'gpt-6.3-astra', target: 'codex' });
+
+    // --harness claude-code: the model's own name still resolves, now to its alt there, not harness_unavailable.
+    const rClaude = await c.createSession({ machine: 'm5max', harness: 'claude', model: 'gpt-6.3-astra' });
+    expect(rClaude.placement).toMatchObject({ machine: 'm5max', harness: { target: 'claude', kind: 'claude-code' } });
+    expect(asked.at(-1)).toMatchObject({ namedModel: 'gpt-6.3-astra:claude-code', target: 'claude' });
+
+    // Without a harness: the default, Codex (the id's own name).
+    const rDefault = await c.createSession({ machine: 'm5max', model: 'gpt-6.3-astra' });
+    expect(rDefault.placement).toMatchObject({ machine: 'm5max', harness: { target: 'codex', kind: 'codex' } });
+
+    await w.stop();
+  });
 });
