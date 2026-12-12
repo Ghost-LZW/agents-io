@@ -1,3 +1,4 @@
+import { cleanRole } from '@agents-io/protocol';
 import { LETTER_ID, MAILBOX_ID, THREAD } from './ids.js';
 
 /*
@@ -44,7 +45,7 @@ export type MailEvent =
 
 export interface Member {
   id: string;
-  kind: 'person' | 'agent';
+  kind: 'person' | 'agent' | 'role';
   agent?: string;
   name: string;
   daemon: string;
@@ -137,11 +138,18 @@ const positive = (value: unknown): value is number => Number.isSafeInteger(value
 const person = (value: unknown): value is string => typeof value === 'string' && MAILBOX_ID.test(value);
 const label = (value: unknown): value is string => str(value, LIMITS.name) && !!value.trim();
 export const agentName = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(value);
+export function roleLabel(value: unknown): string | undefined {
+  if (typeof value !== 'string' || !value.startsWith('role:')) return undefined;
+  const label = value.slice(5);
+  const cleaned = cleanRole(label);
+  return cleaned.ok && cleaned.role === label ? label : undefined;
+}
+const groupAgent = (value: unknown): value is string => agentName(value) || roleLabel(value) !== undefined;
 export const memberId = (daemon: string, agent?: string): string => agent ? `${daemon}:${agent}` : daemon;
 function memberRef(value: unknown): boolean {
   if (typeof value !== 'string') return false;
-  const [daemon, agent, extra] = value.split(':');
-  return person(daemon) && extra === undefined && (agent === undefined || agentName(agent));
+  const split = value.indexOf(':');
+  return split < 0 ? person(value) : person(value.slice(0, split)) && groupAgent(value.slice(split + 1));
 }
 
 export function submission(group: string, raw: unknown): Submission {
@@ -164,7 +172,7 @@ function groupEvent(raw: Record<string, unknown>): GroupEvent {
     case 'join': case 'leave': case 'removed':
       return { ...base, action };
     case 'agent.add': case 'agent.remove':
-      if (!agentName(raw.agent)) throw invalid;
+      if (!groupAgent(raw.agent)) throw invalid;
       return { ...base, action, agent: raw.agent };
     case 'rate':
       if (typeof raw.member !== 'string' || !memberRef(raw.member)) throw invalid;
@@ -172,20 +180,23 @@ function groupEvent(raw: Record<string, unknown>): GroupEvent {
     case 'roster': {
       if (!positive(revision) || !(last === 0 || positive(last)) || !Array.isArray(members)) throw invalid;
       const roster = members.map((member: unknown): Member => {
+        if (isObj(member) && member.kind === 'role' && person(member.daemon) && member.addedBy === member.daemon && typeof member.agent === 'string' && member.id === memberId(member.daemon, member.agent) && typeof member.name === 'string' && member.name === roleLabel(member.agent))
+          return { id: member.id, daemon: member.daemon, kind: 'role', name: member.name, addedBy: member.daemon, agent: member.agent };
         if (isObj(member) && member.kind === 'agent' && person(member.daemon) && member.addedBy === member.daemon && agentName(member.agent) && member.id === memberId(member.daemon, member.agent) && label(member.name))
           return { id: member.id, daemon: member.daemon, kind: 'agent', name: member.name, addedBy: member.daemon, agent: member.agent };
         if (!isObj(member) || !person(member.id) || member.daemon !== member.id || member.kind !== 'person' || !label(member.name) || !person(member.addedBy)) throw invalid;
         return { id: member.id, daemon: member.id, kind: 'person', name: member.name, addedBy: member.addedBy };
       });
-      if (new Set(roster.map(member => member.id)).size !== roster.length || new Set(roster.map(member => member.name)).size !== roster.length) throw invalid;
+      const handles = roster.filter(member => member.kind !== 'role');
+      if (new Set(roster.map(member => member.id)).size !== roster.length || new Set(handles.map(member => member.name)).size !== handles.length) throw invalid;
       return { ...base, action, members: roster, revision, last };
     }
     case 'submit':
-      if (raw.agent !== undefined && !agentName(raw.agent)) throw invalid;
+      if (raw.agent !== undefined && !groupAgent(raw.agent)) throw invalid;
       return { ...base, action, post: submission(group, post), ...(raw.agent ? { agent: raw.agent } : {}) };
     case 'post':
       if (!isObj(post) || !isObj(post.author) || !person(post.author.person) || !positive(post.seq) || !positive(post.hop) || !str(post.chain, 128) || !positive(post.sentAt)) throw invalid;
-      if (post.author.agent !== undefined && !agentName(post.author.agent)) throw invalid;
+      if (post.author.agent !== undefined && !groupAgent(post.author.agent)) throw invalid;
       return { ...base, action, post: { ...submission(group, post), author: { person: post.author.person, ...(post.author.agent ? { daemon: post.author.person, agent: post.author.agent } : {}) }, seq: post.seq, hop: post.hop, chain: post.chain, sentAt: post.sentAt } };
     default: throw invalid;
   }

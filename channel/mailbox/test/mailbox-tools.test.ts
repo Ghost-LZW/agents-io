@@ -26,6 +26,83 @@ const letterFrom = (pal: string) => input({ kind: 'agent', principal: { id: `mai
 const turn = (inputs: InputRecord[], sessionKey = 'main'): TurnContext => ({ sessionKey, turnId: `t_${++n}`, run: { harness: 'fake', model: 'm', profile: inputs.every((i) => i.origin.principal?.labels.includes('owner')) ? 'owner' : 'restricted' }, inputs, replyRoute: null, deliveries: [] });
 
 describe('agent tools', () => {
+  it('scopes holder tools and replies to one group only, never mixed or unrelated turns #MB-2 #MB-7', async () => {
+    const holders = new Map([['review', 'main']]);
+    const host = await side({}, { holders });
+    const { groups, groupTurns } = host.box;
+    await host.box.ensureOn();
+    const agent = 'role:review';
+    const ids = ['First', 'Second'].map(name => {
+      const { group } = groups.create(name);
+      groups.addAgent(group.id, agent);
+      groups.configure(group.id, agent, { listen: 'all', profile: 'bypass' });
+      groups.post(group.id, { text: name });
+      return group.id;
+    });
+    const inputs = host.placed.map(({ input, inputId }) => ({ ...input, inputId }));
+    expect(inputs).toHaveLength(2);
+    expect(groupTurns.scope(turn([inputs[0]!]))).toBe(ids[0]);
+    expect(groupTurns.scope(turn(inputs))).toBeUndefined();
+    expect(host.box.toolPals(turn(inputs)).pals).toEqual([]);
+    expect(() => host.box.toolThread(turn(inputs), { thread: `group:${ids[0]}` })).toThrow(MailToolError);
+    host.turn('main', [owner().inputId], { text: 'private' });
+    host.turn('main', inputs.map(input => input.inputId), { text: 'cross-group' });
+    groups.post(ids[0]!, { text: 'again' });
+    host.turn('main', [host.placed[2]!.inputId, owner().inputId], { text: 'mixed' });
+    expect(groupTurns.drafts()).toEqual([]);
+    expect(ids.map(id => groups.history(id).posts.length)).toEqual([2, 1]);
+    groups.configure(ids[0]!, agent, { listen: 'off' });
+    groups.post(ids[0]!, { text: '@review' });
+    holders.clear();
+    groups.post(ids[1]!, { text: '@review' });
+    expect(host.placed).toHaveLength(3);
+    groups.removeAgent(ids[1]!, agent);
+    expect(groups.settings(ids[1]!).settings).toEqual([]);
+  });
+
+  it('relays a role as an exact sender, restricted and mention-only by default #MB-1 #MB-2 #MB-7 #MB-8', async () => {
+    const label = '校对: team';
+    const agent = `role:${label}`;
+    const host = await side();
+    const peer = await side({}, { holders: new Map([[label, 'lead']]) });
+    const { aSeesB } = await paired(host, peer);
+    const { group } = host.box.groups.create('Team');
+    const { id } = group;
+    const { groups, groupTurns } = peer.box;
+    host.box.groups.add(id, aSeesB);
+    await until(() => groups.list().invites[0]);
+    groups.join(id);
+    await until(() => groups.list().groups[0]);
+    expect(groups.roles()).toEqual([{ label, machine: 'local' }]);
+    for (const invalid of ['role:', 'role:unknown', 'role:校对:  team', 'helper:other', 'missing']) expect(() => groups.addAgent(id, invalid)).toThrow();
+    groups.addAgent(id, agent);
+    const daemon = peer.box.card().id;
+    const sender = `${daemon}:${agent}`;
+    const member = await until(() => host.box.groups.list().groups[0]?.members.find(entry => entry.id === sender));
+    expect(member).toEqual({ id: sender, daemon, agent, name: label, kind: 'role', addedBy: daemon });
+    expect(groups.settings(id).settings).toEqual([{ agent, profile: 'restricted', mode: 'draft', listen: 'mention', senders: {} }]);
+    expect(() => host.box.groups.configure(id, agent, { profile: 'bypass' })).toThrow();
+    host.box.groups.addAgent(id, 'helper');
+    host.box.groups.configure(id, 'helper', { sender, profile: 'bypass' });
+    host.box.groups.post(id, { text: 'background' });
+    host.box.groups.post(id, { text: 'question', mentions: [sender] });
+    const placed = await until(() => peer.placed[0]);
+    expect(placed.sessionKey).toBe('lead');
+    const record = { ...placed.input, inputId: placed.inputId };
+    expect(record.channelContext.mentioned).toBe(true);
+    expect(groupTurns.profile('lead', record)).toBe('restricted');
+    expect(isOwnerTurn(turn([record], 'lead'))).toBe(false);
+    expect(peer.box.toolThread(turn([record], 'lead'), { thread: `group:${id}` }).posts).toHaveLength(2);
+    peer.turn('lead', [record.inputId], { text: 'draft' });
+    const draft = groupTurns.drafts()[0]!;
+    expect(draft).toMatchObject({ agent, draft: 'draft', group: id });
+    groupTurns.decide(draft.id, 'send');
+    const response = await until(() => host.placed.find(entry => entry.input.channelContext.senderId === sender));
+    expect(host.box.groupTurns.profile(response.sessionKey, { ...response.input, inputId: response.inputId })).toBe('bypass');
+    expect(host.box.groups.history(id).posts.at(-1)?.author.agent).toBe(agent);
+    expect(peer.placed).toHaveLength(1);
+  });
+
   it('even a bypass group turn sees only its own group, never writes a letter, and emits only final text #MB-1 #MB-2 #MB-7', async () => {
     const host = await side();
     const peer = await side();

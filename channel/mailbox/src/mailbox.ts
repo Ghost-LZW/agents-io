@@ -148,7 +148,7 @@ export class Mailbox implements MailboxCore {
             kernel.log('warn', `mailbox: routing ${notice.post.id} failed: ${error}`);
           }
         }
-      }, () => kernel.agents.names());
+      }, () => kernel.agents.names(), () => kernel.sessions.roles());
     this.groupTurns = new GroupTurns(kernel, this.groups, () => this.card().id,
       notice => this.emit(notice, notice.type === 'group.draft'), o.groupPrecheck);
     this.backoff = o.backoff ?? { firstMs: 2000, maxMs: 60_000 };
@@ -659,14 +659,15 @@ export class Mailbox implements MailboxCore {
    */
   turnCompleted(a: { sessionKey: string; turnId: string; status: string }): void {
     const open = this.store.lettersOf(a.sessionKey, 'answering');
-    if (!open.length && !a.sessionKey.startsWith('group:')) return;
+    const groupActive = this.groupTurns.active(a.sessionKey);
+    if (!open.length && !groupActive) return;
     const head = this.kernel.head(a.sessionKey);
     const evs = this.kernel.events(a.sessionKey, Math.max(0, head - 2000));
     const started = evs.find((e) => e.body.t === 'turn.started' && e.body.turnId === a.turnId)?.body as BodyOf<'turn.started'> | undefined;
     const consumed = new Set([...(started?.inputIds ?? []), ...evs.flatMap((e) => (e.body.t === 'input.consumed' && e.body.turnId === a.turnId ? e.body.inputIds : []))]);
-    if (a.sessionKey.startsWith('group:')) {
-      for (const { body } of evs) if (body.t === 'input.admitted' && body.disposition === 'observe_only') consumed.delete(body.inputId);
-      this.groupTurns.complete(a.sessionKey, consumed, a.status === 'completed' ? finalText(evs, a.turnId) : undefined);
+    if (groupActive) {
+      const observed = new Set(evs.flatMap(({ body }) => body.t === 'input.admitted' && body.disposition === 'observe_only' ? [body.inputId] : []));
+      this.groupTurns.complete(a.sessionKey, consumed, started && a.status === 'completed' ? finalText(evs, a.turnId) : undefined, observed);
     }
     const taken = open.filter((l) => l.inputId !== null && consumed.has(l.inputId));
     if (!taken.length) return;

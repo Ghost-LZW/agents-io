@@ -3,6 +3,9 @@ import { globSync, readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
 import { mailAsk, mailStream, MailboxStore, type Group, type Post, type WatchEvent } from '@agents-io/channel-mailbox';
+import { ModuleRegistry } from '@agents-io/kernel';
+import type { KernelContext, ModuleManifest } from '@agents-io/protocol';
+import { builtinModules } from '../src/bundle.js';
 import { cli } from './cli-helpers.js';
 import { daemon, until, type World } from './helpers.js';
 import { mcpCall, mcpTools } from './output-tools-helpers.js';
@@ -166,6 +169,50 @@ it('group profiles change permissions but never identity; drafts and agent chain
     controller.abort();
     await stream;
   }
+}, 30_000);
+
+it('a group role answers in its holder and follows handover #SI-12 #MB-1 #MB-2 #MB-8', async () => {
+  let kernel!: KernelContext;
+  const probe: ModuleManifest<undefined> = { id: 'probe', kind: 'feature', setup: context => ((kernel = context), {}) };
+  const host = await daemon({
+    ...listen(),
+    moduleRegistry: new ModuleRegistry([...builtinModules.modules, probe]),
+    script: async turn => {
+      const text = turn.inputs.some(input => input.channelContext.group) ? 'group answer' : 'private answer';
+      turn.emit({ t: 'text.snapshot', text, final: true }, { audience: 'answer' });
+    },
+  });
+  const owner = await host.client();
+  const label = '发布 lead';
+  const agent = `role:${label}`;
+  for (const sessionKey of ['first', 'next']) await owner.createSession({ sessionKey });
+  await owner.setSessionRole('first', label);
+  await owner.setSessionRole('next', label);
+  const holder = host.gw.roleHolder(label)!;
+  expect(kernel.sessions.roleHolder(label)).toBe(holder);
+  expect(kernel.sessions.roles()).toEqual([{ label, machine: host.gw.placement(holder).machine }]);
+  await owner.setSessionRole('next', null);
+  const { group } = await json<{ group: Group }>(host, 'group', 'create', 'Team');
+  const id = group.id;
+  await json(host, 'group', 'add-agent', id, agent);
+  await json(host, 'group', 'set', id, agent, '--sender', group.home, '--profile', 'bypass');
+  const log = (key: string) => host.gw.hub.log.read(key, 0);
+  const ask = async (key: string, index: number) => {
+    const { post } = await json<{ post: Post }>(host, 'group', 'post', id, '--text', `@${label} question ${index}`);
+    expect(post.mentions).toEqual([`${group.home}:${agent}`]);
+    await until(() => log(key).some(({ body }) => body.t === 'input.admitted' && body.input?.channelContext.post === post.id));
+    const reply = await untilAsync(async () => (await json<{ posts: Post[] }>(host, 'group', 'read', id)).posts[index]);
+    expect(reply).toMatchObject({ text: 'group answer', replyTo: post.id, author: { agent, daemon: group.home }, chain: post.chain, hop: 2 });
+    expect(log(key).some(({ body }) => body.t === 'turn.started' && body.run?.profile === 'bypass')).toBe(true);
+  };
+  await ask('first', 1);
+  await owner.input('first', 'private', 'queue', 'private-input');
+  await until(() => log('first').some(({ body }) => body.t === 'text.snapshot' && body.text === 'private answer'));
+  await owner.roleHandover({ role: label, to: 'next' });
+  expect(kernel.sessions.roleHolder(label)).toBe('next');
+  await ask('next', 3);
+  expect(log('first').filter(({ body }) => body.t === 'input.admitted' && body.input?.channelContext.group === id)).toHaveLength(1);
+  expect(log(`group:${agent}:${id}`)).toEqual([]);
 }, 30_000);
 
 it('group MCP tools stay in the group; a silent turn posts nothing #MB-1 #MB-2 #MB-7', async () => {

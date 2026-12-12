@@ -3,7 +3,7 @@ import type { KernelDatabase } from '@agents-io/protocol';
 import type { MailboxSettings } from './channel.js';
 import { base32, mintChain, mintLetterId } from './ids.js';
 import type { MailboxStore, PalRow } from './store.js';
-import { agentName, memberId, LIMITS, submission, WireError, type Card, type Group, type GroupEvent, type Member, type Post, type Submission } from './wire.js';
+import { agentName, memberId, roleLabel, LIMITS, submission, WireError, type Card, type Group, type GroupEvent, type Member, type Post, type Submission } from './wire.js';
 
 export type Listen = 'all' | 'mention' | 'off';
 export type Rule = { profile: 'restricted' | 'bypass'; mode: 'answer' | 'draft' | 'context' };
@@ -47,6 +47,7 @@ export class Groups {
     private readonly wake: (pal: string) => void,
     private readonly notify: (notice: GroupNotice) => void,
     private readonly agents: () => string[],
+    readonly roles: () => { label: string; machine: string }[],
   ) {
     db.exec(`
       CREATE TABLE IF NOT EXISTS module_mailbox_groups (id TEXT PRIMARY KEY, data TEXT NOT NULL);
@@ -238,8 +239,11 @@ export class Groups {
     return { setting };
   }
 
-  addAgent(id: string, agent: string, listen: Listen = 'all'): { group: Group } {
-    if (!agentName(agent) || !this.agents().includes(agent) || !['all', 'mention', 'off'].includes(listen))
+  addAgent(id: string, agent: string, listen?: Listen): { group: Group } {
+    const role = roleLabel(agent);
+    if (listen === undefined) listen = role ? 'mention' : 'all';
+    const available = role ? this.roles().some(entry => entry.label === role) : agentName(agent) && this.agents().includes(agent);
+    if (!available || !['all', 'mention', 'off'].includes(listen))
       throw new WireError(400, 'invalid', 'expected a local interactive agent and listen: all, mention or off');
     const record = this.active(id);
     const settings = record.settings ??= [];
@@ -263,8 +267,9 @@ export class Groups {
       const id = memberId(sender, agent);
       if (action === 'agent.remove') group.members = group.members.filter(entry => entry.id !== id);
       else if (!group.members.some(entry => entry.id === id)) {
-        const handle = member({ id, name: agent, bio: '' }, sender, group.members);
-        group.members.push({ ...handle, daemon: sender, kind: 'agent', agent });
+        const role = roleLabel(agent);
+        if (role) group.members.push({ id, name: role, daemon: sender, addedBy: sender, kind: 'role', agent });
+        else group.members.push({ ...member({ id, name: agent, bio: '' }, sender, group.members), daemon: sender, kind: 'agent', agent });
       }
       this.roster(record);
     }
@@ -343,9 +348,13 @@ export class Groups {
     }
     const author = agent ? { person: sender, daemon: sender, agent } : { person: sender };
     const mentions = new Set(draft.mentions);
-    for (const token of draft.text.split(/[\s,;!?，。！？、]+/)) {
-      const match = token.startsWith('@') && group.members.find(entry => entry.name === token.slice(1));
-      if (match) mentions.add(match.id);
+    const separator = /[\s,;!?，。！？、]/;
+    for (const match of draft.text.matchAll(/@/g)) {
+      if (match.index && !separator.test(draft.text[match.index - 1]!)) continue;
+      const start = match.index + 1;
+      const matches = group.members.filter(entry => draft.text.startsWith(entry.name, start) && separator.test(draft.text[start + entry.name.length] ?? ' '));
+      matches.sort((left, right) => right.name.length - left.name.length);
+      if (matches[0] && matches[0].name !== matches[1]?.name) mentions.add(matches[0].id);
     }
     const post: Post = { ...draft, mentions: [...mentions], seq: ++group.seq, author, hop: (parent?.hop ?? 0) + 1, chain: parent?.chain ?? mintChain(), sentAt: this.now() };
     const deliveries: [string, GroupEvent][] = [];

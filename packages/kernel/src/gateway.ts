@@ -246,7 +246,7 @@ import {
   type SessionRenameAnswer,
   type SessionRoleAnswer,
   type SessionUpstream,
-  SESSION_ROLE_MAX,
+  cleanRole,
   type SessionTitleSource,
   type LaunchRecord,
   type SessionInfoAnswer,
@@ -2753,6 +2753,11 @@ export class Gateway {
       sessions: (includeChildren?: boolean) => gw().adminSessions(includeChildren).sessions,
       knownSession: (key) => gw().isOurSession(key),
       agentOf: (key) => gw().agentOfSession(key),
+      roleHolder: (label) => gw().roleHolder(label),
+      roles: () => gw().index.roleLabels().flatMap(label => {
+        const holder = gw().roleHolder(label);
+        return holder === undefined ? [] : [{ label, machine: gw().placement(holder).machine }];
+      }),
       placementOf: (key) => (gw().isOurSession(key) ? gw().placement(key) : undefined),
       machines: () => gw().machines(),
       features: () => gw().clientFeatures(),
@@ -20926,10 +20931,6 @@ function homeShortened(message: string, home: string = homedir()): string {
 
 const MAX_RENAME_TITLE = 200;
 
-/**
- * Clean a `session.role.set` role (SI-11): strip control and bidi characters, collapse whitespace
- * runs to one space, trim, and require 1..`SESSION_ROLE_MAX` characters.
- */
 /** Clean a role card's fields (SI-12): `scope` one line of at most 200 characters, `handoff` one line of at most 512; `null` clears. */
 function cleanRoleCard(c: { scope?: string | null; handoff?: string | null }): { ok: true; patch: { scope?: string | null; handoff?: string | null } } | { ok: false; message: string; detail: Record<string, unknown> } {
   const patch: { scope?: string | null; handoff?: string | null } = {};
@@ -20946,20 +20947,6 @@ function cleanRoleCard(c: { scope?: string | null; handoff?: string | null }): {
     patch[f] = line || null;
   }
   return { ok: true, patch };
-}
-
-function cleanRole(raw: string): { ok: true; role: string } | { ok: false; message: string; detail: Record<string, unknown> } {
-  const cleaned = raw
-    .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD')
-    .replace(/[\r\n\t\u2028\u2029]+/g, ' ')
-    // eslint-disable-next-line no-control-regex
-    .replace(/[\u0000-\u001F\u007F-\u009F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (!cleaned.length) return { ok: false, message: 'role is empty: give a label such as "coordinator", or clear the role (null / aio role clear)', detail: { reason: 'empty', max: SESSION_ROLE_MAX } };
-  const n = [...cleaned].length;
-  if (n > SESSION_ROLE_MAX) return { ok: false, message: `role is too long (${n} > ${SESSION_ROLE_MAX} characters): a role is a short label such as "coordinator"`, detail: { reason: 'too_long', max: SESSION_ROLE_MAX } };
-  return { ok: true, role: cleaned };
 }
 
 /**

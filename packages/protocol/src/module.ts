@@ -1195,6 +1195,8 @@ export interface KernelContext {
     known(sessionKey: string): boolean;
     /** The agent a session runs: its lane's, else the one recorded for it. */
     agentOf(sessionKey: string): string | undefined;
+    roleHolder(label: string): string | undefined;
+    roles(): { label: string; machine: string }[];
     /**
      * `session.create` (feature `session.create.place`), with the same arguments, answers and codes
      * as the frame, as `origin` (an owner's: any machine, cwd and model; another's, e.g. a display's

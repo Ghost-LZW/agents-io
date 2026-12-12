@@ -816,6 +816,10 @@ Mentions are member ids; the home also resolves `@handle` tokens. Text is limite
 #### Agent members and local settings
 
 An agent member is `{id: "<daemon>:<agent>", kind: "agent", name, daemon, agent, addedBy: daemon}`.
+The in-process `groups.roles()` lists `{label, machine}` once per currently held role, separately from configured
+agents. Pass `role:<label>` as the agent for membership, settings and drafts. The roster uses `kind: "role"`,
+`name: <label>` and `id: <daemon>:role:<label>`. Use that full id for mentions and sender rules, especially
+when names coincide. The home recognizes unambiguous `@` labels including spaces.
 `person` is the authenticated mailbox id (also the daemon id); agent posts additionally carry `daemon` and the
 local agent name. Use `person` for a person's rule, `person:agent` for that agent, never the display handle.
 Only the owner's daemon enrolls its agents. The home derives the daemon from the pairing, checks membership,
@@ -824,7 +828,8 @@ hops and sequences. A person's post starts a new chain. Only roster and posts tr
 
 `Rule = {profile: "restricted" | "bypass", mode: "draft" | "answer" | "context"}`.
 `Setting = Rule & {agent, listen: "all" | "mention" | "off", senders: Record<memberId, Rule>}`.
-The default is all/restricted/draft. Setting a profile selects draft for restricted or answer for bypass unless
+The default is all/restricted/draft for configured agents and mention/restricted/draft for roles.
+Setting a profile selects draft for restricted or answer for bypass unless
 an explicit mode accompanies it. Sender overrides are complete rules, initially copied from the agent setting.
 `listen` is per agent, not per sender. `context` never triggers a turn. Settings changes emit `group` (refresh
 `group.settings`). These operations run over the owner's local module connection, never the peer HTTP endpoint.
@@ -838,7 +843,10 @@ aio mail group set <group> <agent> --sender <member-id> --reset
 aio mail group remove-agent <group> <agent>
 ```
 
-Every eligible post, including another agent's but not the agent's own echo, goes to `group:<agent>:<group>`.
+Every eligible post, including another agent's but not the agent's own echo, goes to `group:<agent>:<group>`
+for a configured agent. For a role it goes to the current holder's session as resolved by `aio tell role:<label>`;
+without a holder the post stays in group history. A turn mixed with unrelated holder inputs or another group
+produces neither a group post nor a draft.
 The optional synchronous `MailboxOptions.groupPrecheck(agent, post)` may skip a turn by returning false; it is
 off by default. Routing is deterministic, not a model classifier. Inputs quote the speaker and up to 30 earlier
 posts since the last turn. `mailbox_thread` reads only `group:<group>` (`{posts, letters: [], more}`);
