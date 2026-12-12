@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { accessSync, constants as fsConstants, existsSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { EXEC_AGENT_TOOLS_LIMITS, type ExecAgentTools, type ExecHerdrHome, type HarnessModule, type SkillProfilePlan } from '@agents-io/protocol';
+import { trustCodexHooksOf } from './session-hooks.js';
 import { findInPath } from './shell-path.js';
 
 /*
@@ -14,6 +15,11 @@ import { findInPath } from './shell-path.js';
  * integration status` with that home in the harness's variable and installs only what is not current.
  * Only where herdr is on the machine and `observe.herdr` is not `off`; never in a home another user
  * owns, nor where herdr would put the hook outside the home asked for.
+ *
+ * Codex runs no hook it has not been told to trust, and asks at its start ("Hooks need review") about
+ * one it has not: herdr writes its hook into `hooks.json` but not the trust. So in a Codex home, once
+ * herdr's integration is current there, its hook (the command that runs the script herdr names, as
+ * herdr writes it) is trusted in `config.toml` where it stands (`trustCodexHooksOf`), and no other hook.
  */
 
 /** One harness home herdr's integration should be in. */
@@ -109,6 +115,17 @@ export function herdrHomesOfProviders(found: readonly { kind: string; homeAbs: s
   return out;
 }
 
+const reEscape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * Whether `command` is herdr's hook running `script` (`bash '<script>' session`, as herdr writes it; the
+ * script given as herdr names it or canonical, quoted or not, a plain shell before it, plain words after).
+ */
+export function isHerdrHookCommand(command: string, script: string): boolean {
+  const paths = [...new Set([script, realpathSafe(script)])].map(reEscape).join('|');
+  return new RegExp(`^(?:(?:/usr/bin/env\\s+)?(?:/usr/bin/|/bin/)?(?:ba|z)?sh\\s+)?(?:'(?:${paths})'|"(?:${paths})"|(?:${paths}))(?:\\s+[A-Za-z0-9_-]+)*\\s*$`).test(command);
+}
+
 /** A line of `herdr integration status`: `codex: current (v8) (/h/.codex/herdr-agent-state.sh)`. */
 export function parseHerdrStatus(text: string): Map<string, { state: string; path: string }> {
   const out = new Map<string, { state: string; path: string }>();
@@ -187,6 +204,16 @@ export class HerdrIntegrations {
     return decided;
   }
 
+  /** In a Codex home, herdr's hook trusted where it stands: true when written, undefined when nothing to do, the reason when it could not be. */
+  private trustCodex(h: HerdrHome, script: string): true | string | undefined {
+    if (h.target !== 'codex') return undefined;
+    try {
+      return trustCodexHooksOf(h.configDir, (cmd) => isHerdrHookCommand(cmd, script)) || undefined;
+    } catch (e) {
+      return `Codex's trust of herdr's hook: ${e instanceof Error ? e.message : String(e)}`;
+    }
+  }
+
   private async ensureOne(bin: string, h: HerdrHome): Promise<ExecHerdrHome> {
     const L = EXEC_AGENT_TOOLS_LIMITS;
     const base = { harness: cut(h.harness, 64), target: cut(h.target, 64), configDir: cut(h.configDir, L.pathChars) };
@@ -209,11 +236,17 @@ export class HerdrIntegrations {
       const dirs = [resolve(h.configDir), realpathSafe(h.configDir)];
       const inside = dirs.some((d) => resolve(before.path).startsWith(d + sep));
       if (!inside) return said('not_applicable', `herdr keeps its ${h.target} hook in ${before.path}, outside this home`);
-      if (/^current\b/.test(before.state)) return said('current');
+      if (/^current\b/.test(before.state)) {
+        const t = this.trustCodex(h, before.path);
+        return t === undefined ? said('current') : t === true ? said('installed', "Codex's trust of its hook recorded") : said('failed', t);
+      }
       const ins = await this.run(bin, ['integration', 'install', h.target], env);
       if (ins.code !== 0) return said('failed', `herdr integration install ${h.target}: ${firstLine(ins.stderr) || firstLine(ins.stdout) || `exit ${ins.code}`}`);
       const after = await status();
-      if (after && /^current\b/.test(after.state)) return said('installed', `was ${before.state}`);
+      if (after && /^current\b/.test(after.state)) {
+        const t = this.trustCodex(h, after.path);
+        return typeof t === 'string' ? said('failed', t) : said('installed', `was ${before.state}`);
+      }
       return said('failed', `herdr integration install ${h.target} ran; status is still ${after?.state ?? 'unknown'}`);
     } catch (e) {
       return said('failed', e instanceof Error ? e.message : String(e));

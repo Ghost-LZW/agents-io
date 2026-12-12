@@ -8,6 +8,7 @@ export interface StartupPolicyUpdate {
   cosmetic?: string;
   bypassWarning?: string;
   apiKey?: string;
+  hooks?: string;
   trustRoots?: readonly string[];
   clearTrustRoots?: boolean;
 }
@@ -22,11 +23,12 @@ export class StartupPolicyCliError extends Error {
   }
 }
 
-const MODE_FIELDS: ReadonlyArray<{ key: 'trust' | 'cosmetic' | 'bypassWarning' | 'apiKey'; flag: string }> = [
+const MODE_FIELDS: ReadonlyArray<{ key: 'trust' | 'cosmetic' | 'bypassWarning' | 'apiKey' | 'hooks'; flag: string }> = [
   { key: 'trust', flag: '--trust' },
   { key: 'cosmetic', flag: '--cosmetic' },
   { key: 'bypassWarning', flag: '--bypass-warning' },
   { key: 'apiKey', flag: '--api-key' },
+  { key: 'hooks', flag: '--hooks' },
 ];
 
 /** Whether any startup-policy mutation flag was supplied. */
@@ -36,6 +38,7 @@ export function hasStartupPolicyUpdate(u: StartupPolicyUpdate): boolean {
     u.cosmetic !== undefined ||
     u.bypassWarning !== undefined ||
     u.apiKey !== undefined ||
+    u.hooks !== undefined ||
     u.trustRoots !== undefined ||
     u.clearTrustRoots === true
   );
@@ -49,6 +52,7 @@ export function normalizeStartupPolicy(policy: PaneStartupPolicy | undefined): P
   if (policy.cosmetic !== undefined) out.cosmetic = policy.cosmetic;
   if (policy.bypassWarning !== undefined) out.bypassWarning = policy.bypassWarning;
   if (policy.apiKey !== undefined) out.apiKey = policy.apiKey;
+  if (policy.hooks !== undefined) out.hooks = policy.hooks;
   if (policy.trustRoots !== undefined) out.trustRoots = [...policy.trustRoots];
   return Object.keys(out).length > 0 ? out : undefined;
 }
@@ -60,7 +64,7 @@ export function applyStartupPolicyUpdate(
 ): PaneStartupPolicy | undefined {
   if (!hasStartupPolicyUpdate(update)) {
     throw new StartupPolicyCliError(
-      'specify at least one setting (--trust, --cosmetic, --bypass-warning, --api-key, --trust-root, or --clear-trust-roots)',
+      'specify at least one setting (--trust, --cosmetic, --bypass-warning, --api-key, --hooks, --trust-root, or --clear-trust-roots)',
       2,
     );
   }
@@ -114,6 +118,7 @@ export function formatStartupPolicy(policy: PaneStartupPolicy | undefined): stri
   if (norm.cosmetic !== undefined) lines.push(`cosmetic: ${norm.cosmetic}`);
   if (norm.bypassWarning !== undefined) lines.push(`bypassWarning: ${norm.bypassWarning}`);
   if (norm.apiKey !== undefined) lines.push(`apiKey: ${norm.apiKey}`);
+  if (norm.hooks !== undefined) lines.push(`hooks: ${norm.hooks}`);
   if (norm.trustRoots !== undefined) lines.push(`trustRoots: ${norm.trustRoots.join(', ')}`);
   return lines.join('\n');
 }

@@ -31,12 +31,14 @@ Each cell uses one canonical state (`policy`, `request`, `terminal`, `unsupporte
 | 12 | `plan_approval` | `request` | `request` | `request` | `request` | `request` | `request` | `request` | `request` | `request` | `terminal` | `claude-plan-exit.txt` |
 | 13 | `continue_retry` | `policy` | `policy` | `policy` | `policy` | `request` | `request` | `request` | `request` | `request` | `terminal` | `claude-api-529-error.txt`, `claude-security-notes.txt`, `confirmations-contract.test.ts` (`novelContinue` across all 3 harnesses) |
 | 14 | `unrecognized_dialog` | `request` | `policy` | `request` | `request` | `terminal` | `terminal` | `terminal` | `terminal` | `terminal` | `terminal` | `confirmations-contract.test.ts` (novel menu & dialog contracts) |
+| 15 | `hook_trust` | `N/A` | `policy` | `N/A` | `N/A` | `N/A` | `policy` | `N/A` | `request` | `N/A` | `terminal` | `codex-hooks-review.txt` |
 
 > Notes on matrix states:
 > - **Row 8 (`sandbox_elevation`)**: default and isolated Claude Code profiles route elevation / bypass prompts as `high`-risk `request`s; explicit non-isolated `bypassPermissions` profiles resolve them via `policy` (headless `allowDangerouslySkipPermissions: true`, pane `launchAutoPolicy`).
 > - **Row 10 (`survey_update`)**: passive update banners/footers and `agy` feedback surveys are handled via `policy`; if a CLI shows an interactive update menu, `readMenu` surfaces it as a `request`.
 > - **Row 14 (`unrecognized_dialog`)**: headless ACP / `agy acp` surface unknown `session/request_permission` kinds as `request`, while unknown `elicitation/create` modes and unknown RPC methods are declined cleanly via protocol policy (`decline` / `-32601`), matching headless Codex.
 > - **ACP in terminal modes**: ACP is stdio-only (`N/A` for pane launch and observed terminal columns).
+> - **Row 15 (`hook_trust`)**: Codex runs no hook in its home's `hooks.json` it has not been told to trust, and asks at its start ("Hooks need review") about any new or changed one. agents-io records Codex's trust (`[hooks.state."<hooks.json>:<event>:<group>:<handler>"] trusted_hash`, the hash Codex computes) for exactly the hooks it puts there: its own session hook when it installs or updates it, and herdr's hook once herdr's integration is current in that home (`herdr integration install codex` writes the hook, not the trust). Never another hook. Headless Codex (app-server) skips an untrusted hook without asking. When the prompt appears anyway (a hook someone else added or changed), it is read as a `hooks` prompt with its three choices (card `elevated`: trusted hooks run outside the sandbox); a launched pane answers "Trust all and continue" unless `startupPolicy.hooks` is `"ask"`. Choosing "Review hooks" from a card opens Codex's own hooks list in the terminal.
 
 ### Launch-time auto-policy (`origin: "pane"`)
 
@@ -47,6 +49,7 @@ When agents-io launches a terminal session (`origin: "pane"`, never on hand-open
 - **Cosmetic / informational first-run** (`promptClass: "cosmetic"`): default Enter / Skip (theme picker, security notes), or asked as a `request` when `startupPolicy.cosmetic === "ask"`.
 - **Bypass-permissions warning** (`promptClass: "bypass_warning"`): auto-accepted **only** when `!isolatedPosture && permissionMode === "bypassPermissions"` and `startupPolicy.bypassWarning !== "ask"`; otherwise opens as a `high`-risk `request`.
 - **Custom API key approval** (`promptClass: "api_key"`): auto-accepted **only** when agents-io explicitly injected a non-empty `ANTHROPIC_API_KEY` via instance or model env (and did not unset it) and `startupPolicy.apiKey !== "ask"`; ambient inherited env vars open as a `high`-risk `request`.
+- **Codex hook review** (`promptClass: "hooks"`, "Hooks need review"): auto-answered "Trust all and continue" by default and under `hooks: "auto"`; asked as an `elevated` `request` (its three choices: review, trust all, continue without trusting) under `hooks: "ask"`.
 - **Login / sign-in** (`promptClass: "login"`): **never** auto-answered; always opens as a choiceless `terminal` request (`allowedDecisions: []`).
 
 A launched pane transitions to `ready` only after both process/session binding is live **and** a fresh `herdr` screen read confirms no menu or dialog remains on screen, so the first user message is never pasted into a startup prompt. While waiting at a startup screen, the tab stays open and is exempt from idle/LRU eviction.

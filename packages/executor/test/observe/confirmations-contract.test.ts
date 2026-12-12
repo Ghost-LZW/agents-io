@@ -70,6 +70,7 @@ const CONFIRMATION_KINDS = [
   'plan_approval',
   'continue_retry',
   'unrecognized_dialog',
+  'hook_trust',
 ] as const;
 
 const SCREEN_KINDS: readonly ScreenKind[] = ['claude-code', 'codex', 'agy'];
@@ -220,7 +221,7 @@ describe('confirmations contract (docs/CONFIRMATIONS.md + fixtures/screens/manif
     expect(new Set(manifestFiles).size).toBe(manifestFiles.length);
     expect(manifestFiles).toEqual(diskFiles);
 
-    // All 14 canonical confirmation kinds appear in the matrix, every mode column uses a canonical state, and each fixture appears on its own confirmationKind row.
+    // All 15 canonical confirmation kinds appear in the matrix, every mode column uses a canonical state, and each fixture appears on its own confirmationKind row.
     const matrixRows = doc
       .split('\n')
       .filter((l) => /^\|\s*\d+\s*\|/.test(l));

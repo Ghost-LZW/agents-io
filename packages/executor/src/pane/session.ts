@@ -557,6 +557,13 @@ export function launchAutoPolicy(menu: PaneMenu, ctx: LaunchAutoContext): Launch
     const accept = !ctx.isolatedPosture && ctx.permissionMode === 'bypassPermissions' ? menu.options.find((o) => /^yes,?\s*i accept\b/i.test(o.label) && !o.held) : undefined;
     return accept ? { action: 'auto', targetOption: accept.n } : { action: 'request' };
   }
+  if (menu.promptClass === 'hooks') {
+    // Codex's "Hooks need review": the hooks of the harness's own home (agents-io trusts its own and herdr's when it
+    // installs them; this is any other). The owner's policy: trusted at launch unless `hooks: "ask"`.
+    if (policy?.hooks === 'ask') return { action: 'request' };
+    const all = menu.options.find((o) => /^trust all\b/i.test(o.label) && !o.held);
+    return all ? { action: 'auto', targetOption: all.n } : { action: 'request' };
+  }
   if (menu.promptClass === 'api_key') {
     if (policy?.apiKey === 'ask') return { action: 'request' };
     const yes = ctx.injectedApiKey === true ? menu.options.find((o) => /^yes\b/i.test(o.label) && !o.held) : undefined;

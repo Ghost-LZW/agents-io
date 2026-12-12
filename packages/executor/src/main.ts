@@ -59,7 +59,7 @@ import { REACH_CLI_COMMANDS, runReachCli } from './reach-cli.js';
 /** The name the usage lines give: `aio exec` when reached through `aio` (the daemon sets it), else aio-exec. */
 export const EXEC_PROG_ENV = 'AIO_EXEC_PROG';
 
-const usage = (prog: string) => `usage: ${prog} join <invite link> [--no-run] | run | keep [--slots-dir <dir>] [--seed <dir>] [--link] [--probation <dur>] | version [--json] | check [--json] | update <source> [--sha256 <hex>] [--force] [--retry] [--wait] [--wait-probation] [--slots-dir <dir>] [--json] | reload [--wait] [--wait-probation] [--probation <dur>] [--timeout <dur>] [--slots-dir <dir>] [--json] | rollback [--wait] [--wait-probation] [--slots-dir <dir>] [--json] | keeper-reload [--slots-dir <dir>] [--json] | status [--slots-dir <dir>] [--json] | observe [--follow <ref>] [--json] | pane (default [pane|headless] | startup-policy [set [--trust ask|auto|clear] [--cosmetic ask|auto|clear] [--bypass-warning ask|auto|clear] [--api-key ask|auto|clear] [--trust-root <path> ...] [--clear-trust-roots] | clear]) [--json] | models [set --list "<cmd>" --resolve "<cmd>" [--timeout <ms>] | clear] [--json] | panes clean [--dry-run] [--json] | secret (set <name> [--json] | list [--json] | rm <name> [--json]) [--dir <path>] | skill (install | status | remove) [--dir <path>] [--json]   [--state <dir>] [--config <file>] [--verbose]
+const usage = (prog: string) => `usage: ${prog} join <invite link> [--no-run] | run | keep [--slots-dir <dir>] [--seed <dir>] [--link] [--probation <dur>] | version [--json] | check [--json] | update <source> [--sha256 <hex>] [--force] [--retry] [--wait] [--wait-probation] [--slots-dir <dir>] [--json] | reload [--wait] [--wait-probation] [--probation <dur>] [--timeout <dur>] [--slots-dir <dir>] [--json] | rollback [--wait] [--wait-probation] [--slots-dir <dir>] [--json] | keeper-reload [--slots-dir <dir>] [--json] | status [--slots-dir <dir>] [--json] | observe [--follow <ref>] [--json] | pane (default [pane|headless] | startup-policy [set [--trust ask|auto|clear] [--cosmetic ask|auto|clear] [--bypass-warning ask|auto|clear] [--api-key ask|auto|clear] [--hooks ask|auto|clear] [--trust-root <path> ...] [--clear-trust-roots] | clear]) [--json] | models [set --list "<cmd>" --resolve "<cmd>" [--timeout <ms>] | clear] [--json] | panes clean [--dry-run] [--json] | secret (set <name> [--json] | list [--json] | rm <name> [--json]) [--dir <path>] | skill (install | status | remove) [--dir <path>] [--json]   [--state <dir>] [--config <file>] [--verbose]
 exit codes: 0 done, 1 failed (no executor config here: ${prog} join first), 2 usage, 65 refused, 69 no keeper, 75 busy / executor runs here, 124 timeout`;
 
 const JSON_COMMANDS = new Set(['observe', 'status', 'pane', 'models', 'panes', 'version', 'check', 'update', 'reload', 'rollback', 'keeper-reload', 'secret', 'skill']);
@@ -112,6 +112,7 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
         cosmetic: { type: 'string' },
         'bypass-warning': { type: 'string' },
         'api-key': { type: 'string' },
+        hooks: { type: 'string' },
         'trust-root': { type: 'string', multiple: true },
         'clear-trust-roots': { type: 'boolean' },
       },
@@ -153,6 +154,7 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
       'cosmetic',
       'bypass-warning',
       'api-key',
+      'hooks',
       'trust-root',
       'clear-trust-roots',
     ] as const).find((flag) => values[flag] !== undefined);
@@ -191,6 +193,7 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
       'cosmetic',
       'bypass-warning',
       'api-key',
+      'hooks',
       'trust-root',
       'clear-trust-roots',
     ] as const).find((flag) => values[flag] !== undefined);
@@ -216,7 +219,7 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
   if (values.socket !== undefined) return (process.stderr.write(`${prog}: --socket is an option of pane-launch\n${USAGE}\n`), 2);
   if (cmd !== 'observe' && values.follow !== undefined) return (process.stderr.write(`${prog}: --follow is an option of observe\n${USAGE}\n`), 2);
   if (values.json && !JSON_COMMANDS.has(cmd)) return (process.stderr.write(`${prog}: --json is an option of observe, status, pane, models, panes clean, secret, skill (and version, check, update, reload, rollback, keeper-reload)\n${USAGE}\n`), 2);
-  if (cmd !== 'pane' && (values.trust !== undefined || values.cosmetic !== undefined || values['bypass-warning'] !== undefined || values['api-key'] !== undefined || values['trust-root'] !== undefined || values['clear-trust-roots'])) return (process.stderr.write(`${prog}: --trust, --cosmetic, --bypass-warning, --api-key, --trust-root and --clear-trust-roots are options of pane startup-policy\n${USAGE}\n`), 2);
+  if (cmd !== 'pane' && (values.trust !== undefined || values.cosmetic !== undefined || values['bypass-warning'] !== undefined || values['api-key'] !== undefined || values.hooks !== undefined || values['trust-root'] !== undefined || values['clear-trust-roots'])) return (process.stderr.write(`${prog}: --trust, --cosmetic, --bypass-warning, --api-key, --hooks, --trust-root and --clear-trust-roots are options of pane startup-policy\n${USAGE}\n`), 2);
   if (cmd !== 'models' && (values.list !== undefined || values.resolve !== undefined)) return (process.stderr.write(`${prog}: --list and --resolve are options of models set\n${USAGE}\n`), 2);
   if (!TIMEOUT_COMMANDS.has(cmd) && values.timeout !== undefined) return (process.stderr.write(`${prog}: --timeout is an option of models set, update, reload, rollback, or keeper-reload\n${USAGE}\n`), 2);
   if (!SLOTS_COMMANDS.has(cmd) && values['slots-dir'] !== undefined) return (process.stderr.write(`${prog}: --slots-dir is an option of keep, status, update, reload, rollback, or keeper-reload\n${USAGE}\n`), 2);
@@ -545,6 +548,7 @@ async function paneCommand(
     cosmetic?: string;
     'bypass-warning'?: string;
     'api-key'?: string;
+    hooks?: string;
     'trust-root'?: string[];
     'clear-trust-roots'?: boolean;
   },
@@ -563,6 +567,7 @@ async function paneCommand(
     v.cosmetic !== undefined ||
     v['bypass-warning'] !== undefined ||
     v['api-key'] !== undefined ||
+    v.hooks !== undefined ||
     v['trust-root'] !== undefined ||
     v['clear-trust-roots'] === true;
 
@@ -610,7 +615,7 @@ async function paneCommand(
   }
 
   if (sub === 'startup-policy') {
-    const policyUsage = `usage: ${prog} pane startup-policy [set [--trust ask|auto|clear] [--cosmetic ask|auto|clear] [--bypass-warning ask|auto|clear] [--api-key ask|auto|clear] [--trust-root <path> ...] [--clear-trust-roots] | clear] [--json]`;
+    const policyUsage = `usage: ${prog} pane startup-policy [set [--trust ask|auto|clear] [--cosmetic ask|auto|clear] [--bypass-warning ask|auto|clear] [--api-key ask|auto|clear] [--hooks ask|auto|clear] [--trust-root <path> ...] [--clear-trust-roots] | clear] [--json]`;
     if (more.length || (second !== undefined && second !== 'set' && second !== 'clear')) {
       return emitError(policyUsage, 2);
     }
@@ -644,6 +649,7 @@ async function paneCommand(
         ...(v.cosmetic !== undefined ? { cosmetic: v.cosmetic } : {}),
         ...(v['bypass-warning'] !== undefined ? { bypassWarning: v['bypass-warning'] } : {}),
         ...(v['api-key'] !== undefined ? { apiKey: v['api-key'] } : {}),
+        ...(v.hooks !== undefined ? { hooks: v.hooks } : {}),
         ...(v['trust-root'] !== undefined ? { trustRoots: v['trust-root'] } : {}),
         ...(v['clear-trust-roots'] ? { clearTrustRoots: true } : {}),
       });
