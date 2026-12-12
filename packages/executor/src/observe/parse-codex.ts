@@ -1,5 +1,6 @@
 import { isAbsolute, relative } from 'node:path';
-import { CODEX_POLICY_ERRORS, codexOutputBlock, codexSandboxed } from '@agents-io/harness-codex';
+import { asyncQuestions, CODEX_POLICY_ERRORS, codexOutputBlock, codexSandboxed } from '@agents-io/harness-codex';
+import type { PaneQuestion } from './codex-questions.js';
 import {
   blockedNotice,
   clipCompactionSummary,
@@ -484,6 +485,13 @@ function extractAgentText(item: Line): string {
 }
 
 export class CodexTranscriptParser {
+  readonly asyncQueue = new Map<string, PaneQuestion>();
+
+  private addQuestions(callId: string, questions: unknown): void {
+    for (const question of asyncQuestions(callId, questions)) {
+      if (!this.asyncQueue.has(question.id)) this.asyncQueue.set(question.id, question);
+    }
+  }
   private turn: CodexTurn | undefined;
   private model = '';
   /** The turn's commands run in a sandbox (`turn_context.sandbox_policy`): only then is an EPERM the sandbox's. */
@@ -750,19 +758,29 @@ export class CodexTranscriptParser {
         if (u.kind === 'none') return;
         if (u.kind === 'question_reply') {
           this.activeCompaction = undefined;
+          const remaining = u.entries.filter(entry => {
+            const id = JSON.stringify(['request_user_input_async', entry.callId, entry.index]);
+            if (this.emittedReplies.has(id)) return false;
+            const question = this.asyncQueue.get(id);
+            if (!question) return true;
+            if (question.requestId) this.rememberReply(id);
+            if (question.requestId && !question.done) this.emit({
+              t: 'request.resolved', requestId: question.requestId, decision: { kind: 'answer', answers: { answer: entry.answer } },
+              by: { kind: 'human', where: 'terminal' },
+            });
+            question.done = true;
+            return !question.requestId;
+          });
+          if (!remaining.length) return;
           const turn = this.ensureTurn(ord, 'foreign', rawTurnId);
-          const requestId = u.callId ? `q:${this.o.fileKey}:${u.callId}` : `q:${this.o.fileKey}:${itemId}`;
+          u.entries = remaining;
+          const requestId = u.callId ? `q:${this.o.fileKey}:${u.callId}${u.entries[0]?.index ? `:${u.entries[0].index}` : ''}` : `q:${this.o.fileKey}:${itemId}`;
           const contentSig = `sig:${turn.turnId}:${JSON.stringify(u.entries.map((e) => [e.question, e.answer, e.callId ?? null, e.index ?? null]))}`;
           if (this.emittedReplies.has(requestId) || this.emittedReplies.has(contentSig)) return;
-          this.emittedReplies.add(requestId);
-          this.emittedReplies.add(contentSig);
-          while (this.emittedReplies.size > 400) {
-            const oldest = this.emittedReplies.values().next().value;
-            if (oldest !== undefined) this.emittedReplies.delete(oldest);
-          }
+          this.rememberReply(requestId);
+          this.rememberReply(contentSig);
           this.results += 1;
           const cached = u.callId ? this.pendingQuestions.get(u.callId) : undefined;
-          if (u.callId) this.pendingQuestions.delete(u.callId);
           const questions: RequestQuestion[] = [];
           const answers: Record<string, string | string[]> = {};
           const usedIds = new Set<string>();
@@ -846,6 +864,10 @@ export class CodexTranscriptParser {
       case 'AgentMessage': {
         this.activeCompaction = undefined;
         const turn = this.ensureTurn(ord, 'harness', rawTurnId);
+        if (item.questions?.length) {
+          this.addQuestions(itemId, item.questions);
+          return;
+        }
         const text = extractAgentText(item);
         if (!text) return;
         const isFinal = item.phase === 'final_answer';
@@ -1163,9 +1185,14 @@ export class CodexTranscriptParser {
     this.block(codexOutputBlock(out), callId, title);
   }
 
+  private rememberReply(id: string): void {
+    this.emittedReplies.add(id);
+    if (this.emittedReplies.size > 400) this.emittedReplies.delete(this.emittedReplies.values().next().value!);
+  }
+
   private cacheResponseQuestion(payload: Line | undefined): void {
     if (!payload || typeof payload !== 'object' || payload.type !== 'function_call') return;
-    const name = typeof payload.name === 'string' ? payload.name : '';
+    const name = typeof payload.name === 'string' ? payload.name.replace(/^message_user\./, '') : '';
     if (name !== 'request_user_input' && name !== 'request_user_input_async') return;
     const callId = typeof payload.call_id === 'string' && payload.call_id.trim() ? payload.call_id.trim() : undefined;
     if (!callId) return;
@@ -1179,6 +1206,7 @@ export class CodexTranscriptParser {
       args = payload.arguments as Record<string, unknown>;
     }
     const rawQs = Array.isArray(args?.questions) ? (args!.questions as Line[]) : [];
+    if (name === 'request_user_input_async') this.addQuestions(callId, rawQs);
     if (!rawQs.length) return;
     const metas = rawQs.map((q) => {
       const header = typeof q?.header === 'string' && q.header.trim() ? q.header.trim().slice(0, 200) : undefined;
@@ -1314,6 +1342,10 @@ export class CodexTranscriptParser {
   }
 
   private complete(status: 'completed' | 'interrupted' | 'failed' | 'ambiguous', error?: { code: string; retryable: boolean; message?: string }, durationMs?: number): void {
+    for (const question of this.asyncQueue.values()) {
+      if (question.requestId && !question.done) this.emit({ t: 'request.resolved', requestId: question.requestId, decision: null, by: { kind: 'harness' } });
+    }
+    this.asyncQueue.clear();
     const t = this.turn;
     if (!t) return;
     this.flushStart();

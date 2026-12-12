@@ -569,6 +569,45 @@ describe('steer', () => {
 });
 
 describe('approvals', () => {
+  it('Codex 0.177 async questions steer one reply per index, including terminal answers #RQ-1', async () => {
+    const { fake, harness } = setup();
+    const session = await open(harness);
+    const stream = collector(session);
+    const replies: string[] = [];
+    const questions = [{ title: 'Which target?', options: ['Local', 'Remote'] }, { title: 'What name?', options: null }];
+    const item = { type: 'agentMessage', id: 'call_q', delivery: 'async', phase: 'final_answer', text: 'Which target?\n- Local\n- Remote\n\nWhat name?', questions };
+    let base = { threadId: '', turnId: '' };
+    fake.onTurnStart = (params, turnId) => {
+      base = { threadId: params.threadId, turnId };
+      fake.echoUser(params.threadId, turnId, params.clientUserMessageId);
+      for (const method of ['item/started', 'item/completed', 'item/completed']) fake.notify(method, { ...base, item });
+    };
+    fake.onSteer = params => {
+      replies.push(params.input[0].text);
+      fake.notify('item/completed', { ...base, item: { type: 'userMessage', id: 'echo', content: params.input } });
+    };
+    await session.startTurn('T1', [input('i1', 'ask')]);
+    await stream.until(event => event.body.t === 'request.opened' && event.body.title === 'What name?');
+    const opened = stream.of('request.opened');
+    expect(opened.map(request => request.questions)).toEqual([
+      [{ id: 'answer', text: 'Which target?', options: [{ label: 'Local' }, { label: 'Remote' }] }],
+      [{ id: 'answer', text: 'What name?' }],
+    ]);
+    const decision = { kind: 'answer' as const, answers: { answer: 'A different target' } };
+    await session.respond(opened[0]!.requestId, decision);
+    await expect(session.respond(opened[0]!.requestId, decision)).rejects.toThrow();
+    const envelope = (index: number, answer: string) => `<send_user_message_question_reply>\n${JSON.stringify([{ answer, question: questions[index]!.title, questionItemId: JSON.stringify(['request_user_input_async', 'call_q', index]) }])}\n</send_user_message_question_reply>`;
+    expect(replies).toEqual([envelope(0, 'A different target')]);
+    for (const method of ['item/started', 'item/completed']) fake.notify(method, { ...base, item: { type: 'userMessage', id: 'local', content: [{ type: 'text', text: envelope(1, 'Demo') }] } });
+    fake.completeTurn(base.threadId, base.turnId, 'completed');
+    await stream.until(isCompleted);
+    expect(stream.of('request.resolved')).toMatchObject([
+      { requestId: opened[0]!.requestId, decision, by: { kind: 'host' } },
+      { requestId: opened[1]!.requestId, decision: { answers: { answer: 'Demo' } }, by: { where: 'terminal' } },
+    ]);
+    assertConformingStream(stream.events);
+  });
+
   const cmdParams = (th: string, tid: string, extra: object = {}) => ({
     kind: 'command', threadId: th, turnId: tid, itemId: 'c1', startedAtMs: 1, environmentId: 'local',
     command: "/bin/zsh -lc 'rm -rf build'", cwd: '/work', commandActions: [], ...extra,

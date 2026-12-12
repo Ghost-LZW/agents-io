@@ -1,3 +1,4 @@
+import { asyncQuestions, questionAnswer, questionCard, questionReplies, questionReply, type AsyncQuestion } from './questions.js';
 import type {
   Audience,
   Body,
@@ -109,6 +110,7 @@ export interface CodexOpenOptions {
 }
 
 interface Turn {
+  questions: Map<string, { question: AsyncQuestion; sending?: string; resolved?: boolean }>;
   turnId: string;
   run?: RunSpec;
   initiator: Initiator;
@@ -391,6 +393,25 @@ export class CodexSession implements HarnessSession {
   }
 
   async respond(requestId: string, decision: Decision): Promise<void> {
+    const turn = this.active;
+    const pending = turn?.questions.get(requestId);
+    if (pending && turn?.codexTurnId && !turn.done && !pending.resolved && !pending.sending) {
+      const answer = questionAnswer(decision);
+      pending.sending = answer;
+      const params: TurnSteerParams = {
+        threadId: this.threadId, expectedTurnId: turn.codexTurnId,
+        input: [{ type: 'text', text: questionReply(pending.question, answer), text_elements: [] }],
+      };
+      try {
+        await this.host.rpc.request('turn/steer', params);
+      } catch (error) {
+        if (pending.resolved) return;
+        if (error instanceof RpcError) delete pending.sending;
+        throw error;
+      }
+      this.resolveQuestion(turn, requestId, answer);
+      return;
+    }
     const r = this.requests.get(requestId);
     if (!r || r.answer) throw new Error(`unknown or already resolved request ${requestId}`);
     r.answer = decision;
@@ -398,6 +419,17 @@ export class CodexSession implements HarnessSession {
     // may be lost. Codex replays the request on the new connection and the answer goes out
     // then (onServerRequest); until then it is not resolved.
     if (this.host.rpc.closed === undefined && !r.unconfirmed) await this.sendAnswer(requestId, r, decision);
+  }
+
+  private resolveQuestion(turn: Turn, requestId: string, answer?: string): void {
+    const pending = turn.questions.get(requestId);
+    if (!pending || pending.resolved) return;
+    pending.resolved = true;
+    this.emit({
+      t: 'request.resolved', requestId,
+      decision: answer === undefined ? null : { kind: 'answer', answers: { answer } },
+      by: answer === undefined ? { kind: 'harness' } : pending.sending === answer ? { kind: 'host' } : { kind: 'human', where: 'terminal' },
+    }, { turnId: turn.turnId, audience: 'approval' });
   }
 
   private async sendAnswer(requestId: string, r: PendingRequest, decision: Decision): Promise<void> {
@@ -480,7 +512,10 @@ export class CodexSession implements HarnessSession {
       .catch(() => undefined);
     if (t.done) return true;
     const turn = list?.data.find((x) => x.id === t.codexTurnId);
-    if (turn && turn.status === 'inProgress') return true;
+    if (turn && turn.status === 'inProgress') {
+      for (const item of turn.items) this.questionItem(t, item);
+      return true;
+    }
     if (!turn) {
       // Active with a turn we cannot see: keep ours unless Codex shows another one running.
       if (status.type === 'active' && !list?.data.some((x) => x.status === 'inProgress')) return true;
@@ -489,7 +524,10 @@ export class CodexSession implements HarnessSession {
     }
     let st = turnStatus(turn.status);
     if (st === 'completed' && turn.error) st = 'failed';
-    for (const item of turn.items) if (item.type === 'agentMessage' && item.phase !== 'commentary') t.lastAnswer = { itemId: item.id, text: item.text };
+    for (const item of turn.items) {
+      if (item.type === 'userMessage') this.questionItem(t, item);
+      if (item.type === 'agentMessage' && !item.questions?.length && item.phase !== 'commentary') t.lastAnswer = { itemId: item.id, text: item.text };
+    }
     const error = turn.error && st !== 'completed' ? turnError(turn.error) : undefined;
     this.finishTurn(t, st, error, undefined, turnEnd(st, error));
     return true;
@@ -778,12 +816,30 @@ export class CodexSession implements HarnessSession {
 
   // ---- internals ----------------------------------------------------------------
 
+  private questionItem(t: Turn, item: ItemCompletedNotification['item']): boolean {
+    if (item.type === 'userMessage') {
+      const replies = item.content.flatMap(part => part.type === 'text' ? questionReplies(part.text) : []);
+      for (const reply of replies) this.resolveQuestion(t, `q:${reply.questionItemId}`, reply.answer);
+      return replies.some(reply => t.questions.has(`q:${reply.questionItemId}`));
+    }
+    if (item.type !== 'agentMessage' || !item.questions?.length) return false;
+    const questions = asyncQuestions(item.id, item.questions);
+    for (const question of questions) {
+      const requestId = `q:${question.id}`;
+      if (t.questions.has(requestId)) continue;
+      t.questions.set(requestId, { question });
+      this.emit(questionCard(requestId, question), { turnId: t.turnId, itemId: item.id, audience: 'approval' });
+    }
+    return questions.length > 0;
+  }
+
   private onItem(method: 'item/started' | 'item/completed', p: ItemStartedNotification | ItemCompletedNotification): void {
     const t = method === 'item/started' ? this.turnOrForeign(p.turnId) : this.turnFor(p.turnId);
     if (!t) return this.native(method, p);
     const item = p.item;
     if (item.type === 'fileChange') this.fileItems.set(item.id, item.changes.map((c) => c.path));
     const started = method === 'item/started';
+    if (this.questionItem(t, item)) return;
 
     if (item.type === 'userMessage' && item.clientId) {
       const ids = this.clientIds.get(item.clientId) ?? decodeClientId(item.clientId);
@@ -855,6 +911,7 @@ export class CodexSession implements HarnessSession {
   private finishTurn(t: Turn, status: BodyOf<'turn.completed'>['status'], error?: BodyOf<'turn.completed'>['error'], native?: unknown, end?: TurnEnd): void {
     if (t.done) return;
     for (const [id, r] of this.requests) if (r.turnId === t.turnId) this.cancelRequest(id);
+    for (const id of t.questions.keys()) this.resolveQuestion(t, id);
     // A turn ends with every item it started ended (HC-1). Codex may never complete one: it abandons
     // the answer it was writing when steered (item/started, no item/completed, not in the turn's
     // items). After a reconnect, their item/completed may have been sent while we were disconnected.
@@ -1134,6 +1191,7 @@ export class CodexSession implements HarnessSession {
       steerInputs: new Set(),
       consumed: new Set(),
       openItems: new Map(),
+      questions: new Map(),
       itemAudience: new Map(),
       reasoning: new Map(),
       done: false,

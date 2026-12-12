@@ -12,7 +12,7 @@ import { holdsPid, type PaneHerdr, type PaneServer } from '../pane/herdr.js';
  */
 
 /** The keys a card or a stop presses (herdr's names, `PANE_KEYS`): one per call. */
-export type PaneKey = 'enter' | 'escape' | 'up' | 'down';
+export type PaneKey = 'enter' | 'escape' | 'up' | 'down' | 'shift-left' | 'shift-right' | 'paste';
 
 export interface InputPane {
   /** `herdr w1:p3`, for messages. */
@@ -93,6 +93,8 @@ export function herdrPane(herdr: PaneHerdr, server: string | PaneServer, pane: (
     },
     key: async (k) => {
       const s = await srv();
+      if (k === 'shift-left' || k === 'shift-right') return s ? herdr.sendText(s, pane(), k === 'shift-left' ? '\x1b[1;2D' : '\x1b[1;2C') : false;
+      if (k === 'paste') return false;
       return s ? herdr.sendKeys(s, pane(), [k]) : false;
     },
     dismissFeedback: async () => {

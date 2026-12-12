@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { CodexTranscriptParser } from '../observe/parse-codex.js';
 import { existsSync, lstatSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import {
@@ -767,6 +768,7 @@ export class PaneSession implements HarnessSession {
       },
     });
     this.cards = new PaneCards({
+      questions: () => this.parser instanceof CodexTranscriptParser ? this.parser.asyncQueue : undefined,
       kind: this.kind,
       pane: () => (this.takesCards() ? paneHandle() : undefined),
       key: port?.key ? (cid, key) => port.key!(cid, key) : undefined,
