@@ -822,7 +822,10 @@ describe('session.create settings (features harness.settings, settings.defaults,
 
   it('a change of provider merges that provider\'s saved defaults again: one\'s endpoint never goes with another\'s key #settings.defaults #HS-1', async () => {
     const two = () => ({ ...raw(), harnesses: { ...raw().harnesses, cc2: { use: 'claude-code', run: { model: 'sonnet' } } } });
-    const w = await daemon({ raw: two(), harnessRegistry: builtinHarnesses });
+    const w = await daemon({
+      raw: two(), harnessRegistry: builtinHarnesses, harnessOptions: { caps: { resume: true } },
+      script: async t => { t.emit({ t: 'session.bound', nativeId: 'provider-thread' }); },
+    });
     const c = await w.client();
     const save = async (provider: string, key: string, value: unknown) =>
       expect((await frame(c, { type: 'settings.defaults.set', scope: { machine: 'local', provider }, kind: 'claude-code', in: 'env', key, value })).ok).toBe(true);
@@ -840,6 +843,7 @@ describe('session.create settings (features harness.settings, settings.defaults,
     await c.input(key, 'on b');
     await completed(2);
     // Before: provider a's base URL went on with provider b's key.
+    expect(w.harness.sessions.at(-1)?.args.resume).toBe('provider-thread');
     expect(last().harness).toBe('cc2');
     expect(last().env).toEqual({ ANTHROPIC_API_KEY: { secret: 'key-b' }, OWN: '1' });
     expect(last().settings).toEqual({ model: 'opus' });

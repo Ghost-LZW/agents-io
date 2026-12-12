@@ -810,6 +810,30 @@ describe('pane-kinds part 3: event-started pane.default, paneCaps, pending senti
     });
   });
 
+  it('resumes a Codex pane under new process settings with its role and upstream intact #PL-4 #PL-9', async () => {
+    const box = boxA({
+      mode: 'input', kinds: ['codex'], pane: { ...READY, kinds: ['codex'] },
+      paneCaps: { modelSwitch: 'turn', effortSwitch: 'turn' },
+      models: [{ name: 'alternate', harness: 'codex', model: 'other', process: 'differs' }],
+    });
+    const w = await daemon({ raw: { ...raw(), agents: { coder: { harness: 'cx' } } }, moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
+    const c = await w.client();
+    await c.createSession({ sessionKey: 's:parent' });
+    const { sessionKey } = await c.createSession({ machine: 'box-a', pane: 'required', input: hi, dispatchedBy: 's:parent' });
+    const completed = (n: number) => until(() => w.gw.hub.log.read(sessionKey, 0).filter(e => e.body.t === 'turn.completed').length === n);
+    await completed(1);
+    await c.setSessionRole(sessionKey, 'editor');
+    await completed(2); // The role assignment delivers its own notice.
+    const r = await frame(c, { type: 'session.config.set', opId: 'switch', sessionKey, model: 'catalog:alternate' });
+    expect(r).toMatchObject({ ok: true, value: { applies: 'next_turn_reopen' } });
+    await c.input(sessionKey, 'continue');
+    await completed(3);
+    expect(box.opened[1]?.args).toMatchObject({ sessionKey, resume: 'uuid-on-box-a' });
+    expect(box.closed).toHaveLength(1);
+    expect(w.gw.roleHolder('editor')).toBe(sessionKey);
+    expect(w.gw.resolveSessionUpstream(sessionKey)).toMatchObject({ kind: 'agent', sessionKey: 's:parent' });
+  });
+
   it('a model, effort or mode chosen from here is sent to the executor to type into its idle terminal at once; a deferral, a refusal or an older executor never fails the change (it is typed before the next message as before); a change that changes nothing, or a reopen, sends nothing #PL-4 #PL-9', async () => {
     const paneCaps = { modelSwitch: 'turn' as const, effortSwitch: 'turn' as const, efforts: ['low', 'medium', 'high'], compact: '/compact', plan: true };
     const box = boxA({ mode: 'input', pane: { ...READY, default: 'pane' }, paneCaps });
