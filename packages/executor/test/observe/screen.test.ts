@@ -457,6 +457,16 @@ describe('menus as cards: reading the screen (observe-only §6) #OV-5', () => {
     expect(extracted).toContain('Open the browser to continue');
   });
 
+  it('recognises a wrapped role notice taller than the Codex footer search window #OV-4', () => {
+    const rows = ['[agents-io wake: 1 item]', 'role: lead', ...Array.from({ length: 12 }, (_, index) => `child ${index}`)];
+    const screen = [`› ${rows.join('\n  ')}`, '─'.repeat(80), '  sample-model medium · ~/work', '  ⚠ 1 warning · f2 to view'];
+    const verdict = readCodexScreen(screen.join('\n'));
+    expect(verdict).toEqual({ kind: 'idle', box: rows.join('\n') });
+    expect(verdict.kind === 'idle' && boxHolds(verdict.box, rows.join(' '))).toBe(true);
+    expect(readCodexScreen(screen.slice(1).join('\n')).kind).not.toBe('idle');
+    expect(readCodexScreen([...screen, '  Press enter to confirm'].join('\n')).kind).not.toBe('idle');
+  });
+
   it('Codex screens, overlays, collapsed paste, and menus: idle box, working, command/edit/permission approvals, request_user_input, trust, update, and unrecognised dialogs #OV-4 #OV-5 #OV-10', () => {
     // 1. Idle input box with ANSI SGR 2 dim placeholder and passive update banner above it.
     const codexIdleAnsi = [

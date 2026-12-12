@@ -350,7 +350,7 @@ function sideMain(raw: string[], lines: string[]): string | undefined {
 
 /** Codex's bottom-most `› ` (or `> `) input box with its status/shortcut footer below (`end` is the closing boundary). */
 function findCodexBox(raw: string[], lines: string[]): { start: number; end: number; text: string } | undefined {
-  for (let start = lines.length - 2; start >= Math.max(0, lines.length - 1 - FOOTER_MAX - 1); start -= 1) {
+  for (let start = lines.length - 2; start >= Math.max(0, lines.length - SCREEN_LINES); start -= 1) {
     const l = lines[start]!;
     if (!CODEX_PROMPT.test(l) || CODEX_MENU_LINE.test(l)) continue;
     const shaded = CODEX_BG.test(raw[start]!);
