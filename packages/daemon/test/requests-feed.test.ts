@@ -412,7 +412,7 @@ describe('requests.list, ResolvedBy.where, owner tell, and module request/attent
       adapter: 'display-relay',
     } as Origin;
     await expect(modCtx.waits!.list(peerOrigin)).rejects.toThrow(/requires an owner origin|refused origin/);
-    await expect(modCtx.waits!.list(ownerOrigin, { child: '' as never })).rejects.toThrow(/filter\.child/);
+    await expect(modCtx.waits!.list(ownerOrigin, { child: 1 as never })).rejects.toThrow(/filter\.child/);
     await expect(modCtx.waits!.add(ownerOrigin, { child: { sessionKey: 's:unwatched' }, until: 'bogus' as never })).rejects.toThrow(/valid WaitAddRequest/);
     // Self-wait and unknown session waiter are rejected (never suppress owner failure notices).
     const selfWait = await modCtx.waits!.add(ownerOrigin, { child: { sessionKey: 's:unwatched' }, waiter: { session: 's:unwatched' }, until: 'turn', events: ['turn'] });
@@ -430,6 +430,7 @@ describe('requests.list, ResolvedBy.where, owner tell, and module request/attent
     if (modAdded.ok) {
       const modListed = await modCtx.waits!.list(ownerOrigin, { child: 's:unwatched' });
       expect(modListed.ok && modListed.value.some((x) => x.id === modAdded.value.id && x.state === 'active')).toBe(true);
+      expect(await modCtx.waits!.list(ownerOrigin, { child: '' })).toMatchObject({ ok: true, value: [] });
       const modRemoved = await modCtx.waits!.remove(ownerOrigin, modAdded.value.id);
       expect(modRemoved.ok && modRemoved.value.state === 'stopped').toBe(true);
     }
