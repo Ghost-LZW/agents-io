@@ -10,14 +10,17 @@ import { CODEX_GENERATED_VERSION } from './generated/version.js';
  * `allowUnknownVersion` runs anything without a warning.
  *
  * Types are generated from the newest line (`CODEX_GENERATED_VERSION`). Between
- * 0.160 and 0.175 nothing the adapter sends changed and nothing it reads was
+ * 0.160 and 0.177 nothing the adapter sends changed and nothing it reads was
  * removed or renamed (each line only adds fields, variants and notifications; 0.174
- * drops the realtime `voice` field, which it ignores), so the same code drives every
- * line; the notifications the newer lines add are opted out (`DEFAULT_OPT_OUT`),
- * which the older lines accept as unknown names. 0.172 sits between the verified
- * lines and still runs with the warning.
+ * drops the realtime `voice` field, which it ignores; 0.177 adds no method, gives
+ * `Turn` a `clientTurnId` and `thread/turns/list` its own turn type with the same
+ * fields), so the same code drives every line; the notifications the newer lines add
+ * are opted out (`DEFAULT_OPT_OUT`), which the older lines accept as unknown names.
+ * 0.172 and 0.176 sit between the verified lines and still run with the warning.
+ * A 0.177 TUI in a pane is a client of the shared app-server daemon unless told
+ * `--no-daemon` (the executor's pane command, `codexTakesNoDaemon`).
  */
-export const SUPPORTED_CODEX_LINES = ['0.160', '0.171', '0.174', '0.175'] as const;
+export const SUPPORTED_CODEX_LINES = ['0.160', '0.171', '0.174', '0.175', '0.177'] as const;
 
 export { CODEX_GENERATED_VERSION };
 

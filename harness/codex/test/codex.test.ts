@@ -44,9 +44,9 @@ describe('handshake and probe', () => {
     }
   });
 
-  it('accepts every supported line silently: 0.160 (still deployed), 0.171, 0.174 and 0.175 (types generated from it) #HC-1', async () => {
-    expect(SUPPORTED_CODEX_LINES).toEqual(['0.160', '0.171', '0.174', '0.175']);
-    for (const v of ['0.160.1', '0.171.0', '0.171.4', '0.174.0', '0.175.0']) {
+  it('accepts every supported line silently: 0.160 (still deployed), 0.171, 0.174, 0.175 and 0.177 (types generated from 0.177.3) #HC-1', async () => {
+    expect(SUPPORTED_CODEX_LINES).toEqual(['0.160', '0.171', '0.174', '0.175', '0.177']);
+    for (const v of ['0.160.1', '0.171.0', '0.171.4', '0.174.0', '0.175.0', '0.177.0', '0.177.3']) {
       const logs: string[] = [];
       const { fake, harness } = setup({ log: (_l, m) => logs.push(m) });
       fake.userAgent = `agents_io/${v} (Mac OS 26.5.0; arm64) test`;
@@ -68,7 +68,7 @@ describe('handshake and probe', () => {
       expect(fake.sent('initialized')).toHaveLength(1);
       expect(logs).toHaveLength(1);
       expect(logs[0]![0]).toBe('warn');
-      expect(logs[0]![1]).toContain(`codex app-server ${v} has not been verified with @agents-io/harness-codex (verified: 0.160.x, 0.171.x, 0.174.x, 0.175.x; types generated from 0.175.0); running it anyway`);
+      expect(logs[0]![1]).toContain(`codex app-server ${v} has not been verified with @agents-io/harness-codex (verified: 0.160.x, 0.171.x, 0.174.x, 0.175.x, 0.177.x; types generated from 0.177.3); running it anyway`);
       expect(logs[0]![1]).toContain('scripts/gen-types.sh');
 
       const s = await open(harness);
@@ -140,11 +140,11 @@ describe('handshake and probe', () => {
   });
 
   it('strictVersion refuses every unverified version and an unreadable one, as before decision 17 #HC-1', async () => {
-    for (const v of ['0.172.0', '0.170.0', '1.0.0', '0.150.0']) {
+    for (const v of ['0.172.0', '0.176.0', '0.170.0', '1.0.0', '0.150.0']) {
       const { fake, harness } = setup({ strictVersion: true });
       fake.userAgent = `agents_io/${v} (x)`;
       await expect(harness.probe()).rejects.toBeInstanceOf(UnsupportedCodexVersionError);
-      await expect(harness.probe()).rejects.toThrow(new RegExp(`${v.replace(/\./g, '\\.')} is not supported by @agents-io/harness-codex \\(supported: 0\\.160\\.x, 0\\.171\\.x, 0\\.174\\.x, 0\\.175\\.x; types generated from 0\\.175\\.0\\)`));
+      await expect(harness.probe()).rejects.toThrow(new RegExp(`${v.replace(/\./g, '\\.')} is not supported by @agents-io/harness-codex \\(supported: 0\\.160\\.x, 0\\.171\\.x, 0\\.174\\.x, 0\\.175\\.x, 0\\.177\\.x; types generated from 0\\.177\\.3\\)`));
       expect(fake.sent('initialized')).toHaveLength(0);
     }
     const missing = setup({ strictVersion: true });

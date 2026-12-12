@@ -12,6 +12,11 @@ if (argv[0] === '--version') {
   process.stdout.write('codex-cli 0.171.0\n');
   process.exit(0);
 }
+// The help of a codex without the shared app-server daemon (before 0.174): no `--no-daemon`.
+if (argv[0] === '--help') {
+  process.stdout.write('Codex CLI\n\nUsage: codex [OPTIONS] [PROMPT]\n\nOptions:\n  -m, --model <MODEL>\n  -h, --help\n');
+  process.exit(0);
+}
 if (argv[0] === 'app-server') {
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   rl.on('line', (line) => {

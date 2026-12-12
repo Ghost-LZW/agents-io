@@ -1,3 +1,5 @@
+import { execFileSync } from 'node:child_process';
+import { realpathSync, statSync } from 'node:fs';
 import { basename } from 'node:path';
 import { claudeRoleVariable, defaultProfile, isEffort, permissionModeFor, settingsOverlay, type ClaudeProfile } from '@agents-io/harness-claude-code';
 import { DEFAULT_PROFILES, FALLBACK_PROFILE, tomlValue, type CodexProfile } from '@agents-io/harness-codex';
@@ -214,6 +216,41 @@ export function claudePaneCommand(inst: Instance, a: PaneCommandArgs, base: Read
   };
 }
 
+/**
+ * Whether a codex binary takes `--no-daemon` (codex-cli 0.174 and later), read once per binary (its real
+ * path, size and change time) from its own `--help`. A codex-cli 0.177 TUI attaches to the shared
+ * `codex app-server --managed-daemon` of its home (a 0.175 TUI beside the same running daemon still ran its
+ * own server): that daemon, not the TUI, holds the rollout, and it runs the SessionStart hooks in its own
+ * environment (no `HERDR_PANE_ID`, not under the TUI's pid). Neither a pane's process proof nor herdr can
+ * then tell which conversation the TUI in a pane holds, so a launched Codex pane never became ready. A TUI
+ * the executor launches runs its own server (`--no-daemon`): it holds its rollout and runs its hooks under
+ * its own pid, in its pane's environment. A binary that cannot be asked (it fails, or takes longer than a
+ * few seconds) is not given the flag, and is asked again at the next launch.
+ */
+const noDaemonByBinary = new Map<string, boolean>();
+export function codexTakesNoDaemon(file: string, env: Readonly<Record<string, string | undefined>>): boolean {
+  let key: string;
+  try {
+    const real = realpathSync(file);
+    const st = statSync(real);
+    key = `${real}\0${st.size}\0${st.mtimeMs}\0${st.ctimeMs}`;
+  } catch {
+    return false;
+  }
+  const known = noDaemonByBinary.get(key);
+  if (known !== undefined) return known;
+  let help: string;
+  try {
+    const clean = Object.fromEntries(Object.entries(env).filter((e): e is [string, string] => e[1] !== undefined));
+    help = execFileSync(file, ['--help'], { encoding: 'utf8', env: clean, timeout: 5000, killSignal: 'SIGKILL', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 1024 * 1024 });
+  } catch {
+    return false;
+  }
+  const takes = /(^|\s)--no-daemon(\s|$)/m.test(help);
+  noDaemonByBinary.set(key, takes);
+  return takes;
+}
+
 /** The launch of a Codex instance in a pane; throws `pane_start_failed` (step `launch`) when `codex` is missing. */
 export function codexPaneCommand(inst: Instance, a: PaneCommandArgs, base: Readonly<Record<string, string | undefined>>): PaneCommand {
   const launch = (inst.launch ?? {}) as { bin?: string; codexHome?: string; config?: Record<string, unknown>; enable?: string[]; disable?: string[] };
@@ -272,6 +309,8 @@ export function codexPaneCommand(inst: Instance, a: PaneCommandArgs, base: Reado
   if (a.instructions) opts.push('-c', `developer_instructions=${JSON.stringify(a.instructions)}`);
   for (const imgPath of a.imagePaths ?? []) opts.push('-i', imgPath);
   if (a.modelLaunchArgs?.length) opts.push(...a.modelLaunchArgs);
+  // Its own app-server, not the shared daemon (`codexTakesNoDaemon`); unless its launch already names a server (`--remote`).
+  if (!opts.some((o) => o === '--no-daemon' || o === '--remote' || o.startsWith('--remote=')) && codexTakesNoDaemon(file, env)) opts.unshift('--no-daemon');
 
   let argv: string[];
   if (a.resume) {
