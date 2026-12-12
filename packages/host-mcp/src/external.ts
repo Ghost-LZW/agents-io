@@ -400,8 +400,8 @@ export class ExternalMcpServer {
         return { sessions };
       }
       case 'session_events': {
-        const key = String(args.session ?? '');
-        if (!key.trim()) throw new ToolError('session must not be empty or blank');
+        if (typeof args.session !== 'string') throw new ToolError('session must be a string');
+        const key = args.session;
         if (!matchesAny(s.read, key)) throw new ToolError(`session ${key} is not in your read scope`);
         const tier = (args.tier as 'full' | 'card' | 'headline' | 'final' | undefined) ?? 'final';
         const limit = typeof args.limit === 'number' ? args.limit : 50;

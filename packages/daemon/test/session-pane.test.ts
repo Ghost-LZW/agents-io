@@ -931,6 +931,22 @@ describe('pane-kinds part 3: event-started pane.default, paneCaps, pending senti
     expect(w.gw.lanes.has(key)).toBe(true);
   });
 
+  it('the owner can close a stored blank-key pane without opening a lane #SI-13 #PL-9', async () => {
+    const box = boxA();
+    const world = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
+    const client = await world.client();
+    for (const key of ['', '  ']) {
+      world.gw.hub.log.append(key, {
+        ts: Date.now(), harness: '@box-a/claude', level: 'primary', audience: 'status', durability: 'durable',
+        body: { t: 'session.archived', archived: false, by: 'me' },
+      });
+      world.gw.records.setFlag(`place:${key}`, JSON.stringify({ machine: 'box-a', instance: '@box-a/claude', pane: PANE }));
+      expect(await client.closeSession(key)).toMatchObject({ sessionKey: key, state: 'closed' });
+      expect(box.closed.at(-1)).toMatchObject({ sessionKey: key, opts: { why: 'close' } });
+      expect(world.gw.lanes.has(key)).toBe(false);
+    }
+  });
+
   it('an adopted session closes like a created one (decision 68): session.close and an archive end its agent through its binding there, which keeps the person\'s tab (tab kept, never skipped); a headless one is refused headless and its archive has no close #PL-9', async () => {
     const box = boxA({ closeValue: { tab: 'kept' } });
     const w = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });

@@ -15,9 +15,9 @@ export function blankSessionArgument(cmd: string, rest: string[], options: Recor
     if (sub === 'consent' && blank(rest[2])) return 'session key';
     if (sub === 'timer' && ['add', 'set', 'list'].includes(arg ?? '') && options.target === undefined && options.session === undefined && blank(rest[2])) return 'session key';
   }
-  if (['archive', 'unarchive', 'close'].includes(cmd) && rest.some(blank)) return 'session key';
-  if (['tell', 'ask', 'answer', 'info', 'files', 'item', 'diff', 'rename', 'wait'].includes(cmd) && blank(sub)) return 'session key';
-  if (['session', 'git', 'fs', 'requests'].includes(cmd) || (cmd === 'role' && sub !== 'handover') || (cmd === 'wait' && (sub === 'stop' || sub === 'remove'))) {
+  if (cmd === 'unarchive' && rest.some(blank)) return 'session key';
+  if (['tell', 'ask', 'answer', 'rename', 'wait'].includes(cmd) && blank(sub)) return 'session key';
+  if ((cmd === 'session' && !['read', 'history'].includes(sub ?? '')) || (cmd === 'role' && sub !== 'handover') || (cmd === 'wait' && (sub === 'stop' || sub === 'remove'))) {
     if (blank(arg)) return 'session key';
   }
   if (cmd === 'timer' && sub === 'list' && blank(arg)) return 'session key';

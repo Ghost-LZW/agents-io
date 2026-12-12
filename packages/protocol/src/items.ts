@@ -164,7 +164,7 @@ export const ItemsListQueryFields = {
   until: Type.Optional(Type.Integer({ minimum: 0 })),
   kind: Type.Optional(IoItemKind),
   kinds: Type.Optional(Type.Array(IoItemKind, { minItems: 1, maxItems: 16 })),
-  sessionKey: Type.Optional(Type.String({ minLength: 1 })),
+  sessionKey: Type.Optional(Type.String()),
   addressee: Type.Optional(Type.String({ minLength: 1 })),
   nobody: Type.Optional(Type.Boolean()),
   /** Only letters of this kind (`problem`): what agents reported as wrong. */

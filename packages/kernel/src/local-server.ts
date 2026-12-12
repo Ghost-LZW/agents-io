@@ -663,7 +663,6 @@ export class FrameConn implements Peer {
       }
     }
     {
-      // A blank session key is refused before anything reads it (it would name a session with key "").
       const blank = blankSessionKeyField(raw);
       if (blank !== undefined) {
         if (rawId !== undefined) this.result(rawId, { ok: false, code: 'bad_request', message: `${blank} must not be empty or blank (a session key names a session)`, retryable: false, detail: { fields: [blank] } });

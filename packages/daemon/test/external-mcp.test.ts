@@ -222,7 +222,12 @@ describe('external MCP endpoint: scopes', () => {
     const ops0 = await mcp(url, TOKENS.ops);
     for (const session of ['', '\t ']) {
       expect((await call(ops0, 'session_input', { session, text: 'hi' })).text).toMatch(/session must not be empty or blank/);
-      expect((await call(ops0, 'session_events', { session })).text).toMatch(/session must not be empty or blank/);
+      w.gw.hub.log.append(session, {
+        ts: Date.now(), harness: 'cc', level: 'primary', audience: 'status', durability: 'durable',
+        body: { t: 'session.archived', archived: false, by: 'me' },
+      });
+      expect((await call(ops0, 'session_events', { session })).value).toMatchObject({ session, head: 1 });
+      expect((await call(narrow, 'session_events', { session })).text).toMatch(/not in your read scope/);
     }
     await session(w, 'S2');
     const other = await call(ops0, 'session_input', { session: 'S2', text: 'x' });

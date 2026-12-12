@@ -477,9 +477,9 @@ export type AppointedDecision = Static<typeof AppointedDecision>;
 
 /** Query fields for `requests.appointed.list`. */
 export const AppointedDecisionsListQueryFields = {
-  sessionKey: Type.Optional(Type.String({ minLength: 1 })),
+  sessionKey: Type.Optional(Type.String()),
   appointmentId: Type.Optional(Type.String({ minLength: 1 })),
-  delegateSessionKey: Type.Optional(Type.String({ minLength: 1 })),
+  delegateSessionKey: Type.Optional(Type.String()),
   since: Type.Optional(Type.Number()),
   limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 500 })),
 };

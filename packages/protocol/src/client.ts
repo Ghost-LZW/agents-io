@@ -209,7 +209,7 @@ export const SessionHistoryFrame = Type.Object({
   v: V,
   type: Type.Literal('session.history'),
   id: Type.String(),
-  sessionKey: Type.String({ minLength: 1 }),
+  sessionKey: Type.String(),
   before: Type.Optional(Type.Integer({ minimum: 0 })),
   limit: Type.Optional(Type.Integer({ minimum: 1, maximum: SESSION_HISTORY_LIMIT_MAX })),
   tier: Type.Optional(Tier),
@@ -391,7 +391,7 @@ export type SessionCreateArgs = Static<typeof SessionCreateArgs>;
 const ModelsQueryFields = {
   machine: Type.Optional(Type.String({ minLength: 1 })),
   kind: Type.Optional(Type.String({ minLength: 1 })),
-  sessionKey: Type.Optional(Type.String({ minLength: 1 })),
+  sessionKey: Type.Optional(Type.String()),
 };
 export const ModelsQuery = Type.Object(ModelsQueryFields);
 export type ModelsQuery = Static<typeof ModelsQuery>;
@@ -596,7 +596,7 @@ export const ClientFrame = Type.Union([
    * §4.22; INVARIANTS PL-4). Value: `SessionConfig`. Owner and host connections; a backend key
    * `forbidden`; an unknown session `not_found`.
    */
-  Type.Object({ v: V, type: Type.Literal('session.config'), id: Type.String(), sessionKey: Type.String({ minLength: 1 }) }),
+  Type.Object({ v: V, type: Type.Literal('session.config'), id: Type.String(), sessionKey: Type.String() }),
   /**
    * Change a session's model, effort or mode from its next turn, never inside one (feature
    * `session.config`, PL-4; `SessionConfigSet`). The same function answers `control` `set_model` /
@@ -707,7 +707,7 @@ export const ClientFrame = Type.Union([
    * only (PL-10; else `not_allowed` without querying any executor); backend key `forbidden`.
    */
   Type.Union([
-    Type.Object({ v: V, type: Type.Literal('session.info'), id: Type.String(), sessionKey: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
+    Type.Object({ v: V, type: Type.Literal('session.info'), id: Type.String(), sessionKey: Type.String() }, { additionalProperties: false }),
     Type.Object(
       {
         v: V,
@@ -731,7 +731,7 @@ export const ClientFrame = Type.Union([
       v: V,
       type: Type.Literal('session.files'),
       id: Type.String(),
-      sessionKey: Type.String({ minLength: 1 }),
+      sessionKey: Type.String(),
       /** Optional turn id filter (feature `session.item.diff`, SI-9): fold files for that turn only. */
       turnId: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
     },
@@ -747,7 +747,7 @@ export const ClientFrame = Type.Union([
       v: V,
       type: Type.Literal('session.item.diff'),
       id: Type.String(),
-      sessionKey: Type.String({ minLength: 1 }),
+      sessionKey: Type.String(),
       itemId: Type.String({ minLength: 1, maxLength: 256 }),
       path: Type.Optional(Type.String({ minLength: 1, maxLength: WORKSPACE_LIMITS.maxPathChars })),
       cursor: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
@@ -767,7 +767,7 @@ export const ClientFrame = Type.Union([
       v: V,
       type: Type.Literal('session.item.full'),
       id: Type.String(),
-      sessionKey: Type.String({ minLength: 1 }),
+      sessionKey: Type.String(),
       itemId: Type.String({ minLength: 1, maxLength: 256 }),
       part: Type.Optional(ItemFullPart),
       offset: Type.Optional(Type.Integer({ minimum: 0 })),
@@ -785,7 +785,7 @@ export const ClientFrame = Type.Union([
       v: V,
       type: Type.Literal('session.item.children'),
       id: Type.String(),
-      sessionKey: Type.String({ minLength: 1 }),
+      sessionKey: Type.String(),
       itemId: Type.String({ minLength: 1, maxLength: 256 }),
       offset: Type.Optional(Type.Integer({ minimum: 0 })),
       limit: Type.Optional(Type.Integer({ minimum: 1, maximum: ITEM_CHILDREN_LIMITS.maxLimit })),
@@ -803,7 +803,7 @@ export const ClientFrame = Type.Union([
       v: V,
       type: Type.Literal('session.diff.file'),
       id: Type.String(),
-      sessionKey: Type.String({ minLength: 1 }),
+      sessionKey: Type.String(),
       path: Type.String({ minLength: 1, maxLength: WORKSPACE_LIMITS.maxPathChars }),
       turnId: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
       cursor: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
@@ -823,7 +823,7 @@ export const ClientFrame = Type.Union([
       v: V,
       type: Type.Literal('requests.list'),
       id: Type.String(),
-      sessionKey: Type.Optional(Type.String({ minLength: 1 })),
+      sessionKey: Type.Optional(Type.String()),
       includeParked: Type.Optional(Type.Boolean()),
     },
     { additionalProperties: false },
@@ -937,7 +937,7 @@ export const ClientFrame = Type.Union([
       v: V,
       type: Type.Literal('session.git.status'),
       id: Type.String(),
-      sessionKey: Type.String({ minLength: 1 }),
+      sessionKey: Type.String(),
       limit: Type.Optional(Type.Integer({ minimum: 1, maximum: WORKSPACE_LIMITS.maxGitStatusLimit })),
       cursor: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
     },
@@ -952,7 +952,7 @@ export const ClientFrame = Type.Union([
       v: V,
       type: Type.Literal('session.git.diff'),
       id: Type.String(),
-      sessionKey: Type.String({ minLength: 1 }),
+      sessionKey: Type.String(),
       path: Type.String({ minLength: 1, maxLength: WORKSPACE_LIMITS.maxPathChars }),
       scope: Type.Optional(GitDiffScope),
       cursor: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
@@ -970,7 +970,7 @@ export const ClientFrame = Type.Union([
       v: V,
       type: Type.Literal('session.fs.list'),
       id: Type.String(),
-      sessionKey: Type.String({ minLength: 1 }),
+      sessionKey: Type.String(),
       path: Type.Optional(Type.String({ minLength: 1, maxLength: WORKSPACE_LIMITS.maxPathChars })),
       includeIgnored: Type.Optional(Type.Boolean()),
       limit: Type.Optional(Type.Integer({ minimum: 1, maximum: WORKSPACE_LIMITS.maxListLimit })),
@@ -989,7 +989,7 @@ export const ClientFrame = Type.Union([
       v: V,
       type: Type.Literal('session.fs.read'),
       id: Type.String(),
-      sessionKey: Type.String({ minLength: 1 }),
+      sessionKey: Type.String(),
       path: Type.String({ minLength: 1, maxLength: WORKSPACE_LIMITS.maxPathChars }),
       startLine: Type.Optional(Type.Integer({ minimum: 1 })),
       maxLines: Type.Optional(Type.Integer({ minimum: 1, maximum: WORKSPACE_LIMITS.maxReadLines })),
@@ -1008,7 +1008,7 @@ export const ClientFrame = Type.Union([
       v: V,
       type: Type.Literal('session.fs.find'),
       id: Type.String(),
-      sessionKey: Type.String({ minLength: 1 }),
+      sessionKey: Type.String(),
       query: Type.Optional(Type.String({ minLength: 1, maxLength: WORKSPACE_LIMITS.maxQueryChars })),
       glob: Type.Optional(Type.String({ minLength: 1, maxLength: WORKSPACE_LIMITS.maxQueryChars })),
       path: Type.Optional(Type.String({ minLength: 1, maxLength: WORKSPACE_LIMITS.maxPathChars })),

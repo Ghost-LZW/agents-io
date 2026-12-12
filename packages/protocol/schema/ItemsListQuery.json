@@ -98,7 +98,6 @@
       }
     },
     "sessionKey": {
-      "minLength": 1,
       "type": "string"
     },
     "addressee": {
