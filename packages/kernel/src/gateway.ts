@@ -13887,6 +13887,8 @@ ${a.summary}` }],
         startLine: q.startLine,
         maxLines: q.maxLines,
         maxBytes: q.maxBytes,
+        ...(q.as ? { as: q.as } : {}),
+        ...(q.offset !== undefined ? { offset: q.offset } : {}),
         allowSecrets: auth.full,
       });
       return r.ok ? { ok: true, value: r.value } : refusal(r.code, r.message, { sessionKey: q.sessionKey, path: q.path });
@@ -13898,6 +13900,8 @@ ${a.summary}` }],
       ...(q.startLine !== undefined ? { startLine: q.startLine } : {}),
       ...(q.maxLines !== undefined ? { maxLines: q.maxLines } : {}),
       ...(q.maxBytes !== undefined ? { maxBytes: q.maxBytes } : {}),
+      ...(q.as ? { as: q.as } : {}),
+      ...(q.offset !== undefined ? { offset: q.offset } : {}),
     });
     if (!rem.ok) return rem.outcome;
     return {
@@ -13909,6 +13913,8 @@ ${a.summary}` }],
         allowSecrets: false,
         maxLines: q.maxLines,
         maxBytes: q.maxBytes,
+        ...(q.as ? { as: q.as } : {}),
+        ...(q.offset !== undefined ? { offset: q.offset } : {}),
       }),
     };
   }

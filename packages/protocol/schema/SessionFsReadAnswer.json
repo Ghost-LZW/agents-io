@@ -61,6 +61,56 @@
         "path",
         "kind",
         "size",
+        "mtimeMs",
+        "mime",
+        "offset",
+        "base64",
+        "eof"
+      ],
+      "properties": {
+        "path": {
+          "maxLength": 1024,
+          "type": "string"
+        },
+        "kind": {
+          "const": "bytes",
+          "type": "string"
+        },
+        "size": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mtimeMs": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mime": {
+          "maxLength": 128,
+          "type": "string"
+        },
+        "offset": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "base64": {
+          "maxLength": 1398104,
+          "type": "string"
+        },
+        "eof": {
+          "type": "boolean"
+        },
+        "secret": {
+          "const": true,
+          "type": "boolean"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "path",
+        "kind",
+        "size",
         "mtimeMs"
       ],
       "properties": {

@@ -368,6 +368,8 @@ async function workspaceQuery(
       ...(typeof args.startLine === 'number' ? { startLine: args.startLine } : {}),
       ...(typeof args.maxLines === 'number' ? { maxLines: args.maxLines } : {}),
       ...(typeof args.maxBytes === 'number' ? { maxBytes: args.maxBytes } : {}),
+      ...(args.as === 'bytes' ? { as: 'bytes' as const } : {}),
+      ...(typeof args.offset === 'number' ? { offset: args.offset } : {}),
       allowSecrets,
     });
     return r.ok ? { ok: true, value: r.value } : { ok: false, error: no(r.code, r.message) };

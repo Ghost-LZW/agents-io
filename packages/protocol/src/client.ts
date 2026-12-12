@@ -982,8 +982,9 @@ export const ClientFrame = Type.Union([
   ),
   /**
    * Read one text file in bounded line ranges inside session scope (feature `session.fs`,
-   * docs/HOSTS.md §4.38; INVARIANTS SI-10). Binary/oversized/blocked secret files return metadata
-   * only, never bytes. Value: `SessionFsReadAnswer`.
+   * docs/HOSTS.md §4.38; INVARIANTS SI-10). By default binary/oversized/blocked secret files return
+   * metadata only; `as: 'bytes'` reads a bounded base64 chunk (`offset`, `maxBytes` <= 1 MiB) of any
+   * in-scope file up to 32 MiB. Value: `SessionFsReadAnswer`.
    */
   Type.Object(
     {
@@ -994,7 +995,9 @@ export const ClientFrame = Type.Union([
       path: Type.String({ minLength: 1, maxLength: WORKSPACE_LIMITS.maxPathChars }),
       startLine: Type.Optional(Type.Integer({ minimum: 1 })),
       maxLines: Type.Optional(Type.Integer({ minimum: 1, maximum: WORKSPACE_LIMITS.maxReadLines })),
-      maxBytes: Type.Optional(Type.Integer({ minimum: 1024, maximum: WORKSPACE_LIMITS.maxReadBytes })),
+      maxBytes: Type.Optional(Type.Integer({ minimum: 1, maximum: WORKSPACE_LIMITS.maxReadChunkBytes })),
+      as: Type.Optional(Type.Literal('bytes')),
+      offset: Type.Optional(Type.Integer({ minimum: 0 })),
     },
     { additionalProperties: false },
   ),

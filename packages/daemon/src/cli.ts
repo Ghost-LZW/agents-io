@@ -4086,6 +4086,7 @@ export function formatFsReadLines(r: SessionFsReadAnswer): string[] {
   if (r.kind === 'binary') return [`(${escapeTerminalPath(r.path)}: binary, ${r.size} bytes)`];
   if (r.kind === 'oversized') return [`(${escapeTerminalPath(r.path)}: oversized, ${r.size} bytes > ${r.maxBytes} max)`];
   if (r.kind === 'secret') return [`(${escapeTerminalPath(r.path)}: secret file blocked, ${r.size} bytes)`];
+  if (r.kind === 'bytes') return [`(${escapeTerminalPath(r.path)}: ${r.mime}, ${r.size} bytes, chunk at ${r.offset}${r.eof ? ', end of file' : ''})`];
   const lines = r.content === '' ? [] : r.content.split('\n').map((l, i) => `${String(r.startLine + i).padStart(5)} | ${escapeTerminalPath(l)}`);
   if (r.truncated) lines.push(`(truncated; next --start-line ${r.nextStartLine})`);
   return lines.length ? lines : ['(empty file)'];

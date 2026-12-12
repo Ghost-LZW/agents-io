@@ -176,6 +176,17 @@ export const SessionFsReadAnswer = Type.Union([
   }),
   Type.Object({
     path: Type.String({ maxLength: WORKSPACE_LIMITS.maxPathChars }),
+    kind: Type.Literal('bytes'),
+    size: Type.Integer({ minimum: 0 }),
+    mtimeMs: Type.Integer({ minimum: 0 }),
+    mime: Type.String({ maxLength: 128 }),
+    offset: Type.Integer({ minimum: 0 }),
+    base64: Type.String({ maxLength: Math.ceil(WORKSPACE_LIMITS.maxReadChunkBytes / 3) * 4 }),
+    eof: Type.Boolean(),
+    secret: Type.Optional(Type.Literal(true)),
+  }),
+  Type.Object({
+    path: Type.String({ maxLength: WORKSPACE_LIMITS.maxPathChars }),
     kind: Type.Literal('binary'),
     size: Type.Integer({ minimum: 0 }),
     mtimeMs: Type.Integer({ minimum: 0 }),
@@ -236,6 +247,9 @@ export interface SessionFsReadQuery {
   startLine?: number;
   maxLines?: number;
   maxBytes?: number;
+  /** `'bytes'`: raw chunk `[offset, offset+maxBytes)` base64-encoded (answer kind `bytes`). */
+  as?: 'bytes';
+  offset?: number;
 }
 
 export interface SessionFsFindQuery {
@@ -1108,10 +1122,42 @@ export async function workspaceFsList(opts: {
   };
 }
 
+const MIME_BY_EXT: Readonly<Record<string, string>> = {
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', avif: 'image/avif',
+  bmp: 'image/bmp', ico: 'image/x-icon', svg: 'image/svg+xml', html: 'text/html', htm: 'text/html', css: 'text/css',
+  js: 'text/javascript', json: 'application/json', pdf: 'application/pdf', woff: 'font/woff', woff2: 'font/woff2',
+  mp4: 'video/mp4', webm: 'video/webm', mp3: 'audio/mpeg', wav: 'audio/wav',
+};
+
+/** MIME type from the file extension (`session.fs.read` with `as: 'bytes'`); unknown → `application/octet-stream`. */
+export function mimeForPath(p: string): string {
+  const base = p.slice(p.lastIndexOf('/') + 1);
+  const dot = base.lastIndexOf('.');
+  const ext = dot >= 0 ? base.slice(dot + 1).toLowerCase() : '';
+  return Object.hasOwn(MIME_BY_EXT, ext) ? MIME_BY_EXT[ext]! : 'application/octet-stream';
+}
+
+function readByteRange(realPath: string, offset: number, n: number): Buffer {
+  const fd = openSync(realPath, 'r');
+  try {
+    const buf = Buffer.alloc(n);
+    let got = 0;
+    while (got < n) {
+      const r = readSync(fd, buf, got, n - got, offset + got);
+      if (r <= 0) break;
+      got += r;
+    }
+    return buf.subarray(0, got);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /**
  * Read one text file in bounded line ranges inside session `cwd` + `extraDirs`
  * (feature `session.fs`, SI-10). Binary, oversized (>4 MiB), and blocked secret files return
- * metadata (`kind`, `size`, `mtimeMs`) only — never bytes.
+ * metadata (`kind`, `size`, `mtimeMs`) only. With `as: 'bytes'` one chunk (<= 1 MiB) of any in-scope
+ * file up to 32 MiB is returned base64-encoded (secret-shaped files stay `secret` unless `allowSecrets`).
  */
 export async function workspaceFsRead(opts: {
   cwd: string;
@@ -1120,6 +1166,8 @@ export async function workspaceFsRead(opts: {
   startLine?: number;
   maxLines?: number;
   maxBytes?: number;
+  as?: 'bytes';
+  offset?: number;
   allowSecrets: boolean;
   home?: string;
 }): Promise<{ ok: true; value: SessionFsReadAnswer } | WorkspaceOpError> {
@@ -1143,6 +1191,36 @@ export async function workspaceFsRead(opts: {
 
   if (secret && !opts.allowSecrets) {
     return { ok: true, value: { path: scoped.displayPath, kind: 'secret', size, mtimeMs, secret: true } };
+  }
+  if (opts.as === 'bytes') {
+    if (size > WORKSPACE_LIMITS.maxByteFileBytes) {
+      return {
+        ok: true,
+        value: { path: scoped.displayPath, kind: 'oversized', size, mtimeMs, maxBytes: WORKSPACE_LIMITS.maxByteFileBytes },
+      };
+    }
+    const offset = clampInt(opts.offset, 0, 0, Number.MAX_SAFE_INTEGER);
+    const want = clampInt(opts.maxBytes, WORKSPACE_LIMITS.defaultReadChunkBytes, 1, WORKSPACE_LIMITS.maxReadChunkBytes);
+    let chunk: Buffer;
+    try {
+      chunk = offset >= size ? Buffer.alloc(0) : readByteRange(scoped.realPath, offset, Math.min(want, size - offset));
+    } catch (err) {
+      return mapFsError(err, `cannot read file: ${scoped.displayPath}`);
+    }
+    return {
+      ok: true,
+      value: {
+        path: scoped.displayPath,
+        kind: 'bytes',
+        size,
+        mtimeMs,
+        mime: mimeForPath(scoped.displayPath),
+        offset,
+        base64: chunk.toString('base64'),
+        eof: offset + chunk.length >= size,
+        ...(secret ? { secret: true as const } : {}),
+      },
+    };
   }
   if (size > WORKSPACE_LIMITS.maxTextFileBytes) {
     return {
@@ -1734,7 +1812,7 @@ export function sanitizeFsListAnswer(
 
 export function sanitizeFsReadAnswer(
   raw: unknown,
-  opts: { path: string; cwd?: string; extraDirs?: readonly string[]; allowSecrets?: boolean; maxLines?: number; maxBytes?: number },
+  opts: { path: string; cwd?: string; extraDirs?: readonly string[]; allowSecrets?: boolean; maxLines?: number; maxBytes?: number; as?: 'bytes'; offset?: number },
 ): SessionFsReadAnswer {
   const r = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
   const expectedRel = safeRelPath(opts.path, opts.cwd, opts.extraDirs);
@@ -1752,10 +1830,36 @@ export function sanitizeFsReadAnswer(
   if (r.kind === 'secret' || (secret && opts.allowSecrets !== true)) {
     return { path: displayPath, kind: 'secret', size, mtimeMs, secret: true };
   }
+  if (opts.as === 'bytes' && r.kind === 'bytes') {
+    const pathBad =
+      (r.path !== undefined && remotePath === undefined) ||
+      (expectedRel !== undefined && remotePath !== undefined && remotePath !== expectedRel) ||
+      !remotePath;
+    if (size > WORKSPACE_LIMITS.maxByteFileBytes) {
+      return { path: displayPath, kind: 'oversized', size, mtimeMs, maxBytes: WORKSPACE_LIMITS.maxByteFileBytes };
+    }
+    const want = clampInt(opts.maxBytes, WORKSPACE_LIMITS.defaultReadChunkBytes, 1, WORKSPACE_LIMITS.maxReadChunkBytes);
+    const reqOffset = clampInt(opts.offset, 0, 0, Number.MAX_SAFE_INTEGER);
+    const b64 = typeof r.base64 === 'string' ? r.base64 : '';
+    const validB64 =
+      b64.length <= Math.ceil(WORKSPACE_LIMITS.maxReadChunkBytes / 3) * 4 && /^[A-Za-z0-9+/]*={0,2}$/.test(b64) && b64.length % 4 === 0;
+    const chunk = pathBad || !validB64 || safeNonNeg(r.offset) !== reqOffset ? Buffer.alloc(0) : Buffer.from(b64, 'base64').subarray(0, want);
+    return {
+      path: displayPath,
+      kind: 'bytes',
+      size,
+      mtimeMs,
+      mime: mimeForPath(displayPath),
+      offset: reqOffset,
+      base64: chunk.toString('base64'),
+      eof: reqOffset + chunk.length >= size,
+      ...(secret ? { secret: true as const } : {}),
+    };
+  }
   if (r.kind === 'binary') {
     return { path: displayPath, kind: 'binary', size, mtimeMs };
   }
-  if (r.kind === 'oversized' || size > WORKSPACE_LIMITS.maxTextFileBytes) {
+  if (r.kind === 'oversized' || (opts.as !== 'bytes' && size > WORKSPACE_LIMITS.maxTextFileBytes)) {
     return {
       path: displayPath,
       kind: 'oversized',

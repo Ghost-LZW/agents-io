@@ -30,6 +30,10 @@ export const WORKSPACE_LIMITS = {
   defaultReadBytes: 64 * 1024,
   maxReadBytes: 256 * 1024,
   maxTextFileBytes: 4 * 1024 * 1024,
+  // Raw byte reads (`session.fs.read` with `as: 'bytes'`): one chunk <= 1 MiB (base64 ~1.4 MiB, under maxFrame), any file <= 32 MiB.
+  defaultReadChunkBytes: 1024 * 1024,
+  maxReadChunkBytes: 1024 * 1024,
+  maxByteFileBytes: 32 * 1024 * 1024,
 
   // File finding (`session.fs.find`)
   defaultFindLimit: 100,

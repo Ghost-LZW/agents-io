@@ -378,7 +378,7 @@ const KERNEL_HELLO = [
   'session.state', 'reach.tell', 'reach.listen', 'reach.listen.line', 'reach.rules', 'session.diff',
   'session.files', 'dispatches', 'session.item.diff', 'session.item.full', 'session.item.children',
   'item.subagent', 'session.diff.outside', 'requests.list', 'requests.waiting', 'requests.appointed',
-  'session.git', 'session.fs', 'feed.turns', 'feed.deliveries', 'remote.respond', 'agent.rpc', 'timers.wake',
+  'session.git', 'session.fs', 'session.fs.bytes', 'feed.turns', 'feed.deliveries', 'remote.respond', 'agent.rpc', 'timers.wake',
   'io.rules', 'io.rules.pause', 'machine.state', 'agents.list', 'io.items', 'sessions.filtered', 'turn.end', 'turn.not_started', 'notice.blocked', 'client.keys',
 ];
 
@@ -400,7 +400,7 @@ describe('modules in the daemon (lifecycle steps 2-4)', () => {
       'session.context.limit', 'session.state', 'reach.tell', 'reach.listen', 'reach.listen.line', 'reach.rules',
       'session.diff', 'session.files', 'dispatches', 'session.item.diff', 'session.item.full',
       'session.item.children', 'item.subagent', 'session.diff.outside', 'requests.list', 'requests.waiting',
-      'requests.appointed', 'session.git', 'session.fs', 'feed.turns', 'feed.deliveries', 'remote.respond',
+      'requests.appointed', 'session.git', 'session.fs', 'session.fs.bytes', 'feed.turns', 'feed.deliveries', 'remote.respond',
       'agent.rpc', 'timers.wake', 'io.rules', 'io.rules.pause', 'machine.state', 'agents.list', 'io.items', 'sessions.filtered', 'turn.end',
       'turn.not_started', 'notice.blocked', 'client.keys',
     ]);

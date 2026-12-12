@@ -3681,8 +3681,16 @@
           "type": "integer"
         },
         "maxBytes": {
-          "minimum": 1024,
-          "maximum": 262144,
+          "minimum": 1,
+          "maximum": 1048576,
+          "type": "integer"
+        },
+        "as": {
+          "const": "bytes",
+          "type": "string"
+        },
+        "offset": {
+          "minimum": 0,
           "type": "integer"
         }
       }

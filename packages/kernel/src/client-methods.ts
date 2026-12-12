@@ -312,6 +312,8 @@ export async function answerMethod(
         ...(f.startLine !== undefined ? { startLine: f.startLine } : {}),
         ...(f.maxLines !== undefined ? { maxLines: f.maxLines } : {}),
         ...(f.maxBytes !== undefined ? { maxBytes: f.maxBytes } : {}),
+        ...(f.as !== undefined ? { as: f.as } : {}),
+        ...(f.offset !== undefined ? { offset: f.offset } : {}),
       };
       return await host.sessionFsReadQuery(q, origin(f.sessionKey));
     } catch (e) {

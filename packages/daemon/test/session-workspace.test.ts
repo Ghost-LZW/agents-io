@@ -137,6 +137,8 @@ describe('session.git.* and session.fs.* (#SI-10)', () => {
     expect(check(ClientFrame, { v: 1, type: 'session.git.diff', id: '2', sessionKey: 's:1', path: 'src/a.ts', scope: 'staged' })).toBe(true);
     expect(check(ClientFrame, { v: 1, type: 'session.fs.list', id: '3', sessionKey: 's:1', path: 'src', includeIgnored: false })).toBe(true);
     expect(check(ClientFrame, { v: 1, type: 'session.fs.read', id: '4', sessionKey: 's:1', path: 'src/a.ts', startLine: 1, maxLines: 50 })).toBe(true);
+    expect(check(ClientFrame, { v: 1, type: 'session.fs.read', id: '4b', sessionKey: 's:1', path: 'a.png', as: 'bytes', offset: 10, maxBytes: 1024 * 1024 })).toBe(true);
+    expect(check(ClientFrame, { v: 1, type: 'session.fs.read', id: '4c', sessionKey: 's:1', path: 'a.png', as: 'bytes', maxBytes: 1024 * 1024 + 1 })).toBe(false);
     expect(check(ClientFrame, { v: 1, type: 'session.fs.find', id: '5', sessionKey: 's:1', glob: '**/*.ts', maxDepth: 4 })).toBe(true);
 
     // sanitizeGitStatusAnswer drops outside paths, enforces caller limit, drops cursor on host clip, recomputes changed/secret.
@@ -256,6 +258,19 @@ describe('session.git.* and session.fs.* (#SI-10)', () => {
     expect(check(SessionFsReadAnswer, frClip)).toBe(true);
     expect(frClip).toMatchObject({ kind: 'text', startLine: 10, endLine: 11, content: 'a\nb', truncated: true, nextStartLine: 12 });
 
+    // Bytes sanitizer: clamps the chunk, recomputes mime, refuses secrets / foreign paths / bad base64 / oversized.
+    const okB64 = Buffer.from('0123456789').toString('base64');
+    const fb = sanitizeFsReadAnswer(
+      { path: 'a.png', kind: 'bytes', size: 10, mtimeMs: 1, mime: 'text/html', offset: 0, base64: okB64, eof: true },
+      { path: 'a.png', cwd: '/work/repo', as: 'bytes', maxBytes: 4 },
+    );
+    expect(check(SessionFsReadAnswer, fb)).toBe(true);
+    expect(fb).toMatchObject({ kind: 'bytes', mime: 'image/png', base64: Buffer.from('0123').toString('base64'), eof: false });
+    expect(sanitizeFsReadAnswer({ path: 'x.png', kind: 'bytes', size: 10, mtimeMs: 1, offset: 0, base64: okB64 }, { path: 'a.png', cwd: '/work/repo', as: 'bytes' })).toMatchObject({ kind: 'bytes', base64: '' });
+    expect(sanitizeFsReadAnswer({ path: 'a.png', kind: 'bytes', size: 10, mtimeMs: 1, offset: 0, base64: '!!!' }, { path: 'a.png', cwd: '/work/repo', as: 'bytes' })).toMatchObject({ kind: 'bytes', base64: '' });
+    expect(sanitizeFsReadAnswer({ path: '.env', kind: 'bytes', size: 10, mtimeMs: 1, offset: 0, base64: okB64 }, { path: '.env', cwd: '/work/repo', as: 'bytes' })).toEqual({ path: '.env', kind: 'secret', size: 10, mtimeMs: 1, secret: true });
+    expect(sanitizeFsReadAnswer({ path: 'a.png', kind: 'bytes', size: WORKSPACE_LIMITS.maxByteFileBytes + 1, mtimeMs: 1, offset: 0, base64: okB64 }, { path: 'a.png', cwd: '/work/repo', as: 'bytes' })).toMatchObject({ kind: 'oversized' });
+
     const ff = sanitizeFsFindAnswer(
       { path: '.', entries: [{ name: 'x.ts', path: 'src/x.ts', kind: 'file', ignored: false, changed: false }], truncated: false },
       { path: '.', cwd: '/work/repo', changedPaths: new Set(['src/x.ts']) },
@@ -356,6 +371,7 @@ describe('session.git.* and session.fs.* (#SI-10)', () => {
     const features = await client.features();
     expect(features).toContain('session.git');
     expect(features).toContain('session.fs');
+    expect(features).toContain('session.fs.bytes');
 
     // Create a session in the git repo and one in the non-git dir.
     const createdGit = await client.createSession({ opId: 'op-git-1', agent: 'helper' });
@@ -635,6 +651,37 @@ describe('session.git.* and session.fs.* (#SI-10)', () => {
     const rOwnerEnv = await client.sessionFsRead({ sessionKey: key, path: '.env' });
     expect(rOwnerEnv).toMatchObject({ kind: 'text', secret: true, content: 'LOCAL_SECRET=ok' });
 
+    // as: 'bytes': a PNG read in chunks reassembles byte-identical; mime from the extension.
+    const pngBytes = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from(Array.from({ length: 5000 }, (_, i) => (i * 31) & 0xff))]);
+    writeFileSync(join(repo, 'src', 'pic.png'), pngBytes);
+    const parts: Buffer[] = [];
+    let at = 0;
+    for (let i = 0; i < 20; i++) {
+      const c = await client.sessionFsRead({ sessionKey: key, path: 'src/pic.png', as: 'bytes', offset: at, maxBytes: 2048 });
+      expect(check(SessionFsReadAnswer, c)).toBe(true);
+      if (c.kind !== 'bytes') throw new Error(`expected bytes, got ${c.kind}`);
+      expect(c).toMatchObject({ size: pngBytes.length, mime: 'image/png', offset: at });
+      const buf = Buffer.from(c.base64, 'base64');
+      expect(buf.length).toBeLessThanOrEqual(2048);
+      parts.push(buf);
+      at += buf.length;
+      if (c.eof) break;
+    }
+    expect(Buffer.concat(parts).equals(pngBytes)).toBe(true);
+    // Default chunk covers a small file at once; offset past the end is empty with eof.
+    expect(await client.sessionFsRead({ sessionKey: key, path: 'src/pic.png', as: 'bytes' })).toMatchObject({ kind: 'bytes', base64: pngBytes.toString('base64'), eof: true });
+    expect(await client.sessionFsRead({ sessionKey: key, path: 'src/pic.png', as: 'bytes', offset: 999_999 })).toMatchObject({ kind: 'bytes', base64: '', eof: true, offset: 999_999 });
+    // Binary files that text reads refuse are readable as bytes; unknown extension → octet-stream.
+    expect(await client.sessionFsRead({ sessionKey: key, path: 'src/photo.bin', as: 'bytes' })).toMatchObject({ kind: 'bytes', mime: 'application/octet-stream', base64: 'AAECAw==', eof: true });
+    // 4 MiB < size <= 32 MiB is readable as bytes; > 32 MiB is oversized.
+    expect(await client.sessionFsRead({ sessionKey: key, path: 'src/giant.txt', as: 'bytes', maxBytes: 16 })).toMatchObject({ kind: 'bytes', eof: false, mime: 'application/octet-stream' });
+    writeFileSync(join(repo, 'src', 'huge.bin'), Buffer.alloc(WORKSPACE_LIMITS.maxByteFileBytes + 1));
+    expect(await client.sessionFsRead({ sessionKey: key, path: 'src/huge.bin', as: 'bytes' })).toMatchObject({ kind: 'oversized', maxBytes: WORKSPACE_LIMITS.maxByteFileBytes });
+    // Scope still applies to bytes; the local owner sees secret-shaped files as text does.
+    await expect(client.sessionFsRead({ sessionKey: key, path: '../outside/secret.txt', as: 'bytes' })).rejects.toMatchObject({ code: 'outside_scope' });
+    await expect(client.sessionFsRead({ sessionKey: key, path: 'escape-link.txt', as: 'bytes' })).rejects.toMatchObject({ code: 'outside_scope' });
+    expect(await client.sessionFsRead({ sessionKey: key, path: '.env', as: 'bytes' })).toMatchObject({ kind: 'bytes', secret: true, base64: Buffer.from('LOCAL_SECRET=ok\n').toString('base64') });
+
     await expect(client.sessionFsRead({ sessionKey: key, path: 'src' })).rejects.toMatchObject({ code: 'not_a_file' });
     await expect(client.sessionFsRead({ sessionKey: key, path: 'no-such.ts' })).rejects.toMatchObject({ code: 'not_found' });
 
@@ -739,6 +786,13 @@ describe('session.git.* and session.fs.* (#SI-10)', () => {
     const envRead = await ctx.sessions.fsRead!({ sessionKey: key, path: '.env' }, holderOrigin);
     expect(envRead).toMatchObject({ ok: true, value: { kind: 'secret', secret: true } });
     if (envRead.ok) expect('content' in envRead.value).toBe(false);
+
+    const envBytes = await ctx.sessions.fsRead!({ sessionKey: key, path: '.env', as: 'bytes' }, holderOrigin);
+    expect(envBytes).toMatchObject({ ok: true, value: { kind: 'secret', secret: true } });
+    if (envBytes.ok) expect('base64' in envBytes.value).toBe(false);
+    expect(await ctx.sessions.fsRead!({ sessionKey: key, path: 'pub.ts', as: 'bytes' }, backendOrigin)).toMatchObject({ ok: false, code: 'forbidden', detail: { reason: 'backend_key' } });
+    expect(await ctx.sessions.fsRead!({ sessionKey: key, path: 'pub.ts', as: 'bytes' }, outsiderOrigin)).toMatchObject({ ok: false, code: 'forbidden' });
+    expect(await ctx.sessions.fsRead!({ sessionKey: key, path: 'pub.ts', as: 'bytes' }, holderOrigin)).toMatchObject({ ok: true, value: { kind: 'bytes', eof: true } });
 
     const envDiff = await ctx.sessions.gitDiff!({ sessionKey: key, path: '.env' }, holderOrigin);
     expect(envDiff).toMatchObject({ ok: true, value: { isGit: true, secret: true, redacted: 'secret', hunks: [] } });
@@ -939,7 +993,14 @@ function fakeWorkspaceExecutor(opts: {
             Array.isArray(args.changedPaths) ? args.changedPaths.filter((p): p is string => typeof p === 'string') : [],
           );
           if (op === 'workspace.fs.read') {
-            const r = await workspaceFsRead({ cwd, path: String(args.path ?? ''), allowSecrets: false });
+            const r = await workspaceFsRead({
+              cwd,
+              path: String(args.path ?? ''),
+              ...(args.as === 'bytes' ? { as: 'bytes' as const } : {}),
+              ...(typeof args.offset === 'number' ? { offset: args.offset } : {}),
+              ...(typeof args.maxBytes === 'number' ? { maxBytes: args.maxBytes } : {}),
+              allowSecrets: false,
+            });
             if (!r.ok) throw Object.assign(new Error(r.message), { code: r.code });
             return r.value as unknown as Record<string, unknown>;
           }
@@ -1096,6 +1157,24 @@ describe('remote placement and regression cwd resolution (#SI-10)', () => {
     // Every single one of the 7 operations succeeds for the scoped client key against realRemoteRepo.
     const fsRead = await scopedWs.ask({ type: 'session.fs.read', sessionKey: sk, path: 'hello.txt' });
     expect(fsRead).toMatchObject({ ok: true, value: { kind: 'text', path: 'hello.txt', content: 'from remote repo' } });
+
+    // Bytes through the link: sanitized on the host, intact; secret-shaped refused; outside scope refused.
+    const linkBytes = Buffer.from(Array.from({ length: 3000 }, (_, i) => (i * 7) & 0xff));
+    writeFileSync(join(realRemoteRepo, 'pic.png'), linkBytes);
+    writeFileSync(join(realRemoteRepo, '.env'), 'K=v\n');
+    const linkParts: Buffer[] = [];
+    for (let at = 0; ; ) {
+      const c = await scopedWs.ask({ type: 'session.fs.read', sessionKey: sk, path: 'pic.png', as: 'bytes', offset: at, maxBytes: 1024 });
+      expect(c).toMatchObject({ ok: true, value: { kind: 'bytes', size: 3000, mime: 'image/png', offset: at } });
+      const v = c.value as { base64: string; eof: boolean };
+      const b = Buffer.from(v.base64, 'base64');
+      linkParts.push(b);
+      at += b.length;
+      if (v.eof) break;
+    }
+    expect(Buffer.concat(linkParts).equals(linkBytes)).toBe(true);
+    expect(await scopedWs.ask({ type: 'session.fs.read', sessionKey: sk, path: '.env', as: 'bytes' })).toMatchObject({ ok: true, value: { kind: 'secret' } });
+    expect(await scopedWs.ask({ type: 'session.fs.read', sessionKey: sk, path: '../sibling/other.txt', as: 'bytes' })).toMatchObject({ ok: false, error: { code: 'outside_scope' } });
 
     const fsList = await scopedWs.ask({ type: 'session.fs.list', sessionKey: sk });
     expect(fsList).toMatchObject({ ok: true });
