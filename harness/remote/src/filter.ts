@@ -494,9 +494,14 @@ export class LogTurns implements TurnView {
       const b = e.body;
       if (b.t === 'turn.started' || b.t === 'turn.adopted') {
         this.open.add(b.turnId);
-        this.currentTurn = b.turnId;
-        this.currentTurnInputIds = [...b.inputIds];
+        if (!this.done.has(b.turnId) && (this.currentTurn === undefined || this.currentTurn === b.turnId)) {
+          this.currentTurn = b.turnId;
+          this.currentTurnInputIds = [...b.inputIds];
+        }
         if (b.nativeTurnId !== undefined && !b.turnId.startsWith('o:')) this.natives.add(b.nativeTurnId);
+      } else if (b.t === 'session.state' && b.state === 'idle' && (e.turnId === undefined || e.turnId === this.currentTurn)) {
+        this.currentTurn = undefined;
+        this.currentTurnInputIds = undefined;
       } else if (b.t === 'turn.completed') {
         this.done.set(b.turnId, b.status);
         if (this.currentTurn === b.turnId) {

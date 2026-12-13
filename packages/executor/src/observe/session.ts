@@ -609,6 +609,7 @@ export class ObserveSession implements HarnessSession {
       this.input = new PaneInput({
         kind: interactiveKind,
         inputLine: interactiveKind === 'agy' ? agyInputLine : interactiveKind === 'codex' ? codexInputLine : claudeInputLine,
+        rolloutOffset: () => this.tail?.receiptOffset(),
         pane: () => this.inputPane(),
         step: (s) => port.step(s),
         emit: (events) => this.signal(events),
@@ -1017,6 +1018,7 @@ export class ObserveSession implements HarnessSession {
       }
       this.out(e, { turnStart: this.turnStart, n: this.n, ...(this.turnKey ? { turnKey: this.turnKey } : {}) });
     }
+    this.n += this.input?.codexReceiptCursorPadding ?? 0;
     if (this.parser.turnStartPending && (!prevOpen || this.parser.turnId !== prevTurnId)) {
       this.turnStart = l.offset;
       this.turnKey = lineKey;
@@ -1083,7 +1085,8 @@ export class ObserveSession implements HarnessSession {
 
   private declarationNow(): ObserveDeclaration {
     const input = this.input !== undefined && this.inputPane() !== undefined;
-    return declarationOf(this.target, input, input && this.cards !== undefined && this.takesCards(), this.o.attachments?.store.available === true, TYPES_WHILE_WORKING[this.o.kind], paneDriverForScreen(this.o.kind).terminalCaps());
+    const typeAhead = TYPES_WHILE_WORKING[this.o.kind] && (this.o.kind !== 'codex' || (this.parser instanceof CodexTranscriptParser && this.target?.entry.sessionKind !== 'subagent'));
+    return declarationOf(this.target, input, input && this.cards !== undefined && this.takesCards(), this.o.attachments?.store.available === true, typeAhead, paneDriverForScreen(this.o.kind).terminalCaps());
   }
 
   private bound(): HarnessEvent {
@@ -1160,6 +1163,7 @@ export class ObserveSession implements HarnessSession {
   private drain(): void {
     for (;;) {
       const r = this.tail!.poll();
+      if (r.rewritten) this.input?.rolloutRewritten(r.rewritten === 'lost');
       if (r.rewritten === 'lost') {
         // Read again with a fresh parser: ids are deterministic, and the cross-turn `sent` set suppresses
         // everything already emitted. Prefer relocating `this.turnKey` (or its agy step prefix) so a

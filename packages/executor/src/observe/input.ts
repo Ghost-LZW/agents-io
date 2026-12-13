@@ -4,6 +4,7 @@ import { safeAttachmentLabel, safeAttachmentMime, type ContentBlock, type Harnes
 import { ensurePrivateDirectory } from '../blobs.js';
 import type { PaneControlCommands } from '../pane/drivers.js';
 import { claudeInputLine, type ClaudeInputLine } from './parse-claude.js';
+import { codexDigest, codexInputLine, CodexReceipts } from './parse-codex.js';
 import type { InputPane } from './pane.js';
 import { boxHolds, isCollapsed, isFeedbackPrompt, readScreen, SCREEN_LINES, typeableBox, TYPES_WHILE_WORKING, type PaneScreen, type ScreenKind } from './screen.js';
 
@@ -62,9 +63,24 @@ export type InputResState = 'accepted' | 'unconfirmed' | 'blocked' | 'failed' | 
 
 /** A step journaled before its bytes (fsync). */
 export type InputStep =
-  | { step: 'intent'; turnId: string; fp: string; offset: number; inputIds: string[]; nativeId?: string; slash?: string }
+  | { step: 'intent'; turnId: string; fp: string; offset: number; inputIds: string[]; nativeId?: string; slash?: string; steer?: CodexSteer }
   | { step: 'pasted'; turnId: string }
-  | { step: 'entered'; turnId: string; n: number };
+  | { step: 'entered'; turnId: string; n: number; offset?: number };
+
+interface CodexSteer {
+  turn: string;
+  digest: string;
+  deadline?: number;
+}
+
+const CODEX_STEER_BUDGET_MS = 9 * 60_000;
+const CODEX_CONSUMED_NOTICE_END_SLOTS = 3;
+
+function matchesSteer(steer: CodexSteer, offset: number, receipt: ReturnType<CodexReceipts['read']>): boolean {
+  if (!receipt || receipt.digest !== steer.digest) return false;
+  if (!receipt.opening) return receipt.turn === steer.turn && receipt.startedAt < offset;
+  return receipt.startedAt >= offset && receipt.turn !== steer.turn && (receipt.previous === undefined || receipt.previous === steer.turn);
+}
 
 /** A receipt's or a delivery's result: journaled right after the event it rides on (`native.input`). */
 export interface InputRes {
@@ -86,6 +102,7 @@ export interface InputState {
   nativeId?: string;
   slash?: string;
   step: 'intent' | 'pasted' | 'entered';
+  steer?: CodexSteer;
   res?: { state: InputResState; nativeTurn?: string; slash?: boolean };
 }
 
@@ -187,6 +204,7 @@ export interface PaneInputOptions {
   controls?: PaneControlCommands;
   /** Reads what its transcript holds now (a control command's receipt is looked for there). */
   drain?: () => void;
+  rolloutOffset?: () => number | undefined;
 }
 
 /**
@@ -297,6 +315,7 @@ export async function checkPaneIdleEmpty(
     }
   }
   if (raw === undefined) return { why: `${pane.where()}: herdr did not show its screen` };
+  if (kind === 'codex' && st === 'working' && sc.kind === 'idle') return { why: `${pane.where()}: it is working without a confirmed working composer` };
   if (sc.kind === 'dialog') return { why: `${pane.where()}: ${sc.nav ? 'its own menu or side pane is open in its terminal (close it there)' : 'it is asking a question in its terminal'}` };
   // Working: typed only where its terminal takes input then, into the box it shows, with no menu or question (IN-11).
   const box = sc.kind === 'working' && opts.working ? typeableBox(kind, raw) : sc.kind === 'idle' ? sc : undefined;
@@ -468,6 +487,9 @@ interface Delivery {
   done: boolean;
   /** Typed while the agent worked (IN-11): its terminal's own queue line (`enqueued`) is a receipt too. */
   busy?: boolean;
+  steer?: CodexSteer;
+  entered?: boolean;
+  steerBoundary?: boolean;
   wake?: () => void;
 }
 
@@ -484,6 +506,8 @@ const ev = (body: HarnessEvent['body'], turnId?: string, extra: Partial<HarnessE
 const withRes = (e: HarnessEvent, res: InputRes): HarnessEvent => ({ ...e, native: { ...((e.native as Record<string, unknown> | undefined) ?? {}), input: res } });
 
 export class PaneInput {
+  private codex: CodexReceipts | undefined;
+  codexReceiptCursorPadding = 0;
   private readonly kind: ScreenKind;
   private readonly inputLine: (value: unknown) => ClaudeInputLine | undefined;
   private readonly pace: InputPace;
@@ -517,13 +541,21 @@ export class PaneInput {
 
   constructor(private readonly o: PaneInputOptions) {
     this.kind = o.kind ?? 'claude-code';
-    this.inputLine = o.inputLine ?? claudeInputLine;
+    if (this.kind === 'codex') this.codex = new CodexReceipts();
+    this.inputLine = o.inputLine ?? (this.codex ? codexInputLine : claudeInputLine);
     this.pace = { ...INPUT_PACE, ...o.pace };
   }
 
   /** A delivery is in flight (the session reads its transcript at its running pace then). */
   get busy(): boolean {
     return (this.delivery !== undefined && !this.delivery.done) || this.awaitTurn !== undefined;
+  }
+
+  rolloutRewritten(lost: boolean): void {
+    if (!this.codex) return;
+    if (lost) this.codex = new CodexReceipts();
+    const delivery = this.delivery;
+    if (delivery?.steer && !delivery.done) this.settle(delivery, 'unconfirmed', 'ambiguous', 'delivery_unconfirmed', 'the rollout changed while delivering the message; it is not sent again');
   }
 
   /** The host turn a native turn became, if it did. */
@@ -557,6 +589,10 @@ export class PaneInput {
       // `intent` too: a crash between the paste and its `pasted` record leaves only the intent.
       if (s.step !== 'entered') this.staleFp = s.fp;
       const d: Delivery = { turnId: s.turnId, inputIds: s.inputIds, fp: s.fp, ...(s.slash !== undefined ? { slash: s.slash } : {}), offset: s.offset, found: false, done: false };
+      if (s.steer) {
+        d.steer = s.steer;
+        d.entered = s.step === 'entered';
+      }
       this.delivery = d;
       void this.resumed(d, s.step).catch((e: unknown) => this.o.log?.('error', `input ${s.turnId}: ${e instanceof Error ? e.message : String(e)}`));
     }
@@ -578,7 +614,9 @@ export class PaneInput {
     if (this.closed) throw coded('input_unavailable', `the session closed before the message was typed into ${pane.where()}; nothing was typed`);
     const began = Date.now();
     // A message (never a command: it would wait in its terminal's queue as text) may go in while the agent works, where its terminal takes that (IN-11).
-    const check = await this.checkScreen(pane, { interactive: true, began, working: TYPES_WHILE_WORKING[this.kind] && slashOf(text) === undefined });
+    const active = this.codex?.active;
+    const working = this.codex ? active !== undefined && !text.startsWith('/') : TYPES_WHILE_WORKING[this.kind] && slashOf(text) === undefined;
+    const check = await this.checkScreen(pane, { interactive: true, began, working });
     if (this.closed) throw coded('input_unavailable', `the session closed before the message was typed into ${pane.where()}; nothing was typed`);
     const why = check?.why ?? ((await pane.holds()) ? undefined : `${pane.where()}: it no longer holds the agent this session follows`);
     if (this.closed) throw coded('input_unavailable', `the session closed before the message was typed into ${pane.where()}; nothing was typed`);
@@ -602,10 +640,16 @@ export class PaneInput {
     const slash = slashOf(text);
     const inputIds = inputs.map((i) => i.inputId);
     const nativeId = this.o.nativeId?.();
+    if (this.codex && (this.codex.active !== active || (active && !check?.busy))) {
+      this.armReady();
+      throw coded('agent_blocked', `${pane.where()}: its working composer or turn changed; nothing was typed`);
+    }
+    const steer = active ? { turn: active, digest: codexDigest(text), deadline: began + CODEX_STEER_BUDGET_MS } : undefined;
     // Step 3: on disk before any byte reaches the pane (OV-4).
-    this.o.step({ step: 'intent', turnId, fp, offset, inputIds, ...(nativeId !== undefined ? { nativeId } : {}), ...(slash !== undefined ? { slash } : {}) });
+    this.o.step({ step: 'intent', turnId, fp, offset, inputIds, ...(steer ? { steer } : {}), ...(nativeId !== undefined ? { nativeId } : {}), ...(slash !== undefined ? { slash } : {}) });
     late();
     const d: Delivery = { turnId, inputIds, text, fp, ...(slash !== undefined ? { slash } : {}), offset, found: false, done: false, ...(check?.busy ? { busy: true } : {}) };
+    if (steer) d.steer = steer;
     this.delivery = d;
     this.ready = undefined;
     this.staleFp = undefined;
@@ -769,7 +813,7 @@ export class PaneInput {
 
   /** The box `d`'s text may be in and entered from: the idle box; for a message, also a working one where its terminal takes that (IN-11). */
   private boxOf(raw: string, d: Delivery): Extract<PaneScreen, { kind: 'idle' }> | undefined {
-    if (d.slash === undefined) return typeableBox(this.kind, raw);
+    if (d.slash === undefined && (!this.codex || d.steer)) return typeableBox(this.kind, raw);
     const sc = readScreen(this.kind, raw);
     return sc.kind === 'idle' ? sc : undefined;
   }
@@ -798,6 +842,7 @@ export class PaneInput {
       return this.settle(d, 'blocked', 'failed', 'agent_blocked', `our message was pasted into ${pane.where()} but not sent: ${why}; our text is in its input box: press Enter there or clear it`);
     }
     if (!(await this.enter(d, pane, 1))) return;
+    if (d.steer) return;
     if (await this.waitFound(d, this.pace.receiptMs)) return;
     // Step 7: one more Enter only while exactly our text is in the box and no dialog shows.
     const again = await pane.read(SCREEN_LINES);
@@ -817,6 +862,8 @@ export class PaneInput {
    * delivery ended here (not sent, our text in the box) or meanwhile.
    */
   private async enter(d: Delivery, pane: InputPane, n: number): Promise<boolean> {
+    const status = d.steer ? await pane.status() : undefined;
+    const screen = d.steer ? await pane.read(SCREEN_LINES) : undefined;
     const holds = await pane.holds();
     if (d.found || d.done || this.closed) return false;
     if (!holds) {
@@ -824,18 +871,50 @@ export class PaneInput {
       return false;
     }
     try {
-      this.o.step({ step: 'entered', turnId: d.turnId, n });
+      if (d.steer) {
+        this.o.drain?.();
+        if (d.done || this.closed) return false;
+        const box = screen === undefined ? undefined : this.boxOf(screen, d);
+        if (status === 'blocked' || !box || !boxHolds(box.box, d.text!) || !this.codex?.canSubmit(d.steer.turn)) throw new Error('the working composer or turn changed');
+        if (this.codex.active && readScreen('codex', screen!).kind !== 'working') throw new Error('the working composer disappeared');
+        if (this.o.rolloutOffset) {
+          const offset = this.o.rolloutOffset();
+          if (offset === undefined || offset < d.offset) throw new Error('the rollout changed');
+          d.offset = offset;
+        }
+      }
+      this.o.step({ step: 'entered', turnId: d.turnId, n, ...(d.steer ? { offset: d.offset } : {}) });
+      d.entered = true;
     } catch (e) {
       this.staleFp = d.fp;
       this.settle(d, 'blocked', 'failed', 'agent_blocked', `our message was pasted into ${pane.where()} but not sent (${e instanceof Error ? e.message : String(e)}); our text is in its input box: press Enter there or clear it`);
       return false;
     }
+    if (d.steer) this.watchSteer(d);
     await pane.enter();
     return true;
   }
 
+  private watchSteer(delivery: Delivery): void {
+    const steer = delivery.steer!;
+    const remaining = () => Math.max(0, (steer.deadline ?? 0) - Date.now());
+    const active = () => !delivery.steerBoundary && this.codex?.active === steer.turn;
+    const grace = delivery.text === undefined ? this.pace.resumeMs : this.pace.receiptMs;
+    const delay = steer.deadline === undefined ? grace : active() ? remaining() : Math.min(grace, remaining());
+    delivery.wake?.();
+    const timer = setTimeout(() => {
+      if (active() && remaining() > 0) return this.watchSteer(delivery);
+      this.settle(delivery, 'unconfirmed', 'ambiguous', 'delivery_unconfirmed', 'the Codex rollout never confirmed the message; it is not sent again');
+    }, delay);
+    delivery.wake = () => {
+      clearTimeout(timer);
+      delivery.wake = undefined;
+    };
+  }
+
   /** A delivery an earlier process journaled without a result: only its receipt is looked for. */
   private async resumed(d: Delivery, step: InputState['step']): Promise<void> {
+    if (d.steer && d.entered) return this.watchSteer(d);
     if (await this.waitFound(d, this.pace.resumeMs)) return;
     if (d.found || d.done || this.closed) return;
     const where = this.o.pane()?.where() ?? 'its terminal';
@@ -887,8 +966,9 @@ export class PaneInput {
    */
   lineEvents(value: unknown, offset: number, parsed: HarnessEvent[]): HarnessEvent[] {
     const d = this.delivery;
-    const watching = d !== undefined && !d.done && !d.found && offset >= d.offset;
-    const il = watching || this.awaitTurn || this.control ? this.inputLine(value) : undefined;
+    const watching = d !== undefined && !d.done && !d.found && offset >= d.offset && (!d.steer || d.entered);
+    const il = watching || this.awaitTurn || this.control || this.codex ? this.inputLine(value) : undefined;
+    const receipt = this.codex?.read(value, offset, parsed, il);
     // A control command's receipt (`applyRun`): its record, then its output.
     if (this.control && il?.k === 'command' && il.name === this.control.slash) this.control.sawCommand = true;
     else if (this.control && il?.k === 'stdout') this.control.sawStdout = true;
@@ -899,7 +979,11 @@ export class PaneInput {
     if (watching && il) {
       // Typed while it worked (IN-11): its terminal putting the message in its own queue is a receipt too, the first of the lines it writes.
       const text = il.k === 'prompt' || il.k === 'queued' || (il.k === 'enqueued' && d.busy === true) ? il.text : undefined;
-      const hit = d.slash !== undefined ? (il.k === 'command' && il.name === d.slash) || (d.slash === '/compact' && il.k === 'compact') : text !== undefined && fingerprint(text).startsWith(d.fp);
+      const hit = d.steer
+        ? matchesSteer(d.steer, d.offset, receipt)
+        : d.slash !== undefined
+          ? (il.k === 'command' && il.name === d.slash) || (d.slash === '/compact' && il.k === 'compact')
+          : text !== undefined && fingerprint(text).startsWith(d.fp);
       if (hit) {
         d.found = true;
         d.wake?.();
@@ -912,9 +996,10 @@ export class PaneInput {
           this.map.set(opened.body.turnId, { host: d.turnId, inputIds: d.inputIds, consumed: false });
           res = { step: 'res', turnId: d.turnId, state: 'accepted', nativeTurn: opened.body.turnId };
         } else {
+          if (d.steer) parsed = parsed.filter(event => event.body.t !== 'item.completed' || event.body.item.type !== 'user_message');
           // Taken into a turn already running in the terminal (`queued_command`, the edge of §5.3), or put in the
           // terminal's own queue while it worked (`enqueued`, IN-11): the host turn ends here.
-          const running = parsed.find((e) => e.turnId !== undefined)?.turnId;
+          const running = d.steer?.turn ?? parsed.find(event => event.turnId !== undefined)?.turnId;
           const r: InputRes = { step: 'res', turnId: d.turnId, state: 'done' };
           const said = il.k === 'enqueued' ? 'queued in the terminal while it worked: the agent takes it at its next step; its answer is there' : `taken into turn ${running ?? 'already running'} in the terminal; its answer is there`;
           after = [
@@ -924,6 +1009,14 @@ export class PaneInput {
           ];
         }
         d.done = true;
+      }
+    }
+    if (watching && d.steer && !d.done && this.codex?.active !== d.steer.turn) {
+      if (this.codex?.active) {
+        this.settle(d, 'unconfirmed', 'ambiguous', 'delivery_unconfirmed', 'another turn opened without the message; it is not sent again');
+      } else if (!d.steerBoundary) {
+        d.steerBoundary = true;
+        this.watchSteer(d);
       }
     }
     for (const e of parsed) {
@@ -964,6 +1057,7 @@ export class PaneInput {
       const i = out.length - 1;
       if (i >= 0) out[i] = withRes(out[i]!, res);
     }
+    this.codexReceiptCursorPadding = receipt ? Math.max(0, CODEX_CONSUMED_NOTICE_END_SLOTS - out.length) : 0;
     return out;
   }
 
@@ -1015,6 +1109,7 @@ export class PaneInput {
   close(): void {
     this.closed = true;
     this.ready = undefined;
+    if (this.delivery?.steer && !this.delivery.done) this.settle(this.delivery, 'unconfirmed', 'ambiguous', 'delivery_unconfirmed', 'the session closed before Codex confirmed the message; it is not sent again');
     this.delivery?.wake?.();
   }
 

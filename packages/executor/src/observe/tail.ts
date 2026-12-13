@@ -57,6 +57,12 @@ export class JsonlTail {
   offset: number;
   /** The size the last read went up to (an unfinished line below it is not read again until the file grows). */
   private readTo = -1;
+
+  receiptOffset(): number | undefined {
+    const info = statSync(this.path);
+    if (this.seek !== undefined || this.fileId !== `${info.dev}:${info.ino}` || info.size < this.offset) return undefined;
+    return info.size;
+  }
   /** The key of the last line read. */
   lastKey: string | undefined;
   /** Inside a line longer than `maxLine`: skip to its end. */

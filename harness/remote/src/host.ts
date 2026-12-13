@@ -613,16 +613,8 @@ export class ExecutorHost {
 
   adoptOpenTurn(r: Route): void {
     if (!this.turnView && !this.events) return;
-    let open: { turnId: string; inputIds: string[] } | undefined;
-    if (this.turnView) {
-      open = this.turnView(r.sessionKey).openTurn();
-    } else {
-      for (const e of this.events!(r.sessionKey, 0)) {
-        const b = e.body;
-        if (b.t === 'turn.started' || b.t === 'turn.adopted') open = { turnId: b.turnId, inputIds: [...b.inputIds] };
-        else if (b.t === 'turn.completed' && open?.turnId === b.turnId) open = undefined;
-      }
-    }
+    const turns = this.turnView?.(r.sessionKey) ?? new LogTurns(this.events!, r.sessionKey).refresh();
+    const open = turns.openTurn();
     if (!open || this.adopted.has(`${r.bid}:${open.turnId}`)) return;
     const row = this.db
       .prepare("SELECT state FROM module_executors_outbox WHERE bid = ? AND op = 'startTurn' AND turn_id = ? AND state IN ('queued', 'sent', 'accepted')")

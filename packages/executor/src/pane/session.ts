@@ -43,7 +43,7 @@ import { herdrPane, type InputPane } from '../observe/pane.js';
 import { SubagentWatch } from '../observe/subagents.js';
 import { ScreenWatch } from '../observe/watch.js';
 import { ConversationCheck, endConversation, type ConversationEnd } from '../observe/conversation.js';
-import { claudeInputLine, onceKey } from '../observe/parse-claude.js';
+import { claudeInputLine, ClaudeTranscriptParser, onceKey } from '../observe/parse-claude.js';
 import { OBSERVE_CAPS, primeClaude, resolveReopenStart, type InputOption, type ObsCursor } from '../observe/session.js';
 import { findOpening, JsonlTail, type TailLine } from '../observe/tail.js';
 import { PANE_PROMPT_MAX, type PaneCommand } from './command.js';
@@ -754,6 +754,7 @@ export class PaneSession implements HarnessSession {
     this.input = new PaneInput({
       kind: this.kind,
       inputLine: initReader.inputLine,
+      rolloutOffset: () => this.tail?.receiptOffset(),
       pane: paneNow,
       step: (st) => port!.step(st),
       emit: (events) => this.signal(events),
@@ -1325,6 +1326,7 @@ export class PaneSession implements HarnessSession {
       }
       this.out(e, { turnStart: this.turnStart, n: this.n, ...(this.turnKey ? { turnKey: this.turnKey } : {}) });
     }
+    this.n += this.input.codexReceiptCursorPadding;
     if (parser.turnStartPending && (!prevOpen || parser.turnId !== prevTurnId)) {
       this.turnStart = l.offset;
       this.turnKey = lineKey;
@@ -1354,7 +1356,7 @@ export class PaneSession implements HarnessSession {
       // What typed input stages (as for an observed session): none without a store or session files.
       attachments: input && this.o.deps.blobs?.available === true && this.o.deps.sessionFiles !== undefined ? [...STAGED_KINDS] : [],
       // Its terminal takes a message while the agent works (IN-11): the lane types at once instead of holding it.
-      ...(input && TYPES_WHILE_WORKING[this.kind] ? { typeAhead: true } : {}),
+      ...(input && TYPES_WHILE_WORKING[this.kind] && (this.kind !== 'codex' || (pane && this.parser instanceof CodexTranscriptParser)) ? { typeAhead: true } : {}),
       ...(pane ? { pane } : {}),
       // Started by agents-io in its tab; one another hand started says no origin (step 1c).
       ...(hand ? {} : { origin: 'pane' as const }),
@@ -1664,8 +1666,11 @@ export class PaneSession implements HarnessSession {
         break;
       }
       const dueHerdr = Date.now() - lastHerdr >= pace.herdrMs;
+      let idleFailureId: string | undefined;
       if (this.uuid === undefined || this.driver.preassignsId || dueHerdr) {
+        const candidate = this.parser instanceof ClaudeTranscriptParser ? this.parser.idleFailureId : undefined;
         const proof = await this.refreshProof().catch(() => undefined);
+        if (proof?.status === 'idle' && proof.nativeId === this.uuid) idleFailureId = candidate;
         if (this.closing || this.done) break;
         // Which conversation it holds (decision 68: the rule a followed terminal's session follows): a proved other one ends this session.
         const held = this.uuid === undefined ? 'wait' : this.conversation.look(this.uuid, { ...(proof?.nativeId !== undefined ? { nativeId: proof.nativeId } : {}), bound: proof?.nativeId !== undefined, transient: proof?.nativeId === undefined });
@@ -1695,6 +1700,7 @@ export class PaneSession implements HarnessSession {
       await this.input.poll();
       const activeTurn = this.parser?.turnOpen === true || this.input.busy || this.lastStatus === 'busy';
       await this.watch.poll(activeTurn, this.herdrBlocked);
+      if (idleFailureId && this.lastStatus === 'idle') await this.confirmIdleFailure(idleFailureId);
       if (Date.now() - lastMove >= pace.moveMs) {
         lastMove = Date.now();
         await this.followMove();
@@ -1753,10 +1759,19 @@ export class PaneSession implements HarnessSession {
     this.bound();
   }
 
+  private async confirmIdleFailure(failureId: string): Promise<void> {
+    if (this.herdrBlocked || this.watch.blocked || this.cards.busy || this.cards.hasCandidate || this.cards.hasUnrecognizedDialog) return;
+    const screen = await this.o.deps.herdr.read(this.server, this.paneId);
+    if (this.closing || this.done || !screen || readScreen(this.kind, screen).kind !== 'idle') return;
+    this.drain();
+    if (this.parser instanceof ClaudeTranscriptParser) this.signal(this.parser.confirmIdleFailure(failureId));
+  }
+
   private drain(): void {
     if (!this.tail || !this.parser || !this.reader) return;
     for (;;) {
       const r = this.tail.poll();
+      if (r.rewritten) this.input.rolloutRewritten(r.rewritten === 'lost');
       if (r.rewritten === 'lost') {
         if (this.reader.rewritesInPlace) {
           this.o.deps.log?.('debug', `pane ${this.where}: transcript rewritten in place; re-reading from checkpoint/turn`);

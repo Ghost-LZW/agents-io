@@ -1862,7 +1862,10 @@ export class Journal {
         if (!x) return;
         if (rec.step === 'res') x.res = { state: rec.state, ...(rec.nativeTurn !== undefined ? { nativeTurn: rec.nativeTurn } : {}), ...(rec.slash ? { slash: true } : {}) };
         else if (rec.step === 'pasted' && x.step === 'intent') x.step = 'pasted';
-        else if (rec.step === 'entered') x.step = 'entered';
+        else if (rec.step === 'entered') {
+          x.step = 'entered';
+          if (rec.offset !== undefined) x.offset = rec.offset;
+        }
         return;
       }
     }

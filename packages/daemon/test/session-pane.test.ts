@@ -988,6 +988,23 @@ describe('pane-kinds part 3: event-started pane.default, paneCaps, pending senti
     expect(w.gw.lanes.has(key)).toBe(true);
   });
 
+  it('CLI archive closes a dispatched pane after an idle turn without a session end notice #PL-9 #EX-9', async () => {
+    const box = boxA({ mode: 'input' });
+    const world = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
+    const client = await world.client();
+    const { sessionKey: parent } = await client.createSession({ machine: 'box-a' });
+    const { sessionKey: child } = await client.createSession({ machine: 'box-a', pane: true, input: hi, dispatchedBy: parent });
+    const events = () => world.gw.hub.log.read(child, 0);
+    await until(() => events().some(({ body }) => body.t === 'turn.completed'));
+    const count = async () => (await client.sessions()).find((session) => session.sessionKey === parent)?.runningChildren;
+    expect(await count()).toBe(1);
+    const result = await cli(['archive', '--socket', world.config.socketPath, child, '--json']);
+    expect(JSON.parse(result.out)).toMatchObject([{ archived: true, close: { state: 'closed' } }]);
+    expect(events().some(({ body }) => body.t === 'notice' && body.code === 'session_ended')).toBe(false);
+    expect((await client.dispatched({ by: parent, active: true })).dispatches).toEqual([]);
+    expect(await count()).toBeUndefined();
+  });
+
   it('the owner can close a stored blank-key pane without opening a lane #SI-13 #PL-9', async () => {
     const box = boxA();
     const world = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });

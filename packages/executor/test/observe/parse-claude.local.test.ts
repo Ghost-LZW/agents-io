@@ -648,6 +648,55 @@ describe('Claude Code transcript parser (observe-only §4.3)', () => {
   });
 });
 
+describe('Claude pane API failure evidence', () => {
+  const failure = {
+    type: 'assistant', uuid: 'bad', isApiErrorMessage: true, apiErrorStatus: 400,
+    message: { id: 'bad', model: '<synthetic>', stop_reason: 'stop_sequence', content: [{ type: 'text', text: 'API Error: 400 example' }] },
+  };
+  const answer = { type: 'assistant', uuid: 'answer', message: { id: 'answer', model: 'test', stop_reason: 'end_turn', content: failure.message.content } };
+  function started() {
+    const parser = new ClaudeTranscriptParser({ fileKey: 'test' });
+    parser.line({ type: 'user', uuid: 'prompt', message: { role: 'user', content: 'test' } });
+    return parser;
+  }
+
+  it.each([429, 500, 529, undefined])('does not infer a 400 from text for status %s', status => {
+    const parser = started();
+    parser.line({ ...failure, apiErrorStatus: status });
+    expect(parser.idleFailureId).toBeUndefined();
+    expect(parser.idle()).toEqual([]);
+    parser.line(answer);
+    expect(parser.idle().map(brief)).toContain('turn.completed o:test:prompt completed');
+  });
+
+  it('cancels stale idle evidence on retry or resumed work', () => {
+    const retrying = started();
+    retrying.line({ ...failure, retryable: true });
+    expect(retrying.idleFailureId).toBeUndefined();
+    for (const resumed of [{ type: 'system', subtype: 'api_retry' }, { ...answer, message: { ...answer.message, stop_reason: null } }]) {
+      const parser = started();
+      parser.line(failure);
+      expect(parser.idleFailureId).toBe('bad');
+      expect(parser.idle()).toEqual([]);
+      parser.line(resumed);
+      expect(parser.confirmIdleFailure('bad')).toEqual([]);
+      parser.line(answer);
+      expect(parser.idle().map(brief)).toContain('turn.completed o:test:prompt completed');
+    }
+  });
+
+  it('keeps an open tool and its recoverable error out of idle failure detection', () => {
+    const parser = started();
+    parser.line({ type: 'assistant', uuid: 'call', message: { id: 'call', stop_reason: 'tool_use', content: [{ type: 'tool_use', name: 'Read', id: 'read', input: { file_path: 'missing' } }] } });
+    parser.line(failure);
+    expect(parser.confirmIdleFailure('bad')).toEqual([]);
+    parser.line({ type: 'user', uuid: 'tool', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'read', is_error: true, content: 'API Error: 400' }] } });
+    expect(parser.confirmIdleFailure('bad')).toEqual([]);
+    parser.line(answer);
+    expect(parser.idle().map(brief)).toContain('turn.completed o:test:prompt completed');
+  });
+});
+
 describe('a model set with /model in its terminal is read back from its answer', () => {
   const line = (content: string, uuid: string) => ({ type: 'user', message: { role: 'user', content }, uuid, timestamp: '2026-12-12T00:00:00.000Z', sessionId: 's', cwd: '/home/dev', isSidechain: false });
   it('takes the id Claude Code says it set (also with its window marker and "saved as your default"), never a label with a blank', () => {

@@ -99,8 +99,11 @@ describe('remote instance: away, restart, revoke (host-executor §9.3, §9.4, §
     await enrolled(h1.host);
     const s1 = await harness(h1).open({ sessionKey: KEY, generation: 1, cwd: '/', run: RUN });
     // The lane's durable dispatch: turn.started in the log with the outbox row; then the host stops.
-    log.append(KEY, { ts: 1, turnId: 't1', level: 'primary', audience: 'status', durability: 'durable', body: { t: 'turn.started', turnId: 't1', inputIds: ['in_1'], replyRoute: null, initiator: 'host' } });
+    log.append(KEY, { ts: 10, turnId: 't1', level: 'primary', audience: 'status', durability: 'durable', body: { t: 'turn.started', turnId: 't1', inputIds: ['in_1'], replyRoute: null, initiator: 'host' } });
     (s1 as unknown as { prepareTurn(t: string, i: InputRecord[]): void }).prepareTurn('t1', [input('in_1')]);
+    const older = { turnId: 'o:a', level: 'primary', audience: 'status', durability: 'durable' } as const;
+    log.append(KEY, { ...older, ts: 1, body: { t: 'turn.started', turnId: older.turnId, inputIds: [], replyRoute: null, initiator: 'foreign' } });
+    log.append(KEY, { ...older, ts: 2, body: { t: 'turn.completed', turnId: older.turnId, status: 'completed' } });
     expect(outbox(h1)).toEqual([
       { op: 'open', state: 'queued' },
       { op: 'startTurn', state: 'queued' },

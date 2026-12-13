@@ -847,8 +847,8 @@ describe('typed input into a pane (observe-only §5.3) #OV-4', () => {
 });
 
 describe('a terminal that takes input while it works (observe-only §5.8) #IN-11', () => {
-  it('declared for Claude Code only; the box under its spinner takes a message, never while a menu or question shows #IN-11', () => {
-    expect(TYPES_WHILE_WORKING).toEqual({ 'claude-code': true, codex: false, agy: false });
+  it('declared for Claude Code and Codex; the box under its spinner takes a message, never while a menu or question shows #IN-11', () => {
+    expect(TYPES_WHILE_WORKING).toEqual({ 'claude-code': true, codex: true, agy: false });
     expect(typeableBox('claude-code', screen({ working: true }))).toEqual({ kind: 'idle', box: '' });
     expect(typeableBox('claude-code', screen({ working: true, box: 'a draft' }))).toEqual({ kind: 'idle', box: 'a draft' });
     expect(typeableBox('claude-code', screen({ working: true, dialog: true }))).toBeUndefined();
@@ -933,7 +933,7 @@ describe('a terminal that takes input while it works (observe-only §5.8) #IN-11
     expect(g.s.log).not.toContain('enter');
   });
 
-  it('a harness that does not declare it holds: Codex and agy working are refused, nothing typed; a command never goes in while Claude Code works #IN-11', async () => {
+  it('Codex without an active rollout and agy working are refused, nothing typed; a command never goes in while Claude Code works #IN-11', async () => {
     for (const kind of ['codex', 'agy'] as const) {
       const f = fake({ working: true, status: 'working' }, kind);
       await expect(f.input.start('turn_2', [msg('in_2', 'hi')], 0)).rejects.toMatchObject({ code: 'agent_blocked', message: expect.stringMatching(/it is working/) });

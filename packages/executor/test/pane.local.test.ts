@@ -859,6 +859,44 @@ describe('exit and restarts of a pane-hosted session, step 1c (session-placement
     return { ...t, p, asked, st, uuid, exit };
   }
 
+  it.each([false, true])('ends the mapped Claude turn once on idle after a synthetic 400 without a result (pending question: %s)', async pending => {
+    const pane = await up();
+    const path = join(pane.claudeDir, 'projects', pane.st.cwd.replace(/[^A-Za-z0-9-]/g, '-'), `${pane.uuid}.jsonl`);
+    const append = (line: object) => appendFileSync(path, JSON.stringify({ sessionId: pane.uuid, timestamp: new Date().toISOString(), ...line }) + '\n');
+    const failure = {
+      type: 'assistant', uuid: 'bad-request', isApiErrorMessage: true, apiErrorStatus: 400,
+      message: { id: 'failed', role: 'assistant', model: '<synthetic>', stop_reason: 'stop_sequence', content: [{ type: 'text', text: 'API Error: 400 sensitive-body' }] },
+    };
+    pane.herdr.onEnter = (_pane, text) => {
+      append({ type: 'user', uuid: 'prompt', promptId: 'second', message: { role: 'user', content: text } });
+      append(failure);
+    };
+    expect(await pane.host.cmd(turn(3, 'turn_2', 'try'))).toMatchObject({ ok: true });
+    const events = () => pane.host.evs(B).map(event => event.e).filter(event => event.turnId === 'turn_2');
+    const ends = () => events().filter(event => event.body.t === 'turn.completed');
+    await pane.host.waitFor(() => events().find(event => event.body.t === 'notice'));
+    expect(ends()).toEqual([]);
+    if (pending) pane.herdr.screen = () => menuScreen('question');
+    writeRegistry(pane.claudeDir, pane.st.pid, pane.uuid, pane.st.cwd, 'idle');
+    if (pending) {
+      await pane.host.waitFor(() => events().find(event => event.body.t === 'request.opened'));
+      expect(ends()).toEqual([]);
+      return;
+    }
+    await pane.host.waitFor(() => ends()[0], 2000);
+    append(failure);
+    append({ type: 'system', subtype: 'turn_duration', uuid: 'late' });
+    writeTurn(pane.claudeDir, pane.st.cwd, pane.uuid, 'next', 'done', { n: 3 });
+    await pane.host.waitFor(() => bodies(pane.host).some(body => body.t === 'turn.completed' && body.turnId === `o:p-${pane.uuid.slice(0, 8)}-3`));
+    expect(bodies(pane.host).filter(body => body.t === 'turn.completed')).toMatchObject([
+      { turnId: 'turn_1', status: 'completed' },
+      { turnId: 'turn_2', status: 'failed', error: { code: 'api_error', retryable: false } },
+      { status: 'completed' },
+    ]);
+    expect(ends()).toHaveLength(1);
+    expect(JSON.stringify(events())).not.toContain('sensitive-body');
+  });
+
   it('the agent exited: one notice; the reopen opens no tab (pending); the next message starts it again with --resume <its id> in exactly one new tab, after the held check; its turn is the host turn; a copy of that message opens nothing', async () => {
     const t = await up();
     const closed = await t.exit();
@@ -2013,7 +2051,7 @@ describe('closing what it opened (session-placement §5.7; PL-9 as amended) #PL-
 });
 
 describe('a conversation switch in a Codex tab (decision 68) #PL-9', () => {
-  it('herdr reports another rollout for its pane (/new, /resume): the session ends as a followed terminal\'s does: its open turn interrupted conversation_cleared, the end notice names the new conversation, ended switched; nothing of the new rollout is read', async () => {
+  it.each([false, true])('herdr reports another rollout for its pane (/new, /resume): Codex type-ahead with input=%s leaves the original turn open until conversation_cleared #IN-11', async (writable) => {
     const home = tmp('aio-pane-codex-');
     const dir = join(home, 'sessions', '2026', '12', '11');
     mkdirSync(dir, { recursive: true });
@@ -2044,7 +2082,7 @@ describe('a conversation switch in a Codex tab (decision 68) #PL-9', () => {
       generation: 1,
       cwd: home,
       run: { harness: 'codex', model: '', profile: 'default' },
-      options: { [PANE_OPTION]: { pane: { start: 'turn' }, instance, hooks: { tab: () => undefined, tabDone: () => undefined, launch: () => undefined, ended: (how: string, info: unknown) => void ended.push([how, info]) }, follow: { nativeId: a, pid: process.pid, startSec: 100, server: 'default', pane: 'w1:p2' } } },
+      options: { [PANE_OPTION]: { ...(writable ? { input: { step: () => undefined } } : {}), pane: { start: 'turn' }, instance, hooks: { tab: () => undefined, tabDone: () => undefined, launch: () => undefined, ended: (how: string, info: unknown) => void ended.push([how, info]) }, follow: { nativeId: a, pid: process.pid, startSec: 100, server: 'default', pane: 'w1:p2' } } },
     });
     const got: HarnessEvent['body'][] = [];
     const reading = (async () => {
@@ -2062,6 +2100,18 @@ describe('a conversation switch in a Codex tab (decision 68) #PL-9', () => {
     const ts = new Date().toISOString();
     appendFileSync(pathA, [{ timestamp: ts, type: 'event_msg', payload: { type: 'task_started', turn_id: 'cx_1', turn_attribution: { turn_trigger: 'user' } } }, { timestamp: ts, type: 'event_msg', payload: { type: 'item_completed', turn_id: 'cx_1', item: { type: 'UserMessage', id: 'u_1', content: [{ type: 'text', text: 'by hand' }] } } }].map((l) => JSON.stringify(l)).join('\n') + '\n');
     await until(() => got.find((x) => x.t === 'turn.started'));
+    const bound = got.findLast(event => event.t === 'session.bound');
+    expect(bound?.observe?.typeAhead).toBe(writable ? true : undefined);
+    if (writable) {
+      f.state.screen = pane => `• Working (3s • esc to interrupt)\n› ${f.state.boxes[pane] ?? 'Ask Codex to do anything'}\n  sample-model · ~/workspace`;
+      f.state.onKey = pane => appendFileSync(pathA, JSON.stringify({ type: 'event_msg', payload: { type: 'item_completed', turn_id: 'cx_1', item: { type: 'UserMessage', id: 'u_2', content: [{ type: 'text', text: f.state.boxes[pane] }] } } }) + '\n');
+      await s.startTurn('ahead', [input('in_2', 'Also check this')]);
+      await until(() => got.some(event => event.t === 'turn.completed'));
+      expect(got.filter(event => event.t === 'input.consumed')).toEqual([{ t: 'input.consumed', inputIds: ['in_2'], turnId: 'ahead' }]);
+      expect(got.filter(event => event.t === 'turn.completed')).toEqual([{ t: 'turn.completed', turnId: 'ahead', status: 'completed' }]);
+      expect(got.filter(event => event.t === 'item.completed' && event.item.type === 'user_message')).toHaveLength(1);
+      expect(f.state.keys).toEqual([{ pane: 'w1:p2', keys: ['enter'] }]);
+    }
     // /new: herdr reports the pane's new rollout B, which holds its own turn.
     const pathB = rollout(b);
     appendFileSync(pathB, JSON.stringify({ timestamp: ts, type: 'event_msg', payload: { type: 'item_completed', turn_id: 'cx_9', item: { type: 'AgentMessage', id: 'a_9', phase: 'final_answer', content: [{ type: 'text', text: 'on B' }] } } }) + '\n');

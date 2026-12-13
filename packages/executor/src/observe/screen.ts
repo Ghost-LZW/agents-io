@@ -75,6 +75,7 @@ const AGY_PROMPT_QUESTION =
 const CODEX_PROMPT = /^[›>](?:\s|$)/;
 const CODEX_MENU_LINE = /^[›>]\s*\d+[.)]\s/;
 const CODEX_WORKING = /(?:\besc to interrupt\b|\btab to queue\b)/i;
+const CODEX_QUEUE_TIP = /\bTip:\s+Press\s+tab to queue\b/gi;
 const CODEX_STATUS = /^\s{1,4}\S.*·\s*(?:~\/?|\/|\.\.?\/|\d+%\s*(?:left|context))/i;
 const CODEX_FOOTER = /(?:\?\s+for shortcuts|←\s*for agents|\bf2\s+to view\b|\b\d+%\s*context left\b)/i;
 const CODEX_PLACEHOLDER = /^(?:Ask Codex to do anything|Ask a follow-up question|Explain this codebase|Improve documentation in @\S+|Summarize recent commits|Find and fix a bug in @\S+|Write tests for @\S+|Implement \{feature\})$/i;
@@ -213,13 +214,9 @@ export function readClaudeScreen(text: string): ClaudeScreen {
  *   queued by Claude Code (`queue-operation` `enqueue`) and handed to the model at its next step (an
  *   `attachment` `queued_command` in the running turn), or, when the turn ends first, run as the next
  *   prompt (`promptSource: "queued"`). Each of these lines is a receipt.
- * - `codex`: not declared. Its composer takes a message while it works (Enter puts it into the
- *   running turn, Tab queues it), but its rollout shows such a message without a turn of its own,
- *   which the receipt (the next `task_started`) does not read: a message typed so would end
- *   `delivery_unconfirmed`.
  * - `agy`: not declared. What it does with a message entered while it works is not verified.
  */
-export const TYPES_WHILE_WORKING: Readonly<Record<ScreenKind, boolean>> = { 'claude-code': true, codex: false, agy: false };
+export const TYPES_WHILE_WORKING: Readonly<Record<ScreenKind, boolean>> = { 'claude-code': true, codex: true, agy: false };
 
 /**
  * The input box a message can be typed into now, as an idle verdict (its text, or a dim suggestion):
@@ -230,9 +227,22 @@ export const TYPES_WHILE_WORKING: Readonly<Record<ScreenKind, boolean>> = { 'cla
 export function typeableBox(kind: ScreenKind, text: string): Extract<PaneScreen, { kind: 'idle' }> | undefined {
   const sc = readScreen(kind, text);
   if (sc.kind === 'idle') return sc;
-  // The working box is read with Claude Code's grammar only (the one harness declared above).
-  if (sc.kind !== 'working' || !TYPES_WHILE_WORKING[kind] || kind !== 'claude-code') return undefined;
+  if (sc.kind !== 'working' || !TYPES_WHILE_WORKING[kind]) return undefined;
   const { raw, lines } = tailLines(text);
+  if (kind === 'codex') {
+    if (sideMain(raw, lines) !== undefined) return undefined;
+    const composer = findCodexBox(raw, lines);
+    if (!composer) return undefined;
+    const { start, end } = composer;
+    const nearby = lines.slice(Math.max(0, start - 12));
+    if (nearby.some(row => CODEX_DIALOG_FOOTER.test(row) || CODEX_OVERLAY.test(row) || CODEX_PROMPT_TITLE.test(row.trim()) || CODEX_MENU_LINE.test(row.trim()))) return undefined;
+    const footer = lines.slice(end).filter(row => row.trim() && !RULE.test(row));
+    if (footer.some(row => row.includes('│') || !(CODEX_STATUS.test(row) || CODEX_FOOTER.test(row) || /^\s*tab to queue(?: message)?\s*$/i.test(row)))) return undefined;
+    if (!lines.slice(Math.max(0, start - 12), start).some(row => /\besc to interrupt\b/i.test(row)) && !footer.some(row => /\btab to queue\b/i.test(row))) return undefined;
+    const verdict = idleVerdict(raw.slice(start, end), composer.text, CODEX_PROMPT, '›', CODEX_PLACEHOLDER, false, codexBoxText);
+    return verdict.kind === 'idle' ? verdict : undefined;
+  }
+  if (kind !== 'claude-code') return undefined;
   if (readClaudeMenu(text) !== undefined) return undefined;
   const box = findBox(lines);
   if (!box) return undefined;
@@ -264,6 +274,10 @@ export function readAgyScreen(text: string): PaneScreen {
   return idleVerdict(raw.slice(box.start + 1, box.end), box.text, PROMPT, '>', AGY_PLACEHOLDER, true);
 }
 
+function hasCodexWorking(lines: string[]): boolean {
+  return CODEX_WORKING.test(lines.join('\n').replace(CODEX_QUEUE_TIP, ' '));
+}
+
 /** The screen's verdict (Codex CLI, `codex`). */
 export function readCodexScreen(text: string): PaneScreen {
   const { raw, lines } = tailLines(text);
@@ -278,7 +292,7 @@ export function readCodexScreen(text: string): PaneScreen {
   if (readCodexMenu(text) !== undefined) return { kind: 'dialog' };
   const tail = lines.slice(Math.max(0, lines.length - FOOTER_MAX - 9));
   if (tail.some((l) => CODEX_OVERLAY.test(l))) return tail.some((l) => CODEX_PENDING.test(l)) ? { kind: 'dialog' } : { kind: 'dialog', nav: true };
-  if (tail.some((l) => CODEX_WORKING.test(l))) return { kind: 'working' };
+  if (hasCodexWorking(tail)) return { kind: 'working' };
   const box = findCodexBox(raw, lines);
   const footer = box ? lines.slice(box.end) : tail;
   if (footer.some((l) => CODEX_DIALOG_FOOTER.test(l))) return { kind: 'dialog' };
@@ -569,7 +583,7 @@ interface ScreenGrammar {
   kind: ScreenKind;
   optionRe: RegExp;
   promptLine: RegExp;
-  working?: RegExp;
+  working?: (lines: string[]) => boolean;
   statusLine?: RegExp;
   dialogFooter?: RegExp;
   historyStop?: RegExp;
@@ -591,7 +605,7 @@ const GRAMMARS: Record<ScreenKind, ScreenGrammar> = {
     kind: 'claude-code',
     optionRe: /^(\s*)(❯\s*)?(\d)[.)]\s+(\S.*?)\s*$/,
     promptLine: PROMPT,
-    working: CLAUDE_WORKING,
+    working: (lines) => lines.some(line => CLAUDE_WORKING.test(line)),
     dialogFooter: /\b(?:Esc to cancel|Enter to confirm|Enter to select)\b/i,
     allowRuleBetweenOptions: true,
     fileCue: CLAUDE_FILE,
@@ -631,7 +645,7 @@ const GRAMMARS: Record<ScreenKind, ScreenGrammar> = {
     kind: 'codex',
     optionRe: /^(\s*)([›>❯]\s*)?(\d)[.)]\s+(\S.*?)\s*$/,
     promptLine: CODEX_PROMPT,
-    working: CODEX_WORKING,
+    working: hasCodexWorking,
     statusLine: CODEX_STATUS,
     dialogFooter: CODEX_DIALOG_FOOTER,
     historyStop: CODEX_HISTORY_STOP,
@@ -922,14 +936,14 @@ function readNumberedMenu(raw: string[], lines: string[], grammar: ScreenGrammar
   }
   const rest = below.slice(k).filter((l, j) => l.trim() !== '' && !BORDER.test(raw[last + 1 + k + j]!));
   if (rest.length > 4) return undefined;
-  if (below.some((l, j) => RULE.test(raw[last + 1 + j]!) || grammar.promptLine.test(l) || FOOTER.test(l) || (grammar.statusLine?.test(l) ?? false) || ((grammar.working?.test(l) ?? false) && !(grammar.dialogFooter?.test(l) ?? false)))) return undefined;
+  if (below.some((l, j) => RULE.test(raw[last + 1 + j]!) || grammar.promptLine.test(l) || FOOTER.test(l) || (grammar.statusLine?.test(l) ?? false))) return undefined;
   optsList[optsList.length - 1]!.desc = lastDesc;
 
   const firstOpt = optsList[0]!.i;
   let t = firstOpt - 1;
   while (t >= 0 && lines[t]!.trim() === '') t -= 1;
   if (t < 0 || RULE.test(raw[t]!) || BORDER.test(raw[t]!)) return undefined;
-  if (grammar.working && lines.slice(t).some((l) => grammar.working!.test(l) && !(grammar.dialogFooter?.test(l) ?? false))) return undefined;
+  if (grammar.working?.(lines.slice(t).filter(line => !grammar.dialogFooter?.test(line)))) return undefined;
 
   const { above, ruleAt } = collectAbove(raw, lines, firstOpt, grammar.kind, 20);
   if (!above.length) return undefined;
@@ -1083,7 +1097,7 @@ function readUnnumberedMenu(raw: string[], lines: string[], kind: ScreenKind): P
   if (kind === 'codex') {
     const footerSlice = lines.slice(footerStart);
     if (above.some((l) => CODEX_PICKER_TITLE.test(l) || CODEX_OVERLAY.test(l)) || footerSlice.some((l) => CODEX_OVERLAY.test(l))) return undefined;
-    if (lines.slice(first).some((l) => CODEX_WORKING.test(l) && !CODEX_DIALOG_FOOTER.test(l))) return undefined;
+    if (hasCodexWorking(lines.slice(first).filter(line => !CODEX_DIALOG_FOOTER.test(line)))) return undefined;
   }
 
   let qIdx = above.findLastIndex((l) => l.includes('?') && !/^https?:\/\//i.test(l));
@@ -1152,6 +1166,7 @@ function readContinuePrompt(ansiRaw: string[], raw: string[], lines: string[], k
   }
   if (contIdx < 0 || lines.slice(contIdx + 1).filter((l) => l.trim() !== '').length > 1) return undefined;
   if (findBox(lines) !== undefined || findCodexBox(ansiRaw, raw) !== undefined) return undefined;
+  if (hasCodexWorking(lines)) return undefined;
   if (
     lines.some(
       (l) =>
@@ -1159,7 +1174,6 @@ function readContinuePrompt(ansiRaw: string[], raw: string[], lines: string[], k
         /^\s*[│ ]*[❯›]\s+\S/.test(l) ||
         FOOTER.test(l) ||
         CLAUDE_WORKING.test(l) ||
-        CODEX_WORKING.test(l) ||
         CODEX_STATUS.test(l) ||
         CODEX_FOOTER.test(l) ||
         CODEX_OVERLAY.test(l) ||

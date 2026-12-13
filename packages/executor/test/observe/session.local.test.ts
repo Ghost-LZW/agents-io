@@ -275,6 +275,7 @@ describe('an adopted terminal agent (observe-only §4.6)', () => {
     const s1 = await cxHarness.open({ sessionKey: 'b-cx', generation: 1, cwd: '/', run: cxRun, resume: cxId });
     const evs1 = await collect(s1, completed);
     // Primed turn_context before task_started emitted session.ready before turn.started.
+    expect(evs1.find(event => event.body.t === 'session.bound')?.body).not.toHaveProperty('observe.typeAhead');
     const types1 = evs1.map((e) => e.body.t);
     expect(types1.indexOf('session.ready')).toBeGreaterThan(-1);
     expect(types1.indexOf('session.ready')).toBeLessThan(types1.indexOf('turn.started'));
@@ -578,6 +579,7 @@ describe('an adopted terminal agent (observe-only §4.6)', () => {
           pasted.push(args[3]!);
           const clean = args[3]!.replace(/^\x1b\[200~|\x1b\[201~$/g, '');
           screenText = [`\x1b[1m›\x1b[0m ${clean}`, '  sample-codex-model medium · ~/work/app'].join('\n');
+          if (agentStatus === 'working') screenText = `• Working (2s • esc to interrupt)\n${screenText}`;
           return { ok: true, stdout: '{}' };
         }
         if (args[0] === 'pane' && args[1] === 'send-keys') {
@@ -602,6 +604,8 @@ describe('an adopted terminal agent (observe-only §4.6)', () => {
               '  3. No, and tell Codex what to do differently (esc)',
               '  Press enter to confirm or esc to cancel',
             ].join('\n');
+          } else if (args[3] === 'enter' && pasted.length === 2) {
+            appendFileSync(rollout, JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: 'Check this too' } }) + '\n');
           } else {
             agentStatus = 'working';
             screenText = ['• Working (2s • esc to interrupt)', '› Ask Codex to do anything', '  sample-codex-model · ~/work/app'].join('\n');
@@ -632,7 +636,7 @@ describe('an adopted terminal agent (observe-only §4.6)', () => {
     expect(initial[0]!.body).toMatchObject({
       t: 'session.bound',
       nativeId: cxId,
-      observe: { input: 'pane', answers: 'screen', interrupt: 'keys' },
+      observe: { input: 'pane', answers: 'screen', interrupt: 'keys', typeAhead: true },
     });
 
     // 1. Type a prompt -> receipt matches across task_started + turn_context + UserMessage, maps to host-t1, and opens command approval card!
@@ -646,6 +650,12 @@ describe('an adopted terminal agent (observe-only §4.6)', () => {
     // 2. Answer card -> presses Enter; then interrupt working turn -> presses Escape.
     keysSent.length = 0;
     await s.respond(req.requestId, { kind: 'allow_once' });
+    expect(keysSent).toEqual(['enter']);
+    keysSent.length = 0;
+    await s.startTurn('host-ahead', [{ inputId: 'in2', ts: 2, origin: { kind: 'human', principal: { id: 'owner', labels: ['owner'] }, evidence: 'verified', via: 'local' }, content: [{ type: 'text', text: 'Check this too' }] }], cxRun);
+    const ahead = await collect(s, completed, 2000);
+    expect(ahead.filter(event => event.body.t === 'input.consumed').map(event => event.body)).toEqual([{ t: 'input.consumed', inputIds: ['in2'], turnId: 'host-ahead' }]);
+    expect(ahead.at(-1)?.body).toMatchObject({ t: 'turn.completed', status: 'completed', turnId: 'host-ahead' });
     expect(keysSent).toEqual(['enter']);
     keysSent.length = 0;
     await s.interrupt('host-t1');
@@ -665,6 +675,11 @@ describe('an adopted terminal agent (observe-only §4.6)', () => {
     const afterReopen = await collect(s2, () => false, 200);
     await s2.close('test');
     expect(afterReopen.filter((e) => e.body.t !== 'session.bound')).toEqual([]);
+
+    const resumed = await cxHarness.open({ sessionKey: 'b-cx-cards', generation: 3, cwd: '/', run: cxRun, resume: cxId, options: { [OBSERVE_CURSOR_OPTION]: cursorOf(ahead.at(-1)!), [INPUT_OPTION]: inputOpt } });
+    const remaining = await collect(resumed, completed, 500);
+    await resumed.close('test');
+    expect(remaining.filter(event => event.body.t !== 'session.bound').map(event => event.body.t)).toEqual(['turn.completed']);
   });
 
   it('never declares a live process exited when transiently unlisted while pid:startSec is still in ps, and still exits on PID reuse', async () => {

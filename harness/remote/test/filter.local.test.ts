@@ -31,6 +31,20 @@ const started = (turnId: string, initiator?: 'host' | 'harness') => ({ t: 'turn.
 const completed = (turnId: string, status: 'completed' | 'failed' = 'completed') => ({ t: 'turn.completed' as const, turnId, status });
 
 describe('proxy filter (host-executor §6.7)', () => {
+  it('keeps the open turn during replay and fences a late duplicate after it ends #HX-7', () => {
+    const log = new FakeLog();
+    const turns = new LogTurns(log.events, KEY);
+    log.append(KEY, ev(1, { body: started('b') }).e);
+    log.append(KEY, ev(2, { body: started('a', 'harness') }).e);
+    expect(turns.refresh().activeTurn()).toBe('b');
+    log.append(KEY, ev(3, { body: completed('a') }).e);
+    expect(turns.refresh().settled('a')).toBe('completed');
+    expect(turns.openTurn()?.turnId).toBe('b');
+    log.append(KEY, ev(4, { body: completed('b', 'failed') }).e);
+    expect(turns.refresh().openTurn()).toBeUndefined();
+    expect(filterExecutorEvent(ev(5, { body: started('a', 'harness') }), JID, ctx(log)).event).toBeUndefined();
+  });
+
   it('a passing event (§5.4 eph) is taken only as the session layer keeps passing ones, of an open turn, without native or src', () => {
     const log = new FakeLog();
     log.append(KEY, { ts: 1, level: 'primary', audience: 'status', durability: 'durable', body: started('t1') });

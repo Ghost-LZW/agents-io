@@ -56,7 +56,15 @@ interface DispatchRow {
   outcome_json: string | null;
   created_at: number;
   ended_at: number | null;
+  archived_at?: number | null;
 }
+
+const dispatchView = `(
+  SELECT d.*, d.rowid AS dispatch_order, s.archived_at
+  FROM dispatches d LEFT JOIN session_index s
+    ON d.kind = 'session' AND d.state IN ('active', 'orphaned') AND s.session_key = d.target_session
+)`;
+const activeDispatch = "state IN ('active', 'orphaned') AND archived_at IS NULL";
 
 const isActiveState = (state: string): boolean => state === 'active' || state === 'orphaned';
 
@@ -98,6 +106,7 @@ export function dispatchStateOfRun(status: RunEnded['status']): SettledDispatchS
 
 export class DispatchStore {
   private readonly now: () => number;
+  private readonly view: string;
   private readonly q: Record<
     | 'insert'
     | 'get'
@@ -146,12 +155,15 @@ export class DispatchStore {
     `);
     const cols = (this.db.prepare('PRAGMA table_info(dispatches)').all() as Array<{ name: string }>).map((c) => c.name);
     if (!cols.includes('parent')) this.db.exec('ALTER TABLE dispatches ADD COLUMN parent TEXT');
+    this.view = this.db.prepare("SELECT 1 FROM pragma_table_info('session_index') WHERE name = 'archived_at'").get()
+      ? dispatchView
+      : '(SELECT *, rowid AS dispatch_order, NULL AS archived_at FROM dispatches)';
     this.q = {
       insert: this.db.prepare(
         `INSERT INTO dispatches (id, kind, parent, by_session, by_principal, target_session, run_id, label, wait_id, waiter_json, state, outcome_json, created_at, ended_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL)`,
       ),
-      get: this.db.prepare('SELECT * FROM dispatches WHERE id = ?'),
+      get: this.db.prepare(`SELECT * FROM ${this.view} WHERE id = ?`),
       settleById: this.db.prepare(
         `UPDATE dispatches
          SET state = ?, outcome_json = ?, ended_at = ?
@@ -465,12 +477,12 @@ export class DispatchStore {
       params.push(query.of);
     }
     if (query.active === true || query.orphaned === true) {
-      clauses.push("state IN ('active', 'orphaned')");
+      clauses.push(activeDispatch);
     } else if (query.active === false) {
-      clauses.push("state NOT IN ('active', 'orphaned')");
+      clauses.push(`NOT (${activeDispatch})`);
     }
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
-    const sql = `SELECT * FROM dispatches ${where} ORDER BY created_at DESC, rowid DESC`;
+    const sql = `SELECT * FROM ${this.view} ${where} ORDER BY created_at DESC, dispatch_order DESC`;
     const rows = this.db.prepare(sql).all(...(params as never[])) as unknown as DispatchRow[];
     const limit = Math.max(1, Math.min(query.limit ?? DISPATCH_LIMIT_DEFAULT, DISPATCH_LIMIT_MAX));
     const out: DispatchRecord[] = [];
@@ -499,7 +511,7 @@ export class DispatchStore {
   /** Count active/orphaned dispatches per parent session (split into explicit dispatches vs harness subagents). */
   activeCountsByParent(): Map<string, { explicit: number; subagent: number }> {
     const rows = this.db
-      .prepare("SELECT kind, COALESCE(parent, by_session) AS parent FROM dispatches WHERE state IN ('active', 'orphaned')")
+      .prepare(`SELECT kind, COALESCE(parent, by_session) AS parent FROM ${this.view} WHERE ${activeDispatch}`)
       .all() as Array<{ kind: DispatchKind; parent: string | null }>;
     const out = new Map<string, { explicit: number; subagent: number }>();
     for (const r of rows) {
@@ -537,7 +549,9 @@ function toRecord(
   isSessionEnded?: (sessionKey: string) => boolean,
 ): DispatchRecord {
   const parsedWaiter = parseWaiter(row.waiter_json);
-  const outcome = parseOutcome(row.outcome_json);
+  const archived = row.archived_at != null;
+  const endedAt = row.archived_at ?? row.ended_at;
+  const outcome = archived ? { status: 'archived' } : parseOutcome(row.outcome_json);
   const active = isActiveState(row.state);
 
   let orphaned = false;
@@ -578,10 +592,10 @@ function toRecord(
     },
     ...(waitId !== undefined ? { waitId } : {}),
     waiter,
-    state,
-    orphaned,
+    state: archived ? 'cancelled' : state,
+    orphaned: !archived && orphaned,
     ...(outcome !== undefined ? { outcome } : {}),
     createdAt: row.created_at,
-    ...(row.ended_at !== null ? { endedAt: row.ended_at } : {}),
+    ...(endedAt !== null ? { endedAt } : {}),
   };
 }

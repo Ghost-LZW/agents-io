@@ -240,6 +240,37 @@ describe('Lane: one transaction per event that carries src', () => {
     return { ...r, s: h.session!, turnId: h.session!.starts[0]!.turnId, i };
   }
 
+  it('keeps the dispatched turn active across older turn replay #HX-7', async () => {
+    const { lane, log, hub, s: session, turnId, i: record, events } = await running();
+    const snapshot = () => hub.snapshot('s1');
+    const start = log.laneContext('s1').turnStart;
+    let idle = false;
+    const waiter = lane.whenIdle().then(() => {
+      idle = true;
+    });
+    const replay = { turnId: 'o:a', ts: 1, src: 'j1:b1:1' };
+    session.push({ t: 'turn.started', turnId: replay.turnId, inputIds: [], replyRoute: null, initiator: 'foreign' }, replay);
+    await until(() => bodies(events(), 'turn.started').length === 2);
+    expect(lane.activeTurn()?.turnId).toBe(turnId);
+    expect.soft(snapshot().turn?.turnId).toBe(turnId);
+    session.push({ t: 'text.snapshot', text: 'old', final: true }, { ...replay, audience: 'answer', ts: 2, src: 'j1:b1:2' });
+    session.push({ t: 'turn.completed', turnId: replay.turnId, status: 'completed' }, { ...replay, ts: 3, src: 'j1:b1:3' });
+    session.push({ t: 'input.consumed', turnId, inputIds: [record.inputId] }, { turnId, src: 'j1:b1:4' });
+    session.push({ t: 'text.delta', stream: 'answer', delta: 'new' }, { turnId, audience: 'answer', src: 'j1:b1:5' });
+    session.push({ t: 'item.started', item: { itemId: 'tool', type: 'command', title: 'tool', status: 'running' } }, { turnId, src: 'j1:b1:6' });
+    await until(() => bodies(events(), 'item.started').length === 1);
+    expect(events().filter((event) => event.turnId === replay.turnId).map((event) => event.ts)).toEqual([1, 2, 3]);
+    expect(log.turnStatus('s1', replay.turnId)?.status).toBe('completed');
+    expect.soft(log.laneContext('s1').turnStart).toEqual(start);
+    expect.soft(snapshot()).toMatchObject({ state: 'running', turn: { turnId }, attention: { state: 'working', turnId }, partialText: 'new', activeItems: [{ itemId: 'tool' }] });
+    expect(idle).toBe(false);
+    session.push({ t: 'turn.completed', turnId, status: 'failed' }, { src: 'j1:b1:7' });
+    await waiter;
+    expect(log.laneContext('s1').turnStart).toBeNull();
+    expect(snapshot()).toMatchObject({ state: 'idle', turn: null, attention: { state: 'failed' }, activeItems: [] });
+    expect(lane.activeTurn()).toBeUndefined();
+  });
+
   it('writes src into the event row, the lane-rebuilt turn.completed included #HX-7', async () => {
     const r = await running();
     r.s.q.push(ev({ t: 'item.completed', item: { itemId: 'm1', type: 'agent_message', status: 'completed', title: 'answer' } }, { turnId: r.turnId, src: 'j1:b1:1' }));

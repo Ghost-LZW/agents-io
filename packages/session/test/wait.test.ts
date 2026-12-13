@@ -46,6 +46,37 @@ function world(o: { path?: string; ended?: (k: string) => ChildEnd | undefined; 
 const settle = () => new Promise((r) => setImmediate(r));
 
 describe('wait dispatcher: events from the committed log', () => {
+  it('keeps the input waiter across older turn replay and restart #WN-2', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aio-wait-'));
+    dirs.push(dir);
+    const path = join(dir, 'log.sqlite');
+    const first = world({ path });
+    first.waits.start();
+    expect(first.person('wt_in', { child: 's', until: { inputId: 'in' } }).ok).toBe(true);
+    first.add({ t: 'turn.started', turnId: 'b', inputIds: ['in'], replyRoute: null }, { ts: 10 });
+    first.add({ t: 'input.consumed', turnId: 'b', inputIds: ['in'] }, { ts: 11 });
+    first.turn('a', 'old');
+    await settle();
+    expect(first.feed()).toEqual([]);
+    first.waits.stop();
+    first.log.close();
+    const next = world({ path });
+    next.waits.start();
+    next.add({ t: 'turn.completed', turnId: 'a', status: 'completed' });
+    next.add({ t: 'session.state', state: 'idle' }, { turnId: 'a' });
+    await settle();
+    expect(next.hub.snapshot('s')).toMatchObject({ state: 'running', turn: { turnId: 'b' }, attention: { turnId: 'b' } });
+    next.add({ t: 'headline', text: 'working' });
+    expect(next.hub.snapshot('s').headline).toBe('working');
+    next.add({ t: 'text.snapshot', text: 'new', final: true }, { turnId: 'b', audience: 'answer' });
+    next.add({ t: 'turn.completed', turnId: 'b', status: 'completed' });
+    await settle();
+    expect(next.hub.snapshot('s')).toMatchObject({ turn: null, state: 'idle', attention: { state: 'idle' } });
+    expect(next.feed()).toMatchObject([{ final: true, block: { turnId: 'b', lastText: 'new' } }]);
+    next.waits.stop();
+    next.log.close();
+  });
+
   it('until "turn": the next turn of a session is one notice with its answer, then the wait is done; a repeated turn.completed is not a second #WN-2', async () => {
     const w = world();
     w.waits.start();

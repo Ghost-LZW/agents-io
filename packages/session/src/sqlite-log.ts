@@ -402,6 +402,7 @@ function applyLaneContextEvent(
   ctx: LaneContextSnapshot,
   e: SessionEvent,
   lookup: InputFlagsLookup,
+  activeTurn: string | undefined,
 ): string[] {
   const b = e.body;
   const newlyHanded: string[] = [];
@@ -458,6 +459,7 @@ function applyLaneContextEvent(
       }
     }
   } else if (b.t === 'turn.started' || b.t === 'turn.adopted') {
+    if (activeTurn !== b.turnId) return newlyHanded;
     ctx.awayToldBefore = false;
     ctx.lastTurnStartSeq = e.seq;
     if (!ctx.turnStart || ctx.turnStart.turnId !== b.turnId) {
@@ -1448,7 +1450,7 @@ export class SqliteSessionLog extends BaseSessionLog {
 
           foldSnapshot(curFold!, e);
           if (isCheckedEvent(e)) curHasChecked = true;
-          const newlyHanded = applyLaneContextEvent(curCtx!, e, lookup);
+          const newlyHanded = applyLaneContextEvent(curCtx!, e, lookup, curFold!.turn?.turnId);
           for (const id of newlyHanded) {
             const prev = curInputs.get(id);
             if (prev) prev.wasHanded = true;
@@ -1593,7 +1595,7 @@ export class SqliteSessionLog extends BaseSessionLog {
             if (isCheckedEvent(e)) hasChecked = true;
             checkedSeq = Math.max(checkedSeq, e.seq);
             if (needCtx) {
-              const newlyHanded = applyLaneContextEvent(ctx, e, lookup);
+              const newlyHanded = applyLaneContextEvent(ctx, e, lookup, fold.turn?.turnId);
               this.applyV4TableWrites(q4, e, activeTurnBefore, newlyHanded);
               ctxCursor = e.seq;
             }
@@ -1800,7 +1802,7 @@ export class SqliteSessionLog extends BaseSessionLog {
         return r ? { isWatched: r.is_watched === 1, isExternal: r.is_external === 1, isGroup: r.is_group === 1 } : undefined;
       },
     };
-    const newlyHanded = applyLaneContextEvent(nextCtx, e, lookup);
+    const newlyHanded = applyLaneContextEvent(nextCtx, e, lookup, nextFold.turn?.turnId);
 
     const deferHead = this.savepoints > 0;
     const nested = this.db.isTransaction;

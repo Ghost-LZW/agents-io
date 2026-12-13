@@ -311,6 +311,7 @@ interface Turn {
   /** Latest non-synthetic assistant message's single-call context occupancy paired atomically with its explicit window limit & source (never guessed) and timestamp. */
   lastContext?: ContextUsage;
   apiError?: string;
+  idleFailureId?: string;
   /** The turn's API error is a refusal (Claude Code gave up on a refused message): it fails as `refusal`. */
   refusalError?: boolean;
   /** A refusal of this turn was told (`notice` `blocked`): Claude Code's retry of it is the same refusal. */
@@ -345,7 +346,7 @@ export class ClaudeTranscriptParser {
   private turn: Turn | undefined;
   private pending: Pending | undefined;
   private readonly tools = new Map<string, OpenTool>();
-  /** This transcript writes `turn_duration`: turns end there, never on the idle signal. */
+  private lastBadRequestId?: string;
   private timed = false;
   /** The mode the terminal is in, and the last one reported. */
   private mode: string | undefined;
@@ -446,6 +447,7 @@ export class ClaudeTranscriptParser {
         this.onAssistant(v);
         break;
       case 'system':
+        if (this.turn && (v.subtype === 'api_retry' || v.subtype === 'api_error')) this.turn.idleFailureId = undefined;
         if (v.subtype === 'turn_duration') {
           this.timed = true;
           this.complete('completed', undefined, typeof v.durationMs === 'number' ? v.durationMs : undefined);
@@ -496,12 +498,18 @@ export class ClaudeTranscriptParser {
     return this.out;
   }
 
-  /**
-   * A live signal that the agent is idle (the registry says `idle`): for transcripts without
-   * `turn_duration`, the turn ends when its last message ended the turn and no tool is open. Once a
-   * `turn_duration` line was seen it does nothing (the registry may say idle before that line is
-   * written, and the line carries the duration).
-   */
+  get idleFailureId(): string | undefined {
+    return this.tools.size === 0 ? this.turn?.idleFailureId : undefined;
+  }
+
+  confirmIdleFailure(failureId: string): HarnessEvent[] {
+    if (failureId !== this.idleFailureId) return [];
+    this.out = [];
+    this.ts = (this.o.now ?? Date.now)();
+    this.complete('completed');
+    return this.out;
+  }
+
   idle(): HarnessEvent[] {
     this.out = [];
     this.ts = (this.o.now ?? Date.now)();
@@ -671,19 +679,27 @@ export class ClaudeTranscriptParser {
   private onAssistant(v: Line): void {
     const m = v.message as Line | undefined;
     if (!m || !Array.isArray(m.content)) return;
+    if (this.lastBadRequestId && v.uuid === this.lastBadRequestId) return;
     if (!this.turn) this.open(v, 'harness', undefined); // output no prompt started: the agent went on by itself
     const turn = this.turn!;
+    turn.idleFailureId = undefined;
     if (typeof m.model === 'string' && m.model && m.model !== '<synthetic>') this.model = m.model;
     if (v.isApiErrorMessage === true || v.apiError !== undefined) {
       this.flush();
       const said = textOf(m.content).text;
-      const msg = oneLine((said ?? '').split('\n')[0] || `API error${typeof v.error === 'string' ? `: ${v.error}` : ''}`, 300);
+      const msg = v.apiErrorStatus === 400 ? 'API Error: 400' : oneLine((said ?? '').split('\n')[0] || `API error${typeof v.error === 'string' ? `: ${v.error}` : ''}`, 300);
       turn.apiError = msg;
       // Claude Code gave up on a refused message ("API Error: … safeguards flagged this message"): the block says it.
       if (m.stop_reason === 'refusal' || typeof v.refusedMessageId === 'string') {
         turn.refusalError = true;
         this.refusal(turn, 'stopped', { reason: (said ?? '').split('\n\n')[0] || msg });
         return;
+      }
+      turn.lastStop = undefined;
+      turn.refusalError = false;
+      if (v.isApiErrorMessage === true && v.apiErrorStatus === 400 && m.model === '<synthetic>' && m.stop_reason === 'stop_sequence' && typeof v.uuid === 'string' && v.uuid) {
+        this.lastBadRequestId = v.uuid;
+        if (this.tools.size === 0 && v.retryable !== true && v.retryInMs === undefined) turn.idleFailureId = v.uuid;
       }
       this.emit({ t: 'notice', code: 'other', message: msg });
       return;

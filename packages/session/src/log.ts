@@ -284,12 +284,17 @@ const SHOWN: ReadonlySet<string> = new Set(['text.delta', 'text.snapshot', 'item
  * events is left out (lifecycle and removals still apply); replay from a seq for those.
  */
 export function foldSnapshot(s: SessionSnapshot, e: SessionEvent): void {
+  const b = e.body;
+  const starting = b.t === 'turn.started' || b.t === 'turn.adopted';
+  const turnId = starting ? b.turnId : e.turnId;
+  const otherTurn = s.turn && s.state !== 'idle' && turnId !== undefined && turnId !== s.turn.turnId;
+  const historical = otherTurn && (starting || b.t === 'session.state' || b.t === 'item.completed' || (SHOWN.has(b.t) && b.t !== 'request.opened'));
   // First, from the snapshot as it was (one stored before snapshots had it: from what it shows).
-  s.attention = foldAttention(s.attention ?? attentionFromSnapshot(s), e);
+  if (!historical) s.attention = foldAttention(s.attention ?? attentionFromSnapshot(s), e);
   if (!isEphemeral(e)) s.seq = e.seq;
   if (e.harness) s.harness = e.harness;
   if (e.generation) s.generation = e.generation;
-  const b = e.body;
+  if (historical) return;
   if (SHOWN.has(b.t) && e.visibility !== 'participants' && !(b.t === 'request.opened' && e.visibility !== 'internal')) return;
   const drop = (ids: string[]) => (s.queued = s.queued.filter((q) => !ids.includes(q)));
   switch (b.t) {

@@ -467,6 +467,38 @@ describe('menus as cards: reading the screen (observe-only §6) #OV-5', () => {
     expect(readCodexScreen([...screen, '  Press enter to confirm'].join('\n')).kind).not.toBe('idle');
   });
 
+  it('distinguishes the completed Codex queue tip from live working cues #OV-4', () => {
+    const tip = '  └ Tip: Press tab to queue a message while Codex is working. It will be sent when Codex finishes its turn.';
+    const rule = '─'.repeat(110);
+    const composer = ['› Ask Codex to do anything', rule, '  sample-model · ~/work/app', '  ? for shortcuts'];
+    const history = [tip, '', '  Worked for 4s • 1:39 AM', rule];
+    const idle = { kind: 'idle', box: '', suggestion: 'Ask Codex to do anything' };
+    expect(readCodexScreen([...history, ...composer].join('\n'))).toEqual(idle);
+    const narrowRule = '─'.repeat(28);
+    const narrow = [
+      '  └ \x1b[1mTip:\x1b[0m Press',
+      '    \x1b[2mtab to queue a message\x1b[0m',
+      '    while Codex is working.',
+      '    It will be sent when',
+      '    Codex finishes its turn.',
+      '', '  Worked for 4s • 1:39 AM', narrowRule,
+      '› \x1b[2mAsk Codex to do anything\x1b[0m', narrowRule,
+      '  sample-model · ~/work/app', '  ? for shortcuts',
+    ];
+    expect(readCodexScreen(narrow.join('\n'))).toEqual(idle);
+    const wrapped = tip.match(/.{1,32}/gu)!;
+    const shortRule = '─'.repeat(32);
+    expect(readCodexScreen([...wrapped, '', history[2], shortRule, composer[0], shortRule, ...composer.slice(2)].join('\n'))).toEqual(idle);
+    for (const footer of ['  tab to queue message', '  esc to interrupt']) {
+      expect(readCodexScreen([...history, ...composer.slice(0, -1), footer].join('\n'))).toEqual({ kind: 'working' });
+    }
+    expect(readCodexScreen([...history, '› unfinished draft', ...composer.slice(1)].join('\n'))).toEqual({ kind: 'idle', box: 'unfinished draft' });
+    expect(readCodexScreen([...history, ...composer, '  ⇧← pending question'].join('\n'))).toEqual({ kind: 'dialog' });
+    const notice = [...history, '  Workspace notice', '  Press Enter to continue…'];
+    expect(readCodexMenu(notice.join('\n'))).toMatchObject({ kind: 'question', title: 'Press Enter to continue…' });
+    expect(readCodexMenu([...notice, '  tab to queue message'].join('\n'))).toBeUndefined();
+  });
+
   it('Codex screens, overlays, collapsed paste, and menus: idle box, working, command/edit/permission approvals, request_user_input, trust, update, and unrecognised dialogs #OV-4 #OV-5 #OV-10', () => {
     // 1. Idle input box with ANSI SGR 2 dim placeholder and passive update banner above it.
     const codexIdleAnsi = [

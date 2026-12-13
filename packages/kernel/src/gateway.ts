@@ -12091,7 +12091,7 @@ ${a.summary}` }],
     // `liveOnly` (who may answer a request now): a dispatch still active, never one that settled.
     const chosen = dispatches.find((d) => d.state === 'active' || d.state === 'orphaned') ?? (opts?.liveOnly ? undefined : dispatches[0]);
     if (chosen) {
-      if (chosen.orphaned || chosen.state === 'orphaned') {
+      if (chosen.orphaned || chosen.state === 'orphaned' || (chosen.outcome?.status === 'archived' && chosen.waiter === null)) {
         return { kind: 'none', reason: 'orphaned' };
       }
       if (chosen.by.sessionKey && chosen.by.sessionKey !== sessionKey) {

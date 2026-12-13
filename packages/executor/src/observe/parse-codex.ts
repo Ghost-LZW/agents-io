@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { isAbsolute, relative } from 'node:path';
 import { asyncQuestions, CODEX_POLICY_ERRORS, codexOutputBlock, codexSandboxed } from '@agents-io/harness-codex';
 import type { PaneQuestion } from './codex-questions.js';
@@ -158,6 +159,53 @@ export function codexOpensTurn(value: unknown): boolean {
 }
 
 const SLASH_CMD = /^(\/[A-Za-z0-9][\w:.-]*)(?:\s|$)/;
+
+export const codexDigest = (text: string): string => createHash('sha256').update(text.replace(/\r\n?/g, '\n').trim()).digest('hex');
+
+export class CodexReceipts {
+  private task: { id: string; previous: string | undefined; startedAt: number; phase: 'pending' | 'open' | 'closed' } | undefined;
+  private readonly seen = new Set<string>();
+  private last: { digest: string; form: string } | undefined;
+
+  get active(): string | undefined {
+    return this.task?.phase === 'open' ? this.task.id : undefined;
+  }
+
+  canSubmit(turn: string): boolean {
+    return this.task?.id === turn && this.task.phase !== 'pending';
+  }
+
+  read(value: unknown, offset: number, parsed: HarnessEvent[], line: ClaudeInputLine | undefined) {
+    const record = value as Line | null;
+    const task = this.task;
+    if (record?.type !== 'event_msg' || (task && offset < task.startedAt)) return;
+    const payload = record.payload;
+    if (payload?.type === 'task_started') {
+      if (task?.id === `o:${payload.turn_id}`) return;
+      this.task = typeof payload.turn_id === 'string' && payload.turn_id
+        ? { id: `o:${payload.turn_id}`, previous: task?.id, startedAt: offset, phase: 'pending' }
+        : undefined;
+      this.last = undefined;
+      this.seen.clear();
+      return;
+    }
+    if (!task || task.phase === 'closed') return;
+    const turn = task.id;
+    const opening = parsed.some(event => event.body.t === 'turn.started' && event.body.turnId === turn);
+    if (opening) task.phase = 'open';
+    if (parsed.some(event => event.body.t === 'turn.completed')) task.phase = 'closed';
+    if (line?.k !== 'prompt' || task.phase !== 'open' || CODEX_SUMMARY_RE.test(line.text)) return;
+    if ([payload.turn_id, payload.item?.turn_id].some(id => id != null && `o:${id}` !== turn)) return;
+    const digest = codexDigest(line.text);
+    const id = payload.item?.id ?? payload.id;
+    const key = typeof id === 'string' && id ? `id:${id}` : codexKey(value);
+    if (key && this.seen.has(key)) return;
+    if (key) this.seen.add(key);
+    if (this.last?.digest === digest && (!key || this.last.form !== payload.type)) return;
+    this.last = { digest, form: payload.type };
+    return { digest, opening, turn, previous: task.previous, startedAt: task.startedAt };
+  }
+}
 
 /**
  * A Codex rollout line as a typed-input receipt (observe-only §5.3 step 6): matches `event_msg`
@@ -485,6 +533,7 @@ function extractAgentText(item: Line): string {
 }
 
 export class CodexTranscriptParser {
+  private readonly finishedTurns = new Set<string>();
   readonly asyncQueue = new Map<string, PaneQuestion>();
 
   private addQuestions(callId: string, questions: unknown): void {
@@ -608,8 +657,10 @@ export class CodexTranscriptParser {
 
   private onEventMsg(p: Line | undefined, ord: string): void {
     if (!p || typeof p !== 'object') return;
+    if ((p.type === 'task_complete' || p.type === 'turn_aborted') && p.turn_id && this.finishedTurns.has(`o:${p.turn_id}`)) return;
     switch (p.type) {
       case 'task_started': {
+        if (p.turn_id && (this.turn?.turnId === `o:${p.turn_id}` || this.finishedTurns.has(`o:${p.turn_id}`))) return;
         if (this.turn) this.complete('completed');
         const rawTurn = typeof p.turn_id === 'string' && p.turn_id ? p.turn_id : `${this.o.fileKey}:${ord}`;
         const trigger = p.turn_attribution?.turn_trigger;
@@ -754,6 +805,7 @@ export class CodexTranscriptParser {
 
     switch (item.type) {
       case 'UserMessage': {
+        if (rawTurnId && (this.finishedTurns.has(`o:${rawTurnId}`) || (this.turn && this.turn.turnId !== `o:${rawTurnId}`))) return;
         const u = parseUserMessage(item);
         if (u.kind === 'none') return;
         if (u.kind === 'question_reply') {
@@ -1356,6 +1408,7 @@ export class CodexTranscriptParser {
     const whole = durationMs !== undefined ? { durationMs } : undefined;
     const end = observedEnd(status);
     this.emit({ t: 'turn.completed', turnId: t.turnId, status, ...(whole ? { usage: whole } : {}), ...(error ? { error } : {}), ...(end ? { end } : {}) });
+    this.finishedTurns.add(t.turnId);
     this.turn = undefined;
   }
 

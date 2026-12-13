@@ -271,6 +271,47 @@ describe('durable dispatch records (EX-9)', () => {
     expect((await c.dispatched({ of: cKey })).dispatches).toHaveLength(1);
   });
 
+  it('archive with close suspends session dispatch accounting across restart until put back #EX-9', async () => {
+    const dir = tmp('aio-dispatch-archive-');
+    const first = await world({ dir });
+    const client = await first.client();
+    const { sessionKey: parent } = await client.createSession({ agent: 'coder' });
+    const create = () => client.createSession({ agent: 'coder', dispatchedBy: parent });
+    const { sessionKey: sibling } = await create();
+    const { sessionKey: child } = await create();
+    const original = (await client.dispatched({ of: child })).dispatches[0]!;
+    const check = async (host: typeof first, expected: string[]) => {
+      const result = await cli(['dispatched', '--socket', host.config.socketPath, '--by', parent, '--active', '--json']);
+      expect(result.code).toBe(0);
+      const active = JSON.parse(result.out) as DispatchedAnswer;
+      const sessions = await (await host.client()).sessions();
+      expect.soft(active.dispatches.map((record) => record.target.sessionKey)).toEqual(expected);
+      expect.soft(sessions.find((session) => session.sessionKey === parent)?.runningChildren).toBe(expected.length);
+    };
+    await check(first, [child, sibling]);
+    const archived = await cli(['archive', '--socket', first.config.socketPath, child, '--json']);
+    expect(archived.code).toBe(0);
+    const [{ archivedAt }] = JSON.parse(archived.out);
+    expect(archivedAt).toBeTypeOf('number');
+    await check(first, [sibling]);
+    await first.stop();
+    const second = await world({ dir });
+    await check(second, [sibling]);
+    expect(second.gw.records.db.prepare('SELECT state FROM dispatches WHERE id = ?').get(original.id)).toMatchObject({ state: 'active' });
+    const restarted = await second.client();
+    expect((await restarted.dispatched({ of: child, active: false })).dispatches).toMatchObject([
+      { id: original.id, state: 'cancelled', outcome: { status: 'archived' }, endedAt: archivedAt },
+    ]);
+    await restarted.archive(child, false);
+    await check(second, [child, sibling]);
+    expect((await restarted.dispatched({ of: child })).dispatches).toEqual([original]);
+    await restarted.retire({ sessionKey: child, line: 'waiting', park: 'approval' });
+    await check(second, [child, sibling]);
+    await restarted.archive(child, true);
+    await restarted.input(child, 'resume');
+    await check(second, [child, sibling]);
+  });
+
   it('orphan detection: removing a wait or ending the dispatcher session marks active target orphaned (waited on by nobody); resuming wait or ending target clears orphan state #EX-9', async () => {
     const w = await world();
     const h = await w.host();
@@ -339,6 +380,11 @@ describe('durable dispatch records (EX-9)', () => {
       state: 'orphaned',
       orphaned: true,
     });
+    await c.archive(child.sessionKey, true);
+    expect((await c.dispatched({ orphaned: true })).dispatches).toEqual([]);
+    expect(w.gw.resolveSessionUpstream(child.sessionKey)).toMatchObject({ kind: 'none', reason: 'orphaned' });
+    await c.archive(child.sessionKey, false);
+    expect((await c.dispatched({ orphaned: true })).dispatches).toEqual(orphanedChild.dispatches);
 
     // When child itself ends, its dispatch settles to completed and is no longer orphaned
     w.gw.hub.append(child.sessionKey, {
@@ -749,6 +795,11 @@ describe('durable dispatch records (EX-9)', () => {
       state: 'active',
       orphaned: false,
     });
+
+    await c.archive(worker.sessionKey, true);
+    expect(await c.dispatched({ by: asker.sessionKey, active: true })).toEqual(active);
+    expect(await c.waitList({ child: worker.sessionKey })).toMatchObject([{ id: asked.waitId, state: 'active' }]);
+    await c.archive(worker.sessionKey, false);
 
     // 2. Removing the wait marks the request dispatch orphaned
     await c.waitRemove(asked.waitId!);
