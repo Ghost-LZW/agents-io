@@ -186,6 +186,88 @@
                 },
                 "flavor": {
                   "type": "string"
+                },
+                "native": {
+                  "type": "object",
+                  "required": [
+                    "managed",
+                    "displayName",
+                    "state",
+                    "choices"
+                  ],
+                  "properties": {
+                    "managed": {
+                      "type": "boolean"
+                    },
+                    "displayName": {
+                      "type": "string"
+                    },
+                    "state": {
+                      "anyOf": [
+                        {
+                          "const": "ready",
+                          "type": "string"
+                        },
+                        {
+                          "const": "login",
+                          "type": "string"
+                        },
+                        {
+                          "const": "failed",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "choices": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "kind",
+                          "options"
+                        ],
+                        "properties": {
+                          "kind": {
+                            "anyOf": [
+                              {
+                                "const": "model",
+                                "type": "string"
+                              },
+                              {
+                                "const": "mode",
+                                "type": "string"
+                              },
+                              {
+                                "const": "effort",
+                                "type": "string"
+                              }
+                            ]
+                          },
+                          "current": {
+                            "type": "string"
+                          },
+                          "options": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "required": [
+                                "value",
+                                "label"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": "string"
+                                },
+                                "label": {
+                                  "type": "string"
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
                 }
               }
             }

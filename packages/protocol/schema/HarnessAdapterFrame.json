@@ -202,6 +202,10 @@
                       "const": true,
                       "type": "boolean"
                     },
+                    "edited": {
+                      "const": true,
+                      "type": "boolean"
+                    },
                     "disposition": {
                       "anyOf": [
                         {
@@ -4905,6 +4909,46 @@
                         },
                         "pending": {
                           "type": "boolean"
+                        }
+                      }
+                    },
+                    "queueChange": {
+                      "type": "object",
+                      "required": [
+                        "order",
+                        "paused",
+                        "editing"
+                      ],
+                      "properties": {
+                        "order": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "paused": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "editing": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "inputId",
+                              "until"
+                            ],
+                            "properties": {
+                              "inputId": {
+                                "type": "string"
+                              },
+                              "until": {
+                                "type": "number"
+                              }
+                            }
+                          }
                         }
                       }
                     },

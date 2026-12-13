@@ -130,6 +130,88 @@
               "methods"
             ],
             "properties": {
+              "native": {
+                "type": "object",
+                "required": [
+                  "managed",
+                  "displayName",
+                  "state",
+                  "choices"
+                ],
+                "properties": {
+                  "managed": {
+                    "type": "boolean"
+                  },
+                  "displayName": {
+                    "type": "string"
+                  },
+                  "state": {
+                    "anyOf": [
+                      {
+                        "const": "ready",
+                        "type": "string"
+                      },
+                      {
+                        "const": "login",
+                        "type": "string"
+                      },
+                      {
+                        "const": "failed",
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "choices": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "kind",
+                        "options"
+                      ],
+                      "properties": {
+                        "kind": {
+                          "anyOf": [
+                            {
+                              "const": "model",
+                              "type": "string"
+                            },
+                            {
+                              "const": "mode",
+                              "type": "string"
+                            },
+                            {
+                              "const": "effort",
+                              "type": "string"
+                            }
+                          ]
+                        },
+                        "current": {
+                          "type": "string"
+                        },
+                        "options": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "value",
+                              "label"
+                            ],
+                            "properties": {
+                              "value": {
+                                "type": "string"
+                              },
+                              "label": {
+                                "type": "string"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              },
               "name": {
                 "minLength": 1,
                 "type": "string"
@@ -1417,6 +1499,10 @@
                       "const": true,
                       "type": "boolean"
                     },
+                    "edited": {
+                      "const": true,
+                      "type": "boolean"
+                    },
                     "disposition": {
                       "anyOf": [
                         {
@@ -6120,6 +6206,46 @@
                         },
                         "pending": {
                           "type": "boolean"
+                        }
+                      }
+                    },
+                    "queueChange": {
+                      "type": "object",
+                      "required": [
+                        "order",
+                        "paused",
+                        "editing"
+                      ],
+                      "properties": {
+                        "order": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "paused": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "editing": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "inputId",
+                              "until"
+                            ],
+                            "properties": {
+                              "inputId": {
+                                "type": "string"
+                              },
+                              "until": {
+                                "type": "number"
+                              }
+                            }
+                          }
                         }
                       }
                     },
@@ -6873,6 +6999,10 @@
                       "const": true,
                       "type": "boolean"
                     },
+                    "edited": {
+                      "const": true,
+                      "type": "boolean"
+                    },
                     "disposition": {
                       "anyOf": [
                         {
@@ -11579,6 +11709,46 @@
                         }
                       }
                     },
+                    "queueChange": {
+                      "type": "object",
+                      "required": [
+                        "order",
+                        "paused",
+                        "editing"
+                      ],
+                      "properties": {
+                        "order": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "paused": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "editing": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "inputId",
+                              "until"
+                            ],
+                            "properties": {
+                              "inputId": {
+                                "type": "string"
+                              },
+                              "until": {
+                                "type": "number"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
                     "code": {
                       "anyOf": [
                         {
@@ -12256,6 +12426,343 @@
               "type": "object",
               "patternProperties": {
                 "^(.*)$": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "t",
+        "inventory"
+      ],
+      "properties": {
+        "t": {
+          "const": "inventory",
+          "type": "string"
+        },
+        "inventory": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "kind",
+              "version",
+              "mode",
+              "caps",
+              "declares",
+              "methods"
+            ],
+            "properties": {
+              "native": {
+                "type": "object",
+                "required": [
+                  "managed",
+                  "displayName",
+                  "state",
+                  "choices"
+                ],
+                "properties": {
+                  "managed": {
+                    "type": "boolean"
+                  },
+                  "displayName": {
+                    "type": "string"
+                  },
+                  "state": {
+                    "anyOf": [
+                      {
+                        "const": "ready",
+                        "type": "string"
+                      },
+                      {
+                        "const": "login",
+                        "type": "string"
+                      },
+                      {
+                        "const": "failed",
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "choices": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "kind",
+                        "options"
+                      ],
+                      "properties": {
+                        "kind": {
+                          "anyOf": [
+                            {
+                              "const": "model",
+                              "type": "string"
+                            },
+                            {
+                              "const": "mode",
+                              "type": "string"
+                            },
+                            {
+                              "const": "effort",
+                              "type": "string"
+                            }
+                          ]
+                        },
+                        "current": {
+                          "type": "string"
+                        },
+                        "options": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "value",
+                              "label"
+                            ],
+                            "properties": {
+                              "value": {
+                                "type": "string"
+                              },
+                              "label": {
+                                "type": "string"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              "name": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "kind": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "flavor": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              },
+              "mode": {
+                "type": "string"
+              },
+              "caps": {
+                "type": "object",
+                "required": [
+                  "steer",
+                  "interrupt",
+                  "approvals",
+                  "questions",
+                  "tokenDeltas",
+                  "cancelQueued",
+                  "injectWithoutTurn",
+                  "resume",
+                  "switchModelMidSession",
+                  "switchProfileMidSession"
+                ],
+                "properties": {
+                  "steer": {
+                    "anyOf": [
+                      {
+                        "const": "native",
+                        "type": "string"
+                      },
+                      {
+                        "const": "tool_boundary",
+                        "type": "string"
+                      },
+                      {
+                        "const": "none",
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "interrupt": {
+                    "type": "boolean"
+                  },
+                  "approvals": {
+                    "type": "boolean"
+                  },
+                  "questions": {
+                    "type": "boolean"
+                  },
+                  "tokenDeltas": {
+                    "type": "boolean"
+                  },
+                  "cancelQueued": {
+                    "type": "boolean"
+                  },
+                  "injectWithoutTurn": {
+                    "type": "boolean"
+                  },
+                  "resume": {
+                    "type": "boolean"
+                  },
+                  "switchModelMidSession": {
+                    "type": "boolean"
+                  },
+                  "switchProfileMidSession": {
+                    "type": "boolean"
+                  },
+                  "models": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "switchEffortMidSession": {
+                    "type": "boolean"
+                  },
+                  "efforts": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              },
+              "declares": {
+                "type": "object",
+                "properties": {
+                  "displayName": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "compact": {
+                    "type": "object",
+                    "required": [
+                      "command"
+                    ],
+                    "properties": {
+                      "command": {
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "modes": {
+                    "type": "array",
+                    "items": {
+                      "const": "plan",
+                      "type": "string"
+                    }
+                  },
+                  "ownerProfileSwitch": {
+                    "type": "boolean"
+                  },
+                  "ephemeralOpen": {
+                    "type": "boolean"
+                  },
+                  "adopts": {
+                    "type": "boolean"
+                  },
+                  "attach": {
+                    "anyOf": [
+                      {
+                        "const": "join",
+                        "type": "string"
+                      },
+                      {
+                        "const": "takeover",
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "sessionEnv": {
+                    "anyOf": [
+                      {
+                        "const": "open",
+                        "type": "string"
+                      },
+                      {
+                        "const": "own-process",
+                        "type": "string"
+                      },
+                      {
+                        "type": "object",
+                        "required": [
+                          "refused"
+                        ],
+                        "properties": {
+                          "refused": {
+                            "minLength": 1,
+                            "type": "string"
+                          }
+                        }
+                      }
+                    ]
+                  },
+                  "modelLaunch": {
+                    "anyOf": [
+                      {
+                        "const": "open",
+                        "type": "string"
+                      },
+                      {
+                        "const": "own-process",
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "modelArgs": {
+                    "type": "array",
+                    "items": {
+                      "additionalProperties": false,
+                      "type": "object",
+                      "required": [
+                        "flag",
+                        "to"
+                      ],
+                      "properties": {
+                        "flag": {
+                          "pattern": "^-{1,2}[A-Za-z][A-Za-z0-9-]*$",
+                          "type": "string"
+                        },
+                        "key": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "to": {
+                          "anyOf": [
+                            {
+                              "const": "model",
+                              "type": "string"
+                            },
+                            {
+                              "const": "effort",
+                              "type": "string"
+                            },
+                            {
+                              "const": "launch",
+                              "type": "string"
+                            },
+                            {
+                              "const": "settings",
+                              "type": "string"
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              "methods": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
               }
             }
           }

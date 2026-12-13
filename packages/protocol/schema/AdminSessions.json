@@ -552,6 +552,9 @@
                   },
                   "version": {
                     "type": "string"
+                  },
+                  "flavor": {
+                    "type": "string"
                   }
                 }
               },
