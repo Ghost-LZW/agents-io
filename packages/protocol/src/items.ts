@@ -147,6 +147,7 @@ export const IoItemRecord = Type.Object(
     inputId: Type.Optional(Type.String()),
     eventId: Type.Optional(Type.String()),
     summary: Type.Optional(Type.String()),
+    topic: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
     hasBody: Type.Optional(Type.Boolean()),
     /** Only returned for a single authorized originalId lookup. Never part of a page or stream. */
     body: Type.Optional(Type.String()),

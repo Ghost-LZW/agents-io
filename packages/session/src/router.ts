@@ -582,6 +582,7 @@ export class Router {
     // The echo is routed as what it is, also when the caller did not stamp it.
     if (echoOf.size && !origin.self) origin = { ...origin, self: true };
     const summary = explainSummary(env, input.source);
+    const topic = explainTopic(env, input.source);
     const explanation: Explanation = {
       inputId: input.inputId,
       tableVersions: this.versions(),
@@ -593,6 +594,7 @@ export class Router {
       account: env.account,
       conversationId: env.conversation.id,
       sender: env.sender.channelUserId,
+      ...(topic ? { topic } : {}),
       ...(summary !== undefined ? { summary } : {}),
       at: this.now(),
     };
@@ -715,6 +717,7 @@ export class Router {
       entry.launch = { ...(o.launch.cwd !== undefined ? { cwd: o.launch.cwd } : {}), envKeys: Object.keys(o.launch.env ?? {}).sort(), outcome: c.outcome };
     }
     const summary = explainSummary(env, env.source);
+    const topic = explainTopic(env, env.source);
     const explanation: Explanation = {
       inputId: o.inputId,
       tableVersions: this.versions(),
@@ -726,6 +729,7 @@ export class Router {
       account: env.account,
       conversationId: env.conversation.id,
       sender: env.sender.channelUserId,
+      ...(topic ? { topic } : {}),
       ...(summary !== undefined ? { summary } : {}),
       at: this.now(),
       redispatchOf: o.redispatchOf,
@@ -1459,6 +1463,15 @@ export function ownersTable(o: OwnersTableOptions): BindingTable {
     bindings: defaultBindings(o),
     identities: ownerIdentities(o.owners, o.ownerEvidence),
   };
+}
+
+// Preserve a provider's work id through live delivery, redispatch and restart. Never project
+// unrestricted context or interpret an external label as a routing instruction or authority.
+function explainTopic(env: InboundEnvelope, source?: InputRecord['source']): string | undefined {
+  const raw = source?.kind === 'extension_event' ? env.context?.topic : undefined;
+  if (typeof raw !== 'string' || !raw.trim() || raw.length > 256 || /[\x00-\x1f\x7f-\x9f]/.test(raw)) return;
+  const topic = redactLine(raw.trim());
+  return topic.length <= 256 ? topic : undefined;
 }
 
 /** Short redacted single-line summary of an inbound envelope (`<= 240` chars, control chars stripped). */

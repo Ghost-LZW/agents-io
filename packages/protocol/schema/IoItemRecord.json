@@ -78,6 +78,11 @@
     "summary": {
       "type": "string"
     },
+    "topic": {
+      "minLength": 1,
+      "maxLength": 256,
+      "type": "string"
+    },
     "hasBody": {
       "type": "boolean"
     },

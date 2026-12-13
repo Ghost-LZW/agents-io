@@ -357,6 +357,8 @@ export const RouteExplanation = Type.Object({
   conversationId: Type.Optional(Type.String()),
   /** Inbound sender channel user id (`env.sender.channelUserId`), recorded additively for `io.items`. */
   sender: Type.Optional(Type.String()),
+  /** Stable correlation label supplied by an event provider. Display only. */
+  topic: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
   /** Short redacted summary of the inbound item (`<= 240` chars), recorded additively for `io.items`. */
   summary: Type.Optional(Type.String()),
 });

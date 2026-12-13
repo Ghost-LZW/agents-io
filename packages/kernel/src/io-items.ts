@@ -454,6 +454,7 @@ export function explanationToIoItem(e: RouteExplanation & { at?: number }): IoIt
     at,
     ...(primarySession !== undefined ? { sessionKey: primarySession } : {}),
     inputId: e.inputId,
+    ...(e.topic ? { topic: e.topic } : {}),
     ...(e.summary !== undefined ? { summary: e.summary } : {}),
     from,
     rules,

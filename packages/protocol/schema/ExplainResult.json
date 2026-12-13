@@ -671,6 +671,11 @@
         "sender": {
           "type": "string"
         },
+        "topic": {
+          "minLength": 1,
+          "maxLength": 256,
+          "type": "string"
+        },
         "summary": {
           "type": "string"
         }
