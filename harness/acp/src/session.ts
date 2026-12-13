@@ -31,14 +31,15 @@ import {
   type PromptSupport,
 } from './map.js';
 import { AsyncQueue } from './queue.js';
+import { AgyActivity, agyFields, agyOutput } from './agy-activity.js';
 
 /*
- * One ACP session (`session/new` or `session/load`) as a `HarnessSession`. A turn is one
+ * One ACP session (`session/new` or `session/load`) as a `HarnessSession`. A turn starts with a
  * `session/prompt`: its `session/update` notifications map to events until the prompt answers with
  * a stop reason. Updates outside a turn (the replay of `session/load`, commands and modes the agent
  * advertises between turns) change what the session knows and are never events: replayed history
- * does not reach the session log. ACP has no mid-turn steer (`steer` answers `unsupported`, so the
- * lane queues), interrupts with `session/cancel`, and asks permission (`session/request_permission`)
+ * does not reach the session log. Antigravity accepts an additional prompt mid-turn. Other agents queue.
+ * ACP interrupts with `session/cancel` and asks permission (`session/request_permission`)
  * and questions (`elicitation/create`) as requests that live only while the agent process does.
  * Updates carry no turn id, so a prompt the agent goes on with after its turn ended (the cancel timed
  * out) keeps the session: what it streams is `native`, and the next turn's prompt waits for it to
@@ -202,6 +203,9 @@ export class AcpSession implements HarnessSession {
   private nextRequest = 0;
   private closed = false;
   private readonly memo = new PrefaceMemo();
+  private readonly children = new AgyActivity((body, itemId, turnId) => {
+    this.emit(body, { itemId, ...(turnId ? { turnId } : {}) });
+  });
   /** Session modes: the one the agent is in, the one it opened in (`bypass` without a mode goes back to it), and what it offers (ids, and as offered). */
   private mode: { current?: string; base?: string; available: string[]; offered: AcpMode[] } = { available: [], offered: [] };
   private configOptions: SessionConfigOption[] = [];
@@ -223,6 +227,7 @@ export class AcpSession implements HarnessSession {
 
   /** The adapter opened this session again as a new ACP session: its id from now on. */
   rebind(sessionId: string): void {
+    if (this.id !== sessionId) this.children.reset();
     this.id = sessionId;
   }
 
@@ -292,40 +297,57 @@ export class AcpSession implements HarnessSession {
     const t: Turn = { turnId, inputIds: inputs.map((i) => i.inputId), consumed: false, done: false, lastWords: '', items: new Map(), interrupted: false, answered: Promise.resolve(), isAnswered: false };
     this.turn = t;
     this.emit({ t: 'turn.started', turnId, inputIds: t.inputIds, replyRoute: inputs[0]?.replyRoute ?? null, ...(run ? { run } : {}) }, { turnId });
-    const answer = this.link.prompt({ sessionId: this.sessionId, prompt });
-    t.answered = answer.then(
-      () => this.promptAnswered(t),
-      () => this.promptAnswered(t),
-    );
-    answer
-      .then(
-        (r) => {
-          this.consume(t);
-          // Not checked by the SDK: an agent may answer anything, `null` among it (no stop reason: ambiguous).
-          const res = (r && typeof r === 'object' ? r : {}) as Partial<PromptResponse> & { usage?: unknown };
-          // The prompt's own usage when the agent reports it, else its last usage update.
-          if (res.usage !== undefined && res.usage !== null) t.usage = res.usage;
-          const o = turnOutcome(res.stopReason);
-          // The agent refused to go on (`stopReason: "refusal"`): its model's provider, as far as ACP says (feature `notice.blocked`).
-          if (res.stopReason === 'refusal') this.emit(blockedNotice({ by: 'policy', what: 'reply', stopped: true }), { turnId: t.turnId });
-          this.finish(t, o.status, o.error, o.end);
-        },
-        (err: unknown) => {
-          if (this.link.gone) return this.finish(t, 'ambiguous', { code: 'agent_exited', retryable: false, message: 'the ACP agent process exited during the turn' });
-          // The agent answered the prompt with an error: it did not run it (its inputs were not consumed) unless it said something first.
-          this.finish(t, t.interrupted ? 'interrupted' : 'failed', { code: 'prompt_failed', retryable: false, message: err instanceof Error ? err.message : String(err) });
-        },
-      )
-      // Nothing that goes wrong mapping the answer may be left unhandled (it would end the daemon): the turn ends ambiguous.
-      .catch((err: unknown) => {
-        const message = err instanceof Error ? err.message : String(err);
-        try {
-          this.finish(t, 'ambiguous', { code: 'adapter_error', retryable: false, message: `mapping the agent's answer to the prompt failed: ${message}` });
-          this.link.log('error', `acp session ${this.sessionId}: mapping the answer to session/prompt failed: ${message}`);
-        } catch {
-          // Nothing more to do here; still never an unhandled rejection.
+    this.followPrompt(t, this.link.prompt({ sessionId: this.sessionId, prompt }));
+  }
+
+  /**
+   * Antigravity yields the previous RPC with end_turn when the next prompt arrives. They own
+   * one stream, including its running tools. Only the last answer closes it. Join in send order
+   * even if an RPC fails early, so cancel, close and resume wait for every outstanding prompt.
+   */
+  private followPrompt(t: Turn, answer: Promise<PromptResponse>, steered?: string[]): void {
+    const ordered = Promise.all([t.answered, answer.then(
+      (value) => ({ ok: true as const, value }),
+      (error: unknown) => ({ ok: false as const, error }),
+    )]);
+    const settled = ordered.then(([, result]) => {
+      const last = t.answered === settled;
+      if (last) this.promptAnswered(t);
+      if (t.done) return;
+      if (result.ok) {
+        const r = result.value;
+        this.consume(t);
+        // Not checked by the SDK: an agent may answer anything, `null` among it (no stop reason: ambiguous).
+        const res = (r && typeof r === 'object' ? r : {}) as Partial<PromptResponse> & { usage?: unknown };
+        // The prompt's own usage when the agent reports it, else its last usage update.
+        if (res.usage !== undefined && res.usage !== null) t.usage = res.usage;
+        const o = turnOutcome(res.stopReason);
+        // A usage or text update can still belong to the previous prompt. Only this RPC's
+        // own answer acknowledges the steer. A cancel or a malformed answer proves nothing.
+        if (steered && o.status !== 'interrupted' && o.status !== 'ambiguous') {
+          this.emit({ t: 'input.consumed', inputIds: steered, turnId: t.turnId }, { turnId: t.turnId });
         }
-      });
+        if (!last) return;
+        // The agent refused to go on (`stopReason: "refusal"`): its model's provider, as far as ACP says (feature `notice.blocked`).
+        if (res.stopReason === 'refusal') this.emit(blockedNotice({ by: 'policy', what: 'reply', stopped: true }), { turnId: t.turnId });
+        this.finish(t, o.status, o.error, o.end);
+      } else {
+        if (!last) return;
+        const err = result.error;
+        if (this.link.gone) return this.finish(t, 'ambiguous', { code: 'agent_exited', retryable: false, message: 'the ACP agent process exited during the turn' });
+        // The agent answered the prompt with an error: it did not run it (its inputs were not consumed) unless it said something first.
+        this.finish(t, t.interrupted ? 'interrupted' : 'failed', { code: 'prompt_failed', retryable: false, message: err instanceof Error ? err.message : String(err) });
+      }
+    }).catch((err: unknown) => {
+      const message = err instanceof Error ? err.message : String(err);
+      try {
+        this.finish(t, 'ambiguous', { code: 'adapter_error', retryable: false, message: `mapping the agent's answer to the prompt failed: ${message}` });
+        this.link.log('error', `acp session ${this.sessionId}: mapping the answer to session/prompt failed: ${message}`);
+      } catch {
+        // Nothing more to do here; still never an unhandled rejection.
+      }
+    });
+    t.answered = settled;
   }
 
   private usable(): void {
@@ -494,8 +516,28 @@ export class AcpSession implements HarnessSession {
     else opt.currentValue = model;
   }
 
-  async steer(_inputs: InputRecord[], _expectedTurnId: string): Promise<SteerResult> {
-    return 'unsupported';
+  async steer(inputs: InputRecord[], expectedTurnId: string): Promise<SteerResult> {
+    if (!this.link.flavor.promptSteers) return 'unsupported';
+    const t = this.turn;
+    if (!t || t.done || this.closed || this.link.gone) return 'no_active_turn';
+    if (t.turnId !== expectedTurnId) return 'stale';
+    if (t.interrupted || this.requests.size || inputs.length !== 1 || isNativeCommand(inputs[0]!)) return 'not_steerable';
+    // Rendering an attachment can outlive the turn. Do not advance the session's preface
+    // memo or write to a later turn while waiting for it.
+    const prompt = await renderPrompt(inputs, { ...(this.link.blobs ? { blobs: this.link.blobs } : {}), support: this.link.support });
+    if (this.turn !== t || t.done || this.closed || this.link.gone) return 'stale';
+    if (t.interrupted || this.requests.size) return 'not_steerable';
+    try {
+      this.followPrompt(t, this.link.prompt({ sessionId: this.sessionId, prompt }), inputs.map(i => i.inputId));
+    } catch {
+      // The transport might have accepted the bytes. Never replay that steer as a new turn.
+      return 'unconfirmed';
+    }
+    return 'steered';
+  }
+
+  steerQueued(inputs: InputRecord[], expectedTurnId: string): Promise<SteerResult> {
+    return this.steer(inputs, expectedTurnId);
   }
 
   /**
@@ -600,6 +642,7 @@ export class AcpSession implements HarnessSession {
   private finish(t: Turn, status: BodyOf<'turn.completed'>['status'], error?: BodyOf<'turn.completed'>['error'], end?: TurnEnd): void {
     if (t.done) return;
     t.done = true;
+    if (status === 'interrupted') this.children.interrupt(t.turnId);
     if (t.cancelTimer) clearTimeout(t.cancelTimer);
     this.endMessage(t);
     this.cancelRequests(t.turnId);
@@ -636,6 +679,11 @@ export class AcpSession implements HarnessSession {
 
   // ---- what the agent sends -----------------------------------------------------
 
+  childUpdate(params: unknown): void {
+    if (this.closed || this.stale || this.link.flavor.name !== 'agy') return;
+    this.children.report(this.id, params, this.turn?.turnId);
+  }
+
   /**
    * A `session/update`: an event of the running turn, else (a load's replay, advertisements between
    * turns) only what the session knows; while a stale prompt holds the session, `native` (no turn's).
@@ -657,6 +705,10 @@ export class AcpSession implements HarnessSession {
         return;
     }
     if (this.stale) return this.native(u);
+    if (this.link.flavor.name === 'agy') {
+      if ((n as { _meta?: { isReplay?: unknown } })._meta?.isReplay === true) return;
+      if ((u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update') && this.children.routeTool(u)) return;
+    }
     const t = this.turn;
     if (!t || t.done) return;
     this.consume(t);
@@ -728,7 +780,9 @@ export class AcpSession implements HarnessSession {
     if (typeof u.title === 'string') v.title = u.title;
     if (typeof u.name === 'string') v.name = u.name;
     if (typeof u.kind === 'string') v.kind = u.kind;
-    if (u.rawInput !== undefined) v.rawInput = u.rawInput;
+    const agy = this.link.flavor.name === 'agy';
+    if (agy && v.name === 'run_command') v.kind = 'execute';
+    if (u.rawInput !== undefined) v.rawInput = agy ? agyFields(u.rawInput) : u.rawInput;
     if (u._meta && typeof u._meta === 'object') v.meta = u._meta as Record<string, unknown>;
     // The agent compacting its context (on its own too) may drop what the model was shown (ID-2).
     if (this.link.flavor.compaction(v)) this.memo.reset();
@@ -764,9 +818,11 @@ export class AcpSession implements HarnessSession {
       if (!first && r) this.emit({ t: 'item.progress', itemId: id, text: r.preview.split('\n').at(-1) ?? '' }, at);
       return;
     }
-    const result = resultOf(u.content, u.rawOutput, status === 'failed');
+    const result = resultOf(u.content, agy ? agyOutput(u.rawOutput) : u.rawOutput, status === 'failed');
     const diffContent = files.length ? u.content : s.pendingContent;
-    const completeDetail = sub ? s.item.detail : detailOf(v, u.locations ?? null, diffContent, undefined, status !== 'failed') ?? s.item.detail;
+    const completeDetail = agy && sub && !workflow && s.item.detail?.kind === 'subagent'
+      ? this.children.attach(s.item.detail, u.rawOutput, id, t.turnId)
+      : sub ? s.item.detail : detailOf(v, u.locations ?? null, diffContent, undefined, status !== 'failed') ?? s.item.detail;
     const execution = s.item.type === 'command' ? commandExecution(u.rawOutput) : undefined;
     if (execution) s.item.execution = execution;
     const doneFiles = status === 'completed' ? (files.length ? files : (s.pendingDiff ?? [])) : [];

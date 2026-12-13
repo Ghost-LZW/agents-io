@@ -6,7 +6,7 @@ import { agyInputLine } from '../../src/observe/parse-agy.js';
 import { herdrPane, type InputPane } from '../../src/observe/pane.js';
 import { ClaudeTranscriptParser } from '../../src/observe/parse-claude.js';
 import { codexInputLine } from '../../src/observe/parse-codex.js';
-import { boxHolds, readClaudeScreen, typeableBox, TYPES_WHILE_WORKING, type ScreenKind } from '../../src/observe/screen.js';
+import { agyOffersSendNow, boxHolds, readClaudeScreen, typeableBox, TYPES_WHILE_WORKING, type ScreenKind } from '../../src/observe/screen.js';
 import { allowed, PaneHerdr, type PaneHerdrResult } from '../../src/pane/herdr.js';
 
 /*
@@ -496,7 +496,7 @@ describe('typed input into a pane (observe-only §5.3) #OV-4', () => {
     expect(await env.read({ name: 'default', isDefault: true }, 'w1:p2', 2)).toBe('b\nc');
   });
 
-  it('Antigravity (agy) typed input: recognises ANSI 38;5;8 placeholder as empty, takes USER_INPUT receipt, and refuses working/dialog/feedback screens #OV-4', async () => {
+  it('Antigravity (agy) typed input: recognises ANSI 38;5;8 placeholder as empty, takes USER_INPUT receipt, and holds commands while busy and refuses dialog/feedback screens #OV-4', async () => {
     const rule = '─'.repeat(70);
     const agyEmptyAnsi = [
       `\x1b[0m\x1b[38;5;8m${rule}\x1b[0m`,
@@ -537,9 +537,9 @@ describe('typed input into a pane (observe-only §5.3) #OV-4', () => {
       origin: { kind: 'human', principal: { id: 'p', labels: ['owner'] }, evidence: 'verified', via: 'local' },
       content: [{ type: 'text', text }],
     });
-    // Refuses while working (`esc to cancel`), dialog, or feedback survey.
+    // Slash commands wait while working. Feedback and permission screens never take typed messages.
     currentScreen = ['⣷  Running...', rule, '> ', rule, 'esc to cancel'].join('\n');
-    await expect(input.start('t-busy', [textInput('i0', 'hi')], 0)).rejects.toMatchObject({ code: 'agent_blocked' });
+    await expect(input.start('t-busy', [textInput('i0', '/compact')], 0)).rejects.toMatchObject({ code: 'agent_blocked' });
     currentScreen = [" How's the CLI experience so far? Help us improve:", ' [1] Good  [2] Fine  [3] Bad  [0] Skip', '', '? for shortcuts'].join('\n');
     await expect(input.start('t-fb', [textInput('i0b', 'hi')], 0)).rejects.toMatchObject({ code: 'agent_blocked' });
 
@@ -846,9 +846,92 @@ describe('typed input into a pane (observe-only §5.3) #OV-4', () => {
   });
 });
 
+describe('Antigravity mid-turn delivery #IN-11', () => {
+  const busy = (draft = '', preview = '') => [
+    '⣟ Generating...', ...(preview ? [preview] : []), RULE, '> ' + draft, RULE,
+    preview ? '  Press up to edit queued messages       auto · sample' : 'esc to cancel',
+  ].join('\n');
+  const queued = (text: string) => '▸ ' + text + ' (alt+m to send immediately)';
+  const receipt = (content: string) => ({ type: 'USER_INPUT', step_index: 4, source: 'USER_EXPLICIT', content });
+  function setup(mode: 'queue' | 'send-immediately' | 'changed') {
+    const steps: InputStep[] = [];
+    const keys: string[] = [];
+    const emitted: HarnessEvent[] = [];
+    let raw = busy();
+    let checks = 0;
+    const pane: InputPane = {
+      where: () => 'terminal', status: async () => 'working', read: async () => raw, holds: async () => true,
+      paste: async text => { raw = busy(text); keys.push('paste'); return true; },
+      enter: async () => {
+        const text = raw.split('> ')[1]!.split('\n')[0]!;
+        raw = busy('', mode === 'send-immediately' ? '▸ ' + text + '\n  ⎿ Sending to agent...' : queued(text));
+        keys.push('enter');
+        return true;
+      },
+      sendQueuedAgy: async () => { keys.push('alt+m'); return true; },
+      key: async () => { throw new Error('no menu interaction'); },
+    };
+    pane.status = async () => {
+      if (mode === 'changed' && keys.includes('enter')) raw = busy('another draft', queued('work'));
+      checks++;
+      return 'working';
+    };
+    const open = () => new PaneInput({
+      pane: () => pane, kind: 'agy', inputLine: agyInputLine, step: s => steps.push(s),
+      emit: events => emitted.push(...events), pace, rolloutOffset: () => 20,
+    });
+    return { open, steps, keys, emitted, checks: () => checks };
+  }
+
+  it('reads a working box and a clipped queue entry on a narrow terminal, never a draft, menu or arbitrary shortcut', () => {
+    const offer = queued('please check ...');
+    expect(typeableBox('agy', busy())).toEqual({ kind: 'idle', box: '' });
+    expect(agyOffersSendNow(busy('', offer), 'please check the report')).toBe(true);
+    expect(agyOffersSendNow(busy('draft', offer), 'please check the report')).toBe(false);
+    expect(agyOffersSendNow(busy('', offer), 'another message')).toBe(false);
+    expect(agyOffersSendNow(busy('', offer.replace('alt+m', 'ctrl+x')), 'please check the report')).toBe(false);
+    expect(agyOffersSendNow(busy('', queued('older') + '\n' + offer), 'please check the report')).toBe(false);
+    expect(typeableBox('agy', busy() + '\n↑/↓ Navigate · enter Confirm')).toBeUndefined();
+  });
+
+  it('promotes only the matching queued preview and acknowledges only a full, post-Enter transcript record', async () => {
+    const { open, steps, keys, emitted } = setup('queue');
+    const p = open();
+    const text = 'look at ' + 'a'.repeat(80);
+    await p.start('t', [msg('id', text)], 0);
+    await until(() => keys.includes('alt+m'));
+    expect(steps.map(s => s.step)).toEqual(['intent', 'pasted', 'entered', 'entered']);
+    expect(steps.at(-1)).toMatchObject({ alternate: true });
+    expect(keys).toEqual(['paste', 'enter', 'alt+m']);
+    expect(emitted).toEqual([]);
+    expect(p.lineEvents(receipt(text), 19, [])).toEqual([]);
+    expect(p.lineEvents(receipt(text + 'changed'), 20, [])).toEqual([]);
+    expect(p.lineEvents(receipt(text), 25, []).map(e => e.body.t)).toContain('input.consumed');
+    expect(p.lineEvents(receipt(text), 26, [])).toEqual([]);
+    p.close();
+  });
+
+  it.each(['changed', 'send-immediately'] as const)('uses no alternate key on %s and never replays a paste after restart', async mode => {
+    const { open, steps, keys, checks } = setup(mode);
+    const p = open();
+    await p.start('t', [msg('id', 'work')], 0);
+    await until(() => keys.includes('enter'));
+    if (mode === 'changed') await until(() => checks() >= 3);
+    else await new Promise(resolve => setTimeout(resolve, 180));
+    const intent = steps[0]!;
+    if (intent.step !== 'intent') throw new Error('missing intent');
+    p.close();
+    const q = open();
+    q.resume([{ ...intent, offset: 20, step: 'entered' }]);
+    expect(q.lineEvents(receipt('work'), 21, []).map(e => e.body.t)).toContain('input.consumed');
+    expect(keys).toEqual(['paste', 'enter']);
+    q.close();
+  });
+});
+
 describe('a terminal that takes input while it works (observe-only §5.8) #IN-11', () => {
-  it('declared for Claude Code and Codex; the box under its spinner takes a message, never while a menu or question shows #IN-11', () => {
-    expect(TYPES_WHILE_WORKING).toEqual({ 'claude-code': true, codex: true, agy: false });
+  it('declared for Claude Code, Antigravity and Codex; the box under its spinner takes a message, never while a menu or question shows #IN-11', () => {
+    expect(TYPES_WHILE_WORKING).toEqual({ 'claude-code': true, codex: true, agy: true });
     expect(typeableBox('claude-code', screen({ working: true }))).toEqual({ kind: 'idle', box: '' });
     expect(typeableBox('claude-code', screen({ working: true, box: 'a draft' }))).toEqual({ kind: 'idle', box: 'a draft' });
     expect(typeableBox('claude-code', screen({ working: true, dialog: true }))).toBeUndefined();
@@ -881,7 +964,7 @@ describe('a terminal that takes input while it works (observe-only §5.8) #IN-11
     expect(typeableBox('claude-code', working.replace('❯\u00a0', '❯ half a thought'))).toEqual({ kind: 'idle', box: 'half a thought' });
     const asking = [...head.slice(0, 8), '', RULE, ' Bash command', '', '   pnpm build && pnpm test', '', ' Do you want to proceed?', ' ❯ 1. Yes', '   2. No', '', ' Esc to cancel', ''].join('\n');
     expect(typeableBox('claude-code', asking)).toBeUndefined();
-    // Codex and agy declare no type-ahead: their working screen takes nothing.
+    // A Claude composer is not a Codex composer.
     expect(typeableBox('codex', working)).toBeUndefined();
   });
 
@@ -933,7 +1016,7 @@ describe('a terminal that takes input while it works (observe-only §5.8) #IN-11
     expect(g.s.log).not.toContain('enter');
   });
 
-  it('Codex without an active rollout and agy working are refused, nothing typed; a command never goes in while Claude Code works #IN-11', async () => {
+  it('Codex without an active rollout and agy without a working composer are refused, nothing typed; a command never goes in while Claude Code works #IN-11', async () => {
     for (const kind of ['codex', 'agy'] as const) {
       const f = fake({ working: true, status: 'working' }, kind);
       await expect(f.input.start('turn_2', [msg('in_2', 'hi')], 0)).rejects.toMatchObject({ code: 'agent_blocked', message: expect.stringMatching(/it is working/) });

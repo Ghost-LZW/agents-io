@@ -2,9 +2,11 @@ import { createHash } from 'node:crypto';
 import { extname, isAbsolute, relative } from 'node:path';
 import { countLineDiff } from '@agents-io/harness-claude-code';
 import { observedEnd } from './end.js';
+import { AgyRuns } from './agy-runs.js';
 import { promptImages, type PromptImage, type PutBlob } from './prompt-images.js';
 import {
   blockedNotice,
+  commandExecution,
   clipCompactionSummary,
   parseModelContextWindow,
   peerMessageOf,
@@ -454,7 +456,7 @@ function classifyTool(name: string, args: Record<string, unknown>, rawArgs?: unk
     case 'bash':
     case 'command_status':
     case 'send_command_input': {
-      const cmd = strArg(args, 'CommandLine', 'command', 'Input', 'toolSummary');
+      const cmd = strArg(args, 'CommandLine', 'command_line', 'commandLine', 'command', 'Input', 'toolSummary');
       return {
         type: 'command',
         title: cmd ? `Bash: ${oneLine(cmd, 80)}` : 'Bash',
@@ -566,7 +568,7 @@ function classifyTool(name: string, args: Record<string, unknown>, rawArgs?: unk
       };
     }
     case 'invoke_subagent': {
-      const role = strArg(args, 'Role', 'TypeName', 'toolSummary');
+      const role = strArg(args, 'Role', 'role', 'TypeName', 'type_name', 'toolSummary');
       const prompt = strArg(args, 'Prompt', 'prompt');
       const title = role && prompt ? `Subagent(${oneLine(role, 40)}): ${oneLine(prompt, 80)}` : role ? `Subagent: ${oneLine(role, 80)}` : prompt ? `Subagent: ${oneLine(prompt, 80)}` : 'Subagent';
       return {
@@ -714,6 +716,10 @@ export class AgyTranscriptParser {
   private ts = 0;
   private seq = 0;
   private tools = new Map<string, OpenTool>();
+  private readonly background = new AgyRuns();
+  /** Only the launches in the existing bounded replay window, until their matching result. */
+  private readonly primed = new Map<number, ItemSummary>();
+  private readonly publishRun = (item: ItemSummary, turnId?: string) => this.emit({ t: 'item.completed', item }, item.itemId, turnId);
   /** Expected `GENERIC` `step_index` → `itemId` (for out-of-order parallel tool completions). */
   private expectedTools = new Map<number, string>();
   /** Fallback FIFO queue of open tool `itemId`s. */
@@ -748,6 +754,32 @@ export class AgyTranscriptParser {
     const v = value as Line | null;
     if (!v || typeof v !== 'object') return;
     if (v.type === 'PLANNER_RESPONSE' && typeof v.model === 'string' && v.model.trim()) this.model = v.model.trim();
+    const step = v.step_index;
+    const silent = () => {};
+    const at = Date.parse(v.updated_at ?? v.created_at) || 0;
+    if (v.type === 'SYSTEM_MESSAGE') {
+      if (typeof v.content === 'string' && (!v.source || v.source === 'SYSTEM')) this.background.notice(v.content, at, silent);
+      return;
+    }
+    if (!Number.isSafeInteger(step)) return;
+    if (v.type === 'PLANNER_RESPONSE' && Array.isArray(v.tool_calls)) {
+      for (const [i, call] of v.tool_calls.entries()) {
+        if (!['run_command', 'bash', 'invoke_subagent', 'swarm', 'run_workflow'].includes(call?.name)) continue;
+        const tool = classifyTool(call.name, decodeAgyArgs(call.args), call.args, this.o.cwd);
+        this.primed.set(step + 1 + i, {
+          itemId: `ag:${this.o.fileKey}:s${step}:t${i}`, type: tool.type, title: tool.title, status: 'running', detail: tool.startDetail,
+        });
+      }
+    }
+    if (v.type === 'GENERIC') {
+      const item = this.primed.get(step);
+      if (isAgyRunningStatus(v.status)) {
+        if (item && typeof v.content === 'string' && this.background.start(step, stripToolTimestamps(v.content), item, undefined, at, silent)) this.primed.delete(step);
+      } else {
+        this.primed.delete(step);
+        this.background.update(step, 'completed', at, silent, '', v);
+      }
+    }
   }
 
   /** The plan line found before the opening (§4.2): only its plan, outside any turn. */
@@ -809,7 +841,8 @@ export class AgyTranscriptParser {
         this.onCheckpoint(v, stepIdx);
         break;
       case 'SYSTEM_MESSAGE':
-        // Background task / subagent notifications: wait for planner work before opening a harness turn.
+        // A native job can finish after its turn. A notice alone never opens a turn.
+        if (typeof v.content === 'string' && (!v.source || v.source === 'SYSTEM')) this.background.notice(v.content, this.ts, this.publishRun);
         break;
       default:
         break;
@@ -1028,9 +1061,26 @@ export class AgyTranscriptParser {
   }
 
   private onGeneric(v: Line, stepIdx: number): void {
-    // Still running: wait for the completed/error line (or in-place rewrite) before completing the tool item.
-    if (isAgyRunningStatus(v.status)) return;
+    const running = isAgyRunningStatus(v.status);
     const cancelled = isAgyCancelledStatus(v.status);
+    const content = typeof v.content === 'string' ? stripToolTimestamps(v.content) : '';
+    const failed = isAgyFailedStatus(v.status) || (typeof v.error === 'string' && !!v.error.trim());
+    const updated = Date.parse(v.updated_at) || this.ts;
+    const outcome = running ? undefined : cancelled ? 'killed' : failed ? 'failed' : 'completed';
+    if (this.background.update(stepIdx, outcome, updated, this.publishRun, typeof v.error === 'string' && v.error ? v.error : content, v)) return;
+    if (running) {
+      const id = this.expectedTools.get(stepIdx);
+      const item = id ? this.tools.get(id)?.item : this.primed.get(stepIdx);
+      // A normal RUNNING record stays open. Only a structured background launch releases
+      // the call, and only the matching step may do so (parallel tools can finish out of order).
+      if (item && this.background.start(stepIdx, content, item, this.turn?.turnId, this.ts, this.publishRun)) {
+        this.primed.delete(stepIdx);
+        this.expectedTools.delete(stepIdx);
+        this.tools.delete(item.itemId);
+        this.pendingQueue = this.pendingQueue.filter(key => key !== item.itemId);
+      }
+      return;
+    }
     // A trailing canceled tool step after the turn was already interrupted should not open a fresh turn.
     if (cancelled && !this.turn) return;
     const turn = this.ensureTurn(stepIdx, 'harness');
@@ -1061,8 +1111,8 @@ export class AgyTranscriptParser {
     if (itemId) this.tools.delete(itemId);
 
     const errText = typeof v.error === 'string' && v.error.trim() ? v.error.trim() : '';
-    const rawContent = typeof v.content === 'string' ? stripToolTimestamps(v.content) : '';
-    const isError = !cancelled && (errText !== '' || isAgyFailedStatus(v.status));
+    const rawContent = content;
+    const isError = !cancelled && failed;
     const isDeclined = isError && /\b(?:denied by user|user denied|rejected by user|user rejected)\b/i.test(errText || rawContent);
     const previewSource = errText || rawContent;
     const p = clipPreview(previewSource, this.o.previewChars ?? 400);
@@ -1085,6 +1135,7 @@ export class AgyTranscriptParser {
     }
     const completedItem: ItemSummary = {
       ...baseItem,
+      ...(baseItem.type === 'command' && commandExecution(v) ? { execution: commandExecution(v) } : {}),
       status: cancelled ? 'skipped' : isDeclined ? 'declined' : isError ? 'failed' : 'completed',
       result: { preview: p.preview, truncated: p.truncated, isError },
       ...(media.length ? { media } : {}),
@@ -1306,10 +1357,10 @@ export class AgyTranscriptParser {
     });
   }
 
-  private emit(said: Body, itemId?: string): void {
+  private emit(said: Body, itemId?: string, sourceTurn?: string): void {
     // What the agent wrote names the model that wrote it: the turn's, as the transcript last said it.
     const body = withReplyModel(said, this.model);
-    const turnId = body.t === 'turn.started' || body.t === 'turn.completed' ? body.turnId : this.turn?.turnId;
+    const turnId = body.t === 'turn.started' || body.t === 'turn.completed' ? body.turnId : sourceTurn ?? this.turn?.turnId;
     this.out.push({
       ts: this.ts,
       ...(turnId !== undefined ? { turnId } : {}),

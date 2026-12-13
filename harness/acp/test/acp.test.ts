@@ -806,7 +806,16 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     write({ jsonrpc: '2.0', id: msg.id, result: { modes } });
   } else if (msg.method === 'session/prompt') {
     const txt = (msg.params.prompt || []).map((b) => b.text || '').join(' ');
-    if (txt.includes('url-elicit')) {
+    if (txt.includes('child-events')) {
+      const root = { rootSessionId: msg.params.sessionId, childSessionId: 'member-1', type: 'status', label: 'Check' };
+      const child = params => write({ jsonrpc: '2.0', method: 'antigravity/session/child_update', params });
+      child({ ...root, rootSessionId: 'not-here', state: 'working' });
+      child({ ...root, state: 'working' });
+      child({ ...root, type: 'update', update: { sessionUpdate: 'tool_call', toolCallId: 't1', title: 'Read file' } });
+      write({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'tool_call', toolCallId: 'member-1:t1', title: 'Read file' } } });
+      write({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+      setTimeout(() => child({ ...root, state: 'completed', tokens: 23 }), 50);
+    } else if (txt.includes('url-elicit')) {
       pendingPrompt = { id: msg.id, sessionId: msg.params.sessionId };
       write({
         jsonrpc: '2.0',
@@ -828,6 +837,26 @@ createInterface({ input: process.stdin }).on('line', (line) => {
 });
 `;
 
+  it('routes Antigravity child progress to its root and keeps the child alive past end_turn', async () => {
+    const h = new AcpHarness({ command: process.execPath, args: ['--input-type=module', '-e', inlineAgyAgent] });
+    try {
+      const s = await h.open(openArgs());
+      const ev = events(s);
+      await s.startTurn('parent', [input('in', 'child-events')]);
+      await ev.until(completed('parent'));
+      await ev.until(e => e.body.t === 'item.completed' && e.body.item.detail?.kind === 'subagent' && e.body.item.detail.run === 'completed');
+      const items = ev.of('item.completed').map(e => e.item);
+      expect(items).toMatchObject([
+        { type: 'subagent', detail: { agentId: 'member-1', run: 'running', background: true } },
+        { type: 'subagent', detail: { agentId: 'member-1', run: 'completed', stats: { tokens: 23, toolUses: 1 } } },
+      ]);
+      expect(items[0]!.itemId).toBe(items[1]!.itemId);
+      expect(ev.of('item.progress')).toMatchObject([{ text: 'Read file', steps: 1 }]);
+      expect(ev.of('turn.started')).toHaveLength(1);
+      await s.close('done');
+    } finally { await h.dispose(); }
+  });
+
   it('agyFlavor auto-matches Antigravity ACP Server and passes instructions via _meta.antigravity.systemPrompt.append on session/new and session/load #HC-1', async () => {
     expect(flavorFor({ name: 'Antigravity ACP Server' })).toBe(agyFlavor);
     expect(agyFlavor.name).toBe('agy');
@@ -846,6 +875,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     try {
       const probed = await h.probe();
       expect(probed.version).toBe('Antigravity ACP Server 1.5.26');
+      expect(probed.caps.steer).toBe('native');
       expect(h.displayName).toBe('Antigravity (ACP)');
 
       const s1 = await h.open(openArgs({ instructions: 'Be concise.' }));

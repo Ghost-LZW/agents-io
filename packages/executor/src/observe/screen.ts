@@ -61,7 +61,7 @@ const AGY_FEEDBACK_Q = /How's the CLI experience so far\?/i;
 const AGY_FEEDBACK_OPTS = /\[1\]\s*Good\s+\[2\]\s*Fine\s+\[3\]\s*Bad\s+\[0\]\s*Skip/i;
 const AGY_PLACEHOLDER = /^(?:Auto mode|Plan mode|Accept[- ]edits(?: mode)?):.*\(shift\+tab to cycle\)$/i;
 const AGY_WORKING_FOOTER = /\besc to cancel\b/i;
-const AGY_SPINNER = /^\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+(?:Working|Loading|Generating|Thinking|Running|\d+\/\d+\s+steps)/i;
+const AGY_SPINNER = /^\s*[\u2801-\u28ff]\s+(?:Working|Loading|Generating|Thinking|Running|\d+\/\d+\s+steps)/i;
 const AGY_START_NOTICE = /^\s*[┃│]\s*esc to dismiss\s*$/i;
 const AGY_NOTICE_LINE = /^\s*[┃│]\s*(.*)$/;
 const AGY_NAV_FOOTER = /↑\/↓\s*Navigate/i;
@@ -215,9 +215,10 @@ export function readClaudeScreen(text: string): ClaudeScreen {
  *   queued by Claude Code (`queue-operation` `enqueue`) and handed to the model at its next step (an
  *   `attachment` `queued_command` in the running turn), or, when the turn ends first, run as the next
  *   prompt (`promptSource: "queued"`). Each of these lines is a receipt.
- * - `agy`: not declared. What it does with a message entered while it works is not verified.
+ * - `agy`: Enter uses the live Queued Messages setting. Only promote our own queued preview
+ *   when the TUI offers Alt+M. A USER_INPUT transcript record is the receipt in either mode.
  */
-export const TYPES_WHILE_WORKING: Readonly<Record<ScreenKind, boolean>> = { 'claude-code': true, codex: true, agy: false };
+export const TYPES_WHILE_WORKING: Readonly<Record<ScreenKind, boolean>> = { 'claude-code': true, codex: true, agy: true };
 
 /**
  * The input box a message can be typed into now, as an idle verdict (its text, or a dim suggestion):
@@ -243,6 +244,16 @@ export function typeableBox(kind: ScreenKind, text: string): Extract<PaneScreen,
     const verdict = idleVerdict(raw.slice(start, end), composer.text, CODEX_PROMPT, '›', CODEX_PLACEHOLDER, false, codexBoxText);
     return verdict.kind === 'idle' ? verdict : undefined;
   }
+  if (kind === 'agy') {
+    const box = findBox(lines);
+    if (!box) return undefined;
+    // A busy agy can keep its cancel footer while asking a question or completing a command.
+    // The pasted message itself may contain the very same words.
+    const near = [...lines.slice(Math.max(0, box.start - 4), box.start), ...lines.slice(box.end + 1)];
+    if (near.some(row => AGY_DIALOG_FOOTER.test(row) || AGY_PROMPT_QUESTION.test(row))) return undefined;
+    const verdict = idleVerdict(raw.slice(box.start + 1, box.end), box.text, PROMPT, '>', AGY_PLACEHOLDER, true);
+    return verdict.kind === 'idle' ? verdict : undefined;
+  }
   if (kind !== 'claude-code') return undefined;
   if (readClaudeMenu(text) !== undefined) return undefined;
   const box = findBox(lines);
@@ -252,6 +263,25 @@ export function typeableBox(kind: ScreenKind, text: string): Extract<PaneScreen,
   if (near.some((l) => CLAUDE_DIALOG.some((d) => d.test(l)))) return undefined;
   const v = idleVerdict(raw.slice(box.start + 1, box.end), box.text, PROMPT, '❯', CLAUDE_SUGGESTION, false);
   return v.kind === 'idle' ? v : undefined;
+}
+
+/** agy 1.4+ shows this action only for a message that Enter queued. A preview may be
+ * ellipsized on a narrow terminal. A pending send, a second queue entry, a new draft, a
+ * dialog or a different keybinding is not an invitation to press Alt+M. Never treat an
+ * arbitrary key name printed by the agent as a keystroke. */
+export function agyOffersSendNow(screen: string, message: string): boolean {
+  const { lines } = tailLines(screen);
+  const box = findBox(lines);
+  if (!box || !lines.slice(box.end + 1).some(row => /(?:press\s+)?(?:up|↑) to edit queued messages/i.test(row))) return false;
+  const last = lines[box.start - 1] ?? '';
+  const hint = /^\s*▸\s*(.+?)\s+\((?:alt|option)\+m to send immediately\)\s*$/i.exec(last);
+  if (!hint || typeableBox('agy', screen)?.box !== '') return false;
+  if (lines.slice(Math.max(0, box.start - 10), box.start - 1).some(row => /^\s*▸.*\(.*to send immediately\)\s*$/i.test(row))) return false;
+  const preview = hint[1]!.trim().replace(/\s+/g, ' ');
+  const sent = message.trim().replace(/\s+/g, ' ');
+  if (sent === preview) return true;
+  const prefix = preview.replace(/(?:\.\.\.|…)$/, '').trimEnd();
+  return prefix.length > 0 && prefix !== preview && sent.startsWith(prefix);
 }
 
 /** The screen's verdict (Antigravity CLI, `agy`). */
@@ -270,7 +300,7 @@ export function readAgyScreen(text: string): PaneScreen {
   if (!box && tail.some((l) => AGY_DIALOG_FOOTER.test(l) || AGY_PROMPT_QUESTION.test(l))) return { kind: 'dialog' };
   const footer = box ? lines.slice(box.end + 1) : lines.slice(Math.max(0, lines.length - 4));
   const aboveBox = box ? lines.slice(Math.max(0, box.start - 6), box.start) : tail;
-  if (footer.some((l) => AGY_WORKING_FOOTER.test(l)) || aboveBox.some((l) => AGY_SPINNER.test(l))) return { kind: 'working' };
+  if (footer.some((l) => AGY_WORKING_FOOTER.test(l) || /(?:up|↑) to edit queued messages/i.test(l)) || aboveBox.some((l) => AGY_SPINNER.test(l))) return { kind: 'working' };
   if (!box) return { kind: 'unknown' };
   return idleVerdict(raw.slice(box.start + 1, box.end), box.text, PROMPT, '>', AGY_PLACEHOLDER, true);
 }

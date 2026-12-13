@@ -1147,7 +1147,7 @@ export function onceKey(e: HarnessEvent): string | undefined {
       return `${b.t}:${b.turnId}`;
     case 'item.started':
     case 'item.completed': {
-      const run = (b.item.detail as { run?: string } | undefined)?.run;
+      const run = b.item.execution?.run ?? (b.item.detail as { run?: string } | undefined)?.run;
       return `${b.t}:${b.item.itemId}${run && run !== 'running' ? `:${run}` : ''}`;
     }
     case 'text.snapshot':

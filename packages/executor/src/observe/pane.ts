@@ -25,6 +25,8 @@ export interface InputPane {
   paste(text: string): Promise<boolean>;
   /** One Enter. */
   enter(): Promise<boolean>;
+  /** agy's Alt+M action on a queue preview. Fixed bytes, never text read from a screen. */
+  sendQueuedAgy?(): Promise<boolean>;
   /** One key (a card's arrow or Enter, a deny's or a stop's Escape). */
   key(k: PaneKey): Promise<boolean>;
   /** Dismiss a CLI feedback survey by sending literal `'0'` (Skip) without widening `PANE_KEYS`. */
@@ -90,6 +92,10 @@ export function herdrPane(herdr: PaneHerdr, server: string | PaneServer, pane: (
     enter: async () => {
       const s = await srv();
       return s ? herdr.sendKeys(s, pane(), ['enter']) : false;
+    },
+    sendQueuedAgy: async () => {
+      const s = await srv();
+      return s ? herdr.sendText(s, pane(), '\x1bm') : false;
     },
     key: async (k) => {
       const s = await srv();

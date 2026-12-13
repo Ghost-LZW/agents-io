@@ -332,6 +332,9 @@ export class AcpHarness implements HarnessAdapter {
         // Kept for a few ids only: one no session takes is dropped first.
         if (early.size > 16) early.delete(early.keys().next().value!);
       })
+      .onNotification('antigravity/session/child_update', identity, ({ params }: { params: { rootSessionId?: string } }) => {
+        if (typeof params?.rootSessionId === 'string') sessions.get(params.rootSessionId)?.childUpdate(params);
+      })
       .onRequest('session/request_permission', identity, ({ params, signal }: { params: { sessionId: string } & Parameters<AcpSession['permission']>[0]; signal: AbortSignal }) => {
         const s = sessions.get(params?.sessionId);
         return s ? s.permission(params, signal) : { outcome: { outcome: 'cancelled' } };
@@ -392,8 +395,8 @@ export class AcpHarness implements HarnessAdapter {
     return {
       version: p.init.agentInfo?.version ? `${p.init.agentInfo.name} ${p.init.agentInfo.version}` : (p.init.agentInfo?.name ?? 'unknown'),
       caps: {
-        // A prompt runs to its end: an input during it waits for the next turn (the lane queues).
-        steer: 'none',
+        // agy acp accepts a concurrent prompt as a steer. Generic ACP only supports a single prompt.
+        steer: this.flavor.promptSteers ? 'native' : 'none',
         interrupt: true,
         approvals: true,
         questions: this.o.elicitation !== false,

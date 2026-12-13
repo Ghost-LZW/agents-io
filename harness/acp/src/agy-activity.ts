@@ -1,0 +1,159 @@
+import type { Body, ItemSummary } from '@agents-io/protocol';
+
+const record = (v: unknown) => (v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : undefined);
+const word = (v: unknown) => typeof v === 'string' ? v.trim().slice(0, 200) : '';
+const id = (v: unknown) => typeof v === 'string' && v.length <= 256 ? v.trim() : '';
+type Run = 'running' | 'completed' | 'killed' | 'failed';
+type Detail = Extract<NonNullable<ItemSummary['detail']>, { kind: 'subagent' }>;
+type Child = {
+  itemId: string; turnId?: string; label: string; run: Run; at: number; tokens?: number;
+  tools: Map<string, string>; uses: number; error?: string;
+};
+type Sink = (body: Body, itemId: string, turnId?: string) => void;
+
+/** agy sends a separate, root-addressed stream for local agents and swarm members.
+ * It also mirrors child tool calls under the root using childId:callId. Neither a child
+ * message nor its usage belongs to the parent's answer. */
+export class AgyActivity {
+  private readonly children = new Map<string, Child>();
+  private readonly launches = new Map<string, { itemId: string; turnId: string; detail: Detail }>();
+  constructor(private readonly sink: Sink) {}
+
+  reset(): void {
+    this.children.clear();
+    this.launches.clear();
+  }
+
+  report(root: string, raw: unknown, turnId?: string): void {
+    const data = record(raw);
+    if (!data || data.rootSessionId !== root || record(data._meta)?.isReplay === true) return;
+    const agent = id(data.childSessionId);
+    if (!agent || agent === root) return;
+    const prev = this.children.get(agent);
+    const launch = this.launches.get(agent);
+    if (data.type === 'update') {
+      const u = record(data.update);
+      if (prev && u) this.tool(prev, u);
+      return;
+    }
+    if (data.type !== 'status') return;
+    const run = state(data.state);
+    if (!run || (!prev && !launch && run !== 'running')) return;
+    const resumed = !prev || (prev.run !== 'running' && run === 'running');
+    const child: Child = resumed
+      ? { itemId: launch?.itemId ?? prev?.itemId ?? 'agy-child-' + agent, turnId: turnId ?? launch?.turnId,
+          label: prev?.label ?? launch?.detail.description ?? '', run, at: Date.now(), tools: new Map(), uses: 0 }
+      : prev;
+    const label = word(data.label) || child.label;
+    const tokens = typeof data.tokens === 'number' && Number.isSafeInteger(data.tokens) && data.tokens >= 0 ? data.tokens : child.tokens;
+    const error = run === 'failed' ? word(data.error) : undefined;
+    if (!resumed && run === child.run && label === child.label && tokens === child.tokens && error === child.error) return;
+    if (!resumed && child.run !== 'running' && child.run !== run) return;
+    Object.assign(child, { label, run, tokens, error });
+    if (run !== 'running') child.tools.clear();
+    this.children.set(agent, child);
+    this.publish(agent, child);
+    // Retain completed identities briefly to pair status-before-result races.
+    if (this.children.size > 256) {
+      for (const [key, value] of this.children) if (value.run !== 'running') { this.children.delete(key); break; }
+    }
+  }
+
+  /** A call can be mirrored on both feeds. Only a registered child owns its prefix. */
+  routeTool(update: Record<string, unknown>): boolean {
+    const call = update.toolCallId;
+    if (typeof call !== 'string' || !call.includes(':')) return false;
+    const child = this.children.get(call.slice(0, call.indexOf(':')));
+    if (!child) return false;
+    this.tool(child, update);
+    return true;
+  }
+
+  /** Bind a launch result to its reported child by identity, never by order or title. */
+  attach(detail: Detail, output: unknown, itemId: string, turnId: string): Detail {
+    const obj = record(output);
+    const agent = id(obj?.childSessionId ?? obj?.conversationId ?? obj?.conversation_id ?? obj?.agentId);
+    if (!agent) return detail;
+    const child = this.children.get(agent);
+    if (child) child.itemId = itemId;
+    this.launches.set(agent, { itemId, turnId, detail });
+    if (this.launches.size > 256) this.launches.delete(this.launches.keys().next().value!);
+    return { ...detail, agentId: agent, ...(child ? this.detail(agent, child) : {}) };
+  }
+
+  interrupt(turnId: string): void {
+    for (const [agent, child] of this.children) {
+      if (child.turnId !== turnId || child.run !== 'running') continue;
+      child.run = 'killed';
+      child.tools.clear();
+      this.publish(agent, child);
+    }
+  }
+
+  private tool(child: Child, u: Record<string, unknown>): void {
+    if (child.run !== 'running' || (u.sessionUpdate !== 'tool_call' && u.sessionUpdate !== 'tool_call_update')) return;
+    const raw = id(u.toolCallId);
+    const key = raw.includes(':') ? raw.slice(raw.indexOf(':') + 1) : raw;
+    if (!key) return;
+    const old = child.tools.get(key);
+    const text = word(u.title) || word(u.name) || old;
+    const ended = u.status === 'completed' || u.status === 'failed';
+    if (!text || (ended ? !old : text === old)) return;
+    if (ended) child.tools.delete(key);
+    else {
+      if (!old) child.uses++;
+      child.tools.set(key, text);
+    }
+    this.sink({
+      t: 'item.progress', itemId: child.itemId, text, elapsedMs: Math.max(0, Date.now() - child.at), steps: child.uses,
+    }, child.itemId, child.turnId);
+  }
+
+  private detail(agentId: string, child: Child): Detail {
+    const stats = { toolUses: child.uses, ...(child.tokens !== undefined ? { tokens: child.tokens } : {}),
+      ...(child.run === 'running' ? {} : { durationMs: Math.max(0, Date.now() - child.at) }) };
+    return { ...this.launches.get(agentId)?.detail, kind: 'subagent', agentId, background: true, run: child.run, stats,
+      ...(child.label ? { description: child.label } : {}), ...(child.error ? { report: { text: child.error } } : {}) };
+  }
+
+  private publish(agent: string, child: Child): void {
+    const item: ItemSummary = {
+      itemId: child.itemId, type: 'subagent', title: child.label || 'Subagent',
+      status: child.run === 'failed' || child.run === 'killed' ? 'failed' : 'completed',
+      detail: this.detail(agent, child),
+    };
+    this.sink({ t: 'item.completed', item }, item.itemId, child.turnId);
+  }
+}
+
+function state(v: unknown): Run | undefined {
+  switch (v) {
+    case 'working': return 'running';
+    case 'idle': case 'completed': return 'completed';
+    case 'stopped': return 'killed';
+    case 'failed': return 'failed';
+    default: return;
+  }
+}
+
+/** agy accepts both command-line spellings and tool-specific PascalCase names. Keep
+ * the original data available for permission and diff handling. */
+export function agyFields(input: unknown): unknown {
+  const v = record(input);
+  if (!v) return input;
+  return {
+    ...v,
+    command: v.command ?? v.CommandLine ?? v.command_line ?? v.commandLine,
+    path: v.path ?? v.file_path ?? v.Path ?? v.AbsolutePath ?? v.TargetFile ?? v.DirectoryPath,
+    query: v.query ?? v.Query ?? v.Pattern,
+    role: v.role ?? v.Role ?? v.TypeName,
+    description: v.description ?? v.Description ?? v.Prompt,
+    model: v.model ?? v.Model,
+  };
+}
+
+export function agyOutput(output: unknown): unknown {
+  const v = record(output);
+  const combined = v?.combinedOutput ?? v?.combined_output;
+  return typeof combined === 'string' ? combined : output;
+}

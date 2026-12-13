@@ -51,6 +51,8 @@ export interface AcpFlavor {
   readonly displayName?: string;
   /** The session mode Plan mode selects (`RunSpec.mode: "plan"`), when the agent offers it. Default `plan`. */
   readonly planMode?: string;
+  /** A second session/prompt continues the same turn. The earlier RPC yields without cancelling its work. */
+  readonly promptSteers?: boolean;
   /**
    * The session mode a turn runs in when its profile configures none (every profile but `bypass`,
    * the built-in `restricted` among them): one in which the agent asks before it acts, among the
@@ -146,6 +148,7 @@ export const agyFlavor: AcpFlavor = {
   name: 'agy',
   matches: (info) => /antigravity/i.test(info?.name ?? ''),
   displayName: 'Antigravity (ACP)',
+  promptSteers: true,
   planMode: 'plan',
   restrictedMode: (modes) => modes.find((m) => m.id === 'default')?.id,
 };
@@ -158,6 +161,7 @@ export function withDefaults(f: AcpFlavor): Required<Omit<AcpFlavor, 'matches' |
   const g = genericFlavor;
   return {
     name: f.name,
+    promptSteers: f.promptSteers ?? false,
     ...(f.matches ? { matches: f.matches } : {}),
     ...(f.displayName !== undefined ? { displayName: f.displayName } : {}),
     planMode: f.planMode ?? g.planMode!,
