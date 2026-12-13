@@ -14,7 +14,9 @@ import {
   type SessionNotification,
 } from '@agentclientprotocol/sdk';
 import { ACP_FLAVORS, flavorFor, withDefaults, type AcpCommand, type AcpFlavor } from './flavors.js';
-import { extensionCapabilities, obj, str } from './dialects.js';
+import { acpChoices } from './choices.js';
+import { methodsFrom, webLink, terminalArgs, type AcpAuthHooks, type AcpInspection } from './inspect.js';
+import { extensionCapabilities, obj, str, promptFailure } from './dialects.js';
 import { cancelled } from './questions.js';
 import { recordStream, type AcpTranscriptTap } from './record.js';
 import { AcpSession, type AcpLink, type AcpPrompt } from './session.js';
@@ -75,6 +77,8 @@ export interface AcpHarnessOptions {
   elicitation?: boolean;
   /** Authenticate with this method (`authenticate`, one of the agent's `authMethods`) after `initialize`. */
   authMethod?: string;
+  /** Only attached to an isolated management process. Never log the account interaction. */
+  login?: AcpAuthHooks;
   /** The host's blob store, read-only: images and files of inputs. */
   blobs?: BlobAccess;
   log?: AcpLog;
@@ -343,7 +347,10 @@ export class AcpHarness implements HarnessAdapter {
       })
       .onRequest('elicitation/create', identity, ({ params, signal }: { params: { sessionId?: string } & Parameters<AcpSession['elicitation']>[0]; signal: AbortSignal }) => {
         const s = params?.sessionId ? sessions.get(params.sessionId) : undefined;
-        return s ? s.elicitation(params, signal) : { action: 'decline' };
+        if (s) return s.elicitation(params, signal);
+        const link = webLink(obj(params)?.url);
+        if (this.o.login && link) return this.o.login.url(link, signal).then(accepted => ({ action: accepted ? 'accept' : 'decline' }));
+        return { action: 'decline' };
       })
       .onNotification('elicitation/complete', identity, () => undefined);
     for (const method of ['opencode/session/child_update', 'antigravity/session/child_update',
@@ -411,7 +418,10 @@ export class AcpHarness implements HarnessAdapter {
       if (this.o.authMethod) await within(conn.agent.request('authenticate', { methodId: this.o.authMethod }), this.requestTimeoutMs, 'authenticate');
       proc.init = init;
       this.agentInfo = init.agentInfo;
-      if (this.o.flavor === undefined) this.flavorPicked = flavorFor(init.agentInfo ?? undefined);
+      if (this.o.flavor === undefined) {
+        const reported = flavorFor(init.agentInfo ?? undefined);
+        this.flavorPicked = reported.name === 'generic' && expected ? ACP_FLAVORS[expected] ?? reported : reported;
+      }
     } catch (e) {
       return fail(e);
     }
@@ -424,6 +434,68 @@ export class AcpHarness implements HarnessAdapter {
   }
 
   // ---- HarnessAdapter -------------------------------------------------------------
+
+  /** Management probes run without the session's tools or credentials. No user turn is submitted. */
+  async inspect(cwd: string, methodId?: string): Promise<AcpInspection> {
+    let p = await this.connect();
+    let methods = methodsFrom(p.init.authMethods);
+    if (methodId) {
+      const method = methods.find(m => m.id === methodId);
+      if (!method || !this.o.login) throw new Error('The selected sign-in method is not available.');
+      if (method.type === 'terminal') {
+        const raw = p.init.authMethods?.find(m => m.id === methodId);
+        await this.stop(p);
+        await this.o.login.terminal(...terminalArgs(raw));
+        p = await this.connect();
+        methods = methodsFrom(p.init.authMethods);
+      } else if (method.type === 'agent') {
+        await within(p.conn.agent.request('authenticate', { methodId }), 5 * 60_000, 'authenticate');
+      }
+    }
+    const caps = p.init.agentCapabilities ?? {};
+    const features = Object.entries({ resume: caps.loadSession, list: caps.sessionCapabilities?.list,
+      close: caps.sessionCapabilities?.close, images: caps.promptCapabilities?.image,
+      audio: caps.promptCapabilities?.audio, steer: this.flavor.promptSteers, instructions: caps.sessionCapabilities?.systemPrompt })
+      .filter(([, supported]) => supported).map(([key]) => key);
+    const info: AcpInspection = { flavor: this.flavor.name, version: (await this.probe()).version, methods, features,
+      state: 'ready', choices: [], commands: [] };
+    try {
+      const session = await this.requestNew(p, { cwd, mcpServers: [] });
+      info.choices = acpChoices(session);
+      for (const event of p.early.get(session.sessionId) ?? []) {
+        const u = event.update;
+        if (u.sessionUpdate === 'available_commands_update') info.commands = u.availableCommands.map(c => ({ name: c.name, description: c.description }));
+        if (u.sessionUpdate === 'config_option_update') info.choices = acpChoices(u);
+      }
+      this.seen = {
+        modes: info.choices.find(c => c.kind === 'mode')?.options.map(o => o.value),
+        effort: info.choices.some(c => c.kind === 'effort'),
+        commands: info.commands,
+      };
+      if (caps.sessionCapabilities?.close)
+        await within(p.conn.agent.request('session/close', { sessionId: session.sessionId }), 3000, 'session/close').catch(() => {});
+      p.early.delete(session.sessionId);
+    } catch (e) {
+      const err = promptFailure(e);
+      info.state = err.code === 'authentication_required' || /(?:sign.?in|login|authorize|unauthenticated|no.+api.?key)/i.test(err.message) ? 'login' : 'failed';
+      info.failure = err.code;
+    }
+    return info;
+  }
+
+  async listNativeSessions(cwd: string, cursor?: string) {
+    const p = await this.connect();
+    if (!p.init.agentCapabilities?.sessionCapabilities?.list) throw new Error('The agent does not support session/list.');
+    const result = await within(p.conn.agent.request<{ sessions: unknown[]; nextCursor?: string }>('session/list', { cwd, ...(cursor ? { cursor } : {}) }), this.requestTimeoutMs, 'session/list');
+    return {
+      sessions: (result.sessions ?? []).flatMap(row => {
+        const s = obj(row);
+        if (!s || typeof s.sessionId !== 'string') return [];
+        return [{ id: s.sessionId, title: str(s.title), cwd: str(s.cwd) ?? cwd, updatedAt: str(s.updatedAt) }];
+      }),
+      nextCursor: str(result.nextCursor),
+    };
+  }
 
   async probe(): Promise<{ version: string; caps: HarnessCaps }> {
     const p = await this.connect();

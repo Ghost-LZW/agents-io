@@ -439,6 +439,23 @@ harness 也可以是另一个进程里、任何语言写的程序：守护进程
 
 ### 4.10 任何 ACP agent 作为 harness（`use: "acp"`，Agent Client Protocol）
 
+执行器也可直接管理 ACP 接入（`harness.manage`）。使用本机主人的可写客户端或 host，传
+`{machine, action, params?}`。所有程序都在选定机器上运行，沿用已有的目录约束。
+
+- `installed` 返回该机实例和正在处理的操作。`catalog` 查询 [ACP Registry](https://agentclientprotocol.com/get-started/registry)，
+  兼容性按执行机的系统和架构计算。`install` 接受目录的 `id` 和可选的实例 `name`。二进制包有校验值时先验证 SHA-256。
+  npm 和 uv 包安装到独立目录。`local` 接受 `name`、`command`、`args` 和可选的 `displayName`，参数逐项原样传递。
+- `probe` 会启动独立进程并创建空会话，读取模型、模式、推理强度和登录方式，不发送提示。
+  `login` 接受 `methodId`。`environment` 接受 `env`，字符串表示设置，空值 null 表示移除。
+  执行机把配置保存在执行器状态目录下的 `acp/installed`，权限 0600。列表只返回变量名。
+- 操作返回 `pending` 时用 `status {operation}` 读取进度。发起端用 `reply` 回应浏览器登录或终端提示，用 `cancel` 中止登录。
+  同一个执行器连接的其他 host 不能接手登录。登录交互只留在发起 host 的操作内存里。
+- `sessions {name, cwd, cursor?}` 列出支持历史查询的工具在该目录中的原生会话。用 `import {name, operation, nativeId}`
+  选择返回页中的一项。新聊天第一次收到输入时才恢复原生会话。
+- `update` 安装新版本。`remove` 移除实例配置。已经打开的会话继续由原进程处理。
+  执行器通过 `inventory` 帧同步列表，旧 host 在下次握手时读取。创建时可选 `model: "instance:<name>"`，
+  也可指定 `harness: "<name>"` 和 `model: "id:<model>"`。
+
 支持 [ACP](https://agentclientprotocol.com) 的 coding agent（Claude Code 的 ACP agent、Gemini CLI、codex-acp 等）不用写适配器：harness 种类 `acp`（`harness/acp`，`@agents-io/harness-acp`，由 `packages/daemon/src/bundle.ts` 注册）让守护进程做 ACP 的客户端，agent 是它的子进程，经 stdio 说 ACP v1 的 JSON-RPC（官方 SDK `@agentclientprotocol/sdk`）。只起配置好的命令，不从 ACP registry 装东西（供应链风险）。
 
 ```jsonc

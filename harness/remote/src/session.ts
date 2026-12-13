@@ -253,6 +253,7 @@ export class RemoteHarness implements HarnessAdapter {
       ...(m?.hostname ? { hostname: m.hostname } : {}),
       ...(cwd ? { cwd } : {}),
       ...(launch.target ? { target: launch.target } : {}),
+      ...(inv?.flavor ? { flavor: inv.flavor } : {}),
       ...(inv ? { kind: canonicalHarnessKind(inv.kind, HARNESS_KIND_ALIASES) ?? inv.kind } : {}),
       ...(launch.machine === LOCAL_MACHINE_NAME ? { self: true } : {}),
     };

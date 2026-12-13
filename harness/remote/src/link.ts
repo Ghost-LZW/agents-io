@@ -15,6 +15,7 @@ import {
   ExecEph,
   ExecEv,
   ExecHello,
+  ExecInventoryFrame,
   ExecObservedFrame,
   ExecPing,
   ExecPong,
@@ -194,6 +195,9 @@ export class HostLink implements LinkHandle {
       case 'qr':
         // The answer to a query (`q`, feature `query`): one that fails its schema is ignored (the asker times out).
         if (this.live && check(ExecQueryResult, f)) this.host.queryAnswer(this, f);
+        return;
+      case 'inventory':
+        if (this.live && check(ExecInventoryFrame, f)) this.host.inventoryChanged(this, f);
         return;
       case 'observed':
         // The executor's terminal agents (observe-only §2.5): metadata only; a list that fails its schema is ignored.

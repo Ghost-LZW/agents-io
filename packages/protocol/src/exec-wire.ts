@@ -443,7 +443,20 @@ export const ExecStarting = Type.Object({
 export type ExecStarting = Static<typeof ExecStarting>;
 
 /** One harness the executor's config offers (`hello.inventory`). The host caches it so it can answer while the machine is away. */
+/** Discoverable session options. Account data and launch arguments stay on the executor. */
+export const HarnessOptions = Type.Object({
+  managed: Type.Boolean(),
+  displayName: Type.String(),
+  state: Type.Union([Type.Literal('ready'), Type.Literal('login'), Type.Literal('failed')]),
+  choices: Type.Array(Type.Object({
+    kind: Type.Union([Type.Literal('model'), Type.Literal('mode'), Type.Literal('effort')]),
+    current: Type.Optional(Type.String()),
+    options: Type.Array(Type.Object({ value: Type.String(), label: Type.String() })),
+  })),
+});
+export type HarnessOptions = Static<typeof HarnessOptions>;
 export const ExecInventoryEntry = Type.Object({
+  native: Type.Optional(HarnessOptions),
   /** The executor-local name a host's `open.harness` names. */
   name: Type.String({ minLength: 1 }),
   /** The adapter kind behind it. */
@@ -464,6 +477,10 @@ export const ExecInventoryEntry = Type.Object({
   methods: Type.Array(Type.String()),
 });
 export type ExecInventoryEntry = Static<typeof ExecInventoryEntry>;
+
+/** Same complete inventory as hello. Only after a live change and welcome.features inventory. */
+export const ExecInventoryFrame = Type.Object({ t: Type.Literal('inventory'), inventory: Type.Array(ExecInventoryEntry) });
+export type ExecInventoryFrame = Static<typeof ExecInventoryFrame>;
 
 /**
  * What the executor's journal knows of one turn. `intent-inflight`: this process journaled the
@@ -1408,7 +1425,7 @@ export type ExecRes = Static<typeof ExecRes>;
  * host tells whether any terminal UI there runs from that list alone; an older executor's list has
  * only the ones it did not start.
  */
-export const EXEC_FEATURES = { query: 'query', pane: 'pane', paneStartupPolicy: 'pane.startupPolicy', models: 'models', respond: 'respond', respondDriven: 'respond.driven', steerDriven: 'steer.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', itemFull: 'item.full', workspace: 'workspace', agentRpc: 'agent.rpc', update: 'update', updatePrestage: 'update.prestage', observeReliable: 'observe.reliable', observeChoose: 'observe.choose', observePanes: 'observe.panes', aliases: 'run.aliases', settings: 'run.settings', providers: 'providers', providerCandidates: 'providers.candidates', provider: 'run.provider', skills: 'skills', applyRun: 'run.apply', resumeCarry: 'resume.carry' } as const;
+export const EXEC_FEATURES = { query: 'query', pane: 'pane', paneStartupPolicy: 'pane.startupPolicy', models: 'models', respond: 'respond', respondDriven: 'respond.driven', steerDriven: 'steer.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', itemFull: 'item.full', workspace: 'workspace', agentRpc: 'agent.rpc', update: 'update', updatePrestage: 'update.prestage', observeReliable: 'observe.reliable', observeChoose: 'observe.choose', observePanes: 'observe.panes', aliases: 'run.aliases', settings: 'run.settings', providers: 'providers', harnessManage: 'harness.manage', providerCandidates: 'providers.candidates', provider: 'run.provider', skills: 'skills', applyRun: 'run.apply', resumeCarry: 'resume.carry' } as const;
 
 /**
  * Host features (`welcome.features`) an executor checks before it declares what needs them.
@@ -1428,14 +1445,14 @@ export const EXEC_FEATURES = { query: 'query', pane: 'pane', paneStartupPolicy: 
  * `blob.put`: the host takes blobs the executor pushes (`ExecBlobPut`: an image in a prompt typed in a
  * terminal, HX-13) into its store; an executor pushes none to a host that does not list it.
  */
-export const EXEC_HOST_FEATURES = { respond: 'respond', respondDriven: 'respond.driven', launchMaterial: 'launch.material', observed512: 'observed.512', compacted: 'session.compacted', agentRpc: 'agent.rpc', agentRpcAs: 'agent.rpc.as', agentRpcRules: 'agent.rpc.rules', update: 'update', blobs: 'blobs', blobPut: 'blob.put', closingIdle: 'closing.idle', eph: 'eph', skills: 'skills' } as const;
+export const EXEC_HOST_FEATURES = { inventory: 'inventory', respond: 'respond', respondDriven: 'respond.driven', launchMaterial: 'launch.material', observed512: 'observed.512', compacted: 'session.compacted', agentRpc: 'agent.rpc', agentRpcAs: 'agent.rpc.as', agentRpcRules: 'agent.rpc.rules', update: 'update', blobs: 'blobs', blobPut: 'blob.put', closingIdle: 'closing.idle', eph: 'eph', skills: 'skills' } as const;
 
 /**
  * The query ops and the executor feature each needs. `models` (docs/design/session-placement
  * §2.3): `models.list`, and `place.check` with `namedModel` (and `bid`). `past` (§4.5 step 2):
  * `past.list`. `pane.close` (§5.7): `pane.tabs` `{}` answers `{ tabs: ExecPaneTab[] }`, read only.
  */
-export const EXEC_QUERY_OPS = { 'place.check': EXEC_FEATURES.query, 'models.list': EXEC_FEATURES.models, 'past.list': EXEC_FEATURES.past, 'past.info.get': EXEC_FEATURES.pastInfo, 'pane.tabs': EXEC_FEATURES.paneClose, 'pane.screen.check': EXEC_FEATURES.listenLine, 'session.item.diff': EXEC_FEATURES.itemDiff, 'session.diff.file': EXEC_FEATURES.itemDiff, 'session.item.full': EXEC_FEATURES.itemFull, 'session.item.children': EXEC_FEATURES.itemFull, 'workspace.git.status': EXEC_FEATURES.workspace, 'workspace.git.diff': EXEC_FEATURES.workspace, 'workspace.fs.list': EXEC_FEATURES.workspace, 'workspace.fs.read': EXEC_FEATURES.workspace, 'workspace.fs.find': EXEC_FEATURES.workspace, 'observe.choose': EXEC_FEATURES.observeChoose, 'providers.list': EXEC_FEATURES.providers, 'providers.add': EXEC_FEATURES.providers, 'providers.remove': EXEC_FEATURES.providers, 'providers.candidates': EXEC_FEATURES.providerCandidates } as const;
+export const EXEC_QUERY_OPS = { 'place.check': EXEC_FEATURES.query, 'models.list': EXEC_FEATURES.models, 'past.list': EXEC_FEATURES.past, 'past.info.get': EXEC_FEATURES.pastInfo, 'pane.tabs': EXEC_FEATURES.paneClose, 'pane.screen.check': EXEC_FEATURES.listenLine, 'session.item.diff': EXEC_FEATURES.itemDiff, 'session.diff.file': EXEC_FEATURES.itemDiff, 'session.item.full': EXEC_FEATURES.itemFull, 'session.item.children': EXEC_FEATURES.itemFull, 'workspace.git.status': EXEC_FEATURES.workspace, 'workspace.git.diff': EXEC_FEATURES.workspace, 'workspace.fs.list': EXEC_FEATURES.workspace, 'workspace.fs.read': EXEC_FEATURES.workspace, 'workspace.fs.find': EXEC_FEATURES.workspace, 'observe.choose': EXEC_FEATURES.observeChoose, 'providers.list': EXEC_FEATURES.providers, 'providers.add': EXEC_FEATURES.providers, 'providers.remove': EXEC_FEATURES.providers, 'harness.manage': EXEC_FEATURES.harnessManage, 'providers.candidates': EXEC_FEATURES.providerCandidates } as const;
 export type ExecQueryOp = keyof typeof EXEC_QUERY_OPS;
 
 /**
@@ -1827,5 +1844,5 @@ export const ExecHostFrame = Type.Union([ExecWelcome, ExecResume, ExecAck, ExecR
 export type ExecHostFrame = Static<typeof ExecHostFrame>;
 
 /** Executor → host. */
-export const ExecExecutorFrame = Type.Union([ExecStarting, ExecHello, ExecCapacity, ExecEv, ExecEph, ExecRes, ExecQueryResult, ExecObservedFrame, ExecRpc, ExecRpcCancel, ExecUpdateChunkGet, ExecUpdateStatus, ExecBlobChunkGet, ExecBlobPut, ExecSkillsStatus, ExecPing, ExecPong, ExecBye]);
+export const ExecExecutorFrame = Type.Union([ExecStarting, ExecHello, ExecCapacity, ExecEv, ExecEph, ExecRes, ExecQueryResult, ExecInventoryFrame, ExecObservedFrame, ExecRpc, ExecRpcCancel, ExecUpdateChunkGet, ExecUpdateStatus, ExecBlobChunkGet, ExecBlobPut, ExecSkillsStatus, ExecPing, ExecPong, ExecBye]);
 export type ExecExecutorFrame = Static<typeof ExecExecutorFrame>;

@@ -1162,6 +1162,7 @@ export const FEATURES = [
   'session.create.dispatcher',
   'presets',
   'providers',
+  'harness.manage',
   'providers.candidates',
   'settings.usage',
   'harness.settings',

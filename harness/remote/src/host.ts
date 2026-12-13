@@ -25,6 +25,7 @@ import {
   type ExecHello,
   type ExecHostFrame,
   type ExecInventoryEntry,
+  type ExecInventoryFrame,
   type ExecLimitsInfo,
   type ExecObserved,
   type ExecObservedFrame,
@@ -1458,6 +1459,7 @@ export class ExecutorHost {
         EXEC_HOST_FEATURES.respond,
         EXEC_HOST_FEATURES.respondDriven,
         EXEC_HOST_FEATURES.launchMaterial,
+        EXEC_HOST_FEATURES.inventory,
         EXEC_HOST_FEATURES.observed512,
         EXEC_HOST_FEATURES.compacted,
         EXEC_HOST_FEATURES.agentRpc,
@@ -2005,6 +2007,13 @@ export class ExecutorHost {
   // ---- observe (docs/design/observe-only §2.3, §2.5) --------------------------------
 
   /** An executor's `observed` frame: its whole list now. */
+  inventoryChanged(link: LinkHandle, f: ExecInventoryFrame): void {
+    this.db.prepare('UPDATE module_executors_machines SET inventory_json = ?, inventory_at = ? WHERE tenant = ? AND machine_id = ?')
+      .run(JSON.stringify(f.inventory), Date.now(), TENANT, link.machineId);
+    this.invalidateMachineRead(link.machineId);
+    this.notifyObservedChange(link.machineId);
+  }
+
   observed(link: LinkHandle, f: ExecObservedFrame): void {
     this.storeObserved(link.machineId, f.rev, f.list, { ...(f.scannedAt !== undefined ? { scannedAt: f.scannedAt } : {}), ...(f.stale ? { stale: f.stale } : {}) });
   }

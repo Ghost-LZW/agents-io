@@ -1,5 +1,6 @@
 import { closeSync, existsSync, openSync, readSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { join, sep } from 'node:path';
+import { SetupError } from './acp-tools.js';
 import { isLauncherCommand } from './pane/launch.js';
 import { HarnessServer, type HarnessServerRequest } from '@agents-io/harness-jsonl-bridge';
 import {
@@ -215,6 +216,7 @@ function adapterError(err: unknown, fallback: keyof typeof EXEC_ERRORS): ExecErr
 
 interface Served {
   instance: string;
+  launch: Instance;
   server: HarnessServer;
   probe: Promise<ProbeResult>;
 }
@@ -332,6 +334,9 @@ export class HostRuntime {
   private observedTimer: NodeJS.Timeout | undefined;
   private lastObservedAt = 0;
   private unwatch: (() => void) | undefined;
+  private unwatchRegistry?: () => void;
+  private inventoryRevision = 0;
+  private retained = new Map<string, Served>();
   private readonly paneDeps: PaneDeps | undefined;
   /** `pane:<instance>` → the instance's pane harness, made on first use (not in the config's instances, not in the inventory). */
   private readonly paneInstances = new Map<string, Instance>();
@@ -400,6 +405,23 @@ export class HostRuntime {
     this.hostId = o.hostId;
     this.journal = o.journal;
     this.cfg = o.config;
+    this.unwatchRegistry = o.config.registry?.watch(name => {
+      const old = this.servers.get(name);
+      if (old && (this.cfg.registry?.snapshot(name) || !this.cfg.instances.has(name))) {
+        this.servers.delete(name);
+        // Keep existing bindings on their original process. New bindings see the new package.
+        if (this.usesServer(old)) this.servers.set(name + '#previous#' + (++this.ownSeq), old);
+        else void old.server.stop().catch(() => {});
+      }
+      this.inventoryCache = undefined;
+      const revision = ++this.inventoryRevision;
+      if (this.synced && this.hostFeatures.has(EXEC_HOST_FEATURES.inventory)) {
+        void this.inventory().then(inventory => {
+          if (this.synced && revision === this.inventoryRevision && this.hostFeatures.has(EXEC_HOST_FEATURES.inventory))
+            this.link?.send({ t: 'inventory', inventory });
+        }).catch(() => {}); // reconnect hello repeats the current inventory
+      }
+    });
     this.log = o.log;
     this.instanceId = o.instanceId ?? randomId('i');
     this.deadlines = o.adapterDeadlineMs ?? EXEC_LIMITS.adapterDeadlineMs;
@@ -1339,7 +1361,7 @@ export class HostRuntime {
   private async applyRunNow(c: ExecApplyRunCmd, b: BindingState | undefined): Promise<ExecRes> {
     const live = b ? this.live.get(b.bid) : undefined;
     if (!b || !live) return { t: 'res', cid: c.cid, ok: false, error: execError('input_unavailable', `binding ${c.bid} has no live terminal on this machine; nothing was typed`) };
-    const session = (this.paneSessionOf(b.bid) ?? this.servers.get(live.instance)?.server.sessionOf(b.bid)) as { applyRunNow?: (run: ExecApplyRunCmd['run']) => Promise<'applied' | 'deferred'> } | undefined;
+    const session = (this.paneSessionOf(b.bid) ?? (this.retained.get(b.bid) ?? this.servers.get(live.instance))?.server.sessionOf(b.bid)) as { applyRunNow?: (run: ExecApplyRunCmd['run']) => Promise<'applied' | 'deferred'> } | undefined;
     if (!session?.applyRunNow) return this.result(b, c, { ok: false, error: execError('input_unavailable', `${b.harness} runs in no terminal this executor types into; nothing was typed`) });
     try {
       return this.result(b, c, { ok: true, value: { state: await session.applyRunNow(c.run) } });
@@ -2535,7 +2557,7 @@ export class HostRuntime {
       }
     };
     for (const [bid, live] of this.live) {
-      const s = this.servers.get(live.instance)?.server.sessionOf(bid) as { settingsFile?: string } | undefined;
+      const s = (this.retained.get(bid) ?? this.servers.get(live.instance))?.server.sessionOf(bid) as { settingsFile?: string } | undefined;
       if (s?.settingsFile) kept.add(s.settingsFile);
       const ps = this.paneAdapters.get(live.instance)?.sessionFor(bid);
       if (ps?.activeSettingsFile) kept.add(ps.activeSettingsFile);
@@ -2751,6 +2773,19 @@ export class HostRuntime {
 
   /** A host's query (`q`, feature `query`): answered at once on the link it came on, never journaled. */
   query(q: ExecQuery, port: LinkPort): void {
+    if (q.op === 'harness.manage') {
+      let answer: ExecQueryResult;
+      try {
+        if (!this.cfg.registry) throw new SetupError('No registry on this executor.');
+        const params = q.args.params;
+        const value = this.cfg.registry.manage(this.hostId, String(q.args.action), params && typeof params === 'object' ? params as Record<string, unknown> : {}, this.cfg);
+        answer = { t: 'qr', qid: q.qid, ok: true, value };
+      } catch (err) {
+        answer = { t: 'qr', qid: q.qid, ok: false, error: { code: 'invalid', message: err instanceof SetupError ? err.message : 'Harness management failed.', retryable: false } };
+      }
+      try { port.send(answer); } catch {}
+      return;
+    }
     if (q.op === 'providers.list' || q.op === 'providers.add' || q.op === 'providers.remove' || q.op === 'providers.candidates') {
       // Feature `providers` (decision 84): this machine's providers, found and asked here; read and kept by the owner only.
       const send = (a: ExecQueryResult) => {
@@ -2891,6 +2926,7 @@ export class HostRuntime {
     this.closeTimers.clear();
     clearInterval(this.idleSweepTimer);
     this.unwatch?.();
+    this.unwatchRegistry?.();
     clearTimeout(this.observedTimer);
     // Drain already-queued binding command chains before detaching/stopping adapters so an in-flight
     // `respond`/`startTurn` finishes before detached mode flips or the socket closes, bounded so a
@@ -3047,6 +3083,7 @@ export class HostRuntime {
           EXEC_FEATURES.providers,
           // `providers.candidates`: the files and homes here that could be added as providers, described as providers.
           EXEC_FEATURES.providerCandidates,
+          ...(this.cfg.registry ? [EXEC_FEATURES.harnessManage] : []),
           EXEC_FEATURES.provider,
           // `skills`: it installs the host's skill set (`skills.set`) where it installs the aio skill, and says what became of it.
           ...(this.getSkillSet ? [EXEC_FEATURES.skills] : []),
@@ -3111,6 +3148,7 @@ export class HostRuntime {
   /** What the config offers, probed once per process; an instance that cannot start is left out (and logged). */
   private async inventory(): Promise<ExecInventoryEntry[]> {
     if (this.inventoryCache) return this.inventoryCache;
+    const revision = this.inventoryRevision;
     const out: ExecInventoryEntry[] = [];
     let complete = true;
     for (const inst of this.cfg.instances.values()) {
@@ -3119,14 +3157,16 @@ export class HostRuntime {
         continue;
       }
       try {
-        const p = await this.served(inst).probe;
+        const p = this.cfg.registry?.snapshot(inst.name) ?? await this.served(inst).probe;
         const flavor = acpInstanceFlavor(inst);
-        out.push({ name: inst.name, kind: inst.kind, ...(flavor !== undefined ? { flavor } : {}), version: p.version, mode: inst.mode ?? 'drive', caps: p.caps, declares: p.declares ?? {}, methods: p.methods ?? [] });
+        const native = this.cfg.registry?.options(inst.name);
+        out.push({ name: inst.name, kind: inst.kind, ...(native ? { native } : {}), ...(flavor !== undefined ? { flavor } : {}), version: p.version, mode: inst.mode ?? 'drive', caps: p.caps, declares: p.declares ?? {}, methods: p.methods ?? [] });
       } catch (err) {
         complete = false;
         this.log('warn', `harness ${inst.name} is not offered: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
+    if (revision !== this.inventoryRevision) return this.inventory();
     if (complete) this.inventoryCache = out;
     return out;
   }
@@ -3741,7 +3781,8 @@ export class HostRuntime {
       const again = this.observedAgain(b);
       if (!again.ok) return this.result(b, c, { ok: false, error: execError('input_unavailable', isDesktopOwner(b.obs?.owner) ? again.why : `the terminal agent exited and cannot start again here: ${again.why}; nothing was typed`) });
     }
-    const inst = instanceOf(this.cfg, b.harness);
+    const retained = this.retained.get(b.bid);
+    const inst = retained ? { ok: true as const, value: retained.launch } : instanceOf(this.cfg, b.harness);
     if (!inst.ok) return this.result(b, c, { ok: false, error: inst.error });
     const refused = refusedField(c, inst.value);
     if (refused) return this.result(b, c, { ok: false, error: refused });
@@ -4008,6 +4049,8 @@ export class HostRuntime {
 
   private served(inst: Instance): Served {
     let s = this.servers.get(inst.name);
+    if (s?.launch === inst) return s;
+    for (const retained of this.retained.values()) if (retained.launch === inst) return retained;
     if (s) return s;
     const server = new HarnessServer(inst.adapter(this.log, this.blobs), {
       event: (key, _gen, ev) => this.onEvent(inst.name, key, ev),
@@ -4022,18 +4065,41 @@ export class HostRuntime {
       fatal: (err) => this.log('error', `${inst.name}: the harness could not be made: ${err instanceof Error ? err.message : String(err)}`),
     });
     const probe = bounded(server.dispatch({ type: 'probe' }) as Promise<ProbeResult>, this.deadlines.open);
-    probe.catch(() => this.servers.delete(inst.name));
-    s = { instance: inst.name, server, probe };
+    probe.catch(() => { if (this.servers.get(inst.name) === s) this.servers.delete(inst.name); });
+    s = { instance: inst.name, launch: inst, server, probe };
     this.servers.set(inst.name, s);
     return s;
   }
 
+  private usesServer(s: Served) { return [...this.retained.values()].includes(s); }
+
+  private forgetServer(bid: string, s: Served) {
+    if (this.retained.get(bid) !== s) return;
+    this.retained.delete(bid);
+    if (this.servers.get(s.instance) === s || this.usesServer(s)) return;
+    for (const [key, other] of this.servers) if (other === s) {
+      this.servers.delete(key);
+      void s.server.stop().catch(() => {});
+    }
+  }
+
   private async dispatch(instanceName: string, req: HarnessServerRequest, inst?: Instance): Promise<unknown> {
+    const bid = 'sessionKey' in req ? req.sessionKey : undefined;
+    const old = bid && this.retained.get(bid);
     const i = inst ?? this.instanceNamed(instanceName);
-    if (!i) throw Object.assign(new Error(`no harness ${instanceName}`), { code: 'harness_unknown' });
-    const s = this.served(i);
-    await s.probe;
-    return s.server.dispatch(req);
+    const s = old && old.instance === instanceName ? old : i ? this.served(i) : undefined;
+    if (!s) throw Object.assign(new Error(`no harness ${instanceName}`), { code: 'harness_unknown' });
+    const pin = !!bid && req.type === 'open' && this.cfg.registry?.snapshot(instanceName) !== undefined;
+    if (pin) this.retained.set(bid, s);
+    try {
+      await s.probe;
+      return await s.server.dispatch(req);
+    } catch (error) {
+      if (pin) this.forgetServer(bid, s);
+      throw error;
+    } finally {
+      if (bid && req.type === 'close') this.forgetServer(bid, s);
+    }
   }
 
   private onEvent(instance: string, bid: string, ev: HarnessEvent, fromProxy = false): void {
@@ -4135,6 +4201,8 @@ export class HostRuntime {
     const b = this.journal.bindings.get(bid);
     const live = this.live.get(bid);
     if (!b || live?.instance !== instance) return;
+    const retained = this.retained.get(bid);
+    if (retained) this.forgetServer(bid, retained);
     if (live.credProxy) {
       void live.credProxy.close().catch(() => undefined);
     }

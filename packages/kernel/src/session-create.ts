@@ -136,6 +136,8 @@ export function checkLocalCwd(sent: string, home: string = homedir()): { ok: tru
 
 /** One name a machine knows from agents-io's config (`models`, and what a create looks names up in). */
 export interface ConfigName {
+  native?: ModelEntry['native'];
+  flavor?: string;
   /** As listed and as a create takes it: `preset:<p>`, `instance:<i>`. */
   name: string;
   source: 'preset' | 'instance';
@@ -336,6 +338,8 @@ export function modelEntries(names: readonly ConfigName[], q: { kind?: string; s
       name: n.name,
       source: n.source,
       harness: n.kind,
+      ...(n.flavor ? { flavor: n.flavor } : {}),
+      ...(n.native ? { native: n.native } : {}),
       ...(n.model !== undefined ? { model: n.model } : {}),
       ...(n.effort !== undefined ? { effort: n.effort } : {}),
       ...(n.source === 'preset' ? { profile: n.profile ?? n.bare } : {}),

@@ -60,6 +60,7 @@ import { DispatchedQueryFields } from './dispatch.js';
 import { DeliveriesListQueryFields } from './deliveries.js';
 import { ItemsListQueryFields } from './items.js';
 import {
+  HarnessOptions,
   ExecObservedChild,
   ExecUpdateProgress,
   ExecutorUpdatePolicy,
@@ -556,6 +557,8 @@ export const ClientFrame = Type.Union([
    * harness publishes, each module offering its own (`HarnessSettingsSchema`). Value: `HarnessSettingsAnswer`.
    */
   Type.Object({ v: V, type: Type.Literal('harness.settings'), id: Type.String(), ...HarnessSettingsQueryFields }, { additionalProperties: false }),
+  /** Owner-only install, update and account operations. No command or credential in inventory. */
+  Type.Object({ v: V, type: Type.Literal('harness.manage'), id: Type.String(), machine: Type.Optional(Type.String({ minLength: 1 })), action: Type.String({ minLength: 1, maxLength: 64 }), params: Type.Optional(Type.Record(Type.String(), Type.Unknown())) }, { additionalProperties: false }),
   /**
    * A machine's providers (feature `providers`, decision 84), as that machine reports them: each config
    * home with its settings file (contents with secrets as `set`), base URL, gateway or subscription, the
@@ -1450,7 +1453,7 @@ export const Placement = Type.Object(
      */
     tab: Type.Optional(PlacementTab),
     /** `kind`: the harness kind (`claude-code`, `codex`, …); `instance`: the host's instance (or module agent) it runs on; `target`: the executor's instance on that machine; `version` (feature `sessions.where`): what the harness said it is when it was last probed, absent while nothing probed it. */
-    harness: Type.Optional(Type.Object({ kind: Type.Optional(Type.String()), instance: Type.String(), target: Type.Optional(Type.String()), version: Type.Optional(Type.String()) })),
+    harness: Type.Optional(Type.Object({ kind: Type.Optional(Type.String()), instance: Type.String(), target: Type.Optional(Type.String()), version: Type.Optional(Type.String()), flavor: Type.Optional(Type.String()) })),
     /** Canonical harness kind (`claude-code`, `codex`, `agy`, …), normalized by the host so clients never guess aliases. */
     harnessKind: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
     /** The model chosen for the session (a model id, or a preset's name); absent: the agent's own. */
@@ -1634,7 +1637,7 @@ export const PlacementMachine = Type.Object(
     kinds: Type.Array(Type.String()),
     defaultCwd: Type.Optional(Type.String()),
     features: Type.Optional(Type.Array(Type.String())),
-    instances: Type.Optional(Type.Array(Type.Object({ target: Type.String(), kind: Type.String(), flavor: Type.Optional(Type.String()) }, { additionalProperties: true }))),
+    instances: Type.Optional(Type.Array(Type.Object({ target: Type.String(), kind: Type.String(), flavor: Type.Optional(Type.String()), native: Type.Optional(HarnessOptions) }, { additionalProperties: true }))),
     /** Feature `session.pane`: it can start an agent in a new herdr tab (absent: it cannot). */
     pane: Type.Optional(PlacementPane),
     observed: Type.Optional(Type.Array(PlacementObserved)),
@@ -1756,6 +1759,8 @@ export type SessionCreateAnswer = Static<typeof SessionCreateAnswer>;
  */
 export const ModelEntry = Type.Object(
   {
+    flavor: Type.Optional(Type.String()),
+    native: Type.Optional(HarnessOptions),
     name: Type.String(),
     source: Type.String(),
     harness: Type.String(),

@@ -126,6 +126,7 @@ export interface LocalHost {
   /** Feature `providers` (decision 84): a machine's providers as it reports them. */
   providersList?(origin: Origin, q: { machine?: string; refresh?: boolean; provider?: string }): Promise<Outcome>;
   /** Feature `providers`: add a provider by path on a machine (owner/host only). */
+  harnessManage?(origin: Origin, q: { machine?: string; action: string; params?: Record<string, unknown> }): Promise<Outcome>;
   providersAdd?(origin: Origin, q: { machine?: string; path: string; kind?: string }): Promise<Outcome>;
   /** Feature `providers`: remove a provider the owner added (owner/host only). */
   providersRemove?(origin: Origin, q: { machine?: string; provider: string }): Promise<Outcome>;

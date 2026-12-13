@@ -66,7 +66,7 @@ type Distribute<F> = F extends unknown ? Omit<F, 'v' | 'id'> : never;
 export type HarnessServerRequest = Distribute<Exclude<HarnessHostFrame, { type: 'result' | 'shutdown' }>>;
 
 /** What an adapter declares statically, as `ProbeResult.declares`. */
-function declaresOf(a: HarnessAdapter): HarnessDeclares {
+export function declaresOf(a: HarnessAdapter): HarnessDeclares {
   return Object.fromEntries(HARNESS_DECLARATION_KEYS.filter((k) => a[k] !== undefined).map((k) => [k, a[k]])) as HarnessDeclares;
 }
 

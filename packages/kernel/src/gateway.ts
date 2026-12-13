@@ -13127,13 +13127,13 @@ ${a.summary}` }],
   }
 
   /** Ask a machine's executor one providers question; a refusal as an `Outcome`. */
-  private async askProviders(machine: string, op: 'providers.list' | 'providers.add' | 'providers.remove' | 'providers.candidates', args: Record<string, unknown>): Promise<{ ok: true; value: Record<string, unknown> } | { ok: false; outcome: Outcome }> {
+  private async askProviders(machine: string, op: 'providers.list' | 'providers.add' | 'providers.remove' | 'providers.candidates' | 'harness.manage', args: Record<string, unknown>): Promise<{ ok: true; value: Record<string, unknown> } | { ok: false; outcome: Outcome }> {
     const m = this.machineList().find((x) => x.name === machine);
     if (!m) return { ok: false, outcome: refusal('machine_unknown', `no machine ${machine} here (aio executor list)`, { machine }) };
     const provider = this.modules.placementProvider();
-    const feature = op === 'providers.candidates' ? EXEC_FEATURES.providerCandidates : EXEC_FEATURES.providers;
+    const feature = op === 'harness.manage' ? EXEC_FEATURES.harnessManage : op === 'providers.candidates' ? EXEC_FEATURES.providerCandidates : EXEC_FEATURES.providers;
     if (!provider?.query || !(this.execFeaturesOf(machine) ?? []).includes(feature))
-      return { ok: false, outcome: refusal('unsupported', `${machine === LOCAL_MACHINE ? "this machine's local executor" : `${machine}'s aio-exec`} is older: it reports no ${op === 'providers.candidates' ? 'provider candidates' : 'providers'} (update it there)`, { machine, reason: 'executor_too_old' }) };
+      return { ok: false, outcome: refusal('unsupported', `${machine === LOCAL_MACHINE ? "this machine's local executor" : `${machine}'s aio-exec`} is older: it reports no ${op === 'harness.manage' ? 'harness management' : op === 'providers.candidates' ? 'provider candidates' : 'providers'} (update it there)`, { machine, reason: 'executor_too_old' }) };
     try {
       return { ok: true, value: (await provider.query(machine, op, args)) as Record<string, unknown> };
     } catch (e) {
@@ -13183,6 +13183,30 @@ ${a.summary}` }],
     if (q.provider === undefined) this.providersSeen.set(machine, { at, providers, run });
     else if (seen && seen.run === run) this.providersSeen.set(machine, { at: seen.at, providers: seen.providers.map((p) => providers.find((x) => x.id === p.id) ?? p), run });
     return { ok: true, value: { machine, at, stale: false, providers } };
+  }
+
+  /** Owner control of one executor's harness installations and sign-in. */
+  async harnessManage(origin: Origin, q: { machine?: string; action: string; params?: Record<string, unknown> }): Promise<Outcome> {
+    const denied = this.requireOwnerOrHost(origin, 'harness.manage');
+    if (denied) return denied;
+    const machine = q.machine ?? LOCAL_MACHINE;
+    const r = await this.askProviders(machine, 'harness.manage', { action: q.action, params: q.params ?? {} });
+    if (!r.ok) return r.outcome;
+    if (q.action === 'import') {
+      const { name, nativeId, cwd, title } = r.value;
+      const m = this.machineList().find(x => x.name === machine);
+      if (!m?.machineId || typeof name !== 'string' || name !== q.params?.name || typeof nativeId !== 'string' || nativeId !== q.params?.nativeId ||
+          !nativeId || typeof cwd !== 'string' || !m.instances?.some(t => t.target === name && t.native))
+        return refusal('invalid', 'The machine did not return a matching native session.');
+      const native = m.machineId + '/' + nativeId;
+      const opId = 'native:' + createHash('sha256').update(JSON.stringify([machine, name, native])).digest('hex');
+      const result = await this.createSession({ opId, machine, harness: name, cwd, pane: false,
+        ...(typeof title === 'string' && title.trim() ? { title: title.slice(0, 200) } : {}) }, origin,
+        { onSessionReady: key => this.records.setFlag(RESUMES_FLAG + key, JSON.stringify({ instance: this.placeRecord(key)?.instance, nativeId: native })) });
+      if (!result.ok) return result;
+      return { ok: true, value: { machine, sessionKey: (result.value as SessionCreateAnswer).sessionKey } };
+    }
+    return { ok: true, value: { ...r.value, machine } };
   }
 
   /** Feature `providers`: add a provider by path on a machine (a settings file or a config home there; owner/host only). */
@@ -16984,6 +17008,7 @@ ${a.summary}` }],
     const placedInPane = !taskRun && placeBox.value?.pane !== undefined;
     const tui = observed || row?.observe !== undefined || placedInPane;
     const version = row?.start?.version ?? (instance !== undefined ? this.instanceVersion.get(instance) : undefined);
+    const flavor = place?.flavor ?? (instance && this.o.config.harnesses[instance] ? acpInstanceFlavor(this.o.config.harnesses[instance]!) : undefined);
     // SI-7: every terminal UI runs while its machine's latest `observed` list (the executor's pane scan) has it.
     const machinesList = tui && !fallback && state !== 'away' && !(observed && row?.endedAt !== undefined) ? this.machineList() : undefined;
     const conversations = [row?.observeNative, nativeId];
@@ -17026,7 +17051,7 @@ ${a.summary}` }],
       ...(hosting === 'terminal' && !takeover && (liveObsEntry ? liveObsEntry.client : row?.observe?.client) === 'codex-app' ? { client: 'codex-app' as const } : {}),
       // Feature `session.running` (SI-7): derived here, beside `state` and `caps.available`; left out when it cannot be told.
       ...(running === undefined ? {} : { running }),
-      ...(instance !== undefined ? { harness: { ...(kind ? { kind } : {}), instance, ...(place?.target ? { target: place.target } : {}), ...(version !== undefined ? { version } : {}) } } : {}),
+      ...(instance !== undefined ? { harness: { ...(kind ? { kind } : {}), ...(flavor ? { flavor } : {}), instance, ...(place?.target ? { target: place.target } : {}), ...(version !== undefined ? { version } : {}) } } : {}),
       ...(harnessKind !== undefined ? { harnessKind } : {}),
       ...(chosen.modelName !== undefined ? { model: chosen.modelName } : {}),
       ...(chosen.modelSource !== undefined ? { modelSource: chosen.modelSource } : {}),
@@ -18043,11 +18068,11 @@ ${a.summary}` }],
     if (m.maintenance) return refusal('machine_away', `${maintenanceText(machine, m.maintenance)}; start the session when it is back`, { machine, maintenance: m.maintenance });
     if (m.state === 'away') return refusal('machine_away', `${machine} is offline${m.lastSeen !== undefined ? ` since ${new Date(m.lastSeen).toISOString()}` : ''}; start the session when it is back`, { machine, ...(m.lastSeen !== undefined ? { lastSeen: m.lastSeen } : {}) });
     const local = machine === LOCAL_MACHINE;
-    // The harness there: this machine's config instances (what `harness()` builds), never the local executor's
+    // Config instances plus managed drive instances on the local executor. Exclude pane-only
     // targets, computed now (before the model) so a named harness's kind can disambiguate a catalog name a machine's
     // several providers list (catalog-multi-harness): the model name is resolved once more below, refused after the
     // directory (the order a person reads them in).
-    const targets = (m.instances ?? []).filter((x) => !local || c.harnesses[x.target] !== undefined);
+    const targets = (m.instances ?? []).filter((x) => !local || c.harnesses[x.target] !== undefined || x.native?.managed);
     const { kinds, flavors, summary } = formatDrivenHarnesses(targets, 'nothing');
     const harnessKindHint = args.harness !== undefined ? targets.find((x) => x.target === args.harness)?.kind : undefined;
     // Agents-io's own names first; a name none of them has is asked of that machine's resolver (feature `models`).
@@ -18133,6 +18158,9 @@ ${a.summary}` }],
     }
     // On this machine a tab is opened by the local executor child's pane-only instance (never in this process).
     const child = local ? this.modules.placementMachines().find((x) => x.name === LOCAL_MACHINE) : undefined;
+    const targetHere = 'target' in harness && local ? harness.target : undefined;
+    const managedHere = targetHere && !c.harnesses[targetHere] && child?.instances?.some(x => x.target === targetHere && x.native?.managed);
+    if (managedHere && child?.state !== 'ready') return refusal('away', this.offlineText(machine), { machine });
     // Feature `session.pane`: what the create asked (`pane`), else the target machine's `pane.default`
     // (`headless` unless its owner set it; a default never fails a create).
     let wantPane = args.pane;
@@ -18273,7 +18301,16 @@ ${a.summary}` }],
     if (model?.ok && !model.ready) return refusal('model_unavailable', `${args.model} is not ready on ${machine}: ${model.why ?? 'unknown'}`, { model: args.model, machine, why: model.why ?? 'unknown' });
     if (modelRefused) return modelRefused;
     // Feature `models`: on this machine, this daemon's own resolver resolves it now for the instance it runs on (nothing kept: the first turn resolves it again).
-    if (local && catalogName !== undefined) {
+    if (managedHere && provider?.query) {
+      localCwd ??= (agent.configured ? agent.cwd ?? agentInst?.cwd : undefined) ?? c.cwd ?? child?.defaultCwd;
+      try {
+        await provider.query(machine, 'place.check', { cwd: localCwd, target: harness.target, kind: harness.kind, ...(catalogName ? { namedModel: catalogName } : {}) });
+      } catch (e) {
+        const err = e as { code?: string; message: string; detail?: Record<string, unknown> };
+        return refusal(err.code ?? 'failed', err.message, { ...err.detail, machine });
+      }
+    }
+    if (local && !managedHere && catalogName !== undefined) {
       const r = await this.localResolve(catalogName, harness.target);
       if (!r.ok) return refusal(r.error.code, r.error.message, { ...r.error.detail, model: args.model, machine });
       if (r.value.settingsName !== undefined) modelSettingsName = r.value.settingsName;
@@ -18302,7 +18339,10 @@ ${a.summary}` }],
     const paneLabel = (args.title ?? agent.name).slice(0, 40);
     const paneSpec: PlaceRecord['pane'] = hosting?.pane ? { label: paneLabel, ...(wantPane === 'required' ? { required: true as const } : {}) } : undefined;
     const place: PlaceRecord =
-      local && !(hosting?.pane && paneCwd !== undefined)
+      managedHere && !(hosting?.pane && paneCwd !== undefined)
+        ? { machine, instance: placedInstance(machine, harness.target), kind: harness.kind, target: harness.target,
+            ...(localCwd ? { cwd: localCwd, shown: shortenHome(localCwd) } : {}) }
+        : local && !(hosting?.pane && paneCwd !== undefined)
         ? { machine, instance: harness.target, kind: harness.kind }
         : local
           ? // On this machine in a tab: the local child's pane-only instance of the same name, as on any other machine.
@@ -18862,7 +18902,14 @@ ${a.summary}` }],
         const r = agentRun({}, inst);
         out.push({ name: `instance:${inst.name}`, source: 'instance', bare: inst.name, kind: inst.kind, ...(r.model ? { model: r.model } : {}), ...(r.effort ? { effort: r.effort } : {}), ...(inst.contextWindow !== undefined ? { contextWindow: inst.contextWindow } : {}), ready: !inst.unavailable, ...(inst.unavailable ? { why: inst.unavailable } : {}) });
       }
-    } else for (const t of m?.instances ?? []) out.push({ name: `instance:${t.target}`, source: 'instance', bare: t.target, kind: t.kind, ready: true });
+    }
+    for (const t of m?.instances ?? []) {
+      if (local && (!t.native?.managed || c.harnesses[t.target])) continue;
+      out.push({ name: `instance:${t.target}`, source: 'instance', bare: t.target, kind: t.kind,
+        ...(t.flavor ? { flavor: t.flavor } : {}), ...(t.native ? { native: t.native } : {}),
+        ...(t.native ? { description: t.native.displayName } : {}),
+        ...(t.native && t.native.state !== 'ready' ? { ready: false, why: t.native.state === 'login' ? 'authentication_required' : 'session_unavailable' } : { ready: true }) });
+    }
     for (const p of this.presetViews()) {
       const inst = c.harnesses[p.harness];
       const launch = remoteLaunchOf(inst);

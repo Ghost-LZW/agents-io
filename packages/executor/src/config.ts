@@ -22,6 +22,7 @@ import {
   type HarnessResolveContext,
   type PaneStartupPolicy,
 } from '@agents-io/protocol';
+import { AcpRegistry } from './acp-registry.js';
 import { defaultStateDir, expandHome, holdSocketPath, selfCommand } from './paths.js';
 
 /*
@@ -247,6 +248,7 @@ export interface ExecutorConfig {
   path: string;
   hosts: Record<string, { url: string }>;
   instances: Map<string, Instance>;
+  registry?: AcpRegistry;
   /** Absolute, `~` expanded, normalized. */
   cwdRoots: string[];
   /** As written (`~` is expanded when used). */
@@ -360,12 +362,16 @@ export async function loadConfig(
     }
     instances.set(name, await resolveInstance(name, entry as Record<string, unknown>, file, env, fromConfig, o.sessionFiles, fallbackSecretsDir, o.stateDir, o.self));
   }
+  const registry = o.stateDir ? new AcpRegistry(join(o.stateDir, 'acp'), instances,
+    (name, entry) => resolveInstance(name, entry, file, env, fromConfig, o.sessionFiles, fallbackSecretsDir, o.stateDir, o.self), env) : undefined;
+  await registry?.load(warnings);
   const observe = observeSettings(file, env, fromConfig);
   const pane = paneSettings(file, fromConfig);
   return {
     path,
     hosts: file.hosts,
     instances,
+    ...(registry ? { registry } : {}),
     cwdRoots: (file.cwdRoots ?? ['/']).map((r) => resolve(expandHome(r))),
     defaultCwd: file.defaultCwd ?? '~',
     ...(file.limits?.maxBindings !== undefined ? { maxBindings: file.limits.maxBindings } : {}),

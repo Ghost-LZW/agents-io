@@ -151,6 +151,8 @@ export interface HarnessLive {
 
 /** Where an adapter's session runs (`HarnessAdapter.placeOf`). */
 export interface HarnessPlace {
+  /** Explicit adapter flavor when a transport serves multiple kinds of clients. */
+  flavor?: string;
   /** The machine's name on this host (`local`: the host's own machine). */
   machine: string;
   /** The machine's id (`m_…`), the prefix of its native ids. */
