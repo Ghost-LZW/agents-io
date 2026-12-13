@@ -60,6 +60,8 @@ async function leaveTurn(dir: string, config: Record<string, unknown>): Promise<
   const a = await start(dir, config);
   await a.chat.inject({ sender: alice, text: 'long job' });
   const key = await until(() => a.gw.hub.log.sessions().find((k) => a.gw.hub.snapshot(k).turn));
+  // turn.started precedes the module's binding. A restart can resume n1 only after that event is durable.
+  await until(() => a.gw.hub.log.read(key, 0).some((e) => e.body.t === 'session.bound' && e.body.nativeId === 'n1'));
   await a.stop();
   return key;
 }
