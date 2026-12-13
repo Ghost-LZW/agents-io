@@ -356,6 +356,7 @@ export const SessionContinueArgs = Type.Object({
   model: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
   effort: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
   pane: Type.Optional(Type.Boolean()),
+  /** Only true ends and archives the original, including when a role moves. */
   retire: Type.Optional(Type.Boolean()),
   /** `false`: never resume the old conversation (a new one with the brief, as for another harness kind). */
   resume: Type.Optional(Type.Boolean()),
@@ -643,8 +644,9 @@ export const ClientFrame = Type.Union([
     /**
      * Feature `session.close` (docs/HOSTS.md §4.26; INVARIANTS PL-9): with `archived: true`, also end
      * this session's agent in the terminal it runs in and close that tab when agents-io opened it
-     * (default `true`; `false` leaves it running). The archive is done first and never fails because of it:
-     * the answer's `close` says what happened. Ignored when putting a session back.
+     * (default `true`; `false` is an explicit maintenance operation). Confirm the end before
+     * putting the conversation away. A refusal, an unconfirmed close or new activity leaves it
+     * visible. The result includes the terminal outcome. Ignored when putting a session back.
      */
     close: Type.Optional(Type.Boolean()),
     /** With `close`: stop a running turn first and close over text left in the tab's input box. */
@@ -1922,12 +1924,9 @@ export const SessionParked = Type.Object(
 export type SessionParked = Static<typeof SessionParked>;
 
 /**
- * What an archive did to the session's agent and tab (`SessionArchiveAnswer.close`, feature
- * `session.close`): a `SessionCloseAnswer`'s `state`, `pane` and `tab` (an adopted session's, or one
- * following a terminal a person opened, ends its agent the same way: `tab: "kept"`), or `skipped`
- * (nothing to end: its agent runs in no terminal, headless) or `refused` (`code` and `message` as
- * `session.close` would refuse, also a process or tab it cannot prove the session's now:
- * `detail.reason` `unproven`). A replay of the archive (`opId`) has no `close`: it closes nothing again.
+ * Terminal outcome on a confirmed archive. Replaying the operation returns its original receipt
+ * without targeting the current terminal. A worker retirement or park can additionally report a
+ * deferred, skipped or refused close while its original handoff remains in effect.
  */
 export const SessionArchiveClose = Type.Object(
   {
@@ -1946,7 +1945,7 @@ export const SessionArchiveAnswer = Type.Object(
     sessionKey: Type.String(),
     archived: Type.Boolean(),
     archivedAt: Type.Optional(Type.Number()),
-    /** Feature `session.close`: what archiving did to the session's herdr tab (absent: nothing asked, a session never created in a tab, or a daemon without the feature). */
+    /** Terminal outcome when applicable. Restores and headless sessions have none. */
     close: Type.Optional(SessionArchiveClose),
   },
   { additionalProperties: true },

@@ -6,7 +6,8 @@ import type { LogFn } from './gateway.js';
  * Retention of the daemon's shared blob store (`blobs.dir`): the media that channels, clients and peers put there
  * would otherwise stay for good.
  *
- * - A session archived: the media of its own inputs go, a couple of minutes later, unless something still holds the
+ * - Where requested on archive (excluding automatic retention and manual owner sessions), the media of
+ *   its own inputs go a couple of minutes later, unless something still holds the
  *   same bytes (below; a session put back meanwhile holds its own again), or something used them after it was put
  *   away. Closing a session's tab is not putting it away: it stays live, and its media stay.
  * - Every hour: a blob nothing holds and that was not used (put or read) for `keepDays` goes; while the store holds

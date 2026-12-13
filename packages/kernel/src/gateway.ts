@@ -450,6 +450,7 @@ import { methodEntry, addUses, categorySiblings, defaultsKeys, settingCategory, 
 import { ClientOps, type Op, type OpFrame, type OpOutcome } from './client-ops.js';
 import { HostService, isHostOrigin, type CalloutHook, type TenantFrames } from './host.js';
 import { BLOB_REF_RE, blobRefsOfInputs, BlobRetention, type BlobRetentionLimits } from './blob-retention.js';
+import { SessionLifecycle } from './session-lifecycle.js';
 import { retentionVerdict, SessionRetention, type RetentionFacts, type RetentionKeep, type RetentionLimits, type RetentionRule, type SessionRetentionTiming } from './session-retention.js';
 import { HostBlobs, MAX_ATTACHMENTS, type HostBlobsLimits } from './host-blobs.js';
 import { HostLock } from './host-lock.js';
@@ -1321,14 +1322,33 @@ export class Gateway {
   private readonly recentSessionTurnErrors = new Map<string, { code?: string; message?: string; at: number }>();
   /** Feature `session.retire` (PL-13): sessions handing off to a session that has not taken the handoff yet. */
   private readonly retiring = new Map<string, { itemId: string; to: string; line: string; pointer?: string; timer: ReturnType<typeof setInterval> }>();
-  /** Feature `session.retire` (PL-13): sessions retired from inside their own turn, whose tab closes when that turn ends. */
-  private readonly closeAfterTurn = new Set<string>();
-  /**
-   * Feature `session.retire` (PL-13): retired sessions whose agent did not end yet because it was
-   * busy (a turn the host did not see start, someone typing, herdr or the machine away, an agent that
-   * outlived the wait): tried again when its turn ends, else after `RETIRE_CLOSE_RETRY_MS`, then given up.
-   */
-  private readonly retireCloseRetry = new Map<string, { attempts: number; timer?: ReturnType<typeof setTimeout> }>();
+  private readonly lifecycle = new SessionLifecycle({
+    manual: (key) => this.manualOwnerSession(key),
+    target: (key) => {
+      if (!this.terminalBinding(key)) return 'headless';
+      // A recorded exit plus a confirmed non-running placement needs no RPC to a former terminal.
+      return this.isSessionEnded(key) && this.placement(key).running === false ? 'ended' : 'terminal';
+    },
+    release: async (key) => {
+      const lane = this.lanes.get(key);
+      if (lane?.queued().length || this.hub.snapshot(key).queued.length)
+        return refusal('input_pending', 'There is still queued input.', { sessionKey: key });
+      if (lane && !(await lane.release('end and archive')).ok)
+        return refusal('session_busy', 'The agent is still working.', { sessionKey: key });
+      return { ok: true, value: {} };
+    },
+    active: (key) => this.liveTurns.has(key),
+    headlessTurn: (key) => this.lanes.get(key)?.currentTurn()?.turnId ?? this.hub.snapshot(key).turn?.turnId,
+    interrupt: async (key, turnId, origin) => {
+      const lane = this.lanes.get(key);
+      if (!lane) return refusal('unreachable', 'The session has no connected agent to stop.', { sessionKey: key });
+      const r = await lane.command({ type: 'interrupt', sessionKey: key, turnId, origin });
+      return r.ok ? { ok: true, value: {} } : fail(r.reason, r.message);
+    },
+    close: (key, by, mode, force) => this.closeSession(key, { why: 'archive', ...(force ? { force } : {}), ...(mode === 'park' ? { keepRules: true } : {}), ...(mode === 'end' ? { skipTokenRevoke: true } : {}) }, by),
+    disposition: (key) => this.index.archivedAt(key) !== undefined ? 'retire' : this.parkedSessions().has(key) ? 'park' : undefined,
+    log: (level, msg) => this.log(level, msg),
+  });
   /** Feature `session.retire.park` (PL-14): the parked sessions (records flags `parked:<key>`), read once, kept in step. */
   private retireParkedMap?: Map<string, SessionParked>;
   /** Parked topic sessions whose lane closes when this fires (`topics.parkedIdleMs`). */
@@ -2386,7 +2406,7 @@ export class Gateway {
       } else if ((b.t === 'turn.completed' || (b.t === 'session.state' && b.state === 'idle')) && this.listen.manager.pendingCount(e.sessionKey) > 0) {
         this.listen.manager.triggerDelivery(e.sessionKey);
       }
-      if ((b.t === 'turn.completed' || (b.t === 'session.state' && b.state === 'idle')) && this.closeAfterTurn.delete(e.sessionKey)) this.closeRetired(e.sessionKey);
+      this.lifecycle.onEvent(e);
       if (b.t === 'turn.started') {
         this.recentSessionTurnErrors.delete(e.sessionKey);
         for (const id of b.inputIds) this.recentWakeTurnFailures.delete(`${e.sessionKey}\0${id}`);
@@ -2770,10 +2790,8 @@ export class Gateway {
       call: (name, params, origin, signal) => gw().callMethod(name, params, origin, signal),
       createSession: (args, origin) => gw().createSession(args, origin) as ReturnType<KernelBackend['createSession']>,
       sessionsPast: (q, origin) => gw().sessionsPast(q, origin) as ReturnType<KernelBackend['sessionsPast']>,
-      archiveSession: async (key, archived, origin, opts) => {
-        const { seq: _seq, ...r } = gw().archiveSession(key, archived, origin);
-        return (await gw().withArchiveClose(r, key, archived, origin, opts ?? {})) as Awaited<ReturnType<KernelBackend['archiveSession']>>;
-      },
+      archiveSession: (key, archived, origin, opts) =>
+        gw().sessionArchive({ sessionKey: key, archived, ...opts }, origin) as ReturnType<KernelBackend['archiveSession']>,
       renameSession: (key, title, origin, opts) =>
         gw().sessionRename({ sessionKey: key, title, ...(opts?.opId !== undefined ? { opId: opts.opId } : {}) }, origin) as ReturnType<KernelBackend['renameSession']>,
       setSessionUpstream: (key, role, origin) => gw().setSessionUpstream(key, role, origin),
@@ -5000,10 +5018,10 @@ export class Gateway {
       beforeReplace: async (instance) => {
         const placed = parsePlacedInstance(instance);
         if (!placed || !this.placeRecord(sessionKey)?.pane) return;
-        const provider = this.modules.placementProvider();
-        if (!provider?.paneClose) throw new Error('executor cannot restart this terminal');
-        const result = await provider.paneClose(placed.machine, sessionKey, instance, { why: 'close', by: 'model switch' });
-        if (result.state !== 'closed' && result.state !== 'not_running')
+        const result = await this.closeTerminal(sessionKey, { machine: placed.machine, instance }, { why: 'close', by: 'model switch' });
+        if (!result.ok) throw new Error(result.message);
+        const { state } = result.value as SessionCloseAnswer;
+        if (state !== 'closed' && state !== 'not_running')
           throw new Error('the previous terminal is still closing; retry once it has stopped');
       },
       // An explicit `lanes.open(..., { resume })` (a module following a terminal's conversation) is authoritative
@@ -9460,7 +9478,7 @@ ${a.summary}` }],
    * `ts` is `archivedAt`; the index folds it), with `within` in the same transaction (an op's
    * receipt); the same state again writes nothing and answers what it is. Never a deletion.
    */
-  archiveSession(key: string, archived: boolean, origin: Origin, opts: { within?: (answer: Outcome, seq: number) => void; retention?: { reason: RetentionRule; why: string } } = {}): Outcome & { seq?: number } {
+  private archiveRefusal(key: string, archived: boolean, origin: Origin): Outcome | undefined {
     if (this.stopped) return fail('stopped', 'daemon is stopping');
     if (!this.validCleanupKey(key, origin, archived)) return refusal('bad_request', 'expected an existing session key for owner cleanup', { fields: ['sessionKey'] });
     if (key.startsWith('run:')) return refusal('unsupported', `${key} is a task run's session; a run is listed by aio runs and ends by itself`, { sessionKey: key });
@@ -9471,9 +9489,17 @@ ${a.summary}` }],
     const full = this.ownerOrHost(origin, owners);
     if (!full && (principal === undefined || this.sessionHolder(key, owners) !== principal))
       return refusal('forbidden', `${archived ? 'archiving' : 'unarchiving'} ${key} is not allowed for ${principal ?? 'this caller'}: only the owner, a host, or the one principal that holds the session`, { sessionKey: key });
+    return undefined;
+  }
+
+  /** Commit the visibility change. All interactive callers enter through sessionArchive. */
+  archiveSession(key: string, archived: boolean, origin: Origin, opts: { close?: SessionArchiveClose; within?: (answer: Outcome, seq: number) => void; retention?: { reason: RetentionRule; why: string } } = {}): Outcome & { seq?: number } {
+    const denied = this.archiveRefusal(key, archived, origin);
+    if (denied) return denied;
+    const principal = origin.principal?.id;
     const answer = (): Outcome => {
       const at = this.index.archivedAt(key);
-      return { ok: true, value: { sessionKey: key, archived: at !== undefined, ...(at !== undefined ? { archivedAt: at } : {}) } satisfies SessionArchiveAnswer };
+      return { ok: true, value: { sessionKey: key, archived: at !== undefined, ...(at !== undefined ? { archivedAt: at } : {}), ...(opts.close ? { close: opts.close } : {}) } satisfies SessionArchiveAnswer };
     };
     // Already so: nothing is written (a second archive is one event, not two).
     if ((this.index.archivedAt(key) !== undefined) === archived) return answer();
@@ -9485,7 +9511,8 @@ ${a.summary}` }],
       if (archived) {
         this.revokeSessionRules(key, 'session:archived');
         // SR-1: what the host archives by itself takes nothing with it; its media age out like any unheld blob (MD-2's sweep).
-        if (!opts.retention) this.blobRetention.putAway(key);
+        // Restorable owner conversations keep their media until normal blob retention applies.
+        if (!opts.retention && !this.manualOwnerSession(key)) this.blobRetention.putAway(key);
       }
       const out = answer();
       opts.within?.(out, e.seq);
@@ -9609,7 +9636,7 @@ ${a.summary}` }],
       } catch {
         running = undefined;
       }
-      if (running !== false || this.manualOwnerSession(key)) continue;
+      if (running !== false || !this.lifecycle.automatic(key)) continue;
       const log = this.retentionLog(key);
       if (log.completedOk > 0) this.retentionCompleted.add(key);
       const facts: RetentionFacts = {
@@ -9735,24 +9762,36 @@ ${a.summary}` }],
     return out;
   }
 
-  /**
-   * The `session.archive` frame (LocalHost): once per principal and `opId` when it has one (PR-3);
-   * `archiveSession`. Then (feature `session.close`) the session's herdr tab is closed unless
-   * `close: false` (`withArchiveClose`). Not part of the receipt and never run on a replay: the
-   * replay answers the receipt only (no `close`), since by then a message may have put the session
-   * back and started it again in a new tab, which an old request must not end (`aio close` closes
-   * it on purpose).
-   */
-  async sessionArchive(args: { sessionKey: string; archived?: boolean; opId?: string; close?: boolean; force?: boolean }, origin: Origin): Promise<Outcome & { seq?: number; replayed?: true }> {
-    if (this.stopped) return fail('stopped', 'daemon is stopping');
+  /** End and archive as one operation. Client frames and module calls use the same sequence.
+   * A restore and an explicit maintenance keep-open change visibility only. A receipt covers
+   * the complete operation, so replaying it can never end a subsequent terminal. */
+  async sessionArchive(args: { sessionKey: string; archived?: boolean; opId?: string; close?: boolean; force?: boolean }, origin: Origin): Promise<OpOutcome> {
+    const key = args.sessionKey;
     const archived = args.archived ?? true;
-    const opts = { ...(args.close !== undefined ? { close: args.close } : {}), ...(args.force ? { force: true } : {}) };
-    if (args.opId === undefined) return this.withArchiveClose(this.archiveSession(args.sessionKey, archived, origin), args.sessionKey, archived, origin, opts);
-    const r = await this.clientOps.run({ principal: origin.principal?.id ?? 'local', opId: args.opId, frameType: 'session.archive', sessionKey: args.sessionKey }, async (op) =>
-      this.archiveSession(args.sessionKey, archived, origin, { within: (answer, seq) => op.settle(answer, seq) }),
-    );
-    if (r.replayed) return r;
-    return this.withArchiveClose(r, args.sessionKey, archived, origin, opts);
+    const act = async (op?: Op): Promise<OpOutcome> => {
+      const denied = this.archiveRefusal(key, archived, origin);
+      if (denied) return denied;
+      const commit = (close?: SessionArchiveClose) => {
+        const result = this.archiveSession(key, archived, origin, {
+          ...(close ? { close } : {}),
+          ...(op ? { within: (answer: Outcome, seq: number) => op.settle(answer, seq) } : {}),
+        });
+        if (result.ok && close) this.sessionTokens.revokeSession(key);
+        return result;
+      };
+      if (!archived || args.close === false) return commit();
+      // A crash between sending the close and recording its result leaves the old attempt
+      // unresolved. Never aim an old request at whatever now occupies the terminal.
+      if (op?.pinned !== undefined) return refusal('close_pending', 'The earlier close was not confirmed.', { sessionKey: key });
+      op?.pin(null);
+      return this.lifecycle.end(key, origin, args.force === true, commit);
+    };
+    if (args.opId === undefined) {
+      // Sequence numbers belong to operation receipts, never the plain module answer.
+      const { seq: _seq, ...answer } = await act();
+      return answer;
+    }
+    return this.clientOps.run({ principal: origin.principal?.id ?? 'local', opId: args.opId, frameType: 'session.archive', sessionKey: key }, act);
   }
 
   /**
@@ -10208,7 +10247,7 @@ ${a.summary}` }],
    * creates one (`harness`, `provider`, `model`, `effort` the caller's; in a terminal tab when the old one ran in one);
    * the two are linked: the new one answers to whom the old one answered (`resolveSessionUpstream`), and the sessions
    * the old one dispatched answer to the new one (the handover record `resolveSessionUpstream` follows); a role the old
-   * one holds is handed over (`session.role.handover`, which retires the old one); else the old one retires when
+   * one holds is handed over (`session.role.handover`); the old one ends and is archived only when
    * `retire` says so. A refusal of the create is the answer, nothing linked.
    *
    * Another provider of the same harness kind (`provider` named, not the old one's; Persona's rule): the new session
@@ -10277,12 +10316,10 @@ ${a.summary}` }],
       // Never one conversation in two processes: its agent must be closed first (what `retire` does).
       const busy = (why: string) => refusal('session_busy', `${old}'s agent still runs${this.terminalBinding(old) ? ' in its terminal' : ''} and holds the conversation ${why}: close its terminal first, or continue on a new conversation (resume: false)`, { sessionKey: old, reason: 'conversation_held' });
       if (args.retire !== true) return busy('');
-      const r = await this.retireNow(old, { origin });
+      const r = await this.sessionArchive({ sessionKey: old }, origin);
+      if (!r.ok) return r;
       retiredEarly = true;
-      const closeState = r.close?.state;
-      // A headless agent has no terminal to close: its lane ends here.
-      const lane = this.lanes.get(old);
-      if (lane?.harnessOpen() === true && !this.terminalBinding(old)) await this.closeLane(old, lane, 'continued on another provider').catch((e) => this.log('warn', `${old}: closing its agent failed: ${(e as Error).message}`));
+      const closeState = (r.value as SessionArchiveAnswer).close?.state;
       if (this.lanes.get(old)?.harnessOpen() === true && closeState !== 'closed' && closeState !== 'not_running') return busy(`(retiring it did not end it yet: ${closeState ?? 'no answer'})`);
     }
     const pointer = role !== undefined ? this.roleCard(role)?.handoff : undefined;
@@ -10343,8 +10380,7 @@ ${a.summary}` }],
     if (!handedOver) {
       if (this.handedTo(old) === undefined) this.records.setFlag(`${HANDOVER_FLAG}${old}`, JSON.stringify({ to, at: Date.now(), continued: true }));
       if (args.retire === true) {
-        if (!retiredEarly) await this.retireNow(old, { origin });
-        retired = true;
+        retired = retiredEarly || (await this.sessionArchive({ sessionKey: old }, origin)).ok;
       }
     }
     this.log('info', `session ${old} continued on ${to} (${machine}${cwd ? ` ${cwd}` : ''})${role !== undefined ? `, role ${JSON.stringify(role)} ${handedOver ? 'handed over' : 'not handed over'}` : ''}${retired ? ', retired' : ''}`);
@@ -10415,7 +10451,8 @@ ${a.summary}` }],
         return refusal('forbidden', `${to} is not a session of the owner's (a shared, guest or isolated conversation): only the owner gives it a role`, { reason: 'not_owner_session', sessionKey: to, role });
     }
     if (from !== undefined && this.retiring.has(from)) return refusal('already_retiring', `${from} is already handing off to ${this.retiring.get(from)!.to}`, { sessionKey: from });
-    const retirePrevious = from !== undefined && ((caller.self === undefined && caller.retirePrevious === true) || !this.manualOwnerSession(from));
+    // Continue always supplies the person's exact choice. A standalone worker handover follows its dispatch policy.
+    const retirePrevious = from !== undefined && (caller.self === undefined && caller.retirePrevious !== undefined ? caller.retirePrevious : this.lifecycle.automatic(from));
     const pointer = args.handoff !== undefined ? cleanOneLine(args.handoff, 512) || undefined : undefined;
     const given = args.line !== undefined ? cleanOneLine(args.line, Number.MAX_SAFE_INTEGER) : '';
     if (given.length > LISTEN_LIMITS.letterLineMaxChars)
@@ -10479,8 +10516,17 @@ ${a.summary}` }],
     // 6. A role can move without ending the conversation that held it.
     let retired: SessionRoleHandoverAnswer['retired'];
     if (from !== undefined && retirePrevious) {
-      const r = await this.retireNow(from, caller.self !== undefined ? { origin: caller.origin, self: from } : { origin: caller.origin });
-      retired = { sessionKey: from, ...r };
+      if (caller.retirePrevious === true && caller.self === undefined) {
+        // Ownership already moved. A failed close must leave the original listed and report retired=false.
+        const r = await this.sessionArchive({ sessionKey: from }, caller.origin);
+        if (r.ok) {
+          const { archivedAt, close } = r.value as SessionArchiveAnswer;
+          retired = { sessionKey: from, ...(archivedAt !== undefined ? { archivedAt } : {}), ...(close ? { close } : {}) };
+        }
+      } else {
+        const r = await this.retireNow(from, caller.self !== undefined ? { origin: caller.origin, self: from } : { origin: caller.origin });
+        retired = { sessionKey: from, ...r };
+      }
     }
     this.log('info', `role ${JSON.stringify(role)} handed over${from !== undefined ? ` from ${from}` : ''} to ${to} by ${by}: ${waits} waits, ${listeners} listeners, ${items} items, ${children.length} sessions follow`);
     const value: SessionRoleHandoverAnswer = {
@@ -10898,35 +10944,6 @@ ${a.summary}` }],
   }
 
   /**
-   * Feature `session.close` (PL-11 with PL-9, docs/HOSTS.md §4.26): an archive done, the session's
-   * agent in its terminal is ended and a tab agents-io opened for it closed (`close`, default true
-   * with `archived: true`), and the answer says how in `close`; the archive never fails because of
-   * it: a session whose agent never ran in a terminal has no `close`, one whose executor says it runs
-   * in none now (`headless`) is `skipped`, a refusal (busy, typed, herdr down, away, an older
-   * executor, a process or tab it cannot prove the session's now: `unproven`) `refused` with its code
-   * and message. An adopted session, or one following a terminal a person opened, ends its agent the
-   * same way and keeps that tab (`tab: "kept"`, decision 68). Only while the session is archived now
-   * (a message may have put it back meanwhile).
-   */
-  async withArchiveClose<R extends Outcome>(r: R, key: string, archived: boolean, origin: Origin, o: { close?: boolean; force?: boolean }): Promise<R> {
-    if (!r.ok || !archived || o.close === false || this.index.archivedAt(key) === undefined) return r;
-    // A session whose agent never ran in a terminal: nothing to say (the answer is as before).
-    if (!this.terminalBinding(key)) return r;
-    let close: SessionArchiveClose;
-    {
-      const c = await this.closeSession(key, { why: 'archive', ...(o.force ? { force: true } : {}) }, origin);
-      if (c.ok) {
-        const v = c.value as SessionCloseAnswer;
-        close = { state: v.state, ...(v.pane ? { pane: v.pane } : {}), ...(v.tab ? { tab: v.tab } : {}) };
-      } else {
-        const reason = (c as { detail?: { reason?: unknown } }).detail?.reason;
-        close = { state: c.code === 'unsupported' && reason === 'headless' ? 'skipped' : 'refused', code: c.code, message: c.message };
-      }
-    }
-    return { ...r, value: { ...(r.value as object), close } };
-  }
-
-  /**
    * The binding a session's agent runs in a terminal on (decision 68: one kind of session, whoever
    * opened the terminal): a session created in a herdr tab (`place:<key>` with `pane`), or one
    * whose binding follows a terminal (its `session.bound` declared `observe`: adopted, or a person's
@@ -10963,15 +10980,22 @@ ${a.summary}` }],
       return refusal('forbidden', `closing ${key} is not allowed for ${principal ?? 'this caller'}: only the owner, a host, or the one principal that holds the session`, { sessionKey: key });
     const placed = this.terminalBinding(key);
     if (!placed) return refusal('unsupported', `${key}'s agent runs in no terminal (it runs headless); nothing was closed`, { sessionKey: key, reason: 'headless' });
+    const result = await this.closeTerminal(key, placed, { why: o.why ?? 'close', by: principal ?? 'local', ...(o.force ? { force: true } : {}) });
+    if (result.ok && !o.skipTokenRevoke) {
+      this.sessionTokens.revokeSession(key);
+      // A parked session can still be waiting for its own rules.
+      if (!o.keepRules) this.revokeSessionRules(key, 'session:closed');
+    }
+    return result;
+  }
+
+  /** One executor call for ending a session, raw terminal operations and replacing the process in place.
+   * The latter keeps the session, its rules and its token, and uses the exact binding being replaced. */
+  private async closeTerminal(key: string, placed: { machine: string; instance: string }, opts: { why: 'close' | 'archive'; by: string; force?: boolean }): Promise<Outcome> {
     const provider = this.modules.placementProvider();
     if (!provider?.paneClose) return refusal('unsupported', 'this daemon runs no executors; nothing was closed', { sessionKey: key, reason: 'executor_too_old' });
     try {
-      const v = await provider.paneClose(placed.machine, key, placed.instance, { why: o.why ?? 'close', by: principal ?? 'local', ...(o.force ? { force: true } : {}) });
-      if (!o.skipTokenRevoke) {
-        this.sessionTokens.revokeSession(key);
-        // A parked session (PL-14) keeps its own rules: the event it waits for may come through one.
-        if (!o.keepRules) this.revokeSessionRules(key, 'session:closed');
-      }
+      const v = await provider.paneClose(placed.machine, key, placed.instance, opts);
       const state = v.state === 'closed' || v.state === 'not_running' || v.state === 'closing' ? v.state : 'pending';
       const pane = typeof v.pane === 'string' ? { mux: 'herdr', ...(typeof v.server === 'string' ? { server: v.server } : {}), id: v.pane } : undefined;
       const tab = v.tab === 'closed' || v.tab === 'kept' ? { tab: v.tab as 'closed' | 'kept' } : {};
@@ -11012,7 +11036,7 @@ ${a.summary}` }],
       return refusal('forbidden', `session ${caller.self} may retire only itself, not ${args.sessionKey}`, { sessionKey: args.sessionKey });
     if (key.startsWith('run:')) return refusal('unsupported', `${key} is a task run's session; a run ends by itself`, { sessionKey: key });
     if (!this.isOurSession(key) || !this.sessionExists(key)) return refusal('not_found', `no session ${key}`, { sessionKey: key });
-    if (caller.self !== undefined && this.manualOwnerSession(key))
+    if (caller.self !== undefined && !this.lifecycle.automatic(key))
       return refusal('forbidden', 'This conversation stays open until the owner closes it. Report the result here. No handoff was sent and nothing was parked or archived.', { reason: 'manual_owner_session', sessionKey: key });
     if (caller.self === undefined) {
       const owners = this.ownerPrincipals();
@@ -11152,20 +11176,7 @@ ${a.summary}` }],
     const at = archivedAt !== undefined ? { archivedAt } : {};
     // Put away by a retire (its work done or handed off): said so beside the archive, until it is archived again.
     if (archivedAt !== undefined) this.records.setFlag(`${RETIRED_FLAG}${key}`, String(archivedAt));
-    // Its agent runs in no terminal: nothing to end (decision 68: a terminal agents-io did not open ends its agent too).
-    if (!this.terminalBinding(key)) return at;
-    if (this.liveTurns.has(key)) {
-      this.closeAfterTurn.add(key);
-      return { ...at, close: { state: 'pending', message: 'the tab closes when the running turn ends' } };
-    }
-    const c = await this.withArchiveClose(r, key, true, by, {});
-    const close = (c.value as SessionArchiveAnswer).close;
-    // Busy now (its own turn the host did not see start, someone typing, herdr or its machine away): tried again when that ends.
-    if (close && ((close.state === 'refused' && Gateway.retireCloseRetriable(close.code)) || close.state === 'pending')) {
-      this.retryRetireClose(key, `${close.code ?? close.state}: ${close.message ?? ''}`);
-      return { ...at, close: { ...close, state: 'pending', message: `${close.message ?? close.code ?? 'not answered yet'}; tried again when its turn ends` } };
-    }
-    return { ...at, ...(close ? { close } : {}) };
+    return { ...at, ...(await this.lifecycle.afterRetirement(key, by, 'retire')) };
   }
 
   /**
@@ -11191,22 +11202,7 @@ ${a.summary}` }],
     const parked: SessionParked = { ...p, at: Date.now(), ...(letterId !== undefined ? { letterId } : {}) };
     this.setParked(key, parked);
     this.log('info', `session ${key} parked (${p.because}): waits on ${p.waitsOn}${p.what !== undefined ? `: ${p.what}` : ''}`);
-    if (!this.terminalBinding(key)) return { parked };
-    if (this.liveTurns.has(key)) {
-      this.closeAfterTurn.add(key);
-      return { parked, close: { state: 'pending', message: 'its agent ends when the running turn ends' } };
-    }
-    const c = await this.closeSession(key, { why: 'archive', keepRules: true }, by);
-    if (!c.ok) {
-      if (Gateway.retireCloseRetriable(c.code)) {
-        this.retryRetireClose(key, `${c.code}: ${c.message}`);
-        return { parked, close: { state: 'pending', code: c.code, message: `${c.message}; tried again when its turn ends` } };
-      }
-      return { parked, close: { state: 'refused', code: c.code, message: c.message } };
-    }
-    const v = c.value as SessionCloseAnswer;
-    if (v.state === 'pending') this.retryRetireClose(key, 'its executor did not answer');
-    return { parked, close: { state: v.state, ...(v.pane ? { pane: v.pane } : {}), ...(v.tab ? { tab: v.tab } : {}) } };
+    return { parked, ...(await this.lifecycle.afterRetirement(key, by, 'park')) };
   }
 
   /** PL-14: the parked sessions, from the records flags (read once). */
@@ -11251,68 +11247,6 @@ ${a.summary}` }],
     const b = e.body;
     if (b.t === 'session.archived') return b.archived;
     return archiveChange(e) === false;
-  }
-
-  /** A parked session (PL-14) or one put away: what a retire's close still applies to. */
-  private retiredOrParked(key: string): boolean {
-    return this.index.archivedAt(key) !== undefined || this.parkedSessions().has(key);
-  }
-
-  /** Delays between a retired session's close attempts (each also tried at its next turn end); then given up, logged. */
-  static readonly RETIRE_CLOSE_RETRY_MS = [5_000, 15_000, 30_000, 60_000, 120_000, 300_000, 600_000];
-
-  /** A close refusal that passes with time (never a refusal of who asks or what the session is). */
-  private static retireCloseRetriable(code: string | undefined): boolean {
-    return code === 'session_busy' || code === 'input_pending' || code === 'herdr_unavailable' || code === 'unreachable' || code === 'close_failed' || code === 'stopped';
-  }
-
-  /** Try a retired session's close again: at its next turn end or idle, or after the next delay; given up after the last. */
-  private retryRetireClose(key: string, why: string): void {
-    if (this.stopped || !this.retiredOrParked(key)) return void this.retireCloseRetry.delete(key);
-    const r = this.retireCloseRetry.get(key) ?? { attempts: 0 };
-    if (r.timer) clearTimeout(r.timer);
-    const delay = Gateway.RETIRE_CLOSE_RETRY_MS[r.attempts];
-    if (delay === undefined) {
-      this.retireCloseRetry.delete(key);
-      this.closeAfterTurn.delete(key);
-      this.log('warn', `retire ${key}: its agent was not ended after ${r.attempts} more tries (${why}); aio close ${key} --force ends it`);
-      return;
-    }
-    r.attempts += 1;
-    r.timer = setTimeout(() => {
-      r.timer = undefined;
-      this.closeAfterTurn.delete(key);
-      this.closeRetired(key);
-    }, delay);
-    r.timer.unref?.();
-    this.retireCloseRetry.set(key, r);
-    this.closeAfterTurn.add(key);
-  }
-
-  /**
-   * The turn a session retired from has ended (or a retry is due): end its agent and close its tab,
-   * unless a message has put it back meanwhile. Busy again: tried again (`retryRetireClose`).
-   */
-  private closeRetired(key: string): void {
-    const pending = this.retireCloseRetry.get(key);
-    if (pending?.timer) clearTimeout(pending.timer);
-    if (pending) pending.timer = undefined;
-    if (this.stopped || !this.retiredOrParked(key)) return void this.retireCloseRetry.delete(key);
-    const parked = this.index.archivedAt(key) === undefined;
-    void this.closeSession(key, { why: 'archive', ...(parked ? { keepRules: true } : {}) }, this.retireOrigin(key)).then(
-      (c) => {
-        if (c.ok) {
-          const v = c.value as SessionCloseAnswer;
-          if (v.state === 'pending') return this.retryRetireClose(key, 'its executor did not answer');
-          this.retireCloseRetry.delete(key);
-          return;
-        }
-        if (Gateway.retireCloseRetriable(c.code)) return this.retryRetireClose(key, `${c.code}: ${c.message}`);
-        this.retireCloseRetry.delete(key);
-        this.log('warn', `retire ${key}: tab not closed: ${c.code}: ${c.message}`);
-      },
-      (e: unknown) => this.log('warn', `retire ${key}: tab not closed: ${(e as Error)?.message ?? String(e)}`),
-    );
   }
 
   /** The `session.retire` frame (LocalHost): the owner or a host retiring a session by key. */
@@ -19969,8 +19903,7 @@ ${a.summary}` }],
       });
       for (const t of this.parkedTimers.values()) clearTimeout(t);
       this.parkedTimers.clear();
-      for (const r of this.retireCloseRetry.values()) if (r.timer) clearTimeout(r.timer);
-      this.retireCloseRetry.clear();
+      this.lifecycle.stop();
       // No firing from here (SC-1): one due now waits for the next start; one running ends before modules/stores stop.
       this.schedules.stop();
       await track(this.schedules.idle(), 3000, 'schedules.idle');

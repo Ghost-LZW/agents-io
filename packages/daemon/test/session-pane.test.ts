@@ -48,6 +48,7 @@ function boxA(
     closeError?: Error;
     /** Refusals answered first, one per close asked, before `closeError` / the answer. */
     closeErrors?: Error[];
+    onClose?: () => Promise<void>;
     closeValue?: Record<string, unknown>;
     pendingFirst?: boolean;
     onBrief?: FakeTurnScript;
@@ -176,6 +177,7 @@ function boxA(
             }),
         paneClose: async (mName: string, sessionKey: string, instance: string, opts: unknown) => {
           closed.push({ machine: mName, sessionKey, instance, opts });
+          await o.onClose?.();
           const first = o.closeErrors?.shift();
           if (first) throw first;
           if (o.closeError) throw o.closeError;
@@ -1019,6 +1021,59 @@ describe('pane-kinds part 3: event-started pane.default, paneCaps, pending senti
       expect(box.closed.at(-1)).toMatchObject({ sessionKey: key, opts: { why: 'close' } });
       expect(world.gw.lanes.has(key)).toBe(false);
     }
+  });
+
+  it('end and archive keeps a refused terminal visible and replays a confirmed end without closing again', async () => {
+    const busy = Object.assign(new Error('typing in the terminal'), { code: 'input_pending' });
+    const box = boxA({ pane: READY, mode: 'input', closeErrors: [busy], closeValue: { tab: 'kept' } });
+    const w = await daemon({ raw: { ...raw(), sessionRetention: { manualOwnerSessions: true } }, moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
+    const c = await w.client();
+    const { sessionKey } = await c.createSession({ machine: 'box-a', pane: true, input: hi });
+    const req = { type: 'session.archive' as const, sessionKey, archived: true, close: true, opId: 'end-one' };
+    expect(await c.exchange(req)).toMatchObject({ ok: false, error: { code: 'input_pending' } });
+    expect(w.gw.index.archivedAt(sessionKey)).toBeUndefined();
+    expect(box.closed).toHaveLength(1);
+    const force = { ...req, opId: 'end-confirmed', force: true };
+    const [one, two] = await Promise.all([c.exchange(force), c.exchange(force)]);
+    for (const r of [one, two]) expect(r).toMatchObject({ ok: true, value: { archived: true, close: { state: 'closed', tab: 'kept' } } });
+    expect(box.closed).toHaveLength(2);
+    expect(box.closed.at(-1)?.opts).toMatchObject({ why: 'archive', force: true });
+    expect(w.gw.hub.log.read(sessionKey, 0).filter((e) => e.body.t === 'session.archived')).toHaveLength(1);
+    await c.archive(sessionKey, false);
+    expect(await c.exchange(force)).toMatchObject({ ok: true, replayed: true });
+    expect(w.gw.index.archivedAt(sessionKey)).toBeUndefined();
+    expect(box.closed).toHaveLength(2);
+    await w.stop();
+  });
+
+  it('end and archive never hides fresh activity or issues a second close while the first is in flight', async () => {
+    let finish!: () => void;
+    const gate = new Promise<void>((r) => { finish = r; });
+    const box = boxA({ pane: READY, mode: 'input', onClose: () => gate });
+    const w = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
+    const c = await w.client();
+    const { sessionKey } = await c.createSession({ machine: 'box-a', pane: true, input: hi });
+    const pending = box.kernel().sessions.archive(sessionKey, true, OWNER);
+    await until(() => box.closed.length === 1);
+    expect(w.gw.index.archivedAt(sessionKey)).toBeUndefined();
+    expect(await w.gw.sessionArchive({ sessionKey }, OWNER)).toMatchObject({ ok: false, code: 'close_pending' });
+    w.gw.hub.append(sessionKey, { ts: Date.now(), level: 'summary', audience: 'status', durability: 'durable', body: { t: 'turn.started', turnId: 'next-turn', inputIds: [], replyRoute: null } });
+    finish();
+    expect(await pending).toMatchObject({ ok: false, code: 'session_changed' });
+    expect(w.gw.index.archivedAt(sessionKey)).toBeUndefined();
+    expect(box.closed).toHaveLength(1);
+    await w.stop();
+  });
+
+  it('end and archive leaves an unconfirmed close in the list with no background retries', async () => {
+    const box = boxA({ pane: READY, mode: 'input', closeValue: { state: 'pending' } });
+    const w = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
+    const c = await w.client();
+    const { sessionKey } = await c.createSession({ machine: 'box-a', pane: true, input: hi });
+    expect(await w.gw.sessionArchive({ sessionKey }, OWNER)).toMatchObject({ ok: false, code: 'close_pending' });
+    expect(w.gw.index.archivedAt(sessionKey)).toBeUndefined();
+    expect(box.closed).toHaveLength(1);
+    await w.stop();
   });
 
   it('an adopted session closes like a created one (decision 68): session.close and an archive end its agent through its binding there, which keeps the person\'s tab (tab kept, never skipped); a headless one is refused headless and its archive has no close #PL-9', async () => {

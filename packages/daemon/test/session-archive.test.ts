@@ -58,6 +58,7 @@ describe('session.archive', () => {
     await settled(w, 's1');
     await settled(w, 's2');
     const head = w.gw.hub.log.head('s1');
+    const prior = w.gw.hub.log.read('s1', 0);
     const a = await c.archive('s1');
     expect(errors(SessionArchiveAnswer, a)).toEqual([]);
     expect(a).toEqual({ sessionKey: 's1', archived: true, archivedAt: expect.any(Number) });
@@ -73,25 +74,75 @@ describe('session.archive', () => {
     expect(all[1]!.archivedAt).toBeUndefined();
     for (const s of all) expect(errors(SessionInfo, s)).toEqual([]);
     // Never a deletion: the log is all there.
-    expect(w.gw.hub.log.read('s1', 0).length).toBe(head + 1);
+    expect(w.gw.hub.log.read('s1', 0).slice(0, prior.length)).toEqual(prior);
+    expect(w.gw.hub.log.read('s1', head).map((e) => e.body)).toMatchObject([
+      { t: 'notice', code: 'runtime_restart' }, // release the existing binding exactly once
+      { t: 'session.archived', archived: true },
+    ]);
     // Back: no input is sent, no turn runs.
     expect(await c.archive('s1', false)).toEqual({ sessionKey: 's1', archived: false });
     expect(await c.archive('s1', false)).toEqual({ sessionKey: 's1', archived: false });
     expect(archivedEvents(w, 's1')).toEqual([{ t: 'session.archived', archived: true, by: 'me' }, { t: 'session.archived', archived: false, by: 'me' }]);
-    expect(w.gw.hub.log.read('s1', head).map((e) => e.body.t)).toEqual(['session.archived', 'session.archived']);
+    expect(w.gw.hub.log.read('s1', head).map((e) => e.body.t)).toEqual(['notice', 'session.archived', 'session.archived']);
     expect(keys(await c.sessions())).toEqual(['s1', 's2']);
     // An opId: the retry gets the kept answer and acts on nothing, not even the tab close (feature
     // `session.close`): by then a message may have put it back and started it in a new tab.
-    const closes = vi.spyOn(w.gw, 'withArchiveClose');
+    const writes = vi.spyOn(w.gw, 'archiveSession');
     const first = await c.exchange({ type: 'session.archive', sessionKey: 's2', opId: 'op-1' });
     expect(first).toMatchObject({ ok: true, opId: 'op-1', seq: expect.any(Number), value: { sessionKey: 's2', archived: true } });
-    expect(closes).toHaveBeenCalledTimes(1);
+    expect(writes).toHaveBeenCalledTimes(1);
     await c.archive('s2', false);
-    const before = closes.mock.calls.length;
+    const before = writes.mock.calls.length;
     expect(await c.exchange({ type: 'session.archive', sessionKey: 's2', opId: 'op-1' })).toMatchObject({ ok: true, replayed: true, value: { archived: true } });
-    expect(closes).toHaveBeenCalledTimes(before);
-    closes.mockRestore();
+    expect(writes).toHaveBeenCalledTimes(before);
+    writes.mockRestore();
     expect((await c.sessions({ archived: 'only' })).length).toBe(0);
+  });
+
+  it('end and archive stops only the requested headless turn and releases the binding until new input', async () => {
+    let stopped = 0;
+    const w = await daemon({
+      raw: { ...raw(), sessionRetention: { manualOwnerSessions: true } },
+      script: async (t) => {
+        if (stopped) return script(t);
+        await new Promise<void>((resolve) => t.signal.addEventListener('abort', () => { stopped++; resolve(); }, { once: true }));
+      },
+    });
+    const c = await w.client();
+    const key = 'headless';
+    await c.input(key, 'start');
+    await until(() => w.gw.hub.log.read(key, 0).some((e) => e.body.t === 'turn.started'));
+    const req = { type: 'session.archive' as const, sessionKey: key, archived: true, close: true };
+    expect(await c.exchange(req)).toMatchObject({ ok: false, error: { code: 'session_busy' } });
+    expect(w.gw.index.archivedAt(key)).toBeUndefined();
+    expect(stopped).toBe(0);
+    expect(await c.exchange({ ...req, force: true, opId: 'end-headless' })).toMatchObject({ ok: true, value: { archived: true } });
+    expect(stopped).toBe(1);
+    expect(w.gw.placement(key).running).toBe(false);
+    const events = w.gw.hub.log.read(key, 0).map((e) => e.body.t);
+    expect(events).toContain('turn.completed');
+    expect(events.indexOf('turn.completed')).toBeLessThan(events.indexOf('session.archived'));
+    expect(await c.archive(key, false)).toMatchObject({ archived: false });
+    expect(w.gw.placement(key).running).toBe(false);
+    expect(turns(w, key)).toBe(1);
+    await c.input(key, 'resume');
+    await settled(w, key, 2);
+    expect(stopped).toBe(1);
+    await w.stop();
+  });
+
+  it('end and archive preserves media on restore for a direct owner conversation', async () => {
+    const w = await daemon({ raw: { ...raw(), sessionRetention: { manualOwnerSessions: true } }, script, gateway: { blobRetention: { putAwayDelayMs: 0, sweepEveryMs: 0 } } });
+    const c = await w.client();
+    const image = await w.gw.blobs.put(Buffer.from('photo fixture'), { mime: 'image/jpeg' });
+    await c.command({ type: 'input', sessionKey: 'pic', input: { content: [{ type: 'text', text: 'hi' }, { type: 'image', ref: image, mime: 'image/jpeg' }] }, mode: 'queue' });
+    await settled(w, 'pic');
+    expect(await c.archive('pic')).toMatchObject({ archived: true });
+    await new Promise((r) => setTimeout(r, 100));
+    expect(await w.gw.blobs.stat(image)).toBeDefined();
+    expect(await c.archive('pic', false)).toMatchObject({ archived: false });
+    expect(await w.gw.blobs.stat(image)).toBeDefined();
+    await w.stop();
   });
 
   it('an input the session admits puts it back by itself, and its log says so (session.archived with the input) #PL-11', async () => {

@@ -1282,7 +1282,8 @@ export interface KernelContext {
      * answer and codes as the frame, as `origin`: end the session's agent in the terminal it runs in,
      * without archiving, and close that tab only when agents-io opened it (decision 68). Who
      * may: as `archive` (a display's plugin may close the sessions it holds). `opts.close` on
-     * `archive` (default true when archiving) does the same after archiving, and never fails it.
+     * `archive` (default true) ends the agent before the archive commits. An unconfirmed close,
+     * a refusal or new activity leaves the archive state unchanged. Restore never starts a turn.
      */
     close(sessionKey: string, opts: { force?: boolean }, origin: Origin): Promise<{ ok: true; value: SessionCloseAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
     /**

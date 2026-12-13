@@ -70,7 +70,7 @@ const UNDECIDED = new Set(['stopped']);
 
 /** The op of one frame while it acts: how its answer is kept. */
 export class Op {
-  /** An earlier attempt kept a `pending` interrupt and never answered: the turn it resolved (null: none ran). */
+  /** An interrupted operation. A session end pins null to prevent closing a replacement process on retry. */
   readonly pinned: string | null | undefined;
   /** `settle` ran (in a transaction that may still roll back: the store says whether it holds). */
   wrote = false;
@@ -83,7 +83,7 @@ export class Op {
     this.pinned = prior?.status === 'pending' ? (prior.turnId ?? null) : undefined;
   }
 
-  /** An interrupt's turn, kept (`pending`) before it acts. */
+  /** Pin an interrupt's turn, or mark an end request in flight before its external side effect. */
   pin(turnId: string | null): void {
     this.o.store.putOp({ ...this.key, status: 'pending', turnId, at: this.now() });
   }

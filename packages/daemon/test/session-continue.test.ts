@@ -7,7 +7,7 @@ import { daemon, until, type World } from './helpers.js';
 /*
  * Continuing a session on another harness, provider or model (feature `session.continue`): a new session on the same
  * machine and directory, given the old one's brief; the two linked (upstream, dispatched sessions, a role handed over);
- * the old one retired when asked or when its role moved. And `session.config` says why a model cannot change.
+ * the old one ended and archived only when asked. And `session.config` says why a model cannot change.
  */
 
 const script: FakeTurnScript = async (t) => {
@@ -97,7 +97,7 @@ describe('session.continue', () => {
     expect(again).toMatchObject({ ok: false, code: 'not_found' });
   });
 
-  it('a role the old session holds is handed over with it (the old one then retires); anyone but the owner or a host is refused; an unknown session is not_found #SI-12', async () => {
+  it('continuing transfers the role and keeps the old session without an explicit end; anyone but the owner or a host is refused; an unknown session is not_found #SI-12', async () => {
     const w = await daemon({ raw: raw(), script });
     const owner = await w.client();
     await owner.createSession({ sessionKey: 's:old' });
@@ -107,10 +107,10 @@ describe('session.continue', () => {
     expect(await w.gw.continueSession({ sessionKey: 's:old', opId: 'x' }, stranger)).toMatchObject({ ok: false, code: 'forbidden' });
     expect(await w.gw.continueSession({ sessionKey: 's:nobody', opId: 'y' }, ownerOf(w))).toMatchObject({ ok: false, code: 'not_found' });
     const r = await w.gw.continueSession({ sessionKey: 's:old', opId: 'z', model: 'id:opus-x' }, ownerOf(w));
-    expect(r).toMatchObject({ ok: true, value: { role: 'company lead', handedOver: true, retired: true } });
+    expect(r).toMatchObject({ ok: true, value: { role: 'company lead', handedOver: true, retired: false } });
     const to = (r as { value: { sessionKey: string } }).value.sessionKey;
     expect(w.gw.roleHolder('company lead')).toBe(to);
-    expect(w.gw.index.archivedAt('s:old')).toEqual(expect.any(Number));
+    expect(w.gw.index.archivedAt('s:old')).toBeUndefined();
   });
 
   it('session.config says why a model cannot change (caps.modelSwitchWhy) and the provider a session runs with #PL-4', async () => {
