@@ -68,7 +68,8 @@ export function formatItemLines(r: ItemsListAnswer): string[] {
       ? item.destinations.map((d) => escapeTerminal(formatItemDestination(d))).join(', ')
       : 'nobody';
     const summaryStr = item.summary ? `\t${escapeTerminal(item.summary)}` : '';
-    return `${at}\t${escapeTerminal(kindCode)}\t${fromStr}\t[${rulesStr}]\t-> ${destStr}${summaryStr}`;
+    const original = item.body ? `\t${escapeTerminal(item.body)}` : '';
+    return `${at}\t${escapeTerminal(kindCode)}\t${fromStr}\t[${rulesStr}]\t-> ${destStr}${summaryStr}${original}\t${escapeTerminal(item.id)}`;
   });
   if (r.hasMore && r.nextCursor) {
     lines.push(`(more items available; pass --cursor ${r.nextCursor})`);

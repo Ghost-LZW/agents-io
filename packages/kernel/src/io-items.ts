@@ -106,6 +106,7 @@ interface RawExplainRow {
 }
 
 interface RawListenItemRow {
+  body?: string | null;
   id: string;
   target: string;
   kind: string;
@@ -884,26 +885,38 @@ export class IoItemStore {
     const chunkSize = Math.min(Math.max(limit * 2, 64), 250);
 
     const streams: SourceStream[] = [];
-    if (wantKind('channel_message') || wantKind('webhook')) {
-      streams.push(this.createExplainStream(since, until, effectiveCursor, chunkSize));
-    }
-    if (letterKind === undefined && (wantKind('tell') || wantKind('ask'))) {
-      streams.push(this.createListenItemsStream(since, until, effectiveCursor, chunkSize));
-    }
-    if (wantKind('timer')) {
-      streams.push(this.createListenTimersStream(since, until, effectiveCursor, chunkSize));
-    }
-    if (wantKind('request')) {
-      streams.push(this.createRequestsStream(since, until, effectiveCursor, chunkSize));
-    }
-    if (wantKind('reminder')) {
-      streams.push(this.createRemindersStream(since, until, effectiveCursor, chunkSize));
-    }
-    if (wantKind('notice') || wantKind('tell') || wantKind('timer') || wantKind('read')) {
-      streams.push(this.createOutcomesStream(since, until, effectiveCursor, chunkSize, query.sessionKey, letterKind));
-    }
-    if (wantKind('notice') || wantKind('tell')) {
-      streams.push(this.createWaitNoticesFallbackStream(since, until, effectiveCursor, chunkSize));
+    const original = query.originalId;
+    if (original !== undefined) {
+      if (typeof original !== 'string' || !/^li:[a-zA-Z0-9_.:-]{1,125}$/.test(original)) {
+        return { ok: false, code: 'bad_request', message: 'originalId must be the li: id of a tell or ask from items.list' };
+      }
+      // Use the same projection and scope checks as the list. Do not call listen.next or
+      // readItem: looking at the source of a receipt must never claim a recipient's work.
+      if (letterKind === undefined && (wantKind('tell') || wantKind('ask'))) {
+        streams.push(this.createListenItemsStream(since, until, effectiveCursor, chunkSize, original.slice(3)));
+      }
+    } else {
+      if (wantKind('channel_message') || wantKind('webhook')) {
+        streams.push(this.createExplainStream(since, until, effectiveCursor, chunkSize));
+      }
+      if (letterKind === undefined && (wantKind('tell') || wantKind('ask'))) {
+        streams.push(this.createListenItemsStream(since, until, effectiveCursor, chunkSize));
+      }
+      if (wantKind('timer')) {
+        streams.push(this.createListenTimersStream(since, until, effectiveCursor, chunkSize));
+      }
+      if (wantKind('request')) {
+        streams.push(this.createRequestsStream(since, until, effectiveCursor, chunkSize));
+      }
+      if (wantKind('reminder')) {
+        streams.push(this.createRemindersStream(since, until, effectiveCursor, chunkSize));
+      }
+      if (wantKind('notice') || wantKind('tell') || wantKind('timer') || wantKind('read')) {
+        streams.push(this.createOutcomesStream(since, until, effectiveCursor, chunkSize, query.sessionKey, letterKind));
+      }
+      if (wantKind('notice') || wantKind('tell')) {
+        streams.push(this.createWaitNoticesFallbackStream(since, until, effectiveCursor, chunkSize));
+      }
     }
 
     const results: IoItemRecord[] = [];
@@ -1011,16 +1024,16 @@ export class IoItemStore {
     return stream;
   }
 
-  private createListenItemsStream(since: number, until: number, initialCursor: Cursor | undefined, chunkSize: number): SourceStream {
+  private createListenItemsStream(since: number, until: number, initialCursor: Cursor | undefined, chunkSize: number, original?: string): SourceStream {
     if (!hasTable(this.d.listenDb, 'listen_items')) {
       return { name: 'listen_items', exhausted: true, buffer: [], nextChunk: () => {} };
     }
     let curAt = initialCursor ? Math.min(until, initialCursor.at) : until;
     let { curRawId, strictBefore } = prefixedStreamBoundary(initialCursor, 'li:');
     const stmt = this.d.listenDb.prepare(`
-      SELECT id, target, kind, from_id, summary, child, event, request_id, created_at, delivered_at, state
+      SELECT id, target, kind, from_id, summary, ${original ? 'body,' : ''} child, event, request_id, created_at, delivered_at, state
       FROM listen_items
-      WHERE kind IN ('tell', 'ask') AND created_at >= ? AND (
+      WHERE ${original ? 'id = ? AND' : ''} kind IN ('tell', 'ask') AND created_at >= ? AND (
         (? = 0 AND created_at <= ?)
         OR (? = 1 AND created_at < ?)
         OR (? = 2 AND (created_at < ? OR (created_at = ? AND id < ?)))
@@ -1036,6 +1049,7 @@ export class IoItemStore {
       nextChunk: () => {
         const mode = curRawId !== undefined ? 2 : strictBefore ? 1 : 0;
         const rows = stmt.all(
+          ...(original ? [original] : []),
           since,
           mode,
           curAt,
@@ -1064,6 +1078,7 @@ export class IoItemStore {
             code: r.kind,
             sessionKey: r.target,
             ...(r.summary ? { summary: cleanSummary(r.summary) } : {}),
+            ...(typeof r.body === 'string' ? { body: redactLine(r.body) } : {}),
             from: {
               ...(fromSession ? { sessionKey: fromSession } : {}),
               sender: r.from_id,

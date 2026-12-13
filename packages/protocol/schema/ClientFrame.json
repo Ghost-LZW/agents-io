@@ -5431,6 +5431,11 @@
         "id": {
           "type": "string"
         },
+        "originalId": {
+          "minLength": 4,
+          "maxLength": 128,
+          "type": "string"
+        },
         "since": {
           "minimum": 0,
           "type": "integer"

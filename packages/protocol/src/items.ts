@@ -147,6 +147,8 @@ export const IoItemRecord = Type.Object(
     inputId: Type.Optional(Type.String()),
     eventId: Type.Optional(Type.String()),
     summary: Type.Optional(Type.String()),
+    /** Only returned for a single authorized originalId lookup. Never part of a page or stream. */
+    body: Type.Optional(Type.String()),
     from: IoItemFrom,
     rules: Type.Array(Type.String()),
     destinations: Type.Array(IoItemDestination),
@@ -160,6 +162,8 @@ export const IoItemRecord = Type.Object(
 export type IoItemRecord = Static<typeof IoItemRecord>;
 
 export const ItemsListQueryFields = {
+  /** Non-consuming lookup of an original tell/ask by its li: ledger id. */
+  originalId: Type.Optional(Type.String({ minLength: 4, maxLength: 128 })),
   since: Type.Optional(Type.Integer({ minimum: 0 })),
   until: Type.Optional(Type.Integer({ minimum: 0 })),
   kind: Type.Optional(IoItemKind),

@@ -609,3 +609,35 @@ describe('Wake, listen, timers, tell, ask, and pane consent (RF-16, RF-17, WN-9)
     expect(JSON.parse(byCliId.out).items).toMatchObject([{ id: id2, body: 'BODY TWO' }]);
   });
 });
+
+it('inspects a single original by ledger id without draining its recipient or including bodies in a page', async () => {
+  const w = await startWorld();
+  const c = await w.connect();
+  const target = 's:recipient';
+  await c.input(target, 'hello');
+  await c.listenHold({ target, hold: true });
+  const text = 'phase one\nphase two';
+  const first = await c.tell({ target, line: 'status', body: text, from: 's:writer' });
+  const other = await c.tell({ target, line: 'another', body: 'unrelated body\nBearer synthetic-test-value' });
+  const originalId = `li:${first.itemId}`;
+  const page = await c.itemsList({ kind: 'tell', sessionKey: target });
+  expect(page.items.map(i => i.id)).toContain(originalId);
+  expect(page.items.every(i => !('body' in i))).toBe(true);
+  const r = await c.itemsList({ originalId });
+  expect(r).toMatchObject({ items: [{ id: originalId, body: text, summary: 'status' }], hasMore: false });
+  expect(JSON.stringify(r)).not.toContain('unrelated body');
+  expect((await c.itemsList({ originalId: `li:${other.itemId}` })).items[0]?.body).toBe('unrelated body\nBearer [redacted]');
+  expect(await c.itemsList({ originalId, kind: 'ask' })).toEqual({ items: [], hasMore: false, accounts: [], places: [] });
+  expect(await c.itemsList({ originalId: 'li:absent' })).toEqual({ items: [], hasMore: false, accounts: [], places: [] });
+  await expect(c.itemsList({ originalId: 'req:other' })).rejects.toMatchObject({ code: 'bad_request' });
+  expect(w.gw.ioItems.listOfSession('s:third', { originalId })).toEqual({ ok: true, value: { items: [], hasMore: false } });
+  expect(w.gw.ioItems.listOfSession(target, { originalId })).toMatchObject({ ok: true, value: { items: [{ body: text }] } });
+  expect(w.gw.ioItems.list(sessionAgentOrigin('s:third'), { originalId })).toMatchObject({ ok: false });
+  const cliResult = await runCli(['items', '--socket', w.socketPath, '--original', originalId, '--json']);
+  expect(cliResult.code, cliResult.err).toBe(0);
+  expect(JSON.parse(cliResult.out)).toMatchObject({ items: [{ id: originalId, body: text }] });
+  expect(w.gw.listen.manager.pendingCount(target)).toBe(2);
+  expect((await c.listenNext({ target, once: true, kinds: ['tell'] })).items.map(i => i.id)).toEqual([first.itemId, other.itemId]);
+  expect((await c.itemsList({ originalId })).items[0]?.body).toBe(text);
+  expect(w.gw.listen.manager.pendingCount(target)).toBe(0);
+});

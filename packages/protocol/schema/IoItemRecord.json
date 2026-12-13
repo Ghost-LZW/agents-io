@@ -78,6 +78,9 @@
     "summary": {
       "type": "string"
     },
+    "body": {
+      "type": "string"
+    },
     "from": {
       "additionalProperties": true,
       "type": "object",
