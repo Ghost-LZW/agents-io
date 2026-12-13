@@ -3072,6 +3072,13 @@ export class Gateway {
         const taken = await lane.take((i) => ids.has(i.inputId) && i.origin.kind === kind && i.origin.principal?.id === principal, 'withdrawn');
         return taken.map((i) => i.inputId);
       },
+      laneManageQueue: async (key, request, origin, authorize) => {
+        const lane = gw().lanes.get(key);
+        if (!lane) return { status: 'gone' };
+        return lane.manageQueue(request, async (record, changed) => record.origin.kind === origin.kind && record.origin.principal?.id === origin.principal?.id
+          && record.origin.via === origin.via && record.origin.adapter === origin.adapter && isDeepStrictEqual(record.origin.by, origin.by)
+          && authorize(structuredClone(record), changed));
+      },
       laneSteerQueued: async (key, inputId, origin, authorize) => {
         const lane = gw().lanes.get(key);
         if (!lane) return 'not_queued';

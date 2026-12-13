@@ -989,7 +989,7 @@ export class SqliteSessionLog extends BaseSessionLog {
           END,
           queue_record_seq = CASE
             WHEN excluded.queue_record_seq IS NULL THEN session_inputs.queue_record_seq
-            WHEN session_inputs.queue_record_seq IS NULL THEN excluded.queue_record_seq
+            WHEN session_inputs.queue_record_seq IS NULL OR excluded.queue_admissions = 0 THEN excluded.queue_record_seq
             ELSE session_inputs.queue_record_seq
           END,
           queue_admissions = session_inputs.queue_admissions + excluded.queue_admissions,
@@ -1173,7 +1173,7 @@ export class SqliteSessionLog extends BaseSessionLog {
       const isObserve = b.disposition === 'observe_only';
       const qFirstSeq = isQueue ? e.seq : null;
       const qFirstTs = isQueue ? (typeof e.ts === 'number' && Number.isFinite(e.ts) ? e.ts : 0) : null;
-      const qAdmissions = isQueue ? 1 : 0;
+      const qAdmissions = isQueue && !b.edited ? 1 : 0;
       const obsFirstSeq = isObserve ? e.seq : null;
       if (b.input !== undefined) {
         const qRecordSeq = isQueue ? e.seq : null;

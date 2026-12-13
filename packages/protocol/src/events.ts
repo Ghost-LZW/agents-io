@@ -533,6 +533,8 @@ export const Body = Type.Union([
   T('input.admitted', {
     inputId: Type.String(),
     promoted: Type.Optional(Type.Literal(true)),
+    /** Replacement text for a still queued input. Its ID and original admission time do not change. */
+    edited: Type.Optional(Type.Literal(true)),
     disposition: Type.Union([
       Type.Literal('new_turn'),
       Type.Literal('steer'),
@@ -967,6 +969,11 @@ export const Body = Type.Union([
   T('usage', { usage: Type.Unknown(), context: Type.Optional(ContextUsage) }),
   T('notice', {
     queueSteer: Type.Optional(Type.Object({ inputId: Type.String(), pending: Type.Boolean() })),
+    /** Queue state from the lane, never from an adapter. An editing token stays in the writer's reply. */
+    queueChange: Type.Optional(Type.Object({
+      order: Type.Array(Type.String()), paused: Type.Array(Type.String()),
+      editing: Type.Array(Type.Object({ inputId: Type.String(), until: Type.Number() })),
+    })),
     code: Type.Union([
       Type.Literal('compacting'),
       Type.Literal('api_retry'),

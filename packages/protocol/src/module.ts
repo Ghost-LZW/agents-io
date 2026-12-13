@@ -1100,6 +1100,22 @@ export interface KernelReleaseInfo {
  * the whole records database. Late-bound: only `id` and `log` work during `setup`; every other
  * member throws until `setup` returned.
  */
+export type QueueAction =
+  | { action: 'list' }
+  | { action: 'begin'; inputId: string }
+  | { action: 'renew' | 'release'; inputId: string; lease: string }
+  | { action: 'save'; inputId: string; lease: string; text: string }
+  | { action: 'order'; inputIds: string[]; previous: string[] }
+  | { action: 'pause' | 'resume'; inputIds: string[] };
+export type QueueResult = {
+  status: 'ok' | 'gone' | 'conflict' | 'locked' | 'invalid';
+  lease?: string;
+  until?: number;
+  text?: string;
+  items?: { inputId: string; paused?: true; editingUntil?: number }[];
+};
+export type ManageQueue = (sessionKey: string, request: QueueAction, origin: Origin, authorize: (record: InputRecord, changed: boolean) => Promise<boolean>) => Promise<QueueResult>;
+
 export interface KernelContext {
   /** The module's id. */
   readonly id: string;
@@ -1702,6 +1718,8 @@ export interface KernelContext {
      * taken out: none when no lane is open, or a turn took them already.
      */
     withdraw(sessionKey: string, inputIds: string[], origin: Origin): Promise<string[]>;
+    /** All mutations, including author checks and replacement content checks, run on the session lane. */
+    manageQueue?: ManageQueue;
     steerQueued?(sessionKey: string, inputId: string, origin: Origin, authorize: (record: InputRecord) => Promise<boolean>): Promise<'steered' | 'queued' | 'not_queued'>;
     /**
      * What the module may run beside the open lane of a configured agent's session: an ephemeral

@@ -1,3 +1,4 @@
+import { held as queueHeld, planQueue, queueChange, type QueueEntry as Queued } from './queue-management.js';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import {
@@ -22,6 +23,8 @@ import {
   type HarnessSession,
   type InputMode,
   type InputRecord,
+  type QueueAction,
+  type QueueResult,
   type LiveFrame,
   type LiveStartArgs,
   type LiveTurnContext,
@@ -571,13 +574,6 @@ export interface CommandHooks {
   stopBy?: NonNullable<TurnEnd['by']>;
 }
 
-interface Queued {
-  input: InputRecord;
-  attempts: number;
-  /** When it was first admitted (an away harness's queued inputs expire, `HarnessAvailability.expireAfterMs`). */
-  at?: number;
-}
-
 interface PaneSteer {
   selected?: Queued;
   preceding: Set<Queued>;
@@ -839,6 +835,7 @@ export class Lane {
   private readonly policy: FullPolicy;
   private readonly newId: (prefix: string) => string;
   private queue: Queued[] = [];
+  private editDeadline?: ReturnType<typeof setTimeout>;
   private turn: ActiveTurn | undefined;
   private session: HarnessSession | undefined;
   private unsubItemDiff: (() => void) | undefined;
@@ -1371,6 +1368,50 @@ export class Lane {
     return this.queue.map((q) => q.input.inputId);
   }
 
+  manageQueue(request: QueueAction, authorize: (input: InputRecord, changed: boolean) => Promise<boolean>): Promise<QueueResult> {
+    return this.serial(async (): Promise<QueueResult> => {
+      if (this.closed || this.detached) return { status: 'gone' };
+      const { result, next, replacement } = await planQueue(this.queue, request, authorize);
+      if (!next) return result;
+      if (this.closed || this.detached) return { status: 'gone' };
+      this.commitQueue(next, replacement);
+      if (request.action !== 'renew' && request.action !== 'begin') await this.wakeQueue();
+      return result;
+    });
+  }
+
+  private commitQueue(next: Queued[], replacement?: InputRecord) {
+    // A replacement releases its own edit in the same event, including on logs without transactions.
+    if (replacement) this.emit({ body: { t: 'input.admitted', inputId: replacement.inputId,
+      disposition: 'queued', edited: true, ...pid(replacement), input: replacement } });
+    else this.emit({ level: 'detail', body: { t: 'notice', code: 'other', message: 'Queue updated', queueChange: queueChange(next) } });
+    this.queue = next;
+    this.scheduleEdits();
+  }
+
+  private scheduleEdits(minDelay = 1) {
+    clearTimeout(this.editDeadline);
+    const at = this.queue.reduce((t, entry) => Math.min(t, entry.edit?.until ?? Infinity), Infinity);
+    if (this.closed || !Number.isFinite(at)) return;
+    this.editDeadline = setTimeout(() => {
+      void this.serial(async () => {
+        if (this.closed) return;
+        const now = Date.now();
+        if (this.queue.some(q => q.edit && q.edit.until <= now)) {
+          this.commitQueue(this.queue.map(q => q.edit && q.edit.until <= now ? { ...q, edit: undefined } : q));
+          await this.wakeQueue();
+        } else this.scheduleEdits();
+      }).catch(() => { if (!this.closed) this.scheduleEdits(1000); });
+    }, Math.max(minDelay, Math.min(MAX_TIMER_MS, at - Date.now())));
+    this.editDeadline.unref?.();
+  }
+
+  private async wakeQueue() {
+    if (!this.queue.length || this.closed) return;
+    if (!this.turn) await this.pump();
+    else if (this.typesAhead()) await this.typeAheadQueued();
+  }
+
   steerQueued(inputId: string, authorize: (record: InputRecord) => Promise<boolean>): Promise<'steered' | 'queued' | 'not_queued'> {
     const turn = this.turn;
     const selected = this.queue.find((entry) => entry.input.inputId === inputId);
@@ -1395,7 +1436,7 @@ export class Lane {
 
   private canPromote(turn: ActiveTurn, input: InputRecord, selected?: Queued): boolean {
     const snapshot = this.o.hub.snapshot(this.sessionKey);
-    if (selected && (!this.queue.includes(selected) || !snapshot.queued.includes(input.inputId) || snapshot.steering?.includes(input.inputId))) return false;
+    if (selected && (selected.edit || !this.queue.includes(selected) || !snapshot.queued.includes(input.inputId) || snapshot.steering?.includes(input.inputId))) return false;
     const observe = this.observeDeclaration();
     if (observe?.input === 'pane') {
       if (!this.typesAhead() || !this.harnessOpen() || !observe.pane || observe.starting || observe.sessionKind || observe.fidelity !== 'transcript') return false;
@@ -1417,9 +1458,12 @@ export class Lane {
     return this.serial(async () => {
       const taken = this.queue.filter((q) => match(q.input));
       if (!taken.length) return [];
+      const wasHeld = queueHeld(this.queue[0]!) && taken.includes(this.queue[0]!);
       this.queue = this.queue.filter((q) => !taken.includes(q));
       this.emit({ body: { t: 'input.cancelled', inputIds: taken.map((q) => q.input.inputId), reason } });
       this.notifyIdle();
+      this.scheduleEdits();
+      if (wasHeld) await this.wakeQueue();
       return taken.map((q) => q.input);
     });
   }
@@ -1963,6 +2007,7 @@ export class Lane {
 
   private stopTimers(reason: string, preserveQueue?: boolean, withdrawReason?: string): void {
     this.closed = true;
+    clearTimeout(this.editDeadline);
     this.closeReason = reason;
     this.preserveQueue = preserveQueue ?? (this.detached && this.keepsQueue());
     this.withdrawReason = withdrawReason ?? (this.preserveQueue ? HOST_RESTARTED : LANE_CLOSED);
@@ -2122,12 +2167,12 @@ export class Lane {
     let merged = withoutTool({ ...e, ...override }, this.o.itemTool?.() === true);
     // Whom a notice is sent to is the session layer's to say (`executor_away`), never a harness's:
     // a harness notice with a reply route would have the host post its text to any chat.
-    if (merged.body.t === 'notice' && ('replyRoute' in merged.body || 'queueSteer' in merged.body)) {
-      const { replyRoute: _drop, queueSteer: _reservation, ...body } = merged.body;
+    if (merged.body.t === 'notice' && ('replyRoute' in merged.body || 'queueSteer' in merged.body || 'queueChange' in merged.body)) {
+      const { replyRoute: _drop, queueSteer: _reservation, queueChange: _control, ...body } = merged.body;
       merged = { ...merged, body };
     }
-    if (merged.body.t === 'input.admitted' && 'promoted' in merged.body) {
-      const { promoted: _promotion, ...body } = merged.body;
+    if (merged.body.t === 'input.admitted' && ('promoted' in merged.body || 'edited' in merged.body)) {
+      const { promoted: _promotion, edited: _edit, ...body } = merged.body;
       merged = { ...merged, body };
     }
     // A run a harness says it began under shows as the lane's own do: a setting by its key, a variable's value hidden (`shownRun`).
@@ -2473,7 +2518,7 @@ export class Lane {
 
   /** The head of the queue typed in while the turn runs, when the terminal may take it now (IN-11). */
   private async typeAheadQueued(): Promise<void> {
-    if (!this.turn || !this.queue.length) return;
+    if (!this.turn || !this.queue.length || queueHeld(this.queue[0]!)) return;
     if (!this.canTypeAhead([this.queue[0]!.input])) return;
     const batch = this.takeBatch(true);
     if (!(await this.typeAhead(batch.map((q) => q.input)))) this.queue.unshift(...batch);
@@ -3052,7 +3097,7 @@ export class Lane {
     const key = command(head.input) ? null : batchKey(head.input);
     if (key !== null) {
       // Consecutive only: never let a later input jump ahead of someone else's.
-      while (this.queue[0] && !(typing && this.queue[0].input.waitForTurn) && !command(this.queue[0].input) && batchKey(this.queue[0].input) === key) batch.push(this.queue.shift()!);
+      while (this.queue[0] && !queueHeld(this.queue[0]) && !(typing && this.queue[0].input.waitForTurn) && !command(this.queue[0].input) && batchKey(this.queue[0].input) === key) batch.push(this.queue.shift()!);
     }
     return batch;
   }
@@ -3331,6 +3376,7 @@ export class Lane {
     // Held for the terminal's next idle signal (`agent_blocked`): the queue does not move until then.
     // A message typed in while the last turn ran is not settled yet (IN-11): the next waits for it.
     while (!this.turn && this.queue.length && !this.closed && !this.blockedHold && (!this.ahead || this.ahead.late)) {
+      if (queueHeld(this.queue[0]!)) return;
       const batch = this.takeBatch();
       const inputs = batch.map((q) => q.input);
       const t: ActiveTurn = {
@@ -3594,8 +3640,8 @@ export class Lane {
           const f = first.get(b.inputId);
           if (!f) first.set(b.inputId, { ...(b.input ? { input: b.input } : {}), at: e.ts, seq: e.seq, admissions: 1 });
           else {
-            f.admissions++;
-            if (!f.input && b.input) f.input = b.input;
+            if (!b.edited) f.admissions++;
+            if ((!f.input || b.edited) && b.input) f.input = b.input;
           }
         }
       }
@@ -3604,15 +3650,21 @@ export class Lane {
       // In order of first admission: the snapshot lists a requeued input after the inputs queued behind
       // it (its re-admission comes later), where the previous lane had put it back at the head.
       const order = (id: string) => first.get(id)?.seq ?? Number.MAX_SAFE_INTEGER;
-      for (const id of [...ids].sort((a, b) => order(a) - order(b))) {
+      const controls = snap.queueControl;
+      const pauses = new Set(controls?.paused);
+      const deadlines = new Map(controls?.editing.map(row => [row.inputId, row.until]));
+      for (const id of controls ? ids : [...ids].sort((a, b) => order(a) - order(b))) {
         const f = first.get(id);
-        if (f?.input) restored.push({ input: f.input, attempts: f.admissions - 1, at: f.at });
+        const until = deadlines.get(id);
+        if (f?.input) restored.push({ input: f.input, attempts: f.admissions - 1, at: f.at, ...(pauses.has(id) ? { paused: true } : {}),
+          ...(until && until > Date.now() ? { edit: { until } } : {}) });
         else lost.push(id);
       }
       if (lost.length) this.emit({ body: { t: 'input.rejected', inputIds: lost, reason: HOST_RESTARTED } });
       // The previous host told the senders already: no second notice for the same outage.
       this.awayToldBefore = told;
       this.queue.unshift(...restored);
+      this.scheduleEdits();
       // Skip pumping while `dangling` is still pending adoption: `turn.adopted` keeps restored items
       // queued behind the live turn, while `settleLeftover()` pumps them if the turn is not adopted.
       if (restored.length && !this.dangling) await this.pump();

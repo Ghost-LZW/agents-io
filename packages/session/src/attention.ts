@@ -1,4 +1,5 @@
 import type { Attention, AttentionReason, AttentionState, SessionEvent } from '@agents-io/protocol';
+import { inQueueOrder } from './queue-management.js';
 import type { SessionSnapshot } from './log.js';
 
 /*
@@ -114,6 +115,10 @@ export function foldAttention(a: Attention, e: Pick<SessionEvent, 'seq' | 'ts' |
   const p = partsOf(a);
   switch (b.t) {
     case 'notice': {
+      if (b.queueChange && p.queued) {
+        p.queued = { ...p.queued, inputIds: inQueueOrder(p.queued.inputIds, b.queueChange.order) };
+        break;
+      }
       const blocked = b.code === 'blocked' ? b.blocked : undefined;
       if (!blocked || blocked.wentOn === true) return a;
       const turnId = p.turnId ?? e.turnId;

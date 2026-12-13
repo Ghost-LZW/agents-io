@@ -1201,7 +1201,7 @@ export class SessionIndex {
         for (const e of retained) {
           if (e.seq <= oldSeq) continue;
           const b = e.body;
-          if (b.t === 'input.admitted' && b.disposition !== 'observe_only') merged.messages++;
+          if (b.t === 'input.admitted' && !b.edited && b.disposition !== 'observe_only') merged.messages++;
           else if (b.t === 'turn.started') merged.turns++;
           else if (b.t === 'item.completed') {
             merged.steps++;
@@ -1509,7 +1509,7 @@ export class SessionIndex {
     // Extended counters (`compactions`, `outputTokens`) are folded separately under `counts_ext_seq` (`foldCountsExt`) so upgraded indexes backfill them without double-counting.
     const counts = parse<SessionCounts>(raw?.counts_json) ?? { messages: 0, turns: 0, steps: 0, requests: 0, subagents: 0 };
     let countChanged = raw?.counts_json == null;
-    if (b.t === 'input.admitted' && b.disposition !== 'observe_only') {
+    if (b.t === 'input.admitted' && !b.edited && b.disposition !== 'observe_only') {
       counts.messages++;
       countChanged = true;
     } else if (b.t === 'turn.started') {

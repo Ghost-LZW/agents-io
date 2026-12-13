@@ -269,3 +269,103 @@ describe('promote one admission #IN-1 #IN-2 #IN-5', () => {
     expect(lane.queued()).toEqual([]);
   });
 });
+
+describe('editing the live input queue', () => {
+  it('holds across completion and accepts one atomic edit with the original ID, sender, attachment and order', async () => {
+    const { session, turnId, lane, promote, selected, events, hub } = await running();
+    const inputId = 'selected';
+    const previous = lane.queued();
+    const ids = ['selected', 'after', 'before'];
+    expect(await lane.manageQueue({ action: 'order', inputIds: ids, previous }, allow)).toEqual({ status: 'ok' });
+    expect(hub.snapshot('s1').queued).toEqual(ids);
+    expect(await lane.manageQueue({ action: 'order', inputIds: ids, previous }, allow)).toEqual({ status: 'conflict' });
+    const r = await lane.manageQueue({ action: 'begin', inputId }, allow);
+    expect(r.text).toBe('later');
+    expect(await lane.manageQueue({ action: 'begin', inputId }, allow)).toEqual({ status: 'locked' });
+    expect(await promote()).toBe('queued');
+    expect(await lane.manageQueue({ action: 'save', inputId, lease: 'other', text: 'no' }, allow)).toEqual({ status: 'conflict' });
+    session.complete(turnId, ['first']);
+    await until(() => !hub.snapshot('s1').turn);
+    expect(session.starts).toHaveLength(1);
+    const save = { action: 'save' as const, inputId, lease: r.lease!, text: 'revised' };
+    expect(await lane.manageQueue(save, async (_i, changed) => !changed)).toEqual({ status: 'gone' });
+    expect(await lane.manageQueue({ action: 'renew', inputId, lease: r.lease! }, allow)).toMatchObject({ status: 'ok' });
+    expect(await lane.manageQueue(save, allow)).toEqual({ status: 'ok' });
+    await until(() => session.starts.length === 2);
+    const sent = session.starts[1]!.inputs;
+    expect(sent.map(x => x.inputId)).toEqual(ids);
+    expect(sent[0]).toEqual({ ...selected, content: [{ type: 'text', text: 'revised' }, selected.content[1]] });
+    expect(JSON.stringify(events())).not.toContain(r.lease);
+    expect(await lane.manageQueue(save, allow)).toEqual({ status: 'gone' });
+  });
+
+  it('restores pause, edited contents and order from both replay paths without counting edits as starts', async () => {
+    const { lane, events, session, turnId } = await running();
+    const ids = ['after', 'selected', 'before'];
+    await lane.manageQueue({ action: 'pause', inputIds: ids }, allow);
+    await lane.manageQueue({ action: 'order', inputIds: ids, previous: lane.queued() }, allow);
+    for (const text of ['first edit', 'final edit']) {
+      const r = await lane.manageQueue({ action: 'begin', inputId: 'selected' }, allow);
+      await lane.manageQueue({ action: 'save', inputId: 'selected', lease: r.lease!, text }, allow);
+    }
+    session.complete(turnId, ['first']);
+    await until(() => events().some(e => e.body.t === 'turn.completed'));
+    for (const log of [new MemorySessionLog(), new SqliteSessionLog({ path: ':memory:' })]) {
+      try {
+        const restored = new Hub(log);
+        for (const event of events()) restored.append('s1', event);
+        const harness = new ManualHarness();
+        const again = new Lane({ sessionKey: 's1', harness, hub: restored, policy: policy() });
+        expect(await again.restoreQueued()).toEqual(ids);
+        expect(harness.session?.starts.length ?? 0).toBe(0);
+        if (log instanceof SqliteSessionLog) expect(log.inputMeta('s1', ['selected']).get('selected')?.queueAdmissions).toBe(1);
+        await again.manageQueue({ action: 'resume', inputIds: ids }, allow);
+        await until(() => !!harness.session?.starts.length);
+        const inputs = harness.session!.starts[0]!.inputs;
+        expect(inputs.map(r => r.inputId)).toEqual(ids);
+        expect(inputs[1]!.content[0]).toEqual({ type: 'text', text: 'final edit' });
+      } finally { if (log instanceof SqliteSessionLog) log.close(); }
+    }
+  });
+
+  it('wakes after the last renewal expires and never publishes a half-saved edit', async () => {
+    const { lane, hub, session, turnId, events } = await running();
+    const inputId = 'before';
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    try {
+      const edit = await lane.manageQueue({ action: 'begin', inputId }, allow);
+      const append = hub.append.bind(hub);
+      const fail = vi.spyOn(hub, 'append').mockImplementation((key, draft) => {
+        if (draft.body.t === 'input.admitted' && draft.body.edited) throw new Error('write failed');
+        return append(key, draft);
+      });
+      await expect(lane.manageQueue({ action: 'save', inputId, lease: edit.lease!, text: 'uncommitted' }, allow)).rejects.toThrow('write failed');
+      fail.mockRestore();
+      expect(JSON.stringify(events())).not.toContain('uncommitted');
+      await vi.advanceTimersByTimeAsync(60_000);
+      const renewed = await lane.manageQueue({ action: 'renew', inputId, lease: edit.lease! }, allow);
+      session.complete(turnId, ['first']);
+      await vi.advanceTimersByTimeAsync(119_999);
+      expect(hub.snapshot('s1').turn).toBeNull();
+      expect(session.starts).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(renewed.until! - Date.now() + 1);
+      expect(session.starts[1]!.inputs[0]!.content[0]).toEqual({ type: 'text', text: 'before' });
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('does not cross another sender or batch an edited message while the editor is away', async () => {
+    const { lane, session, turnId, withdraw } = await running();
+    const own = async (i: InputRecord) => i.inputId !== 'selected';
+    expect(await lane.manageQueue({ action: 'order', previous: lane.queued(), inputIds: ['after', 'before', 'selected'] }, own)).toEqual({ status: 'gone' });
+    expect(await lane.manageQueue({ action: 'order', previous: ['before', 'after'], inputIds: ['after', 'before'] }, own)).toEqual({ status: 'ok' });
+    expect(lane.queued()).toEqual(['after', 'selected', 'before']);
+    await lane.manageQueue({ action: 'begin', inputId: 'selected' }, allow);
+    session.complete(turnId, ['first']);
+    await until(() => session.starts.length === 2);
+    expect(session.starts[1]!.inputs.map(r => r.inputId)).toEqual(['after']);
+    await withdraw();
+    session.complete(session.starts[1]!.turnId, ['after']);
+    await until(() => session.starts.length === 3);
+    expect(session.starts[2]!.inputs.map(r => r.inputId)).toEqual(['before']);
+  });
+});

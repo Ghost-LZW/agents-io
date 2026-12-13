@@ -11,6 +11,7 @@ import {
   type RunSpec,
   type SessionEvent,
 } from '@agents-io/protocol';
+import { inQueueOrder } from './queue-management.js';
 import { foldTaskRuns, type TaskRuns } from './task-runs.js';
 import { attentionFromSnapshot, emptyAttention, foldAttention } from './attention.js';
 
@@ -252,6 +253,8 @@ export interface SessionSnapshot {
   headline: string | null;
   /** Inputs admitted but not yet started, consumed, cancelled or rejected. */
   queued: string[];
+  /** Once reordered, the snapshot is authoritative over original admission sequence. */
+  queueControl?: { paused: string[]; editing: { inputId: string; until: number }[] };
   steering?: string[];
   panePromotion?: { inputId: string; position: number };
   /**
@@ -322,12 +325,23 @@ export function foldSnapshot(s: SessionSnapshot, e: SessionEvent): void {
       else s.panePromotion.position -= s.queued.slice(0, s.panePromotion.position).filter(id => ids.includes(id)).length;
     }
     s.queued = s.queued.filter((id) => !ids.includes(id));
+    if (!s.queued.length) delete s.queueControl;
+    if (s.queueControl) {
+      s.queueControl.paused = s.queueControl.paused.filter(id => !ids.includes(id));
+      s.queueControl.editing = s.queueControl.editing.filter(row => !ids.includes(row.inputId));
+    }
   };
   switch (b.t) {
     case 'session.state':
       s.state = b.state;
       break;
     case 'notice':
+      if (b.queueChange && s.queued.length) {
+        const { order, paused, editing } = b.queueChange;
+        const present = new Set(s.queued);
+        s.queued = inQueueOrder(s.queued, order);
+        s.queueControl = { paused: paused.filter(id => present.has(id)), editing: editing.filter(row => present.has(row.inputId)) };
+      }
       if (e.visibility === 'internal' && b.queueSteer) {
         const { inputId, pending } = b.queueSteer;
         if (pending && s.queued.includes(inputId)) s.steering = [...(s.steering ?? []), inputId];
@@ -335,6 +349,7 @@ export function foldSnapshot(s: SessionSnapshot, e: SessionEvent): void {
       }
       break;
     case 'input.admitted':
+      if (b.edited && s.queueControl) s.queueControl.editing = s.queueControl.editing.filter(row => row.inputId !== b.inputId);
       if (b.disposition === 'steer' && b.promoted) {
         const position = s.steering?.includes(b.inputId) ? -1 : s.queued.indexOf(b.inputId);
         drop([b.inputId]);

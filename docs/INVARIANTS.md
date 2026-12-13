@@ -158,6 +158,14 @@
 
 ### IN-2 未消费的输入重排一次，再拒绝
 
+An input stays in its original sender's queue during an edit. `lanes.manageQueue` checks the
+origin and the module's sender mapping for every selected ID. Before saving it checks the
+replacement content, then commits the new text with the original ID, sender, attachments and
+references. A single `input.admitted` with `edited:true` releases the edit lock and changes
+neither the count of messages nor the retry budget. Only the writer receives the edit token.
+Pauses persist. Expired edits unblock delivery. Batch formation and pane type-ahead stop
+at the first hold. A reorder moves only the selected entries and checks their previous order.
+
 An explicitly promoted queue entry is an exception: once dispatched to a turn it must not also start a later one.
 `Lane.steerQueued` reserves the id durably for native steering or records a promoted IN-11 admission before
 pane dispatch. A proven refusal releases the reservation or restores the queue entry;
