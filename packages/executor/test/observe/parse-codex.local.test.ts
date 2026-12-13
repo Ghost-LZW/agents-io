@@ -6,6 +6,16 @@ import type { HarnessEvent, ItemSummary } from '@agents-io/protocol';
 import { CodexTranscriptParser, codexInputLine, codexOpensTurn } from '../../src/observe/parse-codex.js';
 import { codexRolloutMeta } from '../../src/observe/discover.js';
 
+it('offers the original command when a pane summary folds line breaks', () => {
+  const command = "/bin/bash -lc 'echo 界\necho hi'";
+  const events = parseLines([
+    { type: 'event_msg', payload: { type: 'task_started', turn_id: 't' } },
+    { type: 'event_msg', payload: { type: 'item_completed', turn_id: 't', item: { type: 'CommandExecution', id: 'cmd', command, status: 'completed' } } },
+  ]);
+  const items = events.flatMap(e => e.body.t === 'item.completed' ? [e.body.item] : []);
+  expect(items).toMatchObject([{ inputSummary: 'echo 界 echo hi', full: { input: Buffer.byteLength(command) } }]);
+});
+
 it('tracks a Codex thread across native activity, multi-thread waits and interruptions without extra launches', () => {
   const items = [
     { type: 'SubAgentActivity', kind: 'started', agent_path: '/workers/a', agent_thread_id: 'thread-a', model: 'code' },

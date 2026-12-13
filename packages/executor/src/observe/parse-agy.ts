@@ -433,10 +433,28 @@ function editCountsFromArgs(args: Record<string, unknown>, rawArgs: unknown): { 
   return undefined;
 }
 
+/** The same command is offered on the timeline and read back by session.item.full. */
+export function agyCommandInput(name: string, args: Record<string, unknown>, raw: unknown): { text: string; omitted?: number } | undefined {
+  if (!/^(run_command|bash)$/i.test(name)) return undefined;
+  for (const key of ['CommandLine', 'command_line', 'commandLine', 'command']) {
+    const v = args[key];
+    if (typeof v !== 'string') continue;
+    const encoded = raw && typeof raw === 'object' ? (raw as Record<string, unknown>)[key] : undefined;
+    const cut = typeof encoded === 'string' && /<truncated (\d+) bytes>/.exec(encoded);
+    if (cut) {
+      const bytes = Number(cut[1]);
+      return { text: v.split(TRUNCATION_RE)[0] ?? '', omitted: Number.isSafeInteger(bytes) ? bytes : 0 };
+    }
+    if (v.trim()) return { text: v };
+  }
+  return undefined;
+}
+
 interface ToolClassification {
   type: ItemSummary['type'];
   title: string;
   inputSummary?: string;
+  inputBytes?: number;
   tool?: { server: string; name: string };
   readPath?: string;
   startDetail?: ItemDetail;
@@ -456,11 +474,16 @@ function classifyTool(name: string, args: Record<string, unknown>, rawArgs?: unk
     case 'bash':
     case 'command_status':
     case 'send_command_input': {
-      const cmd = strArg(args, 'CommandLine', 'command_line', 'commandLine', 'command', 'Input', 'toolSummary');
+      const input = agyCommandInput(name, args, rawArgs);
+      const cmd = input?.text ?? strArg(args, 'CommandLine', 'command_line', 'commandLine', 'command', 'Input', 'toolSummary');
+      const summary = cmd ? oneLine(cmd, 120) : undefined;
       return {
         type: 'command',
         title: cmd ? `Bash: ${oneLine(cmd, 80)}` : 'Bash',
-        ...(cmd ? { inputSummary: oneLine(cmd, 120) } : {}),
+        ...(summary ? { inputSummary: summary } : {}),
+        // A compact transcript can only estimate the size until the full sibling is read.
+        ...(input && (input.omitted !== undefined || summary !== input.text)
+          ? { inputBytes: Buffer.byteLength(input.text, 'utf8') + (input.omitted ?? 0) } : {}),
       };
     }
     case 'write_file':
@@ -1015,6 +1038,7 @@ export class AgyTranscriptParser {
             title: info.title,
             status: 'running',
             ...(info.inputSummary ? { inputSummary: info.inputSummary } : {}),
+            ...(info.inputBytes !== undefined ? { full: { input: info.inputBytes } } : {}),
             ...(info.tool ? { tool: info.tool } : {}),
             ...(info.startDetail ? { detail: info.startDetail } : {}),
           };

@@ -1,11 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import type { HarnessEvent } from '@agents-io/protocol';
 import { ClaudeTuiSession, type TuiHook, type TuiLink } from '../src/index.js';
+import { claudeFullSizes } from '../src/subagent.js';
 import { AsyncQueue } from '../src/queue.js';
 import { PREVIEW_FIELD_MAX, PREVIEW_PLAN_MAX, approvalPreview, oneLine, planTitle, preview, resultPreviewText } from '../src/tools.js';
 import type { PermissionResult } from '../src/types.js';
 import { bodies, collectUntil, input, isTurnCompleted, sdk, type FakeQuery } from './fake-query.js';
 import { run, setup, uuidOf } from './claude-code-helpers.js';
+
+it.each(['Bash', 'PowerShell'])('keeps exact whitespace available for %s command input', tool => {
+  const command = 'echo "a  b"\necho 界';
+  expect(claudeFullSizes(tool, { command }, oneLine(command, 120))).toEqual({ input: Buffer.byteLength(command) });
+  expect(claudeFullSizes(tool, { command: 'echo hi' }, 'echo hi')).toBeUndefined();
+});
 
 // Shapes follow Claude Code 2.1.x / Agent SDK 0.3.x messages; the values are made up.
 

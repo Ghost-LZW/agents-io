@@ -5,7 +5,7 @@ import { readClaudeItemFullFile } from '@agents-io/harness-claude-code';
 import { readCodexItemFullFile } from '@agents-io/harness-codex';
 import { ITEM_FULL_LIMITS, type NativeItemFull } from '@agents-io/protocol';
 import type { ObservedKind } from './bind.js';
-import { decodeAgyArg } from './parse-agy.js';
+import { agyCommandInput, decodeAgyArg } from './parse-agy.js';
 
 /*
  * The whole of one item of an observed (or pane-hosted) session, from its transcript on this machine
@@ -51,7 +51,7 @@ async function agySteps(path: string, want: Set<number>): Promise<Map<number, Li
   return out;
 }
 
-function argsText(raw: unknown): string | undefined {
+function argsText(raw: unknown, name: string): string | undefined {
   if (raw === undefined || raw === null) return undefined;
   let v: unknown = raw;
   if (typeof raw === 'string') {
@@ -64,6 +64,8 @@ function argsText(raw: unknown): string | undefined {
   if (v && typeof v === 'object' && !Array.isArray(v)) {
     const o: Record<string, unknown> = {};
     for (const [k, x] of Object.entries(v as Record<string, unknown>)) o[k] = decodeAgyArg(x);
+    const command = agyCommandInput(name, o, v);
+    if (command) return command.omitted !== undefined ? undefined : command.text;
     for (const k of ['CommandLine', 'command', 'Prompt', 'prompt']) if (typeof o[k] === 'string' && Object.keys(o).filter((x) => x !== 'toolSummary' && x !== 'toolAction').length <= 3) return o[k] as string;
     return JSON.stringify(o, null, 2);
   }
@@ -90,7 +92,7 @@ export async function readAgyItemFullFile(path: string, q: { itemId: string }): 
     if (!call) return { found: false };
     const r = steps.get(step + 1 + k);
     const out = stepText(r, 'error') ?? stepText(r, 'content');
-    const input = argsText(call.args);
+    const input = argsText(call.args, typeof call.name === 'string' ? call.name : '');
     return { found: true, ...(input !== undefined ? { input } : {}), ...(out !== undefined ? { result: out.replace(TIMESTAMPS, '') } : {}) };
   }
   if (think || res || user) {

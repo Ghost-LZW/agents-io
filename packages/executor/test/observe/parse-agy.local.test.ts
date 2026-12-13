@@ -1,3 +1,7 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { readAgyItemFullFile } from '../../src/observe/item-full.js';
 import { describe, expect, it } from 'vitest';
 import type { HarnessEvent, ItemSummary } from '@agents-io/protocol';
 import { AgyTranscriptParser, agyCleanUserText, agyIsPlan, agyKey, agyOpensTurn, decodeAgyArg } from '../../src/observe/parse-agy.js';
@@ -32,6 +36,51 @@ describe('Antigravity CLI (agy) passive transcript parser (observe-only §15)', 
     expect(decodeAgyArg('"/home/dev/src/app/main.ts"')).toBe('/home/dev/src/app/main.ts');
     expect(decodeAgyArg('[{"status":"in_progress","title":"Step one"}]')).toEqual([{ status: 'in_progress', title: 'Step one' }]);
     expect(decodeAgyArg('"line one\\n<truncated 120 bytes>\nstill cut')).toBe('line one\n');
+  });
+
+  it('keeps a compact command a preview until its full sibling is available', async () => {
+    const step = (value: string) => ({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'bash', args: { command: value } }] });
+    const compact = step('"echo a<truncated 4096 bytes>');
+    const items = parseLines([
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>test</USER_REQUEST>' },
+      compact,
+    ]).flatMap(e => e.body.t === 'item.started' ? [e.body.item] : []);
+    expect(items[0]).toMatchObject({ inputSummary: 'echo a', full: { input: 4102 } });
+    const dir = mkdtempSync(join(tmpdir(), 'agy-compact-'));
+    try {
+      const path = join(dir, 'transcript.jsonl');
+      writeFileSync(path, JSON.stringify(compact));
+      const q = { itemId: items[0]!.itemId };
+      expect((await readAgyItemFullFile(path, q)).input).toBeUndefined();
+      const whole = 'echo a' + 'b'.repeat(4096);
+      writeFileSync(join(dir, 'transcript_full.jsonl'), JSON.stringify(step(JSON.stringify(whole))));
+      expect((await readAgyItemFullFile(path, q)).input).toBe(whole);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['CommandLine', 'commandLine', 'command_line', 'command'])('offers the original command from %s with extra metadata', async key => {
+    const command = 'echo "a  b"\n' + 'echo 界'.repeat(26);
+    const rows = [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>test</USER_REQUEST>' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command', args: { [key]: JSON.stringify(command), Cwd: '"/work"', WaitMs: 3, Blocking: true } }] },
+      { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'done' },
+    ];
+    const items = parseLines(rows).flatMap(e => (e.body.t === 'item.started' || e.body.t === 'item.completed') && e.body.item.type === 'command' ? [e.body.item] : []);
+    expect(items).toHaveLength(2);
+    for (const item of items) expect(item.full).toEqual({ input: Buffer.byteLength(command) });
+    const dir = mkdtempSync(join(tmpdir(), 'agy-command-'));
+    try {
+      const path = join(dir, 'transcript.jsonl');
+      writeFileSync(path, rows.map(row => JSON.stringify(row)).join('\n'));
+      const q = { itemId: items[0]!.itemId };
+      expect(await readAgyItemFullFile(path, q)).toMatchObject({ found: true, input: command, result: 'done' });
+      writeFileSync(path, JSON.stringify({ ...rows[1], tool_calls: [{ name: 'run_command', args: { [key]: '"echo\n<truncated 4096 bytes>' } }] }));
+      expect((await readAgyItemFullFile(path, q)).input).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it.each(['run_workflow', 'swarm'])('carries %s as a workflow from launch through completion', name => {

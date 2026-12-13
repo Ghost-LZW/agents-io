@@ -19,7 +19,7 @@ type Line = Record<string, any>;
 const SYSTEM_REMINDER = /<system-reminder>[\s\S]*?<\/system-reminder>/gi;
 const PASTED = /<\/?pasted_content\b[^>]*>/g;
 const SUBAGENT_TOOLS = new Set(['Agent', 'Task']);
-const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
+export const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
 
 /** What a call was called with, as a person reads it: a command line, a subagent's prompt, else its arguments. */
 export function claudeInputText(name: string, input: unknown): string | undefined {

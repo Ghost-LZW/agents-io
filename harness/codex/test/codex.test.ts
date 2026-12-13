@@ -12,6 +12,15 @@ import { collector, input, isCompleted, open, run, setup, tick } from './codex-h
 import { summarizeItem } from '../src/map.js';
 import { codexExecution } from '../src/activity.js';
 
+it('offers the original command when the native title is cut and keeps cwd separate', () => {
+  const command = "/bin/zsh -lc 'echo " + '界'.repeat(210) + "'";
+  const common = { type: 'commandExecution' as const, id: 'c1', pluginId: null, scriptPath: null, cwd: '/work', processId: null, source: 'agent' as const, commandActions: [], status: 'inProgress' as const, aggregatedOutput: null, exitCode: null, durationMs: null };
+  const result = summarizeItem({ ...common, command })?.summary;
+  expect(result).toMatchObject({ inputSummary: '/work', full: { input: Buffer.byteLength(command) } });
+  expect(result?.title.endsWith('…')).toBe(true);
+  expect(summarizeItem({ ...common, command: 'ls' })?.summary.full).toBeUndefined();
+});
+
 it('projects Codex spawn, status and thread activity without inferring work from text', () => {
   const common = { type: 'collabAgentToolCall' as const, id: 'i', senderThreadId: 'parent', receiverThreadIds: ['child'], prompt: null, model: null, reasoningEffort: null, status: 'completed' as const };
   const agentsStates = { child: { status: 'completed' as const, message: null } };

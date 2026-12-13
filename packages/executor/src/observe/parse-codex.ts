@@ -956,6 +956,8 @@ export class CodexTranscriptParser {
         this.results += 1;
         const rawCmd = typeof item.command === 'string' ? item.command : Array.isArray(item.command) ? item.command.join(' ') : '';
         const cmd = stripShellWrapper(rawCmd);
+        const inputSummary = oneLine(cmd, 120);
+        const cutInput = inputSummary !== cmd;
         const execution = codexExecution(item);
         const exitCode = execution?.exitCode;
         const isDeclined = item.status === 'declined';
@@ -969,11 +971,11 @@ export class CodexTranscriptParser {
           ...(execution ? { execution } : {}),
           title: cmd ? `Bash: ${oneLine(cmd, 80)}` : 'Bash',
           status: isDeclined ? 'declined' : isError ? 'failed' : 'completed',
-          ...(cmd ? { inputSummary: oneLine(cmd, 120) } : {}),
+          ...(cmd ? { inputSummary } : {}),
           result: { preview: p.preview, truncated: p.truncated, isError },
           ...(detail ? { detail } : {}),
-          ...(p.truncated || cmd.length > 120
-            ? { full: { ...(p.truncated ? { result: Buffer.byteLength(out, 'utf8') } : {}), ...(cmd.length > 120 ? { input: Buffer.byteLength(cmd, 'utf8') } : {}) } }
+          ...(p.truncated || cutInput
+            ? { full: { ...(p.truncated ? { result: Buffer.byteLength(out, 'utf8') } : {}), ...(cutInput ? { input: Buffer.byteLength(rawCmd, 'utf8') } : {}) } }
             : {}),
         };
         this.emit({ t: 'item.completed', item: summary }, itemId);

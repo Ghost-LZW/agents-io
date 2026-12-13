@@ -1,5 +1,5 @@
 import type { ItemClip, ItemDetail, ItemFullSizes } from '@agents-io/protocol';
-import { claudeInputText } from './item-full.js';
+import { claudeInputText, SHELL_TOOLS } from './item-full.js';
 
 /*
  * A Claude Code subagent as one item (`ItemDetail` kind `subagent`, feature `item.subagent`,
@@ -100,7 +100,9 @@ export const notificationRun = (status: string | undefined): 'completed' | 'fail
 export function claudeFullSizes(tool: string, input: unknown, inputSummary: string | undefined, result?: { text: string; cut: boolean }): ItemFullSizes | undefined {
   const out: ItemFullSizes = {};
   const whole = claudeInputText(tool, input);
-  if (whole !== undefined && whole.trim() && whole.replace(/\s+/g, ' ').trim() !== (inputSummary ?? '')) out.input = Buffer.byteLength(whole, 'utf8');
+  // Collapsing whitespace can change a command, even a short one (heredocs, quoted spaces).
+  const shown = SHELL_TOOLS.has(tool) ? whole : whole?.replace(/\s+/g, ' ').trim();
+  if (whole !== undefined && whole.trim() && shown !== (inputSummary ?? '')) out.input = Buffer.byteLength(whole, 'utf8');
   if (result?.cut) out.result = Buffer.byteLength(result.text, 'utf8');
   return out.input !== undefined || out.result !== undefined ? out : undefined;
 }

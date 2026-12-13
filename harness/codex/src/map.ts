@@ -262,8 +262,10 @@ function summarizeItemOnly(item: ThreadItem, cwd?: string): MappedItem | undefin
       };
     case 'commandExecution': {
       const status = itemStatus(item.status);
-      const s = base('command', clip(displayCommand(item.command)), status);
+      const shown = displayCommand(item.command);
+      const s = base('command', clip(shown), status);
       s.inputSummary = item.cwd;
+      if (s.title !== shown) s.full = { input: Buffer.byteLength(item.command, 'utf8') };
       const execution = codexExecution(item);
       if (execution) s.execution = execution;
       const failed = status === 'failed' || (item.exitCode != null && item.exitCode !== 0);
