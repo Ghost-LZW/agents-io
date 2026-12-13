@@ -153,6 +153,9 @@
             }
           ]
         },
+        "manualClose": {
+          "type": "boolean"
+        },
         "effortSwitch": {
           "anyOf": [
             {
