@@ -94,6 +94,9 @@ import {
   sanitizeGitDiffAnswer,
   sanitizeGitStatusAnswer,
   sanitizeItemDiffAnswer,
+  activityControl,
+  type ActivityControl,
+  type ActivityReply,
   WorkspaceCheckpoints,
   type SessionCheckpointArgs,
   type SessionCheckpointAnswer,
@@ -2850,6 +2853,7 @@ export class Gateway {
       sessionFsFind: (q, origin) => gw().sessionFsFindQuery(q, origin) as ReturnType<KernelBackend['sessionFsFind']>,
       closeSession: (key, opts, origin) => gw().closeSession(key, opts, origin) as ReturnType<KernelBackend['closeSession']>,
       adoptSession: (args, origin) => gw().adoptSession(args, origin) as ReturnType<KernelBackend['adoptSession']>,
+      sessionActivity: (args, origin) => gw().sessionActivity(args, origin) as Promise<{ ok: true; value: ActivityReply } | { ok: false; code: string; message: string }>,
       sessionCheckpoint: (args, origin) => gw().sessionCheckpoint(args, origin) as Promise<{ ok: true; value: SessionCheckpointAnswer } | { ok: false; code: string; message: string }>,
       forkSession: (args, origin) => gw().forkSession(args, origin) as ReturnType<KernelBackend['forkSession']>,
       continueSession: (args, origin) => gw().continueSession(args, origin) as ReturnType<KernelBackend['continueSession']>,
@@ -14219,6 +14223,19 @@ ${a.summary}` }],
       if (f.changed) out.add(f.path);
     }
     return out;
+  }
+
+  async sessionActivity(args: ActivityControl & { sessionKey: string }, origin: Origin): Promise<Outcome> {
+    const denied = this.requireOwnerOrHost(origin, 'session.activity');
+    if (denied) return denied;
+    const request = activityControl(args);
+    if (!request || typeof args.sessionKey !== 'string') return refusal('bad_request', 'A valid task action and tool call are required');
+    const auth = this.authorizeFullSession(args.sessionKey, origin, 'session.activity');
+    if (!auth.ok) return auth.outcome;
+    const lane = this.lanes.get(args.sessionKey);
+    if (!lane) return { ok: true, value: { state: 'gone' } };
+    try { return { ok: true, value: await lane.activity(request) }; }
+    catch { return refusal('unavailable', 'The harness did not confirm the task action'); }
   }
 
   async sessionCheckpoint(q: SessionCheckpointArgs, origin: Origin): Promise<Outcome> {

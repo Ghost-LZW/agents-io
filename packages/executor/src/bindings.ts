@@ -8,6 +8,8 @@ import {
   EXEC_EPH_LIMITS,
   EXEC_ERRORS,
   EXEC_FEATURES,
+  activityControl,
+  type ActivityReply,
   WorkspaceCheckpoints,
   type CheckpointAction,
   EXEC_HOST_FEATURES,
@@ -2777,6 +2779,17 @@ export class HostRuntime {
 
   /** A host's query (`q`, feature `query`): answered at once on the link it came on, never journaled. */
   query(q: ExecQuery, port: LinkPort): void {
+    if (q.op === 'session.activity') {
+      const answer = (value: ActivityReply) => { try { port.send({ t: 'qr', qid: q.qid, ok: true, value }); } catch {} };
+      const request = activityControl(q.args);
+      const b = typeof q.args.bid === 'string' ? this.journal.bindings.get(q.args.bid) : undefined;
+      const live = b && this.live.get(b.bid);
+      if (!request || !b || b.ended || !live || b.gen !== q.args.gen || b.esid !== q.args.esid) return answer({ state: 'gone' });
+      const session = (this.retained.get(b.bid) ?? this.servers.get(live.instance))?.server.sessionOf(b.bid);
+      if (!session?.activity) return answer({ state: 'unsupported' });
+      void session.activity(request).then(answer, () => answer({ state: 'unconfirmed' }));
+      return;
+    }
     if (q.op === 'workspace.checkpoint') {
       const send = (answer: ExecQueryResult) => { try { port.send(answer); } catch {} };
       const cwd = typeof q.args.cwd === 'string' ? resolveCwd(q.args.cwd, this.cfg) : undefined;
@@ -3086,6 +3099,7 @@ export class HostRuntime {
           EXEC_FEATURES.itemFull,
           EXEC_FEATURES.workspace,
           EXEC_FEATURES.acpHistory,
+          EXEC_FEATURES.activity,
           ...(this.checkpoints ? [EXEC_FEATURES.checkpoint] : []),
           EXEC_FEATURES.agentRpc,
           EXEC_FEATURES.update,

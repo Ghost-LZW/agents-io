@@ -915,3 +915,33 @@ describe('run changes and close', () => {
 });
 
 export type { HarnessSession };
+
+it('backgrounds the selected foreground call and waits for the matching SDK task notification after stop', async () => {
+  const { s, q, it, give } = await setup();
+  const calls: string[] = [];
+  Object.assign(q, {
+    backgroundTasks: async (tool: string) => { calls.push('background:' + tool); return true; },
+    stopTask: async (task: string) => { calls.push('stop:' + task); },
+  });
+  give('t1', 'i1');
+  await s.startTurn('t1', [input('i1', 'review')]);
+  await q.waitWritten(1);
+  q.push(sdk.init(), sdk.toolUse('agent', 'Agent', { description: 'review' }),
+    sdk.system('task_started', { task_id: 'child', tool_use_id: 'agent', description: 'review', is_backgrounded: false }));
+  await collectUntil(it, e => e.body.t === 'item.started' && e.itemId === 'agent');
+  const ref = { turnId: 't1', itemId: 'agent' };
+  const ready = await s.activity!({ ...ref, action: 'inspect' });
+  expect(ready.background).toBe(true);
+  expect(await s.activity!({ ...ref, action: 'background', token: ready.token })).toEqual({ state: 'backgrounded' });
+  q.push(sdk.system('task_updated', { task_id: 'child', patch: { is_backgrounded: true } }), sdk.toolResult('agent', 'launched'),
+    sdk.result({ uuids: [uuidOf(q, 0)], result: 'Waiting.' }));
+  await collectUntil(it, isTurnCompleted);
+  const bg = await s.activity!({ ...ref, action: 'inspect' });
+  expect(bg.stop).toBe(true);
+  expect(await s.activity!({ ...ref, action: 'stop', token: ready.token })).toEqual({ state: 'gone' });
+  expect(await s.activity!({ ...ref, action: 'stop', token: bg.token })).toEqual({ state: 'stopping' });
+  q.push(sdk.system('task_notification', { task_id: 'child', status: 'stopped', summary: 'Stopped' }));
+  expect((await collectUntil(it, e => e.body.t === 'item.completed')).at(-1)).toMatchObject({ itemId: 'agent', body: { item: { detail: { run: 'killed' } } } });
+  expect(await s.activity!({ ...ref, action: 'inspect' })).toEqual({ state: 'gone' });
+  expect(calls).toEqual(['background:agent', 'stop:child']);
+});

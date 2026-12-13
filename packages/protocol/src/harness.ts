@@ -609,6 +609,8 @@ export interface HarnessSessionStarted {
 }
 
 export interface HarnessSession {
+  /** Control only the specified live task. Independent of interrupting an entire turn. */
+  activity?(q: import('./activity-control.js').ActivityControl): Promise<import('./activity-control.js').ActivityReply>;
   /** Native session/thread id once known; the host persists it for resume. */
   nativeId(): string | undefined;
   /**

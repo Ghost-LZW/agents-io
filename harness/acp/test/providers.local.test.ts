@@ -33,7 +33,8 @@ lines.on('line', raw => {
   if (provider === 'opencode') {
     const child = d => note('_opencode/session/child_update',{rootSessionId:'s',parentSessionId:'s',childSessionId:'a',...d});
     child({type:'status',status:'running',title:'research'});
-    child({type:'update',update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'child report'}}});
+    for (const [sessionUpdate,text] of [['user_message_chunk','Read this'],['agent_message_chunk','child '],['agent_message_chunk','report']])
+      child({type:'update',update:{sessionUpdate,content:{type:'text',text}}});
     child({type:'update',update:{sessionUpdate:'tool_call',toolCallId:'read',title:'Read',kind:'read'}});
     child({type:'update',update:{sessionUpdate:'tool_call_update',toolCallId:'read',status:'completed'}});
     child({type:'status',status:'completed'});
@@ -79,7 +80,10 @@ describe('provider wire dialects', () => {
     expect(ev.of('item.completed').filter(x => x.item.type === 'subagent').map(x => x.item.detail)).toMatchObject([
       { agentId: 'a', run: 'running' }, { agentId: 'a', run: 'completed', report: { text: 'child report' } },
     ]);
-    expect(ev.all.some(x => x.parentItemId === 'opencode-child-a' && x.body.t === 'item.completed')).toBe(true);
+    expect(ev.all.flatMap(x => x.parentItemId === 'opencode-child-a' && x.body.t === 'item.completed' ? [x.body.item] : [])).toMatchObject([
+      { type: 'user_message', inputSummary: 'Read this' },
+      { type: 'agent_message', result: { preview: 'child report' } }, { title: 'Read' },
+    ]);
     expect(ev.of('item.completed').at(-1)?.item.execution).toEqual({ jobId: 'b', run: 'running', background: true });
   });
 
@@ -130,4 +134,44 @@ describe('provider wire dialects', () => {
     expect(normalizeOutput('opencode', call, { metadata: { exit: 0, output: 'ok' } })).toMatchObject({ exitCode: 0, stdout: 'ok' });
     expect(promptFailure({ data: { errorName: 'provider.rate-limit' } }).code).toBe('rate_limit');
   });
+});
+
+it('stops a single Grok job or agent by its verified launch and validates the returned native id', async () => {
+  const sample = server.replace("if (method !== 'session/prompt') return;", [
+    "if (method==='_x.ai/task/kill'||method==='_x.ai/subagent/cancel'){",
+    " if (!params.sessionId)return send({id,error:{code:-32602,message:'missing argument'}});",
+    " if(params.sessionId!=='s')throw Error('wrong conversation');",
+    " if(params.taskId==='bg')return send({id,result:{result:{taskId:'bg',outcome:'killed'}}});",
+    " if(params.subagentId==='agent')return send({id,result:{result:{subagentId:'agent',cancelled:true}}});",
+    " return send({id,result:{result:{taskId:'wrong-id',outcome:'killed'}}});",
+    "}",
+    "if (method !== 'session/prompt') return;",
+  ].join('\n')).replace("done('ok');\n    setTimeout", [
+    "note('_x.ai/task_backgrounded',{sessionId:'s',update:{sessionUpdate:'task_backgrounded',task_id:'other',command:'stay'}});",
+    "done('ok'); return;\n    setTimeout",
+  ].join('\n'));
+  const h = new AcpHarness({ command: process.execPath, args: ['-e', sample, 'grok'] });
+  launched.push(h);
+  const s = await h.open(openArgs());
+  const ev = events(s);
+  await s.startTurn('t', [input('q', 'work')]);
+  await ev.until(completed());
+  const inspect = (itemId: string, turnId = 't') => s.activity!({ action: 'inspect', itemId, turnId });
+  const stop = (itemId: string, token?: string) => s.activity!({ action: 'stop', itemId, turnId: 't', token });
+  const task = await inspect('job-bg');
+  const child = await inspect('grok-child-agent');
+  expect(task).toMatchObject({ state: 'available', stop: true });
+  expect(child.stop).toBe(true);
+  expect(await inspect('job-bg', 'other')).toEqual({ state: 'gone' });
+  expect(await stop('job-bg', child.token)).toEqual({ state: 'gone' });
+  expect(await stop('job-bg', task.token)).toEqual({ state: 'stopped' });
+  expect(await stop('job-bg', task.token)).toEqual({ state: 'gone' });
+  expect(await stop('job-other', (await inspect('job-other')).token)).toEqual({ state: 'unconfirmed' });
+  expect((await inspect('job-other')).stop).toBe(true);
+  expect(await stop('grok-child-agent', child.token)).toEqual({ state: 'stopped' });
+  expect(ev.of('item.completed').slice(-2)).toMatchObject([
+    { item: { itemId: 'job-bg', execution: { run: 'killed' } } },
+    { item: { itemId: 'grok-child-agent', detail: { run: 'killed' } } },
+  ]);
+  expect(ev.of('turn.completed')).toHaveLength(1);
 });

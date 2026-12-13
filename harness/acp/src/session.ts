@@ -1,4 +1,4 @@
-import { blockedNotice, commandExecution, inlineAgentDetail, PrefaceMemo, type BlobAccess, type Body, type BodyOf, type CapturedItemDiff, type Decision, type HarnessEvent, type HarnessSession, type HarnessSessionStarted, type InputRecord, type ItemSummary, type RunSpec, type SteerResult, type TurnEnd } from '@agents-io/protocol';
+import { ActivityControls, type ActivityControl, type ActivityReply, blockedNotice, commandExecution, inlineAgentDetail, PrefaceMemo, type BlobAccess, type Body, type BodyOf, type CapturedItemDiff, type Decision, type HarnessEvent, type HarnessSession, type HarnessSessionStarted, type InputRecord, type ItemSummary, type RunSpec, type SteerResult, type TurnEnd } from '@agents-io/protocol';
 import type {
   CreateElicitationResponse,
   LoadSessionResponse,
@@ -210,6 +210,8 @@ export class AcpSession implements HarnessSession {
   private nextRequest = 0;
   private closed = false;
   private readonly memo = new PrefaceMemo();
+  private readonly controls = new ActivityControls();
+  private readonly routes = new Map<string, Promise<boolean>>();
   private readonly jobs = new BackgroundJobs((item, turnId) => {
     this.emit({ t: 'item.completed', item }, { itemId: item.itemId, turnId });
   });
@@ -733,6 +735,53 @@ export class AcpSession implements HarnessSession {
 
   // ---- what the agent sends -----------------------------------------------------
 
+  async activity(request: ActivityControl): Promise<ActivityReply> {
+    if (this.link.flavor.name !== 'grok') return { state: 'unsupported' };
+    if (this.link.gone || this.stale || this.closed) return { state: 'gone' };
+    const job = this.jobs.target(request.itemId, request.turnId);
+    const child = this.children.target(request.itemId, request.turnId);
+    const target = job ?? child;
+    if (!target || (job && child)) return { state: 'gone' };
+    const route = job ? '_x.ai/task/kill' : '_x.ai/subagent/cancel';
+    let support = this.routes.get(route);
+    if (!support) {
+      // Orca's Grok dialect probes with no session or target. A parameter error distinguishes
+      // a known route from method-not-found. No job can be selected by the probe.
+      support = this.link.request(route, {}, 3500).then(() => false, e => {
+        if (e?.code === -32602) return true;
+        if (e?.code !== -32601) this.routes.delete(route);
+        return false;
+      });
+      this.routes.set(route, support);
+    }
+    if (!await support) return { state: 'unsupported' };
+    const live = job ? this.jobs.target(request.itemId, request.turnId) : this.children.target(request.itemId, request.turnId);
+    if (target.launch !== live?.launch || this.closed) return { state: 'gone' };
+    return this.controls.run(target.launch, request, { stop: true }, async () => {
+      const params = job ? { taskId: job.id } : { subagentId: target.id };
+      const raw = obj(await this.link.request(route, { sessionId: this.id, ...params }, 7500));
+      if (raw?.error) return { state: 'refused' };
+      const r = obj(raw?.result);
+      if (job) {
+        if (!r || r.taskId !== job.id) return { state: 'unconfirmed' };
+        if (r.outcome === 'killed') { job.finish('killed'); return { state: 'stopped' }; }
+        if (r.outcome === 'already_exited') { job.finish('completed'); return { state: 'gone' }; }
+        return { state: r.outcome === 'not_found' ? 'gone' : 'unconfirmed' };
+      }
+      if (!child || !r || r.subagentId !== child.id || typeof r.cancelled !== 'boolean') return { state: 'unconfirmed' };
+      const outcome = obj(r.outcome);
+      if (outcome?.kind === 'not_found') return { state: 'gone' };
+      if (outcome?.kind === 'already_finished') {
+        if (typeof outcome.status !== 'string') return { state: 'unconfirmed' };
+        child.finish(outcome.status);
+        return { state: 'gone' };
+      }
+      if (!r.cancelled && outcome?.kind !== 'cancelled') return { state: 'refused' };
+      child.finish('killed');
+      return { state: 'stopped' };
+    });
+  }
+
   childUpdate(params: unknown): void {
     const provider = this.link.flavor.name;
     if (this.closed || this.stale || (provider !== 'agy' && !isOpenCode(provider))) return;
@@ -740,7 +789,7 @@ export class AcpSession implements HarnessSession {
   }
 
   /** Extensions can arrive between two prompts. Never append a replayed child to the live turn. */
-  private activity(u: Fields, turnId?: string): boolean {
+  private activityNotification(u: Fields, turnId?: string): boolean {
     if (this.link.flavor.name !== 'grok') return false;
     if (this.jobs.notification(u, turnId)) return true;
     const event = u.sessionUpdate;
@@ -762,7 +811,7 @@ export class AcpSession implements HarnessSession {
       if (!['available_commands_update', 'current_mode_update', 'config_option_update'].includes(u.sessionUpdate)) return;
     }
     if (!u || typeof u !== 'object' || this.closed || obj(n._meta)?.isReplay === true || obj(u._meta)?.isReplay === true) return;
-    if (!this.stale && this.activity(u, this.turn?.turnId)) return;
+    if (!this.stale && this.activityNotification(u, this.turn?.turnId)) return;
     const total = natural(obj(n._meta)?.totalTokens);
     if (this.turn && this.link.flavor.name === 'grok' && total) this.turn.usage = { ...obj(this.turn.usage), used: total };
     switch (u.sessionUpdate) {

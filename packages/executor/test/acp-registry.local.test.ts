@@ -63,6 +63,14 @@ describe('ACP registry on an executor', () => {
     const openThread = async (b: string) => {
       const opened = await host.cmd({ cid: execCid.open(b, 1, 1), n: 1, op: 'open', bid: b, gen: 1, he: 1, harness: name, run: { harness: name, model: 'm', profile: 'default' } });
       expect(opened.ok, JSON.stringify(opened.error)).toBe(true);
+      for (const [gen, state] of [[1, 'unsupported'], [2, 'gone']] as const) {
+        const qid = 'q' + (++q);
+        host.send({ t: 'q', qid, op: 'session.activity', args: {
+          bid: b, gen, esid: (opened.value as { esid: string }).esid, action: 'inspect', itemId: 'call',
+        } });
+        const reply = await host.waitFor(() => host.link.frames.find(f => f.t === 'qr' && f.qid === qid));
+        expect(reply.value).toEqual({ state });
+      }
       return async (turnId: string) => {
         const res = await host.cmd({ cid: execCid.startTurn(turnId), n: 2, op: 'startTurn', bid: b, gen: 1, he: 1,
           esid: (opened.value as { esid: string }).esid, turnId, inputs: [input('in_' + turnId, 'run')] });

@@ -13,7 +13,7 @@ import type {
   SteerResult,
   TurnEnd,
 } from '@agents-io/protocol';
-import { blockedNotice, clipCompactionSummary, parseModelContextWindow, PrefaceMemo, withReplyModel, type ContextUsage } from '@agents-io/protocol';
+import { ActivityControls, type ActivityControl, type ActivityReply, blockedNotice, clipCompactionSummary, parseModelContextWindow, PrefaceMemo, withReplyModel, type ContextUsage } from '@agents-io/protocol';
 import { claudeRefusalDetails, claudeRefusalSystem, claudeToolBlock } from './blocked.js';
 import type { CanUseTool, EffortLevel, PermissionMode, PermissionUpdate, SDKResultMessage } from '@anthropic-ai/claude-agent-sdk';
 import { toTurnMessage } from './content.js';
@@ -292,6 +292,7 @@ export class ClaudeCodeSession implements HarnessSession {
   readonly started: NonNullable<HarnessSession['started']>;
 
   private q!: QueryLike;
+  private readonly controls = new ActivityControls();
   private sessionId: string;
   private turn: ActiveTurn | undefined;
   private model: string;
@@ -644,6 +645,24 @@ export class ClaudeCodeSession implements HarnessSession {
 
   workerPid(): number | undefined {
     return this.pid;
+  }
+
+  async activity(request: ActivityControl): Promise<ActivityReply> {
+    if (this.closing || this.exited || this.detached) return { state: 'gone' };
+    const id = request.itemId;
+    const bg = this.backgroundRuns.get(id);
+    const call = bg ?? this.items.get(id);
+    if (!call || call.end || (request.turnId && call.turnId !== request.turnId)) return { state: 'gone' };
+    const task = call.taskId;
+    const stop = !!task && !!(bg || call.background) && typeof this.q.stopTask === 'function';
+    const background = !bg && !call.background && !call.parentItemId &&
+      (call.item.type === 'command' || call.item.type === 'subagent') && typeof this.q.backgroundTasks === 'function';
+    return this.controls.run(call, request, { stop, background }, async action => {
+      if (action === 'background') return { state: await this.q.backgroundTasks!(id) ? 'backgrounded' : 'gone' };
+      await this.q.stopTask!(task!);
+      // Only a task_notification or task_updated event settles the durable row.
+      return { state: this.backgroundRuns.get(id) === call || this.items.get(id) === call ? 'stopping' : 'stopped' };
+    });
   }
 
   nativeId(): string | undefined {

@@ -5,7 +5,7 @@ import { isOpenCode, natural, obj, str, type Fields } from './dialects.js';
 
 type Execution = NonNullable<ItemSummary['execution']>;
 type Run = NonNullable<Execution['run']>;
-type Job = { item: ItemSummary; turnId?: string };
+type Job = { item: ItemSummary; turnId?: string; launch: object };
 type Change = { id: string; call?: string; command?: string; output?: string; run: Run; exitCode?: number; durationMs?: number };
 
 function jobId(v: unknown): string | undefined {
@@ -34,6 +34,16 @@ export class BackgroundJobs {
   private jobs = new Map<string, Job>();
   constructor(private readonly emit: (item: ItemSummary, turnId?: string) => void) {}
   reset(): void { this.jobs.clear(); }
+
+  target(itemId: string, turnId?: string) {
+    const hits = [...this.jobs].filter(([, job]) => job.item.itemId === itemId && job.item.execution?.run === 'running' &&
+      (!turnId || job.turnId === turnId));
+    if (hits.length !== 1) return;
+    const [id, job] = hits[0]!;
+    return { id, launch: job.launch, finish: (run: Run) => {
+      if (this.jobs.get(id)?.launch === job.launch) this.record({ id, run }, job.turnId);
+    } };
+  }
 
   notification(u: Fields, turnId?: string): boolean {
     const started = u.sessionUpdate === 'task_backgrounded';
@@ -89,7 +99,7 @@ export class BackgroundJobs {
       ...(next.command ? { inputSummary: next.command.slice(0, 2000) } : {}),
       ...(next.output ? { result: { preview: next.output.slice(-2000), truncated: next.output.length > 2000, isError: bad } } : {}) };
     const bound = old?.turnId ?? turnId;
-    this.jobs.set(next.id, { item, turnId: bound });
+    this.jobs.set(next.id, { item, turnId: bound, launch: old?.launch ?? {} });
     if (!launch && (!old || old.item.execution?.run !== next.run || old.item.result?.preview !== item.result?.preview)) this.emit(item, bound);
     if (this.jobs.size > 256) {
       for (const [key, job] of this.jobs) if (job.item.execution?.run !== 'running') { this.jobs.delete(key); break; }

@@ -5,6 +5,7 @@ import type { AdminSession, AdminStatus } from './admin.js';
 import type { AdminContribution } from './admin-module.js';
 import type { Attention } from './attention.js';
 import type { ChannelAdapter, RenderedMessage } from './channel.js';
+import type { ActivityControl, ActivityReply } from './activity-control.js';
 import type { SessionCheckpointArgs, SessionCheckpointAnswer } from './workspace-checkpoint.js';
 import type { ClientCommand, ModelsAnswer, ModelsQuery, Placement, PlacementMachine, RunConfigApplies, SessionAdoptAnswer, SessionAdoptArgs, SessionConfig, SessionContinueAnswer, SessionContinueArgs, SessionForkArgs, SessionForkAnswer, SessionConfigSet, SessionCreateAnswer, SessionCreateArgs, SessionArchiveAnswer, SessionCloseAnswer, SessionFilesAnswer, SessionHistoryPage, SessionInfoAnswer, SessionInfoQuery, SessionRenameAnswer, SessionRoleAnswer, SessionsPastAnswer, SessionsPastQuery, WatchDraft } from './client.js';
 import type { ReplyRoute } from './common.js';
@@ -1314,6 +1315,7 @@ export interface KernelContext {
      */
     adopt?(args: SessionAdoptArgs, origin: Origin): Promise<{ ok: true; value: SessionAdoptAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
     /** Branch from a durable prompt or reply without moving roles, descendants, or the native session. */
+    activity?(args: ActivityControl & { sessionKey: string }, origin: Origin): Promise<{ ok: true; value: ActivityReply } | { ok: false; code: string; message: string }>;
     checkpoint?(args: SessionCheckpointArgs, origin: Origin): Promise<{ ok: true; value: SessionCheckpointAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
     fork?(args: SessionForkArgs, origin: Origin): Promise<{ ok: true; value: SessionForkAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
     /**

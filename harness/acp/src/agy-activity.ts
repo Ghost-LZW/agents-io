@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { Body, ItemSummary } from '@agents-io/protocol';
 
 const record = (v: unknown) => (v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : undefined);
@@ -7,6 +8,7 @@ type Run = 'running' | 'completed' | 'killed' | 'failed';
 type Detail = Extract<NonNullable<ItemSummary['detail']>, { kind: 'subagent' }>;
 type Child = {
   itemId: string; turnId?: string; label: string; run: Run; at: number; tokens?: number;
+  message?: { who: 'user_message' | 'agent_message'; text: string; clipped: boolean; progress?: number };
   tools: Map<string, string>; uses: number; error?: string; output?: string; parentId?: string;
 };
 type Sink = (body: Body, itemId: string, turnId?: string, parentItemId?: string) => void;
@@ -35,8 +37,10 @@ export class ChildActivity {
       const u = record(data.update);
       if (prev?.run === 'running' && u) {
         const content = record(u.content);
-        if (u.sessionUpdate === 'agent_message_chunk' && content?.type === 'text' && typeof content.text === 'string') {
-          prev.output = ((prev.output ?? '') + content.text).slice(-32_000);
+        if (u.sessionUpdate === 'user_message_chunk' || u.sessionUpdate === 'agent_message_chunk') {
+          if (content?.type === 'text' && typeof content.text === 'string') {
+            this.chunk(prev, u.sessionUpdate === 'user_message_chunk' ? 'user_message' : 'agent_message', content.text);
+          }
         } else this.tool(prev, u);
       }
       return;
@@ -58,7 +62,7 @@ export class ChildActivity {
     if (!resumed && run === child.run && label === child.label && tokens === child.tokens && error === child.error) return;
     if (!resumed && child.run !== 'running' && child.run !== run) return;
     Object.assign(child, { label, run, tokens, error });
-    if (run !== 'running') child.tools.clear();
+    if (run !== 'running') this.finish(child);
     this.children.set(agent, child);
     this.publish(agent, child);
     // Retain completed identities briefly to pair status-before-result races.
@@ -89,17 +93,62 @@ export class ChildActivity {
     return { ...detail, agentId: agent, ...(child ? this.detail(agent, child) : {}) };
   }
 
+  target(itemId: string, turnId?: string) {
+    const hits = [...this.children].filter(([, child]) => child.itemId === itemId && child.run === 'running' &&
+      (!turnId || child.turnId === turnId));
+    if (hits.length !== 1) return;
+    const [id, child] = hits[0]!;
+    return { id, launch: child, finish: (value: unknown) => {
+      const run = state(value);
+      if (!run || run === 'running' || this.children.get(id) !== child || child.run !== 'running') return;
+      child.run = run;
+      this.finish(child);
+      this.publish(id, child);
+    } };
+  }
+
   interrupt(turnId: string): void {
     for (const [agent, child] of this.children) {
       if (child.turnId !== turnId || child.run !== 'running') continue;
       child.run = 'killed';
-      child.tools.clear();
+      this.finish(child);
       this.publish(agent, child);
     }
   }
 
+  private finish(child: Child) {
+    this.flush(child);
+    child.tools.clear();
+  }
+  // Child text stays attached to its launch. It never becomes a main prompt or answer snapshot.
+  private chunk(child: Child, who: 'user_message' | 'agent_message', text: string) {
+    if (!text) return;
+    if (child.message && child.message.who !== who) this.flush(child);
+    const m = child.message ??= { who, text: '', clipped: false };
+    if (m.text.length + text.length > 32_000) m.clipped = true;
+    m.text = (m.text + text).slice(-32_000);
+    if (who !== 'agent_message') return;
+    child.output = m.text;
+    const now = Date.now();
+    if (m.progress && now - m.progress < 300) return;
+    m.progress = now;
+    this.sink({ t: 'item.progress', itemId: child.itemId, text: m.text.slice(-240), steps: child.uses,
+      elapsedMs: Math.max(0, now - child.at) }, child.itemId, child.turnId);
+  }
+  private flush(child: Child) {
+    const m = child.message;
+    child.message = undefined;
+    if (!m?.text.trim()) return;
+    const itemId = 'child-message-' + randomUUID();
+    const user = m.who === 'user_message';
+    const item: ItemSummary = { itemId, type: m.who, status: 'completed', title: user ? 'User' : 'Assistant',
+      ...(user ? { inputSummary: (m.clipped ? '…' : '') + m.text } :
+        { result: { preview: m.text, isError: false, truncated: m.clipped } }) };
+    this.sink({ t: 'item.completed', item }, itemId, child.turnId, child.itemId);
+  }
   private tool(child: Child, u: Record<string, unknown>): void {
     if (child.run !== 'running' || (u.sessionUpdate !== 'tool_call' && u.sessionUpdate !== 'tool_call_update')) return;
+    this.flush(child);
     const raw = id(u.toolCallId);
     const key = raw.includes(':') ? raw.slice(raw.indexOf(':') + 1) : raw;
     if (!key) return;

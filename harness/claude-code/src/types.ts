@@ -124,6 +124,8 @@ export interface ClaudeCodeOptions {
 /** What the adapter needs from a `Query`; `cancelAsyncMessage` exists at runtime but is untyped in 0.3.x. */
 export type QueryLike = AsyncIterable<SDKMessage> &
   Pick<Query, 'interrupt' | 'setModel' | 'setPermissionMode' | 'applyFlagSettings' | 'close'> & {
+    stopTask?(taskId: string): Promise<void>;
+    backgroundTasks?(toolUseId: string): Promise<boolean>;
     cancelAsyncMessage?(uuid: string): Promise<boolean>;
     reinitialize?: Query['reinitialize'];
     setMcpServers?: (servers: Record<string, McpServerConfig>) => ReturnType<Query['setMcpServers']>;

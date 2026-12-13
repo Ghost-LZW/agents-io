@@ -21,6 +21,8 @@ import {
   type HarnessCaps,
   type HarnessEvent,
   type HarnessSession,
+  type ActivityControl,
+  type ActivityReply,
   type InputMode,
   type InputRecord,
   type QueueAction,
@@ -2789,6 +2791,13 @@ export class Lane {
   }
 
   /** `hooks.pinned`: the turn a first attempt resolved acts as `turnId` (null: as if none ran); else `hooks.resolved` hears the one resolved now. */
+  async activity(q: ActivityControl): Promise<ActivityReply> {
+    const session = this.session;
+    if (this.closed || this.detached || !session) return { state: 'gone' };
+    if (!session.activity) return { state: 'unsupported' };
+    return session.activity(q);
+  }
+
   private async interrupt(origin: Origin, turnId: string | undefined, cancelQueue: boolean, hooks?: CommandHooks): Promise<CommandResult> {
     const pinned = turnId === undefined ? hooks?.pinned : undefined;
     const t = pinned === null ? undefined : this.turn;
@@ -4197,7 +4206,7 @@ export class Lane {
    */
   private typedInput(e: HarnessEvent, item: BodyOf<'item.completed'>['item']): void {
     const turnId = e.turnId;
-    if (turnId === undefined || !this.inputless.has(turnId) || this.isKnownInput(item.itemId)) return;
+    if (e.parentItemId !== undefined || turnId === undefined || !this.inputless.has(turnId) || this.isKnownInput(item.itemId)) return;
     const media = mediaBlocks(item.content);
     const text = item.inputSummary ?? (media.length ? '' : item.title);
     if (!text && !media.length) return;

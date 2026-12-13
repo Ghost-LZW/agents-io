@@ -12,6 +12,8 @@ import {
   type HarnessEvent,
   type HarnessKernel,
   type HarnessOpenArgs,
+  type ActivityControl,
+  type ActivityReply,
   type HarnessPlace,
   type HarnessSession,
   type InputRecord,
@@ -564,6 +566,20 @@ export class RemoteSession implements HarnessSession, BindingSession {
 
   steerQueued(inputs: InputRecord[], expectedTurnId: string): Promise<SteerResult> {
     return this.steer(inputs, expectedTurnId);
+  }
+
+  async activity(q: ActivityControl): Promise<ActivityReply> {
+    if (this.ended || this.ending || !this.route.esid) return { state: 'gone' };
+    if (!this.host.execInfo(this.machine.machine_id)?.features?.includes(EXEC_FEATURES.activity)) return { state: 'unsupported' };
+    const r = await this.host.query(this.machine.machine_id, 'session.activity', {
+      bid: this.bid, gen: this.gen, esid: this.route.esid, ...q,
+    }, 12_000);
+    if (!r.ok) return { state: 'unconfirmed' };
+    const v = r.value as ActivityReply;
+    if (v?.state === 'available' && typeof v.token === 'string' && v.token.length <= 128)
+      return { state: v.state, token: v.token, ...(v.stop === true ? { stop: true } : {}), ...(v.background === true ? { background: true } : {}) };
+    if (['gone', 'unsupported', 'stopped', 'stopping', 'backgrounded', 'refused'].includes(v?.state)) return { state: v.state };
+    return { state: 'unconfirmed' };
   }
 
   async interrupt(turnId: string): Promise<void> {

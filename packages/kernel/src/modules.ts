@@ -130,6 +130,8 @@ import type {
   SessionRoleAnswer,
   SessionCloseAnswer,
   SessionAdoptArgs,
+  ActivityControl,
+  ActivityReply,
   SessionCheckpointArgs,
   SessionCheckpointAnswer,
   SessionForkArgs,
@@ -1273,6 +1275,7 @@ export interface KernelBackend {
   closeSession(sessionKey: string, opts: { force?: boolean }, origin: Origin): Promise<{ ok: true; value: SessionCloseAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.sessions.adopt`: the `session.adopt` frame, as `origin`. */
   adoptSession(args: SessionAdoptArgs, origin: Origin): Promise<{ ok: true; value: SessionAdoptAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  sessionActivity?(args: ActivityControl & { sessionKey: string }, origin: Origin): Promise<{ ok: true; value: ActivityReply } | { ok: false; code: string; message: string }>;
   sessionCheckpoint?(args: SessionCheckpointArgs, origin: Origin): Promise<{ ok: true; value: SessionCheckpointAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   forkSession(args: SessionForkArgs, origin: Origin): Promise<{ ok: true; value: SessionForkAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** Feature `session.continue`: continue a session on a new one (another harness, provider or model), same machine and directory. */
@@ -1756,6 +1759,14 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
         if (refused) throw new Error(`module ${id}: sessions.adopt refused origin (${refused})`);
         return live().adoptSession(args as SessionAdoptArgs, origin);
+      },
+      activity: async (args, origin) => {
+        if (!isObject(args) || !isObject(origin)) throw new Error('sessions.activity takes (args, origin)');
+        const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
+        if (refused) throw new Error('sessions.activity refused origin');
+        const backend = live();
+        if (!backend.sessionActivity) return { ok: false, code: 'unsupported', message: 'This host has no task controls' };
+        return backend.sessionActivity(args, origin);
       },
       checkpoint: async (args, origin) => {
         if (!isObject(args) || !isObject(origin)) throw new Error('sessions.checkpoint takes (args, origin)');

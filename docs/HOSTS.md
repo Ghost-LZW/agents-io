@@ -1572,6 +1572,20 @@ Any session can preview unread notices (`listen.summary`), pull them (`listen.ne
 - **Module API**: `KernelContext.sessions.itemDiff(q, origin)`, `KernelContext.sessions.diffFile(q, origin)`.
 - **CLI**: `aio diff <sessionKey> --item <itemId> [--path <p>] [--cursor <c>] [--max-lines <n>] [--max-bytes <n>] [--json]` and `aio diff <sessionKey> <path> [--turn <turnId>] […] [--json]` (exit codes 0, 2 usage, 65 `not_found`/`outside_scope`, 69 older daemon, 75 away, 77 forbidden).
 
+#### Controlling one live task
+
+`KernelContext.sessions.activity({ sessionKey, itemId, turnId?, action: 'inspect' }, origin)`
+asks the active session for the actions it supports on this launch. It requires the owner or
+host with full access. For remote sessions the executor must offer `session.activity` and
+still serve that binding, generation and execution session. An available reply supplies
+a short-lived, single-use token and `stop` or `background` flags. Send the same identity,
+token and one advertised action. Claude Code can move a supported command or agent into
+the background and stop individual tasks. Grok supports stopping jobs and agents on builds
+that expose the appropriate ACP method. No action falls back to interrupting the turn.
+Keep following the task events after `stopping`. A refusal or missing confirmation is
+not a terminal state. OpenCode and Antigravity nested message chunks appear under
+their child launch, interleaved with the tools it ran.
+
 #### Working tree checkpoints in the session module API
 
 The owner or host can call `KernelContext.sessions.checkpoint({ sessionKey, turnId, action }, origin)`.
