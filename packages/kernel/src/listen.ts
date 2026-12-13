@@ -63,6 +63,7 @@ import {
 import type { DatabaseSync } from 'node:sqlite';
 import { clientKeyIdOfOrigin } from './client-keys.js';
 import type { LogFn, Outcome } from './gateway.js';
+import type { IoItemOutcomeInput } from './io-items.js';
 import { agentSessionOf, askWaitId, type KernelWaits } from './waits.js';
 
 /*
@@ -188,6 +189,7 @@ export interface KernelListenDeps {
   onSelfWakeLimit?(target: string, count: number, pausedTimers: number, trippedAt: number): number;
   /** Called strictly post-commit whenever a durable follow-up timer transitions state (`timers.wake`). */
   onItemDirty?(id: string): void;
+  onLinkedSend?(item: IoItemOutcomeInput): void;
   onTimerChange?(ev: ListenTimerChange): void;
   /** Feature `dispatches` (EX-9): called when a new `session.ask` request is enqueued. */
   onAskDispatched?(info: {
@@ -591,6 +593,7 @@ export class KernelListen {
       target: f.target,
       kind: 'tell',
       agentTell: self !== undefined || f.from !== undefined,
+      localSender: self !== undefined || f.from !== undefined,
       ...tellMetadata(f),
       expect: 'none',
       from,
@@ -634,6 +637,7 @@ export class KernelListen {
       target,
       kind: 'tell',
       agentTell: self !== undefined || f.from !== undefined,
+      localSender: self !== undefined || f.from !== undefined,
       ...tellMetadata(f),
       expect: 'none',
       from: self ?? f.from ?? madeBy(origin),
@@ -665,9 +669,10 @@ export class KernelListen {
     if (!item) return fail('not_found', 'no received question for that item');
     const line = cleanOneLine(f.line, this.manager.limits.lineMaxChars);
     if (!line) return fail('bad_request', 'an answer needs a line');
-    const text = f.body ? `${line}\n${f.body.slice(0, this.manager.limits.bodyMaxChars)}` : line;
+    const body = f.body?.slice(0, this.manager.limits.bodyMaxChars);
+    const text = body ? `${line}\n${body}` : line;
     const eventId = `reply:${itemId}:${askKey(f.clientId === undefined ? 'text' : 'client', f.clientId ?? text)}`;
-    if (!this.d.waits.dispatcher.answerAsk(askWaitId(itemId), item.target, text, eventId)) {
+    if (!this.d.waits.dispatcher.answerAsk(askWaitId(itemId), item.target, line, eventId, body)) {
       return fail('bad_state', 'this question is no longer waiting for an answer');
     }
     return ok({ delivery: 'delivered', itemId } satisfies SessionTellResult);
@@ -743,6 +748,7 @@ export class KernelListen {
     const waitId = askWaitId(itemId);
     const enq = this.manager.enqueue({
       target, kind: 'ask', expect: 'reply', from, requestId,
+      localSender: !q.far && (agentSessionOf(origin) !== undefined || f.from !== undefined),
       standing: q.far ? 'owner' : this.standingOf(origin),
       summary: f.line, body: f.body, clientId: f.clientId, hop: f.hop,
       ask: {
@@ -866,7 +872,7 @@ export class KernelListen {
       ...(f.hop !== undefined ? { hop: f.hop } : {}),
       ...(f.clientId !== undefined ? { clientId: f.clientId } : {}),
     };
-    return this.farAnswer(await this.farSend(far.link, call), far.link);
+    return this.sendLinked(far.link, call);
   }
 
   private async askFar(origin: Origin, f: SessionAskRequest, far: { target: string; link: string }): Promise<Outcome> {
@@ -897,7 +903,29 @@ export class KernelListen {
       ...(f.clientId !== undefined ? { clientId: f.clientId } : {}),
     };
     // The far side's wait is its own: nothing here can stop it by that id.
-    return this.farAnswer(await this.farSend(far.link, call), far.link, ['waitId']);
+    return this.sendLinked(far.link, call);
+  }
+
+  /** Keep one sender-side receipt per acknowledged peer item. It never becomes an inbound message. */
+  private async sendLinked(link: string, call: Exclude<FarCall, { kind: 'answer' }>): Promise<Outcome> {
+    const result = await this.farSend(link, call);
+    if (result.ok && typeof result.value.itemId === 'string') {
+      const target = `${typeof result.value.to === 'string' ? result.value.to : call.target}@${link}`;
+      try {
+        this.d.onLinkedSend?.({
+          id: `li:sent_${askKey(call.kind, link, call.from, result.value.itemId)}`,
+          kind: call.kind, code: call.kind, at: Date.now(), sessionKey: call.from, summary: call.line,
+          ...(call.kind === 'ask' ? { requestId: call.requestId } : {}),
+          sent: { body: call.body, ...(call.kind === 'tell' ? tellMetadata(call) : {}) },
+          from: { sessionKey: call.from }, rules: [`reach:${call.kind}`],
+          destinations: [{ kind: 'agent', sessionKey: target, remote: true,
+            outcome: result.value.delivery === 'delivered' ? 'delivered' : 'queued' }],
+        });
+      } catch {
+        this.d.log('warn', 'listen: could not save the linked send receipt');
+      }
+    }
+    return this.farAnswer(result, link, call.kind === 'ask' ? ['waitId'] : []);
   }
 
   private async farSend(link: string, call: FarCall): Promise<FarOutcome> {
@@ -930,6 +958,8 @@ export class KernelListen {
 
   private async receiveFarCall(from: string, call: FarCall): Promise<Outcome> {
     if (call.kind === 'answer') {
+      if (call.body !== undefined && (!call.requestId || typeof call.body !== 'string' || call.body.length > LISTEN_LIMITS.bodyMaxChars))
+        return fail('bad_request', 'answer body requires a question and must fit the message body limit');
       if (!FAR_EVENTS.has(call.event)) return fail('bad_request', `an answer's event is needs_you, turn, finished or failed`);
       if (typeof call.clientId !== 'string' || !call.clientId) return fail('bad_request', 'an answer names its clientId');
       if (call.requestId !== undefined && (typeof call.requestId !== 'string' || !/^[A-Za-z0-9_.:-]{1,300}$/.test(call.requestId))) return fail('bad_request', 'invalid answer requestId');
@@ -941,9 +971,11 @@ export class KernelListen {
         from,
         standing: 'owner',
         child: from,
+        localSender: false,
         event: call.event,
         requestId: call.requestId,
-        summary: cleanOneLine(call.line, 200) || call.event,
+        summary: cleanOneLine(call.line, this.manager.limits.lineMaxChars) || call.event,
+        ...(call.body ? { body: call.body } : {}),
         clientId: `far:${call.clientId}`,
         ...(call.requestId ? { ask: { itemId: `li_${askKey('far-answer', from, call.target, call.clientId)}` } } : {}),
         // Unlike a local wait's event, the far side says it: counted as any item from there (a refusal for a rate is
@@ -979,6 +1011,7 @@ export class KernelListen {
           target: held,
           kind: 'tell',
           agentTell: true,
+          localSender: false,
           ...tellMetadata(call),
           expect: 'none',
           from,
@@ -1001,6 +1034,7 @@ export class KernelListen {
         target,
         kind: 'tell',
         agentTell: true,
+        localSender: false,
         ...tellMetadata(call),
         expect: 'none',
         from,
@@ -1049,6 +1083,7 @@ export class KernelListen {
       kind: 'answer', target: far.target, from: w.child.sessionKey, event, line: summary,
       clientId: `wait:${w.id}:${askKey(d.eventId)}`,
       ...(w.ask ? { requestId: w.ask.requestId } : {}),
+      ...(w.ask && d.answer?.body ? { body: d.answer.body } : {}),
     };
     const attempt = (i: number): void => {
       void this.farSend(far.link, call).then((out) => {
@@ -1749,7 +1784,7 @@ export class KernelListen {
             : 'turn';
     // Session items carry the id separately so a long link request id cannot crowd out the answer.
     const { requestId, ...block } = d.block;
-    const summary = waitNoticeLine({ event: d.event, block }, 200);
+    const summary = d.answer?.line ?? waitNoticeLine({ event: d.event, block }, 200);
     // An ask that came from another deployment (RF-25): its answer goes back through the link (tried again while no
     // relay is set: after a restart, until the module that links deployments is up).
     const far = (w.ask ? w.ask.far : !this.d.knownTarget(target)) ? splitFarAddress(target) : undefined;
@@ -1764,9 +1799,11 @@ export class KernelListen {
       from: w.child.sessionKey,
       standing: this.d.senderStanding?.({ session: w.child.sessionKey }) ?? 'other',
       child: w.child.sessionKey,
+      localSender: true,
       event,
       summary,
       requestId,
+      ...(w.ask && d.answer?.body ? { body: d.answer.body } : {}),
       clientId: `wait:${w.id}:${w.ask ? askKey(d.eventId) : d.eventId}`,
       ...(w.ask ? { ask: { itemId: `li_${askKey('answer', w.id, d.eventId)}` } } : {}),
       skipRateCheck: true,

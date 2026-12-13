@@ -1530,6 +1530,9 @@
                         "itemId": {
                           "type": "string"
                         },
+                        "continuationOf": {
+                          "type": "string"
+                        },
                         "type": {
                           "anyOf": [
                             {
@@ -1981,6 +1984,14 @@
                                 "agentType": {
                                   "maxLength": 200,
                                   "type": "string"
+                                },
+                                "phase": {
+                                  "maxLength": 256,
+                                  "type": "string"
+                                },
+                                "attempt": {
+                                  "minimum": 1,
+                                  "type": "integer"
                                 },
                                 "agentId": {
                                   "maxLength": 256,
@@ -2231,6 +2242,9 @@
                         "itemId": {
                           "type": "string"
                         },
+                        "continuationOf": {
+                          "type": "string"
+                        },
                         "type": {
                           "anyOf": [
                             {
@@ -2682,6 +2696,14 @@
                                 "agentType": {
                                   "maxLength": 200,
                                   "type": "string"
+                                },
+                                "phase": {
+                                  "maxLength": 256,
+                                  "type": "string"
+                                },
+                                "attempt": {
+                                  "minimum": 1,
+                                  "type": "integer"
                                 },
                                 "agentId": {
                                   "maxLength": 256,

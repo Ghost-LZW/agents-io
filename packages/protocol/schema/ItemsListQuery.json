@@ -9,6 +9,10 @@
       "maxLength": 128,
       "type": "string"
     },
+    "askId": {
+      "pattern": "^ask_[0-9a-f]{32}$",
+      "type": "string"
+    },
     "since": {
       "minimum": 0,
       "type": "integer"

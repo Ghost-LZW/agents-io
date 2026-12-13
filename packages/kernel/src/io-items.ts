@@ -24,7 +24,7 @@ import {
  *
  * Composes one read model from existing tables (owners and hosts see all of it; a session caller its own session's items, RF-23):
  *   - `router_explain`       -> `channel_message` / `webhook` (id prefix `in:`)
- *   - `listen_items`         -> `tell` / `ask`                (id prefix `li:`)
+ *   - `listen_items`         -> `tell` / `ask` / answer notice (id prefix `li:`)
  *   - `listen_timers`        -> `timer`                       (id prefix `lt:`)
  *   - `request_wait_state`   -> `request`                     (id prefix `req:`)
  *   - `feed_deliveries`      -> `reminder`                    (id prefix `rem:`)
@@ -45,6 +45,8 @@ export interface IoItemOutcomeInput {
   id: string;
   kind: IoItemKind;
   at: number;
+  /** Outbound reach receipts live only in the sender's ledger, never in its input queue. */
+  sent?: { body?: string; topic?: string; urgent?: boolean };
   code?: string;
   sessionKey?: string;
   requestId?: string;
@@ -84,6 +86,10 @@ interface Cursor {
 
 interface RawOutcomeRow {
   id: string;
+  sent_body?: string | null;
+  has_sent_body?: number;
+  sent_topic?: string | null;
+  sent_urgent?: number | null;
   kind: string;
   at: number;
   code: string | null;
@@ -522,7 +528,7 @@ function matchesAddressee(item: IoItemRecord, addressee: string): boolean {
 function matchesSessionFilter(item: IoItemRecord, sessionKey: string): boolean {
   if (item.sessionKey === sessionKey) return true;
   if (item.from.sessionKey === sessionKey) return true;
-  return item.destinations.some((d) => d.kind === 'agent' && d.sessionKey === sessionKey);
+  return item.destinations.some((d) => d.kind === 'agent' && !d.remote && d.sessionKey === sessionKey);
 }
 
 export class IoItemStore {
@@ -549,15 +555,17 @@ export class IoItemStore {
     this.q = {
       getOutcome: p(`
         SELECT id, kind, at, code, session_key, request_id, event_id, summary,
-               from_json, rule_ids_json, destinations_json, went_to_nobody, upstream_json, letter_kind
+               from_json, rule_ids_json, destinations_json, went_to_nobody, upstream_json, letter_kind,
+               sent_body IS NOT NULL AS has_sent_body, sent_topic, sent_urgent
         FROM io_item_outcomes
         WHERE id = ?
       `),
       upsertOutcome: p(`
         INSERT INTO io_item_outcomes (
           id, kind, at, code, session_key, request_id, event_id, summary,
-          from_json, rule_ids_json, destinations_json, went_to_nobody, upstream_json, letter_kind
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          from_json, rule_ids_json, destinations_json, went_to_nobody, upstream_json, letter_kind,
+          sent_body, sent_topic, sent_urgent
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           code = COALESCE(io_item_outcomes.code, excluded.code),
           session_key = COALESCE(io_item_outcomes.session_key, excluded.session_key),
@@ -615,9 +623,13 @@ export class IoItemStore {
       CREATE INDEX IF NOT EXISTS io_item_outcomes_session ON io_item_outcomes (session_key, at DESC);
       CREATE INDEX IF NOT EXISTS io_item_outcomes_nobody ON io_item_outcomes (went_to_nobody, at DESC);
       CREATE INDEX IF NOT EXISTS io_item_outcomes_event ON io_item_outcomes (event_id);
+      CREATE INDEX IF NOT EXISTS io_item_outcomes_request ON io_item_outcomes (request_id) WHERE request_id IS NOT NULL;
     `);
     // A letter's kind (`problem`): added in place, so an older reader of the same file still reads it (TS-7).
     const cols = this.d.recordsDb.prepare('PRAGMA table_info(io_item_outcomes)').all() as Array<{ name: string }>;
+    for (const [column, type] of [['sent_body', 'TEXT'], ['sent_topic', 'TEXT'], ['sent_urgent', 'INTEGER']]) {
+      if (!cols.some((c) => c.name === column)) this.d.recordsDb.exec(`ALTER TABLE io_item_outcomes ADD COLUMN ${column} ${type}`);
+    }
     if (!cols.some((c) => c.name === 'letter_kind')) {
       this.d.recordsDb.exec('ALTER TABLE io_item_outcomes ADD COLUMN letter_kind TEXT');
     }
@@ -701,6 +713,8 @@ export class IoItemStore {
   /** Record or merge a durable routing outcome in `io_item_outcomes` (e.g. notices, run ends, schedule firings). */
   recordOutcome(input: IoItemOutcomeInput): IoItemRecord {
     const prev = this.q.getOutcome.get(input.id) as RawOutcomeRow | undefined;
+    // A transport retry refers to the same remote receipt, even if the caller changed the payload.
+    if (prev && input.sent) return this.hydrateOutcomeRow(prev);
     const prevRules = prev ? safeJson<string[]>(prev.rule_ids_json, []) : [];
     const prevDests = prev ? safeJson<IoItemDestination[]>(prev.destinations_json, []) : [];
     const prevFrom = prev ? safeJson<IoItemFrom>(prev.from_json, {}) : {};
@@ -728,6 +742,9 @@ export class IoItemStore {
       wentToNobody ? 1 : 0,
       upstream ? JSON.stringify(upstream) : null,
       letterKind ?? null,
+      input.sent?.body ? redactLine(input.sent.body) : null,
+      input.sent?.topic ?? null,
+      input.sent?.urgent !== undefined ? Number(input.sent.urgent) : null,
     );
 
     if (++this.writeCount % PRUNE_EVERY === 0) {
@@ -747,6 +764,9 @@ export class IoItemStore {
       ...(input.requestId ?? prev?.request_id ? { requestId: (input.requestId ?? prev?.request_id)! } : {}),
       ...(input.eventId ?? prev?.event_id ? { eventId: (input.eventId ?? prev?.event_id)! } : {}),
       ...(summary !== undefined ? { summary } : {}),
+      ...(input.sent?.body ? { hasBody: true } : {}),
+      ...(input.sent?.topic ? { topic: input.sent.topic } : {}),
+      ...(input.sent?.urgent !== undefined ? { urgent: input.sent.urgent } : {}),
       from: mergedFrom,
       rules: mergedRules,
       destinations,
@@ -913,20 +933,32 @@ export class IoItemStore {
 
     const streams: SourceStream[] = [];
     const original = query.originalId;
-    if (original !== undefined) {
+    const askId = query.askId;
+    const wantReceipt = letterKind === undefined && (wantKind('tell') || wantKind('ask') || wantKind('notice'));
+    if (askId !== undefined) {
+      if (typeof askId !== 'string' || !/^ask_[0-9a-f]{32}$/.test(askId) || original !== undefined) {
+        return { ok: false, code: 'bad_request', message: 'askId takes one ask_ id, separately from originalId' };
+      }
+      if (wantReceipt) streams.push(this.createListenItemsStream(since, until, effectiveCursor, chunkSize, undefined, askId));
+      if (wantKind('notice') || wantKind('ask')) streams.push(this.createOutcomesStream(since, until, effectiveCursor, chunkSize, query.sessionKey, undefined, askId));
+    } else if (original !== undefined) {
       if (typeof original !== 'string' || !/^li:[a-zA-Z0-9_.:-]{1,125}$/.test(original)) {
-        return { ok: false, code: 'bad_request', message: 'originalId must be the li: id of a tell or ask from items.list' };
+        return { ok: false, code: 'bad_request', message: 'originalId must be the li: id of a message or answer from items.list' };
       }
       // Use the same projection and scope checks as the list. Do not call listen.next or
       // readItem: looking at the source of a receipt must never claim a recipient's work.
-      if (letterKind === undefined && (wantKind('tell') || wantKind('ask'))) {
-        streams.push(this.createListenItemsStream(since, until, effectiveCursor, chunkSize, original.slice(3)));
+      if (wantReceipt) {
+        if (original.startsWith('li:sent_')) {
+          streams.push(this.createOutcomesStream(since, until, effectiveCursor, chunkSize, query.sessionKey, undefined, undefined, original));
+        } else {
+          streams.push(this.createListenItemsStream(since, until, effectiveCursor, chunkSize, original.slice(3)));
+        }
       }
     } else {
       if (wantKind('channel_message') || wantKind('webhook')) {
         streams.push(this.createExplainStream(since, until, effectiveCursor, chunkSize));
       }
-      if (letterKind === undefined && (wantKind('tell') || wantKind('ask'))) {
+      if (wantReceipt) {
         streams.push(this.createListenItemsStream(since, until, effectiveCursor, chunkSize));
       }
       if (wantKind('timer')) {
@@ -938,7 +970,7 @@ export class IoItemStore {
       if (wantKind('reminder')) {
         streams.push(this.createRemindersStream(since, until, effectiveCursor, chunkSize));
       }
-      if (wantKind('notice') || wantKind('tell') || wantKind('timer') || wantKind('read')) {
+      if (wantKind('notice') || wantKind('ask') || wantKind('tell') || wantKind('timer') || wantKind('read')) {
         streams.push(this.createOutcomesStream(since, until, effectiveCursor, chunkSize, query.sessionKey, letterKind));
       }
       if (wantKind('notice') || wantKind('tell')) {
@@ -1051,7 +1083,7 @@ export class IoItemStore {
     return stream;
   }
 
-  private createListenItemsStream(since: number, until: number, initialCursor: Cursor | undefined, chunkSize: number, lookup?: string | readonly string[]): SourceStream {
+  private createListenItemsStream(since: number, until: number, initialCursor: Cursor | undefined, chunkSize: number, lookup?: string | readonly string[], askId?: string): SourceStream {
     const original = typeof lookup === 'string';
     if (!hasTable(this.d.listenDb, 'listen_items')) {
       return { name: 'listen_items', exhausted: true, buffer: [], nextChunk: () => {} };
@@ -1059,9 +1091,10 @@ export class IoItemStore {
     let curAt = initialCursor ? Math.min(until, initialCursor.at) : until;
     let { curRawId, strictBefore } = prefixedStreamBoundary(initialCursor, 'li:');
     const stmt = this.d.listenDb.prepare(`
-      SELECT id, target, kind, from_id, summary, body IS NOT NULL AS has_body, ${original ? 'body,' : ''} child, event, request_id, created_at, delivered_at, state, topic, urgent, delivery_mode
+      SELECT id, target, kind, from_id, meta_json, summary, body IS NOT NULL AS has_body, ${original ? 'body,' : ''} child, event, request_id, created_at, delivered_at, state, topic, urgent, delivery_mode
       FROM listen_items
-      WHERE ${original ? 'id = ? AND' : lookup ? 'id IN (SELECT value FROM json_each(?)) AND' : ''} kind IN ('tell', 'ask') AND created_at >= ? AND (
+      WHERE ${original ? 'id = ? AND' : lookup ? 'id IN (SELECT value FROM json_each(?)) AND' : askId ? 'request_id = ? AND' : ''}
+        (kind IN ('tell', 'ask') OR (kind = 'session' AND request_id IS NOT NULL AND event IS NOT NULL)) AND created_at >= ? AND (
         (? = 0 AND created_at <= ?)
         OR (? = 1 AND created_at < ?)
         OR (? = 2 AND (created_at < ? OR (created_at = ? AND id < ?)))
@@ -1077,7 +1110,7 @@ export class IoItemStore {
       nextChunk: () => {
         const mode = curRawId !== undefined ? 2 : strictBefore ? 1 : 0;
         const rows = stmt.all(
-          ...(original ? [lookup] : lookup ? [JSON.stringify(lookup)] : []),
+          ...(original ? [lookup] : lookup ? [JSON.stringify(lookup)] : askId ? [askId] : []),
           since,
           mode,
           curAt,
@@ -1094,18 +1127,19 @@ export class IoItemStore {
           const outcome: Extract<IoItemDestination, { kind: 'agent' }>['outcome'] =
             r.state === 'delivered' ? 'delivered' : r.state === 'pending' ? 'queued' : 'dropped';
           const wentToNobody = r.state === 'dropped';
-          const fromSession = r.from_id.startsWith('session:')
-            ? r.from_id.slice('session:'.length)
-            : r.from_id.includes(':')
-              ? r.from_id
-              : undefined;
+          // A local session may literally be named like a linked peer. A displayed address conveys no
+          // access to that peer's originals. On old rows only an unqualified local session is identifiable.
+          const localSender = r.meta_json ? safeJson<{ localSender?: boolean }>(r.meta_json, {}).localSender : undefined;
+          const fromSession = localSender === true || (localSender === undefined && !r.from_id.includes('@') && r.from_id.startsWith('s:'))
+            ? r.from_id : undefined;
           stream.buffer.push({
             id: `li:${r.id}`,
-            kind: r.kind === 'ask' ? 'ask' : 'tell',
+            kind: r.kind === 'ask' ? 'ask' : r.kind === 'session' ? 'notice' : 'tell',
+            ...(r.request_id && r.kind !== 'tell' ? { requestId: r.request_id } : {}),
             ...(r.topic !== null ? { topic: r.topic } : {}),
             ...(r.urgent !== null ? { urgent: r.urgent === 1 } : {}),
             at: r.created_at,
-            code: r.kind,
+            code: r.kind === 'session' ? 'answer' : r.kind,
             sessionKey: r.target,
             ...(r.summary ? { summary: cleanSummary(r.summary) } : {}),
             ...(r.has_body ? { hasBody: true } : {}),
@@ -1114,7 +1148,7 @@ export class IoItemStore {
               ...(fromSession ? { sessionKey: fromSession } : {}),
               sender: r.from_id,
             },
-            rules: [`reach:${r.kind}`],
+            rules: [r.kind === 'session' ? 'reach:answer' : `reach:${r.kind}`],
             destinations: [
               {
                 kind: 'agent',
@@ -1525,6 +1559,10 @@ export class IoItemStore {
       ...(r.request_id ? { requestId: r.request_id } : {}),
       ...(r.event_id ? { eventId: r.event_id } : {}),
       ...(r.summary ? { summary: r.summary } : {}),
+      ...(r.has_sent_body ? { hasBody: true } : {}),
+      ...(r.sent_body ? { body: r.sent_body } : {}),
+      ...(r.sent_topic ? { topic: r.sent_topic } : {}),
+      ...(r.sent_urgent != null ? { urgent: r.sent_urgent === 1 } : {}),
       from,
       rules,
       destinations,
@@ -1541,15 +1579,20 @@ export class IoItemStore {
     chunkSize: number,
     sessionKey?: string,
     letterKind?: LetterKind,
+    askId?: string,
+    originalId?: string,
   ): SourceStream {
     let curAt = initialCursor ? Math.min(until, initialCursor.at) : until;
     let curId: string | undefined = initialCursor?.id;
     const extraSql =
       (sessionKey !== undefined ? 'AND (session_key = ? OR from_json LIKE ? OR destinations_json LIKE ?)' : '') +
-      (letterKind !== undefined ? ' AND letter_kind = ?' : '');
+      (letterKind !== undefined ? ' AND letter_kind = ?' : '') +
+      (askId !== undefined ? " AND request_id = ? AND (kind = 'ask' OR (kind = 'notice' AND code = 'answer'))" : '') +
+      (originalId !== undefined ? ' AND id = ?' : '');
     const stmt = this.d.recordsDb.prepare(`
       SELECT id, kind, at, code, session_key, request_id, event_id, summary,
-             from_json, rule_ids_json, destinations_json, went_to_nobody, upstream_json, letter_kind
+             from_json, rule_ids_json, destinations_json, went_to_nobody, upstream_json, letter_kind,
+             sent_body IS NOT NULL AS has_sent_body, sent_topic, sent_urgent ${originalId ? ', sent_body' : ''}
       FROM io_item_outcomes
       WHERE at >= ? ${extraSql} AND (
         (? = 0 AND at <= ?)
@@ -1571,6 +1614,8 @@ export class IoItemStore {
           params.push(sessionKey, likePattern, likePattern);
         }
         if (letterKind !== undefined) params.push(letterKind);
+        if (askId !== undefined) params.push(askId);
+        if (originalId !== undefined) params.push(originalId);
         params.push(mode, curAt, mode, curAt, curAt, curId ?? '', chunkSize);
         const rows = stmt.all(...params) as unknown as RawOutcomeRow[];
         if (rows.length < chunkSize) stream.exhausted = true;

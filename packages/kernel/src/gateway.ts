@@ -1987,6 +1987,7 @@ export class Gateway {
     const rl = o.reachListen;
     this.listen = new KernelListen({
       onItemDirty: (id) => this.ioItems?.noteListenChange(id),
+      onLinkedSend: (record) => this.ioItems?.recordOutcome(record),
       ...(log instanceof SqliteSessionLog ? { db: log.db } : {}),
       onRestoreFailure: (f) => this.recordRestoreFailure(f),
       hub: this.hub,
@@ -2054,11 +2055,16 @@ export class Gateway {
       },
       onSessionWaitDelivered: (w, del, summary, outcome, reason) => {
         if (!('session' in w.waiter)) return;
+        // A local answer has one durable receipt in listen_items. Keep outbound and failed receipts here.
+        if (w.ask && !w.ask.far && outcome === 'queued') return;
         this.ioItems?.recordOutcome({
-          id: `out:${del.eventId}`,
+          id: w.ask?.far ? `li:sent_${createHash('sha256').update(`${w.id}:${del.eventId}`).digest('hex').slice(0, 32)}`
+            : w.ask ? `out:${w.id}:${del.eventId}` : `out:${del.eventId}`,
+          ...(w.ask?.far ? { sent: { body: del.answer?.body } } : {}),
           kind: 'notice',
           at: Date.now(),
-          code: del.event,
+          code: w.ask ? 'answer' : del.event,
+          ...(w.ask ? { requestId: w.ask.requestId } : {}),
           sessionKey: w.child.sessionKey,
           eventId: del.eventId,
           summary,
@@ -2068,6 +2074,7 @@ export class Gateway {
             {
               kind: 'agent',
               sessionKey: w.waiter.session,
+              ...(w.ask?.far ? { remote: true } : {}),
               mode: 'wait',
               outcome,
               ...(reason !== undefined ? { reason } : {}),

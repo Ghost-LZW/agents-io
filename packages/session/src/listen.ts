@@ -213,6 +213,8 @@ export interface EnqueueItemInput {
   summary: string;
   /** Set only by the authenticated tell producer, independently of wake standing (RF-24). */
   agentTell?: boolean;
+  /** True only when the producer knows from is a local session key. Never infer this from the name of a peer. */
+  localSender?: boolean;
   topic?: string;
   urgent?: boolean;
   body?: string;
@@ -1581,7 +1583,10 @@ export class ListenManager {
         hop,
         now,
         'pending',
-        input.ask && input.clientId !== undefined ? JSON.stringify({ clientId: input.clientId }) : null,
+        input.ask || input.localSender !== undefined ? JSON.stringify({
+          ...(input.ask && input.clientId !== undefined ? { clientId: input.clientId } : {}),
+          ...(input.localSender !== undefined ? { localSender: input.localSender } : {}),
+        }) : null,
         input.standing === 'owner' ? 'owner' : null,
         input.topic ?? null,
         input.urgent !== undefined ? Number(input.urgent) : null,
@@ -1599,7 +1604,7 @@ export class ListenManager {
     }
 
     const item = toItem(this.q.iById!.get(id) as RawItem);
-    if (item.kind === 'tell' || item.kind === 'ask') this.noteItem(id);
+    if (item.kind === 'tell' || item.kind === 'ask' || (item.kind === 'session' && item.requestId)) this.noteItem(id);
     const pendingCount = this.pendingCount(target);
 
     // Kick push delivery FIRST (claims into `inFlightItems` synchronously before any await)

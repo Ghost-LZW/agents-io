@@ -122,6 +122,9 @@
         "agent": {
           "type": "string"
         },
+        "remote": {
+          "type": "boolean"
+        },
         "mode": {
           "anyOf": [
             {

@@ -195,8 +195,10 @@ export function formatListenSystemInput(items: readonly ListenItem[]): string {
     lines.push(`- [${label}] from=${from}: ${summary}`);
     if (item.urgent || item.topic) lines.push(`  ${[item.urgent && 'urgent', item.topic && 'topic=' + item.topic].filter(Boolean).join(' ')}`);
     if (item.child) lines.push(`  child: ${cleanOneLine(item.child, 120)}${item.event ? ` (${cleanOneLine(item.event, 40)})` : ''}`);
-    if (item.kind === 'session' && item.requestId) lines.push(`  request ${cleanOneLine(item.requestId, 300)}`);
-    if (item.body) {
+    if (item.kind === 'session' && item.requestId) {
+      lines.push(`  request ${cleanOneLine(item.requestId, 300)}`);
+      if (item.body) lines.push(`  Full reply: aio items --original li:${item.id}`);
+    } else if (item.body) {
       for (const bl of item.body.split(/\r?\n/)) lines.push(`  | ${bl}`);
     }
   }

@@ -2936,13 +2936,13 @@ async function itemsSupported(client: LocalClient): Promise<boolean> {
 export { formatItemLines };
 
 /**
- * `aio items [--original <li:id>] [--since <ts|dur>] [--until <ts|dur>] [--kind <k[,k2]>] [--session <key>] [--addressee <target>] [--nobody] [--limit <n>] [--cursor <c>] [--json]` (feature `io.items`).
+ * `aio items [--original <li:id> | --request <ask_id>] [--since <ts|dur>] [--until <ts|dur>] [--kind <k[,k2]>] [--session <key>] [--addressee <target>] [--nobody] [--limit <n>] [--cursor <c>] [--json]` (feature `io.items`).
  * Exit codes: 0; 2 usage; 65 refused; 69 no daemon or older daemon; 77 not allowed.
  */
 async function itemsCmd(a: CliArgs): Promise<number> {
   if (a.rest.length > 0) {
     throw new ConfigError(
-      'usage: aio items [--original <li:id>] [--since <ts|dur>] [--until <ts|dur>] [--kind <k[,k2]>] [--letter-kind problem] [--session <key>] [--addressee <target>] [--nobody] [--limit <n>] [--cursor <c>] [--json]',
+      'usage: aio items [--original <li:id> | --request <ask_id>] [--since <ts|dur>] [--until <ts|dur>] [--kind <k[,k2]>] [--letter-kind problem] [--session <key>] [--addressee <target>] [--nobody] [--limit <n>] [--cursor <c>] [--json]',
     );
   }
   const rawLimit = str(a, 'limit');
@@ -2987,6 +2987,7 @@ async function itemsCmd(a: CliArgs): Promise<number> {
   }
   const q: ItemsListQuery = {
     ...(str(a, 'original') !== undefined ? { originalId: str(a, 'original') } : {}),
+    ...(str(a, 'request') !== undefined ? { askId: str(a, 'request') } : {}),
     ...(since !== undefined ? { since } : {}),
     ...(until !== undefined ? { until } : {}),
     ...(kind !== undefined ? { kind } : {}),

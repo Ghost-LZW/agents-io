@@ -89,6 +89,8 @@ export const IoItemDestination = Type.Union([
       kind: Type.Literal('agent'),
       sessionKey: Type.String(),
       agent: Type.Optional(Type.String()),
+      /** The target is an address on a linked deployment, not a same-named local session. */
+      remote: Type.Optional(Type.Boolean()),
       /** Reach records use the observed delivery method, or quiet while parked. Unknown on legacy rows. */
       mode: Type.Optional(
         Type.Union([
@@ -170,8 +172,10 @@ export const IoItemRecord = Type.Object(
 export type IoItemRecord = Static<typeof IoItemRecord>;
 
 export const ItemsListQueryFields = {
-  /** Non-consuming lookup of an original tell/ask by its li: ledger id. */
+  /** Non-consuming lookup of a tell, question or answer by its li: ledger id. */
   originalId: Type.Optional(Type.String({ minLength: 4, maxLength: 128 })),
+  /** One agent question and its answer receipts in the caller's scope, across pages and dates. */
+  askId: Type.Optional(Type.String({ pattern: '^ask_[0-9a-f]{32}$' })),
   since: Type.Optional(Type.Integer({ minimum: 0 })),
   until: Type.Optional(Type.Integer({ minimum: 0 })),
   kind: Type.Optional(IoItemKind),

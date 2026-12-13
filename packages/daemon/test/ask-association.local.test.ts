@@ -1,6 +1,7 @@
 import { expect, it } from 'vitest';
 import type { FarCall } from '@agents-io/protocol';
 import { LocalClient } from '@agents-io/kernel';
+import { cli } from './cli-helpers.js';
 import { cleanups, daemon, until, type World } from './helpers.js';
 
 async function asSession(w: World, sessionKey: string): Promise<LocalClient> {
@@ -87,13 +88,35 @@ it('keeps a held ask through unrelated work, retries, restart and pull until the
   await next.gw.waits.dispatcher.idle();
   expect(await answers(owner, from)).toEqual([]);
   await expect(stranger.tell({ target: reply, line: 'wrong recipient' })).rejects.toMatchObject({ code: 'forbidden' });
-  const message = { target: reply, line: 'blue', clientId: 'reply-1' };
+  const body = 'report\n' + '一二三四'.repeat(1022);
+  const message = { target: reply, line: 'blue', body, clientId: 'reply-1' };
   for (let i = 0; i < 2; i++) expect(await reader.tell(message)).toMatchObject({ delivery: 'delivered' });
   await expect(reader.tell({ target: reply, line: 'second answer' })).rejects.toMatchObject({ code: 'bad_state' });
   expect(await sender.ask(q)).toMatchObject(ids);
+  const askId = ask.requestId!;
+  const thread = await sender.itemsList({ askId });
+  expect(thread.items).toHaveLength(2);
+  expect(thread.items).toContainEqual(expect.objectContaining({ id: 'li:' + ask.itemId, requestId: askId, kind: 'ask' }));
+  const answer = thread.items.find((item) => item.code === 'answer')!;
+  expect(answer).toMatchObject({ requestId: askId, kind: 'notice', hasBody: true, sessionKey: from, summary: 'blue' });
+  expect(answer).not.toHaveProperty('body');
+  const originalId = answer.id;
+  expect((await sender.itemsList({ originalId })).items).toMatchObject([{ body }]);
+  expect((await reader.itemsList({ originalId })).items).toMatchObject([{ body }]);
+  await expect(stranger.itemsList({ originalId, sessionKey: from })).rejects.toMatchObject({ code: 'forbidden' });
+  expect((await stranger.itemsList({ originalId })).items).toEqual([]);
+  expect((await stranger.itemsList({ askId })).items).toEqual([]);
+  expect((await sender.itemsList({ askId, kind: 'notice' })).items).toEqual([answer]);
+  expect((await sender.itemsList({ askId, kind: 'tell' })).items).toEqual([]);
+  const history = await cli(['items', '--socket', next.config.socketPath, '--request', askId]);
+  expect(history.code).toBe(0);
+  expect(history.out).toContain('request=' + askId);
+  expect(history.out).toContain(originalId);
+  expect(history.out).not.toContain('report');
   expect(await answers(owner, from)).toMatchObject([
-    { child: target, event: 'turn', requestId: ask.requestId, summary: expect.stringContaining('blue') },
+    { child: target, event: 'turn', requestId: askId, summary: 'blue', body },
   ]);
+  expect((await sender.itemsList({ originalId })).items).toMatchObject([{ body, destinations: [{ mode: 'pull' }] }]);
   expect(await answers(owner, other)).toEqual([]);
   expect(next.gw.waits.dispatcher.registry.pendingAskDeliveries()).toEqual([]);
 });
@@ -207,7 +230,7 @@ it('returns a linked answer only over its original link, retrying the same claim
     sent.push({ link, call });
     return { ok: false, code: 'unavailable', message: 'retry', retryable: true };
   } });
-  const call = { kind: 'ask' as const, target, from: 's:asker', requestId: 'ask_from_peer', line: 'linked question' };
+  const call = { kind: 'ask' as const, target, from: 's:asker', requestId: 'ask_0102030405060708090a0b0c0d0e0f10', line: 'linked question', body: 'do not send to a local alias' };
   const first = await w.gw.listen.receiveFar('peer', call).finally(resolve);
   expect(first).toMatchObject({ ok: true, value: { delivery: 'delivered', requestId: call.requestId } });
   await until(() => sent.length === 1);
@@ -229,6 +252,13 @@ it('returns a linked answer only over its original link, retrying the same claim
   expect(next.gw.waits.dispatcher.registry.pendingAskDeliveries()).toEqual([]);
   expect(inputs(next, target)).toHaveLength(2);
   expect(await answers(await next.client(), shadow)).toEqual([]);
+  const linked = (await (await next.client()).itemsList({ askId: call.requestId })).items;
+  expect(linked).toHaveLength(2);
+  expect(linked.find((r) => r.kind === 'notice')).toMatchObject({ code: 'answer', destinations: [{ remote: true }] });
+  const local = await asSession(next, shadow);
+  expect((await local.itemsList({ askId: call.requestId })).items).toEqual([]);
+  expect((await local.itemsList({ originalId: linked.find((r) => r.kind === 'ask')!.id })).items).toEqual([]);
+  expect(sent[1]!.call).toMatchObject({ body: 'linked answer' });
 });
 
 it('deduplicates a linked answer retried after its original inbox moves with a role', async () => {
@@ -242,15 +272,19 @@ it('deduplicates a linked answer retried after its original inbox moves with a r
   await owner.setSessionRole(old, 'coordinator');
   const call = {
     kind: 'answer' as const, from: 's:worker', target: old, event: 'turn' as const,
-    clientId: 'answer-event', requestId: 'ask_original', line: 'linked result',
+    clientId: 'answer-event', requestId: 'ask_original', line: 'linked result', body: 'complete results',
   };
   const accepted = await w.gw.listen.receiveFar('peer', call);
   expect(accepted).toMatchObject({ ok: true, value: { delivery: 'queued' } });
   await owner.roleHandover({ role: 'coordinator', to: next });
   expect(await w.gw.listen.receiveFar('peer', call)).toEqual(accepted);
   expect(await answers(owner, old)).toEqual([]);
+  const originalId = 'li:' + (accepted.ok && accepted.value.itemId);
+  expect(w.gw.ioItems.listOfSession('s:worker@peer', { originalId })).toMatchObject({ value: { items: [] } });
+  expect(w.gw.ioItems.listOfSession(old, { originalId })).toMatchObject({ value: { items: [] } });
+  expect(w.gw.ioItems.listOfSession(next, { originalId })).toMatchObject({ value: { items: [{ body: call.body }] } });
   expect(await answers(owner, next)).toMatchObject([
-    { from: 's:worker@peer', requestId: 'ask_original', summary: 'linked result' },
+    { from: 's:worker@peer', requestId: 'ask_original', summary: 'linked result', body: call.body },
   ]);
 });
 

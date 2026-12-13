@@ -68,7 +68,8 @@ export function formatItemLines(r: ItemsListAnswer): string[] {
       ? item.destinations.map((d) => escapeTerminal(formatItemDestination(d))).join(', ')
       : 'nobody';
     const tags = `${item.urgent ? ' urgent' : ''}${item.topic ? ' topic=' + escapeTerminal(item.topic) : ''}`;
-    const summaryStr = tags + (item.summary ? `\t${escapeTerminal(item.summary)}` : '');
+    const ask = item.requestId && (item.kind === 'ask' || item.code === 'answer') ? ` request=${escapeTerminal(item.requestId)}` : '';
+    const summaryStr = tags + ask + (item.summary ? `\t${escapeTerminal(item.summary)}` : '');
     const original = item.body ? `\t${escapeTerminal(item.body)}` : '';
     return `${at}\t${escapeTerminal(kindCode)}\t${fromStr}\t[${rulesStr}]\t-> ${destStr}${summaryStr}${original}\t${escapeTerminal(item.id)}`;
   });

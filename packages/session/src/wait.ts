@@ -1,5 +1,5 @@
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import { restoreEach, waitActionId, type FeedNoticeBlock, type ReplyRoute, type RestoreFailure, type RestoreLog, type SessionEvent, type Wait, type WaitEvent, type WaitNotice, type WaitNoticeBlock, type WaitState, type Waiter } from '@agents-io/protocol';
+import { LISTEN_LIMITS, restoreEach, waitActionId, type FeedNoticeBlock, type ReplyRoute, type RestoreFailure, type RestoreLog, type SessionEvent, type Wait, type WaitEvent, type WaitNotice, type WaitNoticeBlock, type WaitState, type Waiter } from '@agents-io/protocol';
 import type { OwnerFeedGroup } from './identity.js';
 import type { SessionLog } from './log.js';
 import { oneLine, waitNoticeLine } from './wait-line.js';
@@ -26,6 +26,8 @@ export interface WaitDelivery {
   eventId: string;
   event: WaitEvent;
   block: WaitNoticeBlock;
+  /** Only a bound ask may carry an original for a session waiter. Never append this to a general notice. */
+  answer?: { line?: string; body?: string };
   /** The wait ends with it (`done`). */
   final: boolean;
   /** Written to the feed (an event the wait does not ask for only moves the cursor, unless it ends the wait). */
@@ -880,22 +882,23 @@ export class WaitDispatcher {
   }
 
   /** A pulled question can be answered by its recipient without assigning any of its turns to the asker. */
-  answerAsk(id: string, child: string, text: string, eventId: string): boolean {
+  answerAsk(id: string, child: string, line: string, eventId: string, body?: string): boolean {
     this.pumpChild(child);
     const w = this.registry.get(id);
     if (!w?.ask || w.child.sessionKey !== child) return false;
     if (w.state !== 'active') return w.state === 'done' && this.registry.claimed(id, eventId);
-    this.finishAsk(w, { status: 'completed', lastText: this.cut(text) }, eventId);
+    this.finishAsk(w, { status: 'completed', lastText: this.cut(body ? `${line}\n${body}` : line) }, eventId, { line, body });
     return true;
   }
 
   /** An expiry or a close is about the question only. It never borrows the child's current status or output. */
-  private finishAsk(w: Wait, outcome: Pick<WaitNoticeBlock, 'status' | 'error' | 'lastText'>, eventId = `ask:${w.ask!.itemId}`): void {
+  private finishAsk(w: Wait, outcome: Pick<WaitNoticeBlock, 'status' | 'error' | 'lastText'>, eventId = `ask:${w.ask!.itemId}`, answer?: WaitDelivery['answer']): void {
     this.deliver(w, {
       eventId,
       event: 'turn',
       final: true,
       block: { event: 'turn.completed', wait: w.id, child: w.child, ...outcome },
+      ...(answer && 'session' in w.waiter ? { answer } : {}),
     }, this.o.log.head(w.child.sessionKey));
   }
 
@@ -1129,7 +1132,12 @@ export class WaitDispatcher {
               ...(b.end ? { end: b.end } : {}),
               ...(text !== undefined ? { lastText: this.cut(text) } : {}),
             };
-            if (tell({ eventId: `turn:${child}:${b.turnId}`, event: 'turn', block, final: w.until !== 'end' }, e.seq)) return;
+            // The ordinary notice is a short preview. Only the isolated, consumed turn may supply an
+            // original. The full turn stays in the child's log if larger than the reach body limit.
+            const cap = LISTEN_LIMITS.bodyMaxChars;
+            const answer = w.ask && 'session' in w.waiter && text
+              ? { body: text.length > cap ? `${text.slice(0, cap - 1)}…` : text } : undefined;
+            if (tell({ eventId: `turn:${child}:${b.turnId}`, event: 'turn', block, final: w.until !== 'end', ...(answer ? { answer } : {}) }, e.seq)) return;
           }
           safe = e.seq;
           break;
