@@ -1,3 +1,4 @@
+import { forkInput, type BranchSource } from './session-fork.js';
 import { blankSessionKeyField } from './session-key-check.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
@@ -266,6 +267,7 @@ import {
   type SessionConfig,
   type SessionConfigSet,
   type SessionCreateAnswer,
+  type SessionForkArgs,
   type SessionContinueArgs,
   type SessionCreateArgs,
   type KernelSendResult,
@@ -2808,6 +2810,7 @@ export class Gateway {
       sessionFsFind: (q, origin) => gw().sessionFsFindQuery(q, origin) as ReturnType<KernelBackend['sessionFsFind']>,
       closeSession: (key, opts, origin) => gw().closeSession(key, opts, origin) as ReturnType<KernelBackend['closeSession']>,
       adoptSession: (args, origin) => gw().adoptSession(args, origin) as ReturnType<KernelBackend['adoptSession']>,
+      forkSession: (args, origin) => gw().forkSession(args, origin) as ReturnType<KernelBackend['forkSession']>,
       continueSession: (args, origin) => gw().continueSession(args, origin) as ReturnType<KernelBackend['continueSession']>,
       requestsList: async (origin, opts) => gw().requestsList(origin, opts) as Awaited<ReturnType<KernelBackend['requestsList']>>,
       requestsAppointedList: async (origin, query) =>
@@ -10245,6 +10248,61 @@ ${a.summary}` }],
     }
   }
 
+  /** Branching is independent of handover. The source, any child sessions and any role it holds stay live. */
+  async forkSession(args: SessionForkArgs, origin: Origin): Promise<Outcome> {
+    if (this.stopped) return fail('stopped', 'daemon is stopping');
+    const denied = this.requireOwnerOrHost(origin, 'session.fork');
+    if (denied) return denied;
+    const key = args.sessionKey;
+    if (typeof key !== 'string' || !key.trim() || key.startsWith('run:') || typeof args.opId !== 'string' ||
+        !args.opId.trim() || args.opId.length > 256 || !Number.isSafeInteger(args.seq) || args.seq < 1 ||
+        !['edit', 'after'].includes(args.mode) || typeof args.text !== 'string' || !args.text.trim())
+      return refusal('bad_request', 'a branch needs a session, durable message, opId and new prompt');
+    if (!this.isOurSession(key) || !this.sessionExists(key)) return refusal('not_found', 'source session was not found');
+    return this.clientOps.run({ principal: origin.principal?.id ?? 'local', opId: args.opId, frameType: 'session.fork', sessionKey: key }, async () => {
+      const log = this.hub.log;
+      function* prefix() {
+        for (let from = 0; from < args.seq;) {
+          const batch = log.read(key, from, Math.min(500, args.seq - from));
+          if (!batch.length || batch.at(-1)!.seq <= from) break;
+          yield* batch;
+          from = batch.at(-1)!.seq;
+        }
+      }
+      const draft = forkInput(prefix(), args, homedir());
+      if (!draft) return refusal('not_found', 'the selected message is missing or is not a durable prompt or final answer');
+      const place = this.placement(key);
+      const override = this.runOverride(key);
+      const same = !args.harness || args.harness === place.harness?.target || args.harness === place.harness?.instance;
+      const target = place.harness?.target;
+      const listed = this.machineList().find(m => m.name === place.machine)?.instances;
+      const sameInstance = listed?.find(x => x.target === target || x.target === place.harness?.instance);
+      const sameKind = listed?.find(x => x.kind === place.harness?.kind && (!place.harness?.flavor || x.flavor === place.harness.flavor));
+      const harness = args.harness ?? sameInstance?.target ?? sameKind?.target;
+      const provider = args.provider ?? (same ? override.provider : undefined);
+      const model = args.model ?? (same && !args.provider ? override.model : undefined);
+      const effort = args.effort ?? (same && !args.provider && !args.model ? override.effort : undefined);
+      const agent = this.agentOfSession(key);
+      const title = args.title ?? this.index.get(key)?.title;
+      const created = await this.createSession({
+        opId: 'branch:' + createHash('sha256').update(JSON.stringify([key, args.opId])).digest('hex'),
+        machine: place.machine,
+        ...(agent !== undefined ? { agent } : {}),
+        ...(place.cwd ? { cwd: place.cwd } : {}),
+        ...(harness ? { harness } : {}),
+        ...(model ? { model } : {}),
+        ...(provider ? { provider } : {}),
+        ...(effort ? { effort } : {}),
+        ...(title ? { title: title.slice(0, 200) } : {}),
+        pane: args.pane ?? (place.hosting === 'pane' || place.hosting === 'terminal'),
+        input: { content: draft.content },
+      }, origin, { branch: draft.source });
+      if (!created.ok) return created;
+      return { ok: true, value: { ...(created.value as SessionCreateAnswer), from: key, seq: args.seq, mode: args.mode,
+        turns: draft.source.branchTurns, shortened: draft.source.branchShortened, attachments: draft.content.length - 1 } };
+    });
+  }
+
   /**
    * `sessions.continue` (feature `session.continue`): continue a session's work on a new session, on another harness,
    * provider or model, on the same machine and in the same directory (a harness of another kind cannot take its
@@ -17536,7 +17594,7 @@ ${a.summary}` }],
   createSession(
     args: SessionCreateArgs & { opId: string },
     origin: Origin,
-    opts?: { onSessionReady?: (sessionKey: string) => void },
+    opts?: { onSessionReady?: (sessionKey: string) => void; branch?: BranchSource },
   ): Promise<Outcome> {
     if (this.stopped) return Promise.resolve(fail('stopped', 'daemon is stopping'));
     const blank = blankSessionKeyField(args, 'session.create');
@@ -17549,7 +17607,7 @@ ${a.summary}` }],
     args: SessionCreateArgs & { opId: string },
     origin: Origin,
     principal: string,
-    opts?: { onSessionReady?: (sessionKey: string) => void },
+    opts?: { onSessionReady?: (sessionKey: string) => void; branch?: BranchSource },
   ): Promise<Outcome> {
     // A key the caller names: any key `session.prepare`, an input or `lanes.open` may open, so every caller that may create may name it; never a task run's.
     const named = args.sessionKey;
@@ -17682,7 +17740,7 @@ ${a.summary}` }],
     let input: SessionCreateAnswer['input'];
     if (args.input) {
       const inputId = createdInputId(sessionKey);
-      const r = await this.command({ type: 'input', sessionKey, input: { inputId, content: args.input.content }, mode: 'queue' }, origin);
+      const r = await this.command({ type: 'input', sessionKey, input: { inputId, content: args.input.content, ...(opts?.branch ? { channelContext: { ...opts.branch } } : {}) }, mode: 'queue' }, origin);
       input = r.ok ? (r.value as { inputId: string; disposition: string }) : { inputId, disposition: 'rejected', error: { code: r.code, message: r.message } };
     }
     // Feature `session.pane`: said only to a create that declared `session.pane` or passed `pane`.

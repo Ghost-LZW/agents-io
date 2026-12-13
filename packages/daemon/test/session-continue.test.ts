@@ -122,3 +122,45 @@ describe('session.continue', () => {
     expect(w.gw.sessionConfig('s')).not.toHaveProperty('provider');
   });
 });
+
+it('forks precisely at a message, keeps later text out and leaves the source role, child and log intact', async () => {
+  const w = await daemon({ raw: raw(), script });
+  const owner = await w.client();
+  const sessionKey = 's:source';
+  await owner.createSession({ sessionKey });
+  const events = () => w.gw.hub.log.read(sessionKey, 0);
+  for (const [i, text] of ['earlier goal', 'rewrite this part', 'future detail'].entries()) {
+    await owner.input(sessionKey, text);
+    await until(() => events().filter(e => e.body.t === 'turn.completed').length === i + 1);
+  }
+  await owner.createSession({ sessionKey: 's:child', dispatchedBy: sessionKey });
+  await owner.setSessionRole(sessionKey, 'release coordinator');
+  await until(() => events().filter(e => e.body.t === 'turn.completed').length >= 4);
+  const prior = events();
+  const answer = prior.find(e => e.body.t === 'text.snapshot' && e.body.final)!;
+  const prompt = prior.filter(e => e.body.t === 'input.admitted')[1]!;
+  const args = { sessionKey, opId: 'branch-1', seq: answer.seq, mode: 'after' as const, text: 'ask a different question', harness: 'cx', model: 'id:gpt-x' };
+  const stranger: Origin = { kind: 'peer', principal: { id: 'external:someone', labels: ['external'] }, evidence: 'shared_secret' };
+  expect(await w.gw.forkSession(args, stranger)).toMatchObject({ ok: false, code: 'forbidden' });
+  expect(await w.gw.forkSession({ ...args, opId: 'no', seq: 99999 }, ownerOf(w))).toMatchObject({ ok: false, code: 'not_found' });
+  const result = await w.gw.forkSession(args, ownerOf(w));
+  expect(result).toMatchObject({ ok: true, value: { from: sessionKey, seq: answer.seq, turns: 1, shortened: false } });
+  const to = (result as { value: { sessionKey: string } }).value.sessionKey;
+  await until(() => w.gw.hub.log.read(to, 0).some(e => e.body.t === 'turn.completed'));
+  expect(w.gw.placement(to)).toMatchObject({ harness: { kind: 'codex' }, model: 'gpt-x' });
+  expect(firstInput(w, to)).toContain('echo: earlier goal');
+  expect(firstInput(w, to)).toContain('ask a different question');
+  expect(firstInput(w, to)).not.toMatch(/rewrite this part|future detail/);
+  expect(await w.gw.forkSession(args, ownerOf(w))).toEqual({ ...result, replayed: true });
+  const edit = await w.gw.forkSession({ sessionKey, opId: 'edit-1', mode: 'edit', seq: prompt.seq, text: 'replacement' }, ownerOf(w));
+  expect(edit).toMatchObject({ ok: true, value: { mode: 'edit', turns: 1 } });
+  const other = (edit as { value: { sessionKey: string } }).value.sessionKey;
+  const input = w.gw.hub.log.read(other, 0).find(e => e.body.t === 'input.admitted');
+  expect(input?.body).toMatchObject({ input: { channelContext: { branchSession: sessionKey, branchSeq: prompt.seq, branchMode: 'edit' } } });
+  expect(firstInput(w, other)).toContain('replacement');
+  expect(firstInput(w, other)).not.toMatch(/rewrite this part|future detail/);
+  expect(w.gw.roleHolder('release coordinator')).toBe(sessionKey);
+  expect(w.gw.resolveSessionUpstream('s:child')).toMatchObject({ sessionKey });
+  expect(w.gw.index.archivedAt(sessionKey)).toBeUndefined();
+  expect(events()).toEqual(prior);
+});

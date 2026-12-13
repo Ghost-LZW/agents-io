@@ -1179,6 +1179,7 @@ export const FEATURES = [
   'session.running',
   'session.adopt',
   'session.continue',
+  'session.fork',
   'session.history',
   'session.rename',
   'session.role',

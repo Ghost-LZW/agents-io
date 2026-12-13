@@ -348,6 +348,25 @@ const SessionCreateFields = {
   callerWaits: Type.Optional(Type.Boolean()),
 };
 
+/** Module sessions.fork: begin a separate conversation before a prompt or after an answer. */
+export interface SessionForkArgs {
+  sessionKey: string;
+  opId: string;
+  seq: number;
+  mode: 'edit' | 'after';
+  text: string;
+  attachments?: boolean;
+  harness?: string;
+  provider?: string;
+  model?: string;
+  effort?: string;
+  pane?: boolean;
+  title?: string;
+}
+export type SessionForkAnswer = SessionCreateAnswer & {
+  from: string; seq: number; mode: 'edit' | 'after'; turns: number; shortened: boolean; attachments: number;
+};
+
 /** `session.continue`'s arguments (`KernelContext.sessions.continue`, feature `session.continue`). */
 export const SessionContinueArgs = Type.Object({
   sessionKey: Type.String({ minLength: 1 }),
