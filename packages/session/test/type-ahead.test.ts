@@ -1,7 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { BodyOf, HarnessAvailability, HarnessOpenArgs, InputRecord, RunSpec, SessionEvent } from '@agents-io/protocol';
 import { Hub, Lane, MemorySessionLog } from '../src/index.js';
-import { ManualHarness, ManualSession, bodies, draft, input, policy, setup, until } from './helpers.js';
+import { ManualHarness, ManualSession, bodies, draft, input, origin, policy, setup, until } from './helpers.js';
 
 /*
  * IN-11: a terminal that takes a message typed while the agent works (`ObserveDeclaration.typeAhead`,
@@ -202,6 +202,179 @@ class AwayPaneHarness extends PaneHarness {
     return this.availability;
   }
 }
+
+async function workingCodex() {
+  const harness = new AwayPaneHarness();
+  const plan = vi.fn(async (): Promise<RunSpec> => ({ harness: 'codex', model: 'test' }));
+  const env = setup({ harness, observable: true, policy: policy({ plan }) });
+  const { lane, hub } = env;
+  const observe = { ...decl(true), origin: 'pane', pane: { mux: 'herdr', id: 'w1:p9' } };
+  hub.append('s1', draft({ t: 'session.bound', nativeId: 'm_x/codex', observe }));
+  const send = (record: InputRecord, mode: 'queue' | 'steer' = 'queue', expectedTurnId?: string) =>
+    lane.command({ type: 'input', sessionKey: 's1', input: record, mode, expectedTurnId });
+  await send(input('work', { id: 'first' }));
+  const session = harness.session!;
+  const running = session.starts[0]!.turnId;
+  session.push({ t: 'input.consumed', inputIds: ['first'], turnId: running }, { turnId: running });
+  await until(() => bodies(env.events(), 'input.consumed').length === 1);
+  const held = (id: string): InputRecord => ({ ...input(id, { id }), waitForTurn: true });
+  const selected = held('selected');
+  selected.content.push({ type: 'image', mime: 'image/png', ref: 'blob:original' });
+  await send(held('before'));
+  await send(selected);
+  await send(held('after'));
+  const promote = (id = 'selected') => lane.steerQueued(id, async () => true);
+  const withdraw = (id = 'selected') => lane.take(record => record.inputId === id, 'withdrawn');
+  const restore = async () => {
+    const replay = new Hub(new MemorySessionLog());
+    for (const event of env.events()) replay.append('s1', event);
+    return new Lane({ sessionKey: 's1', harness: new PaneHarness(), hub: replay, policy: policy(), observable: true }).restoreQueued();
+  };
+  return { ...env, harness, session, running, plan, send, held, selected, promote, withdraw, restore };
+}
+
+describe('Send now into a working Codex pane #IN-11', () => {
+  it('dispatches just the selection once, removes it before receipt and accepts a late receipt', async () => {
+    const { lane, hub, session, promote, withdraw, restore, events, running, selected } = await workingCodex();
+    expect(await Promise.all([promote(), promote(), withdraw()])).toEqual(['steered', 'not_queued', []]);
+    expect(session.starts).toHaveLength(2);
+    expect(session.starts[1]!.inputs).toEqual([selected]);
+    expect(session.interrupts).toEqual([]);
+    expect(admitted(events(), 'selected')).toMatchObject({ disposition: 'steer', promoted: true, input: selected });
+    expect(lane.queued()).toEqual(['before', 'after']);
+    expect(hub.snapshot('s1').attention?.reasons).toContainEqual(expect.objectContaining({ kind: 'queued', inputIds: ['before', 'after'] }));
+    expect(await restore()).toEqual(['before', 'after']);
+    expect(await promote('after')).toBe('queued');
+    expect(bodies(events(), 'input.consumed')).toHaveLength(1);
+    session.complete(running, []);
+    session.complete(session.starts[1]!.turnId, ['selected']);
+    await until(() => session.starts.length === 3);
+    expect(bodies(events(), 'input.consumed').at(-1)).toMatchObject({ inputIds: ['selected'], turnId: running });
+    expect(session.starts[2]!.inputs.map(record => record.inputId)).toEqual(['before', 'after']);
+  });
+
+  it('lets a new steer pass only explicit holds, never an automatic predecessor', async () => {
+    const { lane, send, session, events } = await workingCodex();
+    expect(await send(input('now', { id: 'now' }), 'steer')).toMatchObject({ disposition: 'steer' });
+    session.complete(session.starts[1]!.turnId, ['now']);
+    await until(() => bodies(events(), 'input.consumed').length === 2);
+    await send(input('ordinary', { id: 'ordinary' }));
+    await send(input('last', { id: 'last' }), 'steer');
+    expect(lane.queued()).toEqual(['before', 'selected', 'after', 'ordinary', 'last']);
+    expect(session.starts).toHaveLength(2);
+  });
+
+  it('restores the exact held entry between surviving neighbors after a pretyping refusal', async () => {
+    const { lane, hub, promote, session, restore, selected, events, withdraw } = await workingCodex();
+    expect(await promote()).toBe('steered');
+    const turnId = session.starts[1]!.turnId;
+    session.push({ t: 'turn.completed', turnId, status: 'failed', error: refusal }, { turnId });
+    await until(() => lane.queued().length === 3);
+    expect(lane.queued()).toEqual(['before', 'selected', 'after']);
+    expect(hub.snapshot('s1').queued).toEqual(lane.queued());
+    expect(hub.snapshot('s1').attention?.reasons).toContainEqual(expect.objectContaining({ kind: 'queued', inputIds: lane.queued() }));
+    expect(await restore()).toEqual(lane.queued());
+    expect(admitted(events(), 'selected')).toMatchObject({ disposition: 'queued', input: selected });
+    expect(await promote()).toBe('queued');
+    expect(await Promise.all([withdraw(), promote()])).toEqual([[selected], 'not_queued']);
+    expect(session.starts).toHaveLength(2);
+  });
+
+  it('never resends at a turn boundary even if the new prompt lacks consumption', async () => {
+    const { lane, promote, session, running, events } = await workingCodex();
+    expect(await promote()).toBe('steered');
+    const turnId = session.starts[1]!.turnId;
+    session.complete(running, []);
+    session.push({ t: 'turn.started', turnId, inputIds: [], replyRoute: null, initiator: 'host', nativeTurnId: 'next' }, { turnId });
+    session.complete(turnId, []);
+    await until(() => session.starts.length === 3);
+    expect(bodies(events(), 'input.rejected')).toMatchObject([{ inputIds: ['selected'] }]);
+    expect(session.starts[2]!.inputs.map(record => record.inputId)).toEqual(['before', 'after']);
+    expect(lane.queued()).toEqual([]);
+  });
+
+  it('does not resurrect a refused promotion after Stop clears the queue', async () => {
+    const { lane, promote, session, events } = await workingCodex();
+    expect(await promote()).toBe('steered');
+    await lane.command({ type: 'interrupt', sessionKey: 's1', origin: origin('fake:alice'), cancelQueue: true });
+    const turnId = session.starts[1]!.turnId;
+    session.push({ t: 'turn.completed', turnId, status: 'failed', error: refusal }, { turnId });
+    await until(() => bodies(events(), 'input.cancelled').length === 2);
+    expect(lane.queued()).toEqual([]);
+    expect(session.starts).toHaveLength(2);
+  });
+
+  it('refuses both operations at a pending approval', async () => {
+    const { hub, promote, send, session, running } = await workingCodex();
+    session.push({ t: 'request.opened', requestId: 'approval', kind: 'tool_approval', title: 'Test', allowedDecisions: ['allow_once', 'deny'] } as never, { turnId: running });
+    await until(() => hub.snapshot('s1').pendingRequests.length === 1);
+    expect(await promote()).toBe('queued');
+    expect(await send(input('wait'), 'steer')).toMatchObject({ disposition: 'queued' });
+    expect(session.starts).toHaveLength(1);
+  });
+
+  it('does not fall through to automatic typing when the last hold disappears before a stale steer', async () => {
+    const { lane, session, send } = await workingCodex();
+    await lane.take(() => true, 'withdrawn');
+    expect(await send(input('stale'), 'steer', 'old')).toMatchObject({ disposition: 'queued' });
+    expect(session.starts).toHaveLength(1);
+  });
+
+  it('does not retry a lost dispatch response or invent consumption', async () => {
+    const { lane, promote, session, restore, events } = await workingCodex();
+    vi.spyOn(session, 'startTurn').mockRejectedValueOnce(new Error('lost response'));
+    expect(await promote()).toBe('not_queued');
+    expect(lane.queued()).toEqual(['before', 'after']);
+    expect(await restore()).toEqual(lane.queued());
+    expect(bodies(events(), 'input.consumed')).toHaveLength(1);
+    expect(bodies(events(), 'input.rejected')).toMatchObject([{ inputIds: ['selected'] }]);
+  });
+
+  it('ignores another id and rejects an ambiguous delivery without replaying it', async () => {
+    const { lane, promote, session, restore, events } = await workingCodex();
+    expect(await promote()).toBe('steered');
+    const turnId = session.starts[1]!.turnId;
+    session.push({ t: 'input.consumed', turnId, inputIds: ['before'] }, { turnId });
+    session.push({ t: 'turn.completed', turnId, status: 'ambiguous', error: { code: 'delivery_unconfirmed', retryable: false } }, { turnId });
+    await until(() => bodies(events(), 'input.rejected').length === 1);
+    expect(bodies(events(), 'input.consumed')).toHaveLength(1);
+    expect(await restore()).toEqual(['before', 'after']);
+    expect(lane.queued()).toEqual(['before', 'after']);
+    expect(session.starts).toHaveLength(2);
+  });
+
+  it('keeps position when a predecessor is withdrawn and a new message arrives during dispatch', async () => {
+    const { lane, hub, promote, session, withdraw, send, held } = await workingCodex();
+    expect(await promote()).toBe('steered');
+    await withdraw('before');
+    await send(held('tail'));
+    const turnId = session.starts[1]!.turnId;
+    session.push({ t: 'turn.completed', turnId, status: 'failed', error: refusal }, { turnId });
+    await until(() => lane.queued().length === 3);
+    expect(lane.queued()).toEqual(['selected', 'after', 'tail']);
+    expect(hub.snapshot('s1').queued).toEqual(lane.queued());
+  });
+
+  it('checks authorization, owner, commands, availability, profile, stale turn and Stop', async () => {
+    const { lane, session, harness, send, promote, held, plan, running } = await workingCodex();
+    expect(await lane.steerQueued('selected', async () => false)).toBe('not_queued');
+    harness.set('away', true);
+    expect(await promote()).toBe('queued');
+    harness.set('ready', true);
+    plan.mockResolvedValueOnce({ harness: 'codex', model: 'test', profile: 'different' });
+    expect(await promote()).toBe('queued');
+    expect(await send(input('stale'), 'steer', 'old')).toMatchObject({ disposition: 'queued' });
+    await send({ ...held('command'), channelContext: { nativeCommand: true } });
+    await send(held('/compact'));
+    await send({ ...held('other'), origin: origin('fake:bob') });
+    await send({ ...held('different'), origin: { ...origin('fake:alice'), via: 'other' } });
+    for (const id of ['other', 'command', '/compact', 'different']) expect(await promote(id)).toBe('queued');
+    await lane.command({ type: 'interrupt', sessionKey: 's1', origin: origin('fake:alice') });
+    expect(await promote()).toBe('queued');
+    expect(session.interrupts).toEqual([running]);
+    expect(session.starts).toHaveLength(1);
+  });
+});
 
 it('explicit waits survive mixed ready batches, duplicate submissions and reopen #IN-11', async () => {
   const harness = new AwayPaneHarness();

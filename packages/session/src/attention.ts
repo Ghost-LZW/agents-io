@@ -107,7 +107,7 @@ function dropInputs(p: Parts, ids: readonly string[]): void {
  * `state` follows from the reasons (a request > `working` > `blocked` (`needs_you`) > `failed` > `idle`); `since` is the
  * `ts` of the event that moved it to its `state`; `seq` the seq of the event that last changed it.
  */
-export function foldAttention(a: Attention, e: Pick<SessionEvent, 'seq' | 'ts' | 'body' | 'visibility'> & { turnId?: string; parentItemId?: string }): Attention {
+export function foldAttention(a: Attention, e: Pick<SessionEvent, 'seq' | 'ts' | 'body' | 'visibility'> & { turnId?: string; parentItemId?: string }, reinsert?: number): Attention {
   const b = e.body;
   // Every event of the log comes through here (deltas too): the others are done with at once.
   if (!FOLDED.has(b.t)) return a;
@@ -129,15 +129,18 @@ export function foldAttention(a: Attention, e: Pick<SessionEvent, 'seq' | 'ts' |
       if (b.state === 'stalled') p.stalled ??= { kind: 'stalled', since: e.ts };
       else delete p.stalled;
       break;
-    case 'input.admitted':
+    case 'input.admitted': {
       if (b.disposition === 'steer' && b.promoted) {
         dropInputs(p, [b.inputId]);
         break;
       }
       if (b.disposition !== 'new_turn' && b.disposition !== 'queued') return a;
       if (p.queued?.inputIds.includes(b.inputId)) return a;
-      p.queued = p.queued ? { ...p.queued, inputIds: [...p.queued.inputIds, b.inputId] } : { kind: 'queued', inputIds: [b.inputId], since: e.ts };
+      const inputIds = [...(p.queued?.inputIds ?? [])];
+      inputIds.splice(reinsert ?? inputIds.length, 0, b.inputId);
+      p.queued = { kind: 'queued', inputIds, since: p.queued?.since ?? e.ts };
       break;
+    }
     case 'input.consumed':
     case 'input.cancelled':
     case 'input.rejected':

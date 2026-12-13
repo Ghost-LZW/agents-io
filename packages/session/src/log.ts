@@ -251,6 +251,7 @@ export interface SessionSnapshot {
   /** Inputs admitted but not yet started, consumed, cancelled or rejected. */
   queued: string[];
   steering?: string[];
+  panePromotion?: { inputId: string; position: number };
   /**
    * What is pending now (`foldAttention`, INVARIANTS LN-11); never changed in place, only replaced.
    * Every snapshot of a `BaseSessionLog` has it; a log of another make may leave it out.
@@ -291,7 +292,8 @@ export function foldSnapshot(s: SessionSnapshot, e: SessionEvent): void {
   const otherTurn = s.turn && s.state !== 'idle' && turnId !== undefined && turnId !== s.turn.turnId;
   const historical = otherTurn && (starting || b.t === 'session.state' || b.t === 'item.completed' || (SHOWN.has(b.t) && b.t !== 'request.opened'));
   // First, from the snapshot as it was (one stored before snapshots had it: from what it shows).
-  if (!historical) s.attention = foldAttention(s.attention ?? attentionFromSnapshot(s), e);
+  const reinsert = b.t === 'input.admitted' && b.disposition === 'queued' && s.panePromotion?.inputId === b.inputId ? s.panePromotion.position : undefined;
+  if (!historical) s.attention = foldAttention(s.attention ?? attentionFromSnapshot(s), e, reinsert);
   if (!isEphemeral(e)) s.seq = e.seq;
   if (e.harness) s.harness = e.harness;
   if (e.generation) s.generation = e.generation;
@@ -304,6 +306,10 @@ export function foldSnapshot(s: SessionSnapshot, e: SessionEvent): void {
   };
   const drop = (ids: string[]) => {
     release(ids);
+    if (s.panePromotion) {
+      if (ids.includes(s.panePromotion.inputId)) delete s.panePromotion;
+      else s.panePromotion.position -= s.queued.slice(0, s.panePromotion.position).filter(id => ids.includes(id)).length;
+    }
     s.queued = s.queued.filter((id) => !ids.includes(id));
   };
   switch (b.t) {
@@ -318,8 +324,13 @@ export function foldSnapshot(s: SessionSnapshot, e: SessionEvent): void {
       }
       break;
     case 'input.admitted':
-      if (b.disposition === 'steer' && b.promoted) drop([b.inputId]);
-      if ((b.disposition === 'queued' || b.disposition === 'new_turn') && !s.queued.includes(b.inputId)) s.queued.push(b.inputId);
+      if (b.disposition === 'steer' && b.promoted) {
+        const position = s.steering?.includes(b.inputId) ? -1 : s.queued.indexOf(b.inputId);
+        drop([b.inputId]);
+        if (position >= 0) s.panePromotion = { inputId: b.inputId, position };
+      }
+      if (reinsert !== undefined) delete s.panePromotion;
+      if ((b.disposition === 'queued' || b.disposition === 'new_turn') && !s.queued.includes(b.inputId)) s.queued.splice(reinsert ?? s.queued.length, 0, b.inputId);
       break;
     case 'input.consumed':
     case 'input.cancelled':
@@ -636,7 +647,9 @@ export abstract class BaseSessionLog implements SessionLog {
   }
 
   snapshot(sessionKey: string): SessionSnapshot {
-    return structuredClone(this.metaOf(sessionKey).fold);
+    const snapshot = structuredClone(this.metaOf(sessionKey).fold);
+    delete snapshot.panePromotion;
+    return snapshot;
   }
 
   attention(sessionKey: string): Attention {

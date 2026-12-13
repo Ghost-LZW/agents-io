@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import {
   shownRun,
   STEER_RESULTS,
@@ -577,6 +578,12 @@ interface Queued {
   at?: number;
 }
 
+interface PaneSteer {
+  selected?: Queued;
+  preceding: Set<Queued>;
+  cancelled?: boolean;
+}
+
 /** A context-only input recorded but not yet handed to a turn. */
 interface PendingContext {
   /** Latest revision. */
@@ -790,6 +797,7 @@ function batchKey(i: InputRecord): string | null {
  * the next turn), so the harness reads nothing but the command.
  */
 const isNativeCommand = (i: InputRecord) => i.channelContext.nativeCommand === true;
+const paneCommand = (record: InputRecord) => isNativeCommand(record) || record.content.some(block => block.type === 'text' && block.text.trimStart().startsWith('/'));
 
 const sameRoute = (a: ReplyRoute | null, b: ReplyRoute | null) =>
   (a === null && b === null) || (a !== null && b !== null && routeKey(a) === routeKey(b));
@@ -943,7 +951,7 @@ export class Lane {
    * IN-11), dispatched under its own id while `into` runs, not yet settled by the harness. `late`:
    * not settled within `blockedRetryMs`; the queue no longer waits for it.
    */
-  private ahead: { id: string; inputs: InputRecord[]; into: string; run: RunSpec; consumed: boolean; late: boolean; timer: ReturnType<typeof setTimeout> } | undefined;
+  private ahead: { id: string; inputs: InputRecord[]; into: string; run: RunSpec; consumed: boolean; late: boolean; timer: ReturnType<typeof setTimeout>; steer?: PaneSteer } | undefined;
   /** The terminal refused the last message typed while it worked: none is typed again until a request is answered or the agent is idle. */
   private aheadHeld = false;
   /** Wakes the pump when the oldest input queued while away expires. */
@@ -1367,21 +1375,31 @@ export class Lane {
     const selected = this.queue.find((entry) => entry.input.inputId === inputId);
     return this.serial(async () => {
       if (!selected || !this.queue.includes(selected) || (await authorize(selected.input)) !== true) return 'not_queued';
-      if (!turn || this.turn !== turn || !this.canPromote(turn, selected.input)) return 'queued';
+      if (!turn || this.turn !== turn || !this.canPromote(turn, selected.input, selected)) return 'queued';
       const result = await this.trySteer(selected.input, turn.turnId, undefined, selected);
       if (typeof result === 'object' && result.ok) return 'steered';
       return this.queue.includes(selected) ? 'queued' : 'not_queued';
     });
   }
 
-  private canPromote(turn: ActiveTurn, input: InputRecord): boolean {
+  private canPromote(turn: ActiveTurn, input: InputRecord, selected?: Queued): boolean {
     const snapshot = this.o.hub.snapshot(this.sessionKey);
+    if (selected && (!this.queue.includes(selected) || !snapshot.queued.includes(input.inputId) || snapshot.steering?.includes(input.inputId))) return false;
+    const observe = this.observeDeclaration();
+    if (observe?.input === 'pane') {
+      if (!this.typesAhead() || !this.harnessOpen() || !observe.pane || observe.starting || observe.sessionKind || observe.fidelity !== 'transcript') return false;
+      if (!turn.run || turn.foreignConsumed || !turn.owner || turn.owner !== principalId(input) || snapshot.turn?.owner !== turn.owner) return false;
+      const sender = input.origin;
+      if (paneCommand(input) || !turn.inputs.every(({ origin, inputId }) => turn.consumed.has(inputId)
+        && origin.principal?.id === turn.owner && origin.kind === sender.kind && origin.via === sender.via
+        && origin.adapter === sender.adapter && isDeepStrictEqual(origin.by, sender.by))) return false;
+      if (turn.inputs.some(paneCommand) || (!selected && !this.queue.every(entry => entry.input.waitForTurn && !paneCommand(entry.input)))) return false;
+    } else if (!selected || typeof this.session?.steerQueued !== 'function') return false;
     return !this.closed && !this.detached && !this.requests.size && !this.blockedHold && !this.ahead && !this.aheadHeld
       && !turn.starting && !turn.interruptRequested && turn.stopBy === undefined && !turn.parkReason && !turn.unstarted && !turn.adopted
       && !isNativeCommand(input) && !turn.inputs.some(isNativeCommand) && !this.readOnlyRefusal()
-      && this.availabilityOf(this.adapter)?.state() !== 'away' && typeof this.session?.steerQueued === 'function'
-      && snapshot.turn?.turnId === turn.turnId && snapshot.state === 'running' && !snapshot.pendingRequests.length
-      && snapshot.queued.includes(input.inputId) && !snapshot.steering?.includes(input.inputId);
+      && this.availabilityOf(this.adapter)?.state() !== 'away'
+      && snapshot.turn?.turnId === turn.turnId && snapshot.state === 'running' && !snapshot.pendingRequests.length;
   }
 
   /**
@@ -2329,7 +2347,7 @@ export class Lane {
   private async enqueue(input: InputRecord, decided?: CommandHooks['decided'], hint?: QueuedWhy): Promise<CommandResult> {
     // A terminal that takes input while it works (IN-11): typed at once, into the turn that runs there.
     let typed: boolean | undefined;
-    if (this.turn && this.queue.length === 0 && this.canTypeAhead([input])) {
+    if (this.turn && this.queue.length === 0 && (hint === undefined || hint === 'asked') && this.canTypeAhead([input])) {
       const r = await this.typeAhead([input], decided);
       if (r) return r;
       typed = false;
@@ -2387,11 +2405,11 @@ export class Lane {
    * it works, the turn is under way (not starting, stopping or parked), nothing is in flight or held
    * from an earlier try, its machine is there, and they are messages (a command waits for the turn's end).
    */
-  private canTypeAhead(inputs: InputRecord[]): boolean {
+  private canTypeAhead(inputs: InputRecord[], selected?: Queued): boolean {
     const t = this.turn;
     if (!t || t.starting || t.interruptRequested || t.parkReason || !this.session || this.closed || this.detached) return false;
     if (this.ahead || this.aheadHeld || this.blockedHold || !this.typesAhead()) return false;
-    if (inputs.some((record) => record.waitForTurn || isNativeCommand(record))) return false;
+    if (inputs.some((record) => (record.waitForTurn && record !== selected?.input) || isNativeCommand(record))) return false;
     const av = this.availabilityOf(this.adapter);
     return !(av && av.state() === 'away');
   }
@@ -2404,8 +2422,10 @@ export class Lane {
    * (IN-10). `requeued`: they come from the head of the queue (admitted `queued` before). Undefined: not
    * typed (the policy would run them under another profile, or failed): they are queued as before.
    */
-  private async typeAhead(inputs: InputRecord[], decided?: CommandHooks['decided']): Promise<CommandResult | undefined> {
+  private async typeAhead(inputs: InputRecord[], decided?: CommandHooks['decided'], steer?: PaneSteer): Promise<CommandResult | undefined> {
     const t = this.turn!;
+    const [first, ...rest] = inputs;
+    const selected = steer?.selected;
     const previous = t.run ?? this.lastRun;
     let run: RunSpec;
     try {
@@ -2415,28 +2435,27 @@ export class Lane {
     }
     // Permissions are never borrowed: a message the policy would run otherwise waits for a turn of its own.
     if (previous && run.profile !== previous.profile) return undefined;
-    if (this.turn !== t || !this.canTypeAhead(inputs)) return undefined;
+    if (this.turn !== t || !this.canTypeAhead(inputs, selected)) return undefined;
+    if (steer && (run.harness !== previous?.harness || !this.canPromote(t, first!, selected))) return undefined;
     const id = this.newId('turn');
+    const admit = () => this.decide({ turnId: t.turnId, body: { t: 'input.admitted', inputId: first!.inputId, disposition: 'steer', ...(selected ? { promoted: true } : {}), ...pid(first!), input: first! } }, { ok: true, disposition: 'steer' }, decided);
+    if (selected) {
+      admit();
+      this.queue.splice(this.queue.indexOf(selected), 1);
+    } else this.admitting(first!, admit);
     const timer = setTimeout(() => void this.serial(() => this.aheadLate(id)).catch(() => undefined), this.o.blockedRetryMs ?? BLOCKED_RETRY_MS);
     timer.unref?.();
-    this.ahead = { id, inputs, into: t.turnId, run, consumed: false, late: false, timer };
+    this.ahead = { id, inputs, into: t.turnId, run, consumed: false, late: false, timer, steer };
     (t.typedAhead ??= []).push(...inputs);
-    const [first, ...rest] = inputs;
-    this.admitting(first!, () => this.decide({ turnId: t.turnId, body: { t: 'input.admitted', inputId: first!.inputId, disposition: 'steer', ...pid(first!), input: first! } }, { ok: true, disposition: 'steer' }, decided));
     for (const i of rest) this.emit({ turnId: t.turnId, body: { t: 'input.admitted', inputId: i.inputId, disposition: 'steer', ...pid(i), input: i } });
-    for (const i of inputs) {
-      const extra = i.replyRoute;
-      if (extra && !sameRoute(extra, t.replyRoute) && !t.deliveries.some((d) => sameRoute(d, extra))) {
-        t.deliveries.push(extra);
-        this.emit({ turnId: t.turnId, body: { t: 'turn.delivery_added', turnId: t.turnId, route: extra, reason: 'steer', ...this.addedChecked(t, extra) } });
-      }
-    }
+    if (!steer) for (const record of inputs) this.addSteerRoute(t, record);
     try {
       await this.session!.startTurn(id, inputs, run);
     } catch (err) {
       // Refused before anything was typed, said at once: as when it comes on the stream.
       const code = (err as { code?: unknown } | null)?.code;
       this.settleAhead({ t: 'turn.completed', turnId: id, status: 'failed', error: { code: typeof code === 'string' ? code : 'start_failed', retryable: (err as { retryable?: unknown } | null)?.retryable !== false, message: errMsg(err) } });
+      if (selected) return undefined;
     }
     return { ok: true, disposition: 'steer' };
   }
@@ -2469,6 +2488,10 @@ export class Lane {
     const b = e.body;
     switch (b.t) {
       case 'input.consumed':
+        if (a.steer) {
+          if (a.consumed || b.inputIds.length !== 1 || b.inputIds[0] !== a.inputs[0]!.inputId) return;
+          if (this.turn?.turnId === a.into) this.addSteerRoute(this.turn, a.inputs[0]!);
+        }
         a.consumed = true;
         this.emitHarness(e, gen, { turnId: a.into, body: { ...b, turnId: a.into } });
         return;
@@ -2490,6 +2513,7 @@ export class Lane {
             interruptRequested: false,
             deliveries: [],
             consumed: new Set(),
+            ...(a.steer ? { promotions: new Map([[first.inputId, 'confirmed' as const]]) } : {}),
             foreignConsumed: false,
             context: [],
           };
@@ -2500,7 +2524,7 @@ export class Lane {
       case 'turn.completed':
         this.settleAhead(b);
         if (!this.turn) return this.pump();
-        return b.status === 'completed' ? this.typeAheadQueued() : undefined;
+        return b.status === 'completed' && !a.steer?.selected ? this.typeAheadQueued() : undefined;
       default:
         // Its notice (where the terminal took it), anything else it says: the running turn's.
         if (e.turnId === a.id) this.emitHarness(e, gen, { turnId: a.into });
@@ -2524,18 +2548,24 @@ export class Lane {
     const a = this.ahead;
     if (!a || a.id !== b.turnId) return;
     this.clearAhead();
-    if (a.consumed || b.status === 'completed') return;
-    if (b.status === 'failed' && b.error?.retryable === true && !this.closed) {
+    if (a.consumed || (b.status === 'completed' && !a.steer)) return;
+    const refused = b.error?.retryable === true && (!a.steer || b.error.code === AGENT_BLOCKED);
+    if (b.status === 'failed' && !this.closed && (refused || (a.steer && b.error?.code === 'input_too_long'))) {
       // Refused before anything was typed: not the running turn's after all.
       const t = this.turn;
       if (t?.turnId === a.into && t.typedAhead) t.typedAhead = t.typedAhead.filter((i) => !a.inputs.includes(i));
+      if (a.steer?.cancelled) {
+        this.emit({ body: { t: 'input.cancelled', inputIds: a.inputs.map(record => record.inputId), reason: 'interrupt' } });
+        return;
+      }
       this.aheadHeld = true;
       const now = Date.now();
-      this.queue.unshift(...a.inputs.map((input) => ({ input, attempts: 0, at: now })));
+      const position = a.steer ? this.queue.findLastIndex(entry => a.steer!.preceding.has(entry)) + 1 : 0;
+      this.queue.splice(position, 0, ...(a.steer?.selected ? [a.steer.selected] : a.inputs.map((input) => ({ input, attempts: 0, at: now }))));
       for (const i of a.inputs) this.emit({ body: { t: 'input.admitted', inputId: i.inputId, disposition: 'queued', ...pid(i), input: i, queuedWhy: 'blocked' } });
       return;
     }
-    const reason = b.error ? `${b.error.code}: ${b.error.message ?? b.status}` : b.status;
+    const reason = b.error ? `${b.error.code}: ${b.error.message ?? b.status}` : b.status === 'completed' ? 'not_consumed' : b.status;
     for (const g of byRoute(a.inputs)) this.emit({ body: { t: 'input.rejected', inputIds: g.ids, reason, ...(g.route ? { replyRoute: g.route } : {}) } });
   }
 
@@ -2551,8 +2581,12 @@ export class Lane {
       return STEER_DEGRADED[why] ?? 'other';
     };
     if (!t) return undefined;
-    // A terminal that takes input while it works: typed into it instead, by `enqueue` (IN-11).
-    if (this.typesAhead()) return undefined;
+    if (this.typesAhead()) {
+      if (expectedTurnId !== undefined && expectedTurnId !== t.turnId) return 'turn_changed';
+      if (!selected && !this.canPromote(t, input)) return 'other';
+      const preceding = new Set(selected ? this.queue.slice(0, this.queue.indexOf(selected)) : this.queue);
+      return (await this.typeAhead([input], decided, { selected, preceding })) ?? 'profile';
+    }
     // Typed in the agent's terminal (IN-10): nobody here owns it.
     if (t.unstarted === 'foreign') return degrade('not_turn_owner');
     if (t.starting || !this.session || !t.run) return degrade('turn_starting');
@@ -2571,7 +2605,7 @@ export class Lane {
     if (replan.profile !== t.run.profile) return degrade('profile_change');
     let res: Awaited<ReturnType<HarnessSession['steer']>> | 'unconfirmed';
     if (selected) {
-      if (this.turn !== t || !this.canPromote(t, input) || !this.queue.includes(selected)) return 'other';
+      if (this.turn !== t || !this.canPromote(t, input, selected)) return 'other';
       const mark = (pending: boolean) => this.emit({ turnId: t.turnId, visibility: 'internal', level: 'detail', body: {
         t: 'notice', code: 'other', message: pending ? 'Queued steer pending' : 'Queued steer refused', queueSteer: { inputId: input.inputId, pending },
       } });
@@ -2653,6 +2687,7 @@ export class Lane {
         this.decide({ body: { t: 'input.cancelled', inputIds: cancel.map((q) => q.input.inputId), reason: 'interrupt' } }, { ok: true }, hooks?.decided);
         this.queue = this.queue.filter((q) => !cancel.includes(q));
       }
+      if (this.ahead?.steer && (all || (me !== undefined && principalId(this.ahead.inputs[0]!) === me))) this.ahead.steer.cancelled = true;
     }
     if (t && stoppable) await this.interruptTurn(t, hooks?.stopBy ?? stopperOf(origin));
     else if (t) this.emit({ turnId: t.turnId, level: 'detail', body: { t: 'notice', code: 'other', message: 'interrupt unsupported: this harness cannot be stopped from here; the queue was cleared, the turn goes on' } });
