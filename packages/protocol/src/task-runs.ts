@@ -1,3 +1,4 @@
+import { Type } from '@sinclair/typebox';
 import type { ItemDetail, ItemSummary } from './events.js';
 
 /** Common facts reported by structured tool calls. Never infer execution from a title or command text. */
@@ -21,6 +22,13 @@ export function inlineAgentDetail(input: unknown, workflow: boolean): ItemDetail
   const model = word(fields.model);
   return { kind: 'subagent', ...(agentType ? { agentType } : {}), ...(description ? { description } : {}), ...(model ? { model } : {}) };
 }
+
+/** Summary shared by session listings and the owner's agent directory. */
+export const SessionTaskCounts = Type.Object({
+  running: Type.Integer({ minimum: 0 }), awaited: Type.Integer({ minimum: 0 }), revision: Type.Integer({ minimum: 0 }),
+  subagent: Type.Integer({ minimum: 0 }), workflow: Type.Integer({ minimum: 0 }), command: Type.Integer({ minimum: 0 }),
+  partial: Type.Optional(Type.Literal(true)),
+});
 
 /** Lifecycle metadata only. The owning item remains the source of any prompt, command and output. */
 export interface SessionTask {

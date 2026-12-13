@@ -1,4 +1,5 @@
 import { Type, type Static } from '@sinclair/typebox';
+import { SessionTaskCounts } from './task-runs.js';
 import { ObservePane } from './events.js';
 import { WakeStandingKind } from './inbound.js';
 import { LISTEN_LIMITS } from './reach-local.js';
@@ -466,6 +467,20 @@ export const AgentReachEntry = Type.Object({
   state: Type.String(),
   listening: Type.Array(ListenKind),
   can: Type.Array(AgentReachCapability),
+  /** Owner/host view only. Absence of a report says nothing about liveness. */
+  activity: Type.Optional(Type.Object({
+    running: Type.Optional(Type.Boolean()),
+    tasks: Type.Optional(SessionTaskCounts),
+    runningChildren: Type.Optional(Type.Integer({ minimum: 0 })),
+    queued: Type.Integer({ minimum: 0 }),
+    steerPath: Type.Optional(Type.Union([
+      Type.Literal('native'), Type.Literal('tool_boundary'), Type.Literal('terminal'),
+      Type.Literal('queue'), Type.Literal('read_only'), Type.Literal('away'),
+    ])),
+    interrupt: Type.Optional(Type.Boolean()),
+    hosting: Type.Optional(Type.Union([Type.Literal('headless'), Type.Literal('terminal'), Type.Literal('pane')])),
+    pane: Type.Optional(ObservePane),
+  })),
   you: Type.Optional(Type.Literal(true)),
   /**
    * What the session says it is for: the title it set for itself (`aio rename me`, SI-2). Only that

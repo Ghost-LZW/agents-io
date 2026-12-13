@@ -182,6 +182,13 @@ Use `placement.running` for the process when offered. A process waiting for inpu
 background work are independent. Native child updates refer to the original launch by agent id. Control
 calls such as sending a message to a child do not count as additional children.
 
+The owner/host view of `agents.list` also returns `activity` for recorded sessions. It reuses the
+session listing and includes the queue depth, the process report, the effective mid-turn input path
+(`steerPath`), interrupt support and the hosting kind and pane coordinates when known. Prefer the
+structured `tasks` counts. Only `runningChildren` is available for an estimate. An offline executor
+has no current process or count report. Session-scoped directories keep their existing fields.
+`aio agents --json` preserves the structured fields. No individual task text is part of the directory.
+
 #### Sending into a turn
 
 When `lanes.inputTurn` is true, modules can pass the displayed turn id as the fourth argument of

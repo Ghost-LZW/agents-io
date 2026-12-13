@@ -321,6 +321,13 @@ describe('agents.list / aio agents (#RF-21)', () => {
     // - run:job-1 (run: -> excluded from session scope)
     await seedHostedSession(gw, 's:caller', 'Caller Secret Title');
     await seedHostedSession(gw, 's:peer', 'Peer Secret Title');
+    gw.hub.append('s:peer', {
+      ts: Date.now(), level: 'detail', audience: 'commentary', durability: 'durable', visibility: 'participants',
+      body: { t: 'item.completed', item: {
+        itemId: 'wf1', type: 'subagent', status: 'completed', title: 'Private task text',
+        detail: { kind: 'subagent', agentType: 'workflow', background: true, run: 'running', agentId: 'wf-private' },
+      } },
+    });
     await seedHostedSession(gw, 's:archived', 'Archived Secret Title');
     await seedHostedSession(gw, 's:ended', 'Ended Secret Title');
     await seedHostedSession(gw, 's:group:shared', 'Shared Secret Title');
@@ -502,6 +509,9 @@ describe('agents.list / aio agents (#RF-21)', () => {
     cleanups.push(() => ownerClient.close());
     const ownerAns = await ownerClient.agentsList();
     const ownerKeys = new Set(ownerAns.agents.map((a) => a.session));
+    expect(ownerAns.agents.find(a => a.session === 's:peer')?.activity?.tasks).toMatchObject({ running: 1, workflow: 1, subagent: 0, command: 0 });
+    expect(JSON.stringify(ownerAns)).not.toMatch(/Private task text|wf-private/);
+    expect(hostedAns.agents.every(a => a.activity === undefined)).toBe(true);
     expect(ownerKeys.has('s:caller')).toBe(true);
     expect(ownerKeys.has('s:peer')).toBe(true);
     expect(ownerKeys.has('s:ended')).toBe(true);
@@ -523,6 +533,7 @@ describe('agents.list / aio agents (#RF-21)', () => {
     const cliOwner = await cli(['agents', '--socket', socketPath]);
     expect(cliOwner.code, cliOwner.err).toBe(0);
     expect(cliOwner.out).toContain('s:peer');
+    expect(cliOwner.out).toContain('workflow=1');
     expect(cliOwner.out).not.toContain('Peer Secret Title');
 
     const prevPass = process.env.AIO_SESSION_PASS;

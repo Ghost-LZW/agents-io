@@ -495,6 +495,7 @@ import { FeedDeliverer } from './feed-deliverer.js';
 import { KernelListen, type KernelListenDeps, type TargetInfo, type TimerResumeCheck } from './listen.js';
 import { SessionTokenStore } from './session-tokens.js';
 import { runCommand, type CommandHost, type CommandReply, type CommandTable } from './commands.js';
+import { ownerAgentActivity } from './agent-activity.js';
 import { capsLine, deriveSessionCaps, heldByTerminal, launchedHere } from './session-caps.js';
 import { LOCAL_MACHINE, formatContextUsage, readGitBranchSync, resolveSessionState, resumeCommandFor, shortenHome, whereLine } from './placement.js';
 import { SessionIndex, archiveChange, foldEventsToSessionFiles, type IndexPosition, type IndexRow, type IndexedStart } from './session-index.js';
@@ -17454,6 +17455,7 @@ ${a.summary}` }],
         ...(harness ? { harness } : {}),
         ...(cwd ? { cwd } : {}),
         state,
+        ...(!caller ? { activity: ownerAgentActivity(s) } : {}),
         listening,
         can: canFor(key, reachable),
         ...(isSelf ? { you: true as const } : {}),

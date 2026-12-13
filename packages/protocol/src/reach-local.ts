@@ -555,6 +555,18 @@ export function formatAgentsListLines(ans: AgentsListAnswer): string[] {
       a.listening.length ? `listen=${a.listening.join(',')}` : 'listen=-',
       a.can.length ? `can=${a.can.join(',')}` : 'can=-',
     ];
+    const activity = a.activity;
+    if (activity) {
+      const { running, steerPath, tasks, runningChildren, queued, pane } = activity;
+      if (running !== undefined) parts.push(`process=${running ? 'live' : 'stopped'}`);
+      if (tasks) {
+        parts.push(`subagent=${tasks.subagent}`, `workflow=${tasks.workflow}`, `command=${tasks.command}`);
+        if (tasks.partial) parts.push('partial');
+      } else if (runningChildren) parts.push(`children=~${runningChildren}`);
+      if (steerPath) parts.push(`steer=${steerPath}`);
+      if (queued) parts.push(`queued=${queued}`);
+      if (pane) parts.push(`pane=${cleanOneLine([pane.server, pane.id].filter(Boolean).join('/'), 200)}`);
+    }
     if (a.title) parts.push(`title=${JSON.stringify(cleanOneLine(a.title, 200))}`);
     if (a.role) parts.push(`role=${JSON.stringify(cleanOneLine(a.role, 64))}`);
     if (a.you) parts.push('you');

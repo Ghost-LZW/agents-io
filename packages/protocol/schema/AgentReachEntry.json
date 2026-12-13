@@ -79,6 +79,132 @@
         ]
       }
     },
+    "activity": {
+      "type": "object",
+      "required": [
+        "queued"
+      ],
+      "properties": {
+        "running": {
+          "type": "boolean"
+        },
+        "tasks": {
+          "type": "object",
+          "required": [
+            "running",
+            "awaited",
+            "revision",
+            "subagent",
+            "workflow",
+            "command"
+          ],
+          "properties": {
+            "running": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "awaited": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "revision": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "subagent": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "workflow": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "command": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "partial": {
+              "const": true,
+              "type": "boolean"
+            }
+          }
+        },
+        "runningChildren": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "queued": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "steerPath": {
+          "anyOf": [
+            {
+              "const": "native",
+              "type": "string"
+            },
+            {
+              "const": "tool_boundary",
+              "type": "string"
+            },
+            {
+              "const": "terminal",
+              "type": "string"
+            },
+            {
+              "const": "queue",
+              "type": "string"
+            },
+            {
+              "const": "read_only",
+              "type": "string"
+            },
+            {
+              "const": "away",
+              "type": "string"
+            }
+          ]
+        },
+        "interrupt": {
+          "type": "boolean"
+        },
+        "hosting": {
+          "anyOf": [
+            {
+              "const": "headless",
+              "type": "string"
+            },
+            {
+              "const": "terminal",
+              "type": "string"
+            },
+            {
+              "const": "pane",
+              "type": "string"
+            }
+          ]
+        },
+        "pane": {
+          "additionalProperties": true,
+          "type": "object",
+          "required": [
+            "mux",
+            "id"
+          ],
+          "properties": {
+            "mux": {
+              "type": "string"
+            },
+            "server": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
     "you": {
       "const": true,
       "type": "boolean"

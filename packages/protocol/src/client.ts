@@ -1,4 +1,5 @@
 import { Type, type Static } from '@sinclair/typebox';
+import { SessionTaskCounts } from './task-runs.js';
 import { SESSION_HISTORY_LIMIT_MAX } from './constants.js';
 import { Attention } from './attention.js';
 import { ExecAgentTools } from './agent-tools.js';
@@ -2413,11 +2414,7 @@ export const SessionInfo = Type.Object({
   /** Feature `dispatches` (EX-9): count of currently running child dispatches/subagents on a parent session. */
   runningChildren: Type.Optional(Type.Integer({ minimum: 0 })),
   /** Native task runs. A revision changes even when one task replaces another with equal counts. */
-  tasks: Type.Optional(Type.Object({
-    running: Type.Integer({ minimum: 0 }), awaited: Type.Integer({ minimum: 0 }), revision: Type.Integer({ minimum: 0 }),
-    subagent: Type.Integer({ minimum: 0 }), workflow: Type.Integer({ minimum: 0 }), command: Type.Integer({ minimum: 0 }),
-    partial: Type.Optional(Type.Literal(true)),
-  })),
+  tasks: Type.Optional(SessionTaskCounts),
   /** Feature `session.role` (SI-11): the role the owner gave the session (`session.role.set`); absent when none. */
   role: Type.Optional(Type.String()),
   /** Feature `session.role.card` (SI-12): its role's card (scope, handoff pointer); absent when it has no role or the role no card. */
