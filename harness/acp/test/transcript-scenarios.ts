@@ -4,8 +4,8 @@ import type { HarnessAdapter, HarnessEvent, HarnessOpenArgs, HarnessSession, Inp
  * The ACP sessions recorded as transcripts (packages/testkit/conformance/transcripts/acp/,
  * docs/design/conformance-fixtures §2): what the recording did with a real ACP agent
  * (`harness/acp/scripts/record-transcripts.ts`) and the replay does again through the real adapter
- * (`transcripts.test.ts`). The inputs are fixed, so the adapter writes the same frames; each action
- * waits on an event the transcript has before the frame the action makes.
+ * (`transcripts.test.ts`). Each action uses a fixed input and waits for a recorded event. The
+ * permission replay checks the same turn with both ACP mode APIs.
  */
 
 /** A session's events as they come, and a wait for the first one that matches. */
@@ -68,8 +68,8 @@ export interface AcpScenario {
 }
 
 /**
- * An owner's turn: `bypass` with no mode configured runs in the mode the session opened in (no
- * `session/set_mode`). A `restricted` one runs in the agent's asking mode (`permission`).
+ * With no configured mode, `bypass` keeps the opening mode and `restricted` selects the agent's
+ * asking mode (`permission`).
  */
 const run: RunSpec = { harness: 'acp', model: '', profile: 'bypass' };
 const restricted: RunSpec = { ...run, profile: 'restricted' };
@@ -86,7 +86,7 @@ export const ACP_SCENARIOS: AcpScenario[] = [
   },
   {
     name: 'permission',
-    description: 'A shell command the agent asks permission for (session/request_permission) in the session mode the profile selects (session/set_mode): allowed once, it runs and the turn completes.',
+    description: 'The restricted profile selects the asking mode before the prompt. The agent requests permission for a shell command, runs it after a one-time approval and completes the turn.',
     run: restricted,
     // No mode configured: Claude Code's ACP agent opens in "auto" (it decides by itself); a
     // restricted turn runs in its "default", which asks before it changes anything.

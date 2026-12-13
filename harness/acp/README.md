@@ -22,7 +22,7 @@ It only starts the command you configure; it never installs an agent from the AC
 |---|---|
 | `command`, `args` | The agent program (a path, `~` and relative to the config file, or a name on PATH) and its arguments, as written: other local users can read them (`ps`), so no secrets here; put them in `env`. |
 | `env`, `cwd` | The agent process's environment (over the daemon's) and working directory (also its sessions' unless an agent or launch gives another). |
-| `profiles` | Profile name → `{ "mode": "<session mode id>" }`: the session mode (`session/set_mode`) a turn of that profile runs in, set before its prompt whenever it differs. Without `mode`, `bypass` runs in the mode the session opened in, and every other profile (the built-in `restricted`: guests, admitted strangers, peers, tasks) in the agent's mode that asks before it acts, as Claude Code's `default` and Codex's `on-request` do: the flavor's `restrictedMode`, generic `default` when the agent offers it (Claude Code's ACP agent opens in `auto`, where it decides by itself; its `default` asks). An agent offering modes none of which the flavor knows to ask does not start such a turn, saying so, until the profile's `mode` is configured; an agent with no session modes runs as it is. Nothing else is allowed in an acp profile (a config error). A mode the agent does not offer fails the turn's start. |
+| `profiles` | Each profile accepts only `{ "mode": "<session mode id>" }`. Before the prompt, the adapter changes the mode when needed using `session/set_config_option` for a mode select or `session/set_mode` for legacy modes. Without an explicit mode, `bypass` keeps the opening mode. Other profiles, including `restricted` for guests, admitted strangers, peers and tasks, use the flavor's `restrictedMode` to ask before acting. Examples include Claude Code's `default` (it opens in `auto`) and Codex's `on-request`. The generic flavor looks for `default`. If the agent offers modes but none is known to ask, configure the profile's mode before starting such a turn. An unavailable configured mode fails the turn's start. An agent without session modes runs as it is. |
 | `mcp` | How the host's MCP endpoint (agents-io's tools) reaches the agent: `http` (an `http` MCP server, the bearer token in its `Authorization` header; the agent must advertise `mcpCapabilities.http`) or `stdio-bridge` (a stdio MCP server, `bin/mcp-stdio-bridge.mjs` of this package run with node, which forwards each message to the endpoint; the URL and token go in its environment, never on a command line; every ACP agent takes stdio). Default: `http` when the agent advertises it, else `stdio-bridge`. |
 | `flavor` | The agent's dialect by name (see Flavors below); default: picked by the agent's `initialize` answer (`agentInfo.name`), else `generic`. |
 | `planMode` | The session mode Plan mode selects. Declares Plan mode at once (otherwise only once a session showed the flavor's plan mode, `plan`, among its modes). |
@@ -45,7 +45,7 @@ when it decides to. An agent answering another protocol version is refused, clea
 | `approvals` | `session/request_permission` → `request.opened` (kind `file_change` for edit/delete/move tools, else `tool_approval`); `allow_once` picks the agent's one-time allow option and never a wider one, `allow_session` its "always" option (else the one-time one), `deny` its reject option (else the `cancelled` outcome), `native` an option by `{ optionId }`; the "always" options are the request's `suggestions`. A decision that picks nothing offered is answered as a deny and `respond` says so. |
 | `questions` | `elicitation/create` in form mode → `request.opened` kind `question` (the agent asks its user, as Codex's `requestUserInput`: the host asks the turn's person, a question card in the chat, and never approves it for them, on an owner's bypass turn either), one question per field (choices by their titles); an `answer` goes back typed (numbers, booleans, a choice's `const`), a `deny` as `decline`. Only with `elicitation` on. URL elicitations are declined. |
 | `resume` | `loadSession`: `open({ resume })` sends `session/load`; the conversation the agent replays is not turned into events (updates outside a turn only change what the session knows), so the log holds it once. An agent that cannot load starts a new session, with a `continuity` notice. While the same agent process still runs a prompt of that session, closed before the agent answered it (a parked topic closing, a harness switch and back, a release), the open first waits for that prompt to answer, at most 15 s (`cancelTimeoutMs`), and loads the session only then; still no answer, it starts a new session, with a `continuity` notice (INVARIANTS LN-2, DL-3). |
-| `modes` (Plan) | `availableModes` of `session/new` / `session/load` (or `planMode`). |
+| `modes` (Plan) | The mode select in `configOptions` or the legacy `modes.availableModes` of `session/new` / `session/load` (or `planMode`). |
 | `compact` | The commands it advertises (`available_commands_update`), through the flavor (or `compact`). |
 | `adopts` | Never: the agent process dies with the daemon. At stop sessions close (a running turn ends interrupted) and the process is shut down (stdin closed, then SIGTERM, then SIGKILL, 1 s apart); the next input resumes the session with `session/load` (RS-1). |
 | `sessionEnv: 'own-process'` | One process serves every session of the instance; a launched session with its own env, and each task run, gets a process of its own (`ownProcess`). |
@@ -107,10 +107,14 @@ supply an `AcpFlavor` object to customize the defaults.
 - Recorded transcripts (docs/design/conformance-fixtures §2, protocol `acp`):
   `packages/testkit/conformance/transcripts/acp/` (`plain-turn`, `permission`, `cancel`, `load`),
   replayed through the real adapter by `test/transcripts.test.ts` with `aio-transcript-replay` in the
-  agent's place. `plain-turn`, `cancel` and `load` are owner turns (`bypass`, the mode the session
-  opened in: no `session/set_mode`); `permission` is a `restricted` turn with no profiles configured,
-  which selects the agent's `default` mode. Re-record them (real model, by hand) when the frames the adapter writes change on
-  purpose:
+  agent's place. `plain-turn`, `cancel` and `load` are owner turns (`bypass`) and keep the opening mode.
+  `permission` runs a `restricted` turn with no profiles configured. The 0.110.1 recording offers both
+  mode APIs and used `session/set_mode`. The test makes two temporary copies. One keeps both APIs and
+  expects `session/set_config_option`, using the recorded options update for the reply. The other omits
+  the mode select and keeps every recorded outbound frame. Both require an exact switch from `auto`
+  to `default` before the prompt and the single `allow-once` response.
+
+  To refresh the original recordings, run the recorder by hand with a real model.
 
   ```sh
   # Claude Code's ACP agent, installed into a throwaway directory (never globally)

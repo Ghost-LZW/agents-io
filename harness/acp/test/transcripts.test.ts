@@ -1,9 +1,10 @@
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import type { NewSessionResponse, SessionNotification } from '@agentclientprotocol/sdk';
 import type { HarnessEvent } from '@agents-io/protocol';
-import { checkEventStream, readTranscript, type Transcript } from '@agents-io/testkit';
+import { checkEventStream, formatTranscript, matchModeOf, readTranscript, type Transcript, type TranscriptTap } from '@agents-io/testkit';
 import { AcpHarness } from '../src/index.js';
 import { loader, root } from './acp-helpers.js';
 import { ACP_SCENARIOS, events } from './transcript-scenarios.js';
@@ -13,8 +14,8 @@ import { ACP_SCENARIOS, events } from './transcript-scenarios.js';
  * 0.110.1, model gpt-6-sol), recorded (`harness/acp/scripts/record-transcripts.ts`) as
  * language-neutral transcripts (docs/design/conformance-fixtures §2, protocol `acp`), replayed
  * through the real adapter: `aio-transcript-replay` stands where the agent would, over stdio, and
- * fails (exit 3) on any frame the adapter writes that the recording did not have. The session does
- * what the recording did (`transcript-scenarios.ts`).
+ * fails (exit 3) on any frame that differs from the expected exchange. The permission case below
+ * exercises both ways to select the same mode. The session does what the recording did (`transcript-scenarios.ts`).
  */
 
 const DIR = join(root, 'packages', 'testkit', 'conformance', 'transcripts', 'acp');
@@ -33,23 +34,66 @@ interface Replayed {
   of<T extends HarnessEvent['body']['t']>(t: T): Extract<HarnessEvent['body'], { t: T }>[];
 }
 
+type ModeMethod = 'session/set_config_option' | 'session/set_mode';
+
+/** The recording offers both mode APIs but predates the adapter's preference for the select.
+ * Keep the original exchange intact on disk. Each variant has exactly one acceptable wire sequence. */
+function permissionVariant(t: Transcript, method: ModeMethod): void {
+  expect(matchModeOf(t)).toBe('exact');
+  const frames = t.entries.filter((e) => e.type !== 'runtime_exit');
+  const inbound = frames.filter((e) => e.type === 'emit_inbound');
+  const opened = (inbound.find((e) => e.label === 'session/new')!.frame as { result: NewSessionResponse }).result;
+  const changed = inbound.map((e) => (e.frame as { params?: SessionNotification }).params?.update)
+    .find((u) => u?.sessionUpdate === 'config_option_update')!;
+  expect(opened.modes?.currentModeId).toBe('auto');
+  expect(opened.configOptions?.find((o) => o.id === 'mode')).toMatchObject({ category: 'mode', type: 'select', currentValue: 'auto' });
+  expect(changed.configOptions.find((o) => o.id === 'mode')).toMatchObject({ currentValue: 'default' });
+  if (method === 'session/set_mode') {
+    // A legacy agent advertises modes without a mode select. Replay every recorded outbound frame.
+    opened.configOptions = opened.configOptions!.filter((o) => o.id !== 'mode');
+    changed.configOptions = changed.configOptions.filter((o) => o.id !== 'mode');
+    return;
+  }
+
+  // Keep both advertisements. The config response returns the full options from the recorded update.
+  const exchange = frames.filter((e) => e.label === 'session/set_mode');
+  const rpc = { jsonrpc: '2.0', id: 2 };
+  const sessionId = opened.sessionId;
+  expect(exchange).toEqual([
+    { type: 'expect_outbound', label: 'session/set_mode', frame: { ...rpc, method: 'session/set_mode', params: { sessionId, modeId: 'default' } } },
+    { type: 'emit_inbound', label: 'session/set_mode', frame: { ...rpc, result: {} } },
+  ]);
+  for (const entry of exchange) {
+    entry.label = method;
+    entry.frame = entry.type === 'expect_outbound'
+      ? { ...rpc, method, params: { sessionId, configId: 'mode', value: 'default' } }
+      : { ...rpc, result: { configOptions: changed.configOptions } };
+  }
+}
+
 /** Plays the scenario `name` through an AcpHarness whose agent is the transcript's replay. */
-async function replay(name: string): Promise<Replayed> {
+async function replay(name: string, variant?: { prepare(t: Transcript): void; record: TranscriptTap }): Promise<Replayed> {
   const sc = ACP_SCENARIOS.find((s) => s.name === name)!;
-  const file = join(DIR, `${name}.ndjson`);
+  const workspace = mkdtempSync(join(realpathSync(tmpdir()), 'aio-acp-replay-'));
+  cleanups.push(() => rmSync(workspace, { recursive: true, force: true }));
+  let file = join(DIR, `${name}.ndjson`);
   const t = readTranscript(file);
+  if (variant) {
+    variant.prepare(t);
+    file = join(workspace, `${name}.ndjson`);
+    writeFileSync(file, formatTranscript(t));
+  }
   const stderr: string[] = [];
   const harness = new AcpHarness({
     command: process.execPath,
     args: [...loader, REPLAY, file],
+    record: variant?.record,
     log: (level, msg) => {
       if (msg.startsWith('agent stderr: ')) stderr.push(msg);
       else if (level !== 'debug') stderr.push(`${level}: ${msg}`);
     },
     ...(sc.profiles ? { profiles: sc.profiles } : {}),
   });
-  const workspace = mkdtempSync(join(realpathSync(tmpdir()), 'aio-acp-replay-'));
-  cleanups.push(() => rmSync(workspace, { recursive: true, force: true }));
   cleanups.push(() => harness.dispose());
   const s = await harness.open({ sessionKey: 's1', generation: 1, cwd: workspace, run: sc.run, ...(sc.before ? { resume: 'session-1' } : {}) });
   const ev = events(s);
@@ -91,13 +135,27 @@ describe('recorded ACP transcripts (Claude Code ACP agent 0.110.1), replayed thr
     expect(r.of('turn.completed')).toEqual([expect.objectContaining({ turnId: 't1', status: 'completed', usage: expect.objectContaining({ outputTokens: expect.any(Number) }) })]);
   });
 
-  it('a permission: a restricted turn with no mode configured runs in the agent\'s asking session mode (session/set_mode default, not the auto it opened in), the request opens, allow once goes back as the option the agent offered, the command runs and the turn completes #HC-1 #RQ-1', async () => {
-    const r = await replay('permission');
+  it.each(['session/set_config_option', 'session/set_mode'] as const)('a permission: a restricted turn with no mode configured selects default via %s before the prompt, allows the command once and completes #HC-1 #RQ-1', async (method) => {
+    const outbound: unknown[] = [];
+    const r = await replay('permission', {
+      prepare: (t) => permissionVariant(t, method),
+      record: (direction, frame) => {
+        if (direction === 'outbound') outbound.push(frame);
+      },
+    });
     expect(r.violations).toEqual([]);
-    // The replay played every frame: the adapter, given no profiles, wrote this set_mode.
-    const frames = r.t.entries.flatMap((e) => (e.type === 'runtime_exit' ? [] : [e.frame as { method?: string; params?: { modeId?: string }; result?: { modes?: { currentModeId?: string } } }]));
-    expect(frames.find((f) => f.result?.modes)?.result?.modes?.currentModeId).toBe('auto');
-    expect(frames.filter((f) => f.method === 'session/set_mode').map((f) => f.params?.modeId)).toEqual(['default']);
+    const params = method === 'session/set_mode'
+      ? { sessionId: 'session-1', modeId: 'default' }
+      : { sessionId: 'session-1', configId: 'mode', value: 'default' };
+    expect(outbound).toEqual([
+      expect.objectContaining({ method: 'initialize' }),
+      expect.objectContaining({ method: 'session/new' }),
+      { jsonrpc: '2.0', id: 2, method, params },
+      expect.objectContaining({ method: 'session/prompt' }),
+      { jsonrpc: '2.0', id: 0, result: { outcome: { outcome: 'selected', optionId: 'allow-once' } } },
+      expect.objectContaining({ method: 'session/close' }),
+    ]);
+    expect(r.of('request.opened')).toHaveLength(1);
     const [opened] = r.of('request.opened');
     expect(opened).toMatchObject({ kind: 'tool_approval', title: 'touch approved.txt', risk: { writes: true }, inputPreview: 'touch approved.txt', allowedDecisions: ['allow_once', 'allow_session', 'deny', 'native'], allowAlways: false });
     expect(r.of('request.resolved')).toEqual([expect.objectContaining({ requestId: opened!.requestId, decision: { kind: 'allow_once' } })]);
