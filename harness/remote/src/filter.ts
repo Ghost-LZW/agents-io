@@ -1,4 +1,5 @@
 import { checkCompactedBody, checkLaunchRecord, execSrc, type BodyOf, type Decision, type ExecEph, type ExecEv, type HarnessEvent, type SessionEvent } from '@agents-io/protocol';
+import type { WorkflowFence } from './workflow.js';
 
 /*
  * The proxy filter (docs/design/host-executor §6.7): an executor's events are untrusted input. The
@@ -69,6 +70,7 @@ export interface TurnView {
 }
 
 export interface FilterContext {
+  workflows?: WorkflowFence;
   machineId: string;
   /** The owner's name for the machine, for messages. */
   machineName: string;
@@ -226,6 +228,14 @@ const RESERVED_NOTICE = /^(continuity|session_ended|executor_away|machine_.*)$/;
 /** Rebuild, fence and deduplicate one executor event (`jid` is the link's journal). */
 export function filterExecutorEvent(ev: ExecEv, jid: string, ctx: FilterContext): FilterResult {
   const effects: FilterEffects = {};
+  const body = ev.e.body;
+  if (body.t === 'item.completed' && body.item?.type === 'subagent' && ev.e.parentItemId === undefined) {
+    const detail = body.item.detail;
+    if (detail?.kind === 'subagent' && detail.agentType === 'workflow' && detail.background === true) {
+      const event = ctx.workflows?.admit(ev, jid, ctx.turns);
+      return event ? { event, effects } : { effects };
+    }
+  }
   // The cursor is the frame's, whatever `e` carried; `native` is not taken (the `native` feature is not offered).
   const { native: _native, src: _src, ...rest } = ev.e;
   const src = execSrc(jid, ev.bid, ev.x);
@@ -418,7 +428,10 @@ export function filterExecutorEvent(ev: ExecEv, jid: string, ctx: FilterContext)
       }
     }
   }
-  if (b.t === 'turn.completed') effects.turnDone = turnId;
+  if (b.t === 'turn.completed') {
+    effects.turnDone = turnId;
+    ctx.workflows?.ending(ev, jid);
+  }
   return { event: e, effects };
 }
 

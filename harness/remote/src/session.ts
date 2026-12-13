@@ -24,6 +24,7 @@ import {
 import { filterExecutorEph, filterExecutorEvent, LogTurns, refreshTurnView, turnReqKey, type TurnView } from './filter.js';
 import { EXECUTORS_MODULE_ID, ExecutorHost, HARNESS_KIND_ALIASES, LOCAL_MACHINE_NAME, RemoteError, type BindingSession, type HostLog, type Route } from './host.js';
 import type { MachineRow } from './tables.js';
+import { WorkflowFence } from './workflow.js';
 
 /*
  * The proxy (docs/design/host-executor §2.1, §6, §9.2): a `remote` instance's adapter. Its
@@ -406,6 +407,7 @@ export class RemoteSession implements HarnessSession, BindingSession {
   private readonly route: Route;
   private readonly initialEsid: string | undefined;
   private readonly turns: TurnView;
+  private readonly workflows: WorkflowFence;
   private readonly fenced = new Set<string>();
   private waiter: (() => void) | undefined;
   private ended = false;
@@ -439,6 +441,8 @@ export class RemoteSession implements HarnessSession, BindingSession {
     this.route = host.attach(bid, this);
     this.initialEsid = this.route.esid;
     this.turns = kernel.turnView?.(sessionKey) ?? host.turnViewFor(sessionKey) ?? new LogTurns((k, from) => kernel.events(k, from), sessionKey);
+    const checkpoint = kernel.head && !refreshTurnView(this.turns).activeTurn?.() ? kernel.head(sessionKey) : 0;
+    this.workflows = new WorkflowFence(sessionKey, gen, (key, from) => kernel.events(key, from), checkpoint);
     this.events = { [Symbol.asyncIterator]: () => this.stream() };
   }
 
@@ -641,6 +645,10 @@ export class RemoteSession implements HarnessSession, BindingSession {
     w?.();
   }
 
+  journalReset(logSeq: number): void {
+    this.workflows.reset(logSeq);
+  }
+
   lost(reason: string): void {
     this.log('warn', `session ${this.sessionKey}: ${reason}`);
     this.ending = true;
@@ -662,6 +670,17 @@ export class RemoteSession implements HarnessSession, BindingSession {
   /** A notice the host writes itself (not the executor's: it passes no filter). */
   private hostNotice(code: 'continuity' | 'session_ended', message: string): HarnessEvent {
     return { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code, message } };
+  }
+
+  private workflowFence(frame: ExecEv, journal: string): WorkflowFence | undefined {
+    if (frame.e.body.t !== 'item.completed' && frame.e.body.t !== 'turn.completed') return;
+    const route = this.route;
+    if (route.session !== this || route.sessionKey !== this.sessionKey || route.machineId !== this.machine.machine_id) return;
+    if (this.ending || this.panePending || frame.closed !== undefined || frame.bid !== this.bid || journal !== route.jid) return;
+    if (!Number.isSafeInteger(frame.x) || frame.x <= 0 || frame.gen !== this.gen) return;
+    if (!frame.esid || frame.esid !== route.esid || frame.esid !== (this.boundEsid ?? this.initialEsid)) return;
+    if (this.supersededEsids.has(frame.esid) || route.supersededEsids.has(frame.esid)) return;
+    return this.workflows;
   }
 
   private alive(): void {
@@ -722,6 +741,7 @@ export class RemoteSession implements HarnessSession, BindingSession {
       }
       const known = r.nativeId;
       const out = filterExecutorEvent(ev, jid, {
+        workflows: this.workflowFence(ev, jid),
         machineId: this.machine.machine_id,
         machineName: this.machine.name,
         turns: refreshTurnView(this.turns),

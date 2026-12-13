@@ -180,6 +180,7 @@ type Item = { ev: ExecEv; jid: string } | { own: HarnessEvent } | { eph: ExecEph
 
 /** A session attached to a binding (`RemoteSession`), as the host drives it. */
 export interface BindingSession {
+  journalReset?(logSeq: number): void;
   /** New items queued for it. */
   wake(): void;
   /** The host has no compute binding for it any more (the executor's journal was reset): end the stream once what is queued was pulled. */
@@ -1637,6 +1638,7 @@ export class ExecutorHost {
         this.withdrawOpenRequests(r, new Set(), 'executor_restarted');
         // The journal can replay no lower than its own trim point: the cursor starts there, so the replay has no hole.
         this.setCursor(r, hello.jid, listed.get(r.bid)?.ackX ?? 0);
+        r.session?.journalReset?.(r.logSeq);
         r.recvX = r.appliedX;
         r.pulledX = r.appliedX;
         r.pulledJid = hello.jid;
