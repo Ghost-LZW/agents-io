@@ -3,6 +3,11 @@ import type { TurnView } from './filter.js';
 
 const MAX_WORKFLOWS = 256;
 
+// The launch call succeeds while its background job is still running.
+function callStatus(run: 'running' | 'completed' | 'failed' | 'killed') {
+  return run === 'failed' || run === 'killed' ? 'failed' : 'completed';
+}
+
 function backgroundRun(event: HarnessEvent) {
   const { body, itemId, turnId } = event;
   if (body.t !== 'item.completed' || event.parentItemId !== undefined || 'parentItemId' in body || 'turnId' in body) return;
@@ -18,7 +23,7 @@ function backgroundRun(event: HarnessEvent) {
   const run = d?.run ?? command?.run;
   if (typeof agentId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(agentId)) return;
   if (run !== 'running' && run !== 'completed' && run !== 'failed' && run !== 'killed') return;
-  if (item.status !== (run === 'failed' || run === 'killed' ? 'failed' : 'completed')) return;
+  if (item.status !== callStatus(run)) return;
   return { itemId, turnId, agentId, run, kind };
 }
 
@@ -123,10 +128,10 @@ export class WorkflowFence {
       ts: this.settled ? Date.now() : frame.e.ts, src, itemId, ...(this.settled ? {} : { turnId }),
       level: 'detail', audience: 'commentary', durability: 'durable',
       body: { t: 'item.completed', item: kind === 'command' ? {
-        itemId, type: 'command', title: 'Command', status: run === 'failed' || run === 'killed' ? 'failed' : 'completed',
+        itemId, type: 'command', title: 'Command', status: callStatus(run),
         execution: { jobId: agentId, background: true, run },
       } : {
-        itemId, type: 'subagent', title: kind === 'workflow' ? 'Workflow' : 'Subagent', status: run === 'completed' ? 'completed' : 'failed',
+        itemId, type: 'subagent', title: kind === 'workflow' ? 'Workflow' : 'Subagent', status: callStatus(run),
         detail: { kind: 'subagent', ...(kind === 'workflow' ? { agentType: 'workflow' } : {}), agentId, background: true, run },
       } },
     };

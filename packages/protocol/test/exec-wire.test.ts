@@ -139,7 +139,7 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
   });
 
   it('session-placement additions (docs/design/session-placement §2.3): q and qr, the query feature, a refusal with detail; a q is no executor frame #PR-1 #PL-5', () => {
-    expect(wire.EXEC_FEATURES).toEqual({ query: 'query', pane: 'pane', paneStartupPolicy: 'pane.startupPolicy', models: 'models', respond: 'respond', respondDriven: 'respond.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', itemFull: 'item.full', workspace: 'workspace', agentRpc: 'agent.rpc', update: 'update', updatePrestage: 'update.prestage', observeReliable: 'observe.reliable', observeChoose: 'observe.choose', observePanes: 'observe.panes', aliases: 'run.aliases', settings: 'run.settings', providers: 'providers', providerCandidates: 'providers.candidates', provider: 'run.provider', skills: 'skills', applyRun: 'run.apply', resumeCarry: 'resume.carry' });
+    expect(wire.EXEC_FEATURES).toEqual({ query: 'query', pane: 'pane', paneStartupPolicy: 'pane.startupPolicy', models: 'models', respond: 'respond', respondDriven: 'respond.driven', steerDriven: 'steer.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', itemFull: 'item.full', workspace: 'workspace', agentRpc: 'agent.rpc', update: 'update', updatePrestage: 'update.prestage', observeReliable: 'observe.reliable', observeChoose: 'observe.choose', observePanes: 'observe.panes', aliases: 'run.aliases', settings: 'run.settings', providers: 'providers', providerCandidates: 'providers.candidates', provider: 'run.provider', skills: 'skills', applyRun: 'run.apply', resumeCarry: 'resume.carry' });
     expect(wire.EXEC_QUERY_OPS).toEqual({ 'place.check': 'query', 'models.list': 'models', 'past.list': 'past', 'past.info.get': 'past.info', 'pane.tabs': 'pane.close', 'pane.screen.check': 'listen.line', 'session.item.diff': 'item.diff', 'session.diff.file': 'item.diff', 'session.item.full': 'item.full', 'session.item.children': 'item.full', 'workspace.git.status': 'workspace', 'workspace.git.diff': 'workspace', 'workspace.fs.list': 'workspace', 'workspace.fs.read': 'workspace', 'workspace.fs.find': 'workspace', 'observe.choose': 'observe.choose', 'providers.list': 'providers', 'providers.add': 'providers', 'providers.remove': 'providers', 'providers.candidates': 'providers.candidates' });
     // Feature `past` (§4.5 step 2): this machine's own sessions, a page at most 100, titles a line long.
     expect(wire.EXEC_PAST_LIMITS).toEqual({ maxLimit: 100, titleChars: 200, cwdChars: 4096, idChars: 256, messageChars: 1024, answerBytes: 512 * 1024, versionChars: 64, modelChars: 128, clientChars: 64 });
@@ -316,6 +316,21 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
     expect(execError('resume_missing', 'x')).toEqual({ code: 'resume_missing', message: 'x', retryable: true });
     expect(execError('cwd_missing', 'x').retryable).toBe(false);
     expect(execError('cwd_refused', 'x').retryable).toBe(false);
+  });
+
+  it('steer.driven binds one input to one executor session and turn, with no run overrides #PR-1', () => {
+    const input = {
+      inputId: 'in1', origin: { kind: 'human', principal: null, evidence: 'platform_signed', via: 'fake:default:c1', adapter: 'fake' },
+      content: [{ type: 'text', text: 'stop after this step' }], replyRoute: null, channelContext: {},
+    };
+    const steer = { ...envelope, cid: execCid.steer(input.inputId), op: 'steer', turnId: 'turn_7a', inputs: [input] };
+    expect(errors(ExecHostFrame, steer)).toEqual([]);
+    expect(execRefusedField(steer)).toBeUndefined();
+    expect(execRefusedField({ ...steer, run: startTurn.run })).toBe('run');
+    expect(check(ExecHostFrame, { ...steer, esid: undefined })).toBe(false);
+    expect(check(ExecHostFrame, { ...steer, turnId: '' })).toBe(false);
+    expect(check(ExecHostFrame, { ...steer, inputs: [] })).toBe(false);
+    expect(check(ExecHostFrame, { ...steer, inputs: [input, input] })).toBe(false);
   });
 
   it('open and startTurn are closed lists: a field outside them, in run or in options is refused by name #PR-1 #HX-2', () => {

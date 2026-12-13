@@ -84,6 +84,7 @@ describe('remote background Workflow #HX-4', () => {
     send(ended);
     const initial = await drain();
     expect(initial[1]).not.toHaveProperty('body.item.detail');
+    expect(initial[2]).toHaveProperty('body.item.status', 'completed');
     expect(initial[2]).toHaveProperty('body.item.detail', { ...detail, run: 'running' });
     reconnect();
     send(terminal, { x: 3 });
