@@ -250,6 +250,7 @@ export interface SessionSnapshot {
   headline: string | null;
   /** Inputs admitted but not yet started, consumed, cancelled or rejected. */
   queued: string[];
+  steering?: string[];
   /**
    * What is pending now (`foldAttention`, INVARIANTS LN-11); never changed in place, only replaced.
    * Every snapshot of a `BaseSessionLog` has it; a log of another make may leave it out.
@@ -296,12 +297,28 @@ export function foldSnapshot(s: SessionSnapshot, e: SessionEvent): void {
   if (e.generation) s.generation = e.generation;
   if (historical) return;
   if (SHOWN.has(b.t) && e.visibility !== 'participants' && !(b.t === 'request.opened' && e.visibility !== 'internal')) return;
-  const drop = (ids: string[]) => (s.queued = s.queued.filter((q) => !ids.includes(q)));
+  const release = (ids: string[]) => {
+    if (!s.steering) return;
+    s.steering = s.steering.filter((id) => !ids.includes(id));
+    if (!s.steering.length) delete s.steering;
+  };
+  const drop = (ids: string[]) => {
+    release(ids);
+    s.queued = s.queued.filter((id) => !ids.includes(id));
+  };
   switch (b.t) {
     case 'session.state':
       s.state = b.state;
       break;
+    case 'notice':
+      if (e.visibility === 'internal' && b.queueSteer) {
+        const { inputId, pending } = b.queueSteer;
+        if (pending && s.queued.includes(inputId)) s.steering = [...(s.steering ?? []), inputId];
+        else release([inputId]);
+      }
+      break;
     case 'input.admitted':
+      if (b.disposition === 'steer' && b.promoted) drop([b.inputId]);
       if ((b.disposition === 'queued' || b.disposition === 'new_turn') && !s.queued.includes(b.inputId)) s.queued.push(b.inputId);
       break;
     case 'input.consumed':

@@ -65,6 +65,10 @@
                 "inputId": {
                   "type": "string"
                 },
+                "waitForTurn": {
+                  "const": true,
+                  "type": "boolean"
+                },
                 "origin": {
                   "type": "object",
                   "required": [
@@ -1217,6 +1221,10 @@
                 "inputId": {
                   "type": "string"
                 },
+                "waitForTurn": {
+                  "const": true,
+                  "type": "boolean"
+                },
                 "origin": {
                   "type": "object",
                   "required": [
@@ -2368,6 +2376,10 @@
               "properties": {
                 "inputId": {
                   "type": "string"
+                },
+                "waitForTurn": {
+                  "const": true,
+                  "type": "boolean"
                 },
                 "origin": {
                   "type": "object",
@@ -4284,6 +4296,10 @@
                       "inputId": {
                         "type": "string"
                       },
+                      "waitForTurn": {
+                        "const": true,
+                        "type": "boolean"
+                      },
                       "origin": {
                         "type": "object",
                         "required": [
@@ -5874,6 +5890,10 @@
                       "inputId": {
                         "type": "string"
                       },
+                      "waitForTurn": {
+                        "const": true,
+                        "type": "boolean"
+                      },
                       "origin": {
                         "type": "object",
                         "required": [
@@ -6807,6 +6827,10 @@
                         "properties": {
                           "inputId": {
                             "type": "string"
+                          },
+                          "waitForTurn": {
+                            "const": true,
+                            "type": "boolean"
                           },
                           "origin": {
                             "type": "object",
@@ -8253,6 +8277,10 @@
                         "properties": {
                           "inputId": {
                             "type": "string"
+                          },
+                          "waitForTurn": {
+                            "const": true,
+                            "type": "boolean"
                           },
                           "origin": {
                             "type": "object",

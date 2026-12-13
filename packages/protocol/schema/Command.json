@@ -31,6 +31,10 @@
             "inputId": {
               "type": "string"
             },
+            "waitForTurn": {
+              "const": true,
+              "type": "boolean"
+            },
             "origin": {
               "type": "object",
               "required": [

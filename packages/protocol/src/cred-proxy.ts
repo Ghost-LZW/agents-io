@@ -1800,6 +1800,7 @@ export function wrapSessionWithCredProxy(
     },
     ...(inner.prepareTurn ? { prepareTurn: (turnId: string, inputs: InputRecord[], run?: RunSpec) => inner.prepareTurn!(turnId, inputs, run) } : {}),
     steer: (inputs: InputRecord[], expectedTurnId: string) => inner.steer(inputs, expectedTurnId),
+    ...(inner.steerQueued ? { steerQueued: (inputs: InputRecord[], expectedTurnId: string) => inner.steerQueued!(inputs, expectedTurnId) } : {}),
     ...(inner.cancelQueued ? { cancelQueued: (inputIds: string[]) => inner.cancelQueued!(inputIds) } : {}),
     ...(inner.inject ? { inject: (inputs: InputRecord[]) => inner.inject!(inputs) } : {}),
     async interrupt(turnId: string): Promise<void> {

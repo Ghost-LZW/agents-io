@@ -310,6 +310,7 @@ export type WakeStanding = Static<typeof WakeStanding>;
 
 export const InputRecord = Type.Object({
   inputId: Type.String(),
+  waitForTurn: Type.Optional(Type.Literal(true)),
   origin: Origin,
   content: Type.Array(ContentBlock),
   replyRoute: Type.Union([ReplyRoute, Type.Null()]),

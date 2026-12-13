@@ -28,6 +28,7 @@ import type { TurnStartParams } from './generated/v2/TurnStartParams.js';
 import type { SandboxMode } from './generated/v2/SandboxMode.js';
 import type { TurnStartResponse } from './generated/v2/TurnStartResponse.js';
 import type { TurnSteerParams } from './generated/v2/TurnSteerParams.js';
+import type { TurnSteerResponse } from './generated/v2/TurnSteerResponse.js';
 import type { TurnInterruptParams } from './generated/v2/TurnInterruptParams.js';
 import type { ThreadUnsubscribeParams } from './generated/v2/ThreadUnsubscribeParams.js';
 import type { ThreadResumeParams } from './generated/v2/ThreadResumeParams.js';
@@ -330,7 +331,11 @@ export class CodexSession implements HarnessSession {
     }
   }
 
-  async steer(inputs: InputRecord[], expectedTurnId: string): Promise<SteerResult> {
+  steerQueued(inputs: InputRecord[], expectedTurnId: string): Promise<SteerResult> {
+    return this.steer(inputs, expectedTurnId, true);
+  }
+
+  async steer(inputs: InputRecord[], expectedTurnId: string, queued = false): Promise<SteerResult> {
     const t = this.active;
     if (!t || t.done) return 'no_active_turn';
     if (t.turnId !== expectedTurnId) return 'stale';
@@ -348,16 +353,27 @@ export class CodexSession implements HarnessSession {
     let params: TurnSteerParams;
     try {
       const input = await renderInputs(inputs, { resolveMedia: this.opts.resolveMedia, preface: this.opts.preface, memo: this.memo });
+      if (queued && (this.active !== t || t.done || this.requests.size || [...t.questions.values()].some((question) => !question.resolved))) {
+        rollback();
+        return 'not_steerable';
+      }
       params = { threadId: this.threadId, expectedTurnId: codexTurnId, clientUserMessageId, input };
     } catch (e) {
       rollback();
+      if (queued) return 'not_steerable';
       throw e;
     }
     try {
-      await this.host.rpc.request('turn/steer', params);
+      const response = await this.host.rpc.request<TurnSteerResponse>('turn/steer', params);
+      if (queued && response?.turnId !== codexTurnId) throw new Error('Unconfirmed steer turn');
       this.saveTurn(t);
       return 'steered';
     } catch (e) {
+      if (queued && !classifySteerError(e)) {
+        this.memo.reset();
+        if (!t.done) this.saveTurn(t);
+        throw e;
+      }
       if (!(e instanceof RpcError) && !t.done) {
         // Outcome unknown (timed out, connection lost): Codex may have taken it. Keep the
         // inputs on the turn so a later userMessage echo of the clientId still counts them as
@@ -370,8 +386,8 @@ export class CodexSession implements HarnessSession {
         );
         return 'steered';
       }
-      rollback();
       const r = classifySteerError(e);
+      rollback();
       if (r) return r;
       if (t.done) return 'no_active_turn';
       throw e;

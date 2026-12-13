@@ -130,6 +130,10 @@ export function foldAttention(a: Attention, e: Pick<SessionEvent, 'seq' | 'ts' |
       else delete p.stalled;
       break;
     case 'input.admitted':
+      if (b.disposition === 'steer' && b.promoted) {
+        dropInputs(p, [b.inputId]);
+        break;
+      }
       if (b.disposition !== 'new_turn' && b.disposition !== 'queued') return a;
       if (p.queued?.inputIds.includes(b.inputId)) return a;
       p.queued = p.queued ? { ...p.queued, inputIds: [...p.queued.inputIds, b.inputId] } : { kind: 'queued', inputIds: [b.inputId], since: e.ts };

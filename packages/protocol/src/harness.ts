@@ -632,6 +632,7 @@ export interface HarnessSession {
    */
   prepareTurn?(turnId: string, inputs: InputRecord[], run?: RunSpec): void;
   steer(inputs: InputRecord[], expectedTurnId: string): Promise<SteerResult>;
+  steerQueued?(inputs: InputRecord[], expectedTurnId: string): Promise<SteerResult>;
   cancelQueued?(inputIds: string[]): Promise<void>;
   /** Add context without starting a turn (caps.injectWithoutTurn). */
   inject?(inputs: InputRecord[]): Promise<void>;

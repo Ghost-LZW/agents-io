@@ -203,6 +203,39 @@ class AwayPaneHarness extends PaneHarness {
   }
 }
 
+it('explicit waits survive mixed ready batches, duplicate submissions and reopen #IN-11', async () => {
+  const harness = new AwayPaneHarness();
+  const { hub, lane, events } = setup({ harness, observable: true });
+  hub.append('s1', draft({ t: 'session.bound', nativeId: 'pane', observe: decl(true) }));
+  const send = (record: InputRecord) => lane.command({ type: 'input', sessionKey: 's1', input: record, mode: 'queue' });
+  await send(input('start'));
+  const session = harness.session!;
+  const turnId = session.starts[0]!.turnId;
+  session.push({ t: 'turn.started', turnId, inputIds: [], replyRoute: null, initiator: 'host' }, { turnId });
+  await until(() => !!hub.snapshot('s1').turn);
+  harness.set('away');
+  await send(input('ordinary', { id: 'legacy' }));
+  await send({ ...input('later', { id: 'held' }), waitForTurn: true });
+  await send(input('last', { id: 'tail' }));
+  harness.set('ready');
+  await until(() => session.starts.length === 2);
+  expect(session.starts[1]!.inputs.map((record) => record.inputId)).toEqual(['legacy']);
+  session.complete(session.starts[1]!.turnId, ['legacy']);
+  await until(() => bodies(events(), 'input.consumed').length > 0);
+  expect(await send(input('retry', { id: 'held' }))).toMatchObject({ disposition: 'duplicate' });
+  expect(admitted(events(), 'held')).toMatchObject({ queuedWhy: 'asked' });
+  expect(await lane.steerQueued('held', async () => true)).toBe('queued');
+  expect(lane.queued()).toEqual(['held', 'tail']);
+  const next = new PaneHarness();
+  const reopened = new Lane({ sessionKey: 's1', harness: next, hub, policy: policy(), observable: true });
+  expect(await reopened.restoreQueued()).toEqual(['held', 'tail']);
+  await reopened.open();
+  next.session!.push({ t: 'session.bound', nativeId: 'pane', observe: decl(true) } as never);
+  await sleep(20);
+  expect(next.session!.starts).toEqual([]);
+  expect(reopened.queued()).toEqual(['held', 'tail']);
+});
+
 /** The admission of `id` written last, as the log has it. */
 const admitted = (evs: SessionEvent[], id: string) =>
   (bodies(evs, 'input.admitted') as BodyOf<'input.admitted'>[]).filter((b) => b.inputId === id).at(-1);

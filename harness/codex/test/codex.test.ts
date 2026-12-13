@@ -445,6 +445,19 @@ describe('turn mapping', () => {
 });
 
 describe('steer', () => {
+  it('queued promotion requires the expected turn and an affirmative RPC reply #IN-1', async () => {
+    const { fake, harness } = setup({ requestTimeoutMs: 100 });
+    const session = await open(harness);
+    collector(session);
+    await session.startTurn('T1', [input('first', 'start')]);
+    expect(await session.steerQueued!([input('wrong', 'late')], 'T0')).toBe('stale');
+    expect(await session.steerQueued!([input('next', 'now')], 'T1')).toBe('steered');
+    expect(fake.sent('turn/steer')[0]!.params).toMatchObject({ expectedTurnId: fake.activeTurn.get('thr-1') });
+    fake.handlers['turn/steer'] = () => ({ turnId: 'other' });
+    await expect(session.steerQueued!([input('boundary', 'late')], 'T1')).rejects.toThrow('Unconfirmed steer turn');
+    fake.handlers['turn/steer'] = () => new Promise(() => {});
+    await expect(session.steerQueued!([input('unknown', 'lost')], 'T1')).rejects.toThrow();
+  });
   it('steers with the Codex turn id and reconciles consumption of steered input #IN-1 #HC-1', async () => {
     const { fake, harness } = setup();
     const s = await open(harness);
@@ -588,6 +601,8 @@ describe('approvals', () => {
     };
     await session.startTurn('T1', [input('i1', 'ask')]);
     await stream.until(event => event.body.t === 'request.opened' && event.body.title === 'What name?');
+    expect(await session.steerQueued!([input('held', 'wait')], 'T1')).toBe('not_steerable');
+    expect(fake.sent('turn/steer')).toEqual([]);
     const opened = stream.of('request.opened');
     expect(opened.map(request => request.questions)).toEqual([
       [{ id: 'answer', text: 'Which target?', options: [{ label: 'Local' }, { label: 'Remote' }] }],

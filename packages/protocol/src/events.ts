@@ -517,6 +517,7 @@ export const Body = Type.Union([
   }),
   T('input.admitted', {
     inputId: Type.String(),
+    promoted: Type.Optional(Type.Literal(true)),
     disposition: Type.Union([
       Type.Literal('new_turn'),
       Type.Literal('steer'),
@@ -950,6 +951,7 @@ export const Body = Type.Union([
   }),
   T('usage', { usage: Type.Unknown(), context: Type.Optional(ContextUsage) }),
   T('notice', {
+    queueSteer: Type.Optional(Type.Object({ inputId: Type.String(), pending: Type.Boolean() })),
     code: Type.Union([
       Type.Literal('compacting'),
       Type.Literal('api_retry'),

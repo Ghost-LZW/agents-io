@@ -166,6 +166,10 @@
             "inputId": {
               "type": "string"
             },
+            "promoted": {
+              "const": true,
+              "type": "boolean"
+            },
             "disposition": {
               "anyOf": [
                 {
@@ -201,6 +205,10 @@
               "properties": {
                 "inputId": {
                   "type": "string"
+                },
+                "waitForTurn": {
+                  "const": true,
+                  "type": "boolean"
                 },
                 "origin": {
                   "type": "object",
@@ -4684,6 +4692,21 @@
             "t": {
               "const": "notice",
               "type": "string"
+            },
+            "queueSteer": {
+              "type": "object",
+              "required": [
+                "inputId",
+                "pending"
+              ],
+              "properties": {
+                "inputId": {
+                  "type": "string"
+                },
+                "pending": {
+                  "type": "boolean"
+                }
+              }
             },
             "code": {
               "anyOf": [

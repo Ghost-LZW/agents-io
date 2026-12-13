@@ -5,6 +5,7 @@ import { homedir, hostname as osHostname } from 'node:os';
 import { dirname, join, resolve as resolvePath } from 'node:path';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
+import { isDeepStrictEqual } from 'node:util';
 import {
   agentTargetKey,
   type RoleCard,
@@ -3048,6 +3049,13 @@ export class Gateway {
         const ids = new Set(inputIds);
         const taken = await lane.take((i) => ids.has(i.inputId) && i.origin.kind === kind && i.origin.principal?.id === principal, 'withdrawn');
         return taken.map((i) => i.inputId);
+      },
+      laneSteerQueued: async (key, inputId, origin, authorize) => {
+        const lane = gw().lanes.get(key);
+        if (!lane) return 'not_queued';
+        return lane.steerQueued(inputId, async (record) => record.origin.kind === origin.kind && record.origin.principal?.id === origin.principal?.id
+          && record.origin.via === origin.via && record.origin.adapter === origin.adapter && isDeepStrictEqual(record.origin.by, origin.by)
+          && authorize(structuredClone(record)));
       },
       laneHarness: (key, module) => gw().laneHarness(key, module),
       sessionRun: (key) => gw().sessionRun(key),

@@ -1697,6 +1697,7 @@ export interface KernelContext {
      * taken out: none when no lane is open, or a turn took them already.
      */
     withdraw(sessionKey: string, inputIds: string[], origin: Origin): Promise<string[]>;
+    steerQueued?(sessionKey: string, inputId: string, origin: Origin, authorize: (record: InputRecord) => Promise<boolean>): Promise<'steered' | 'queued' | 'not_queued'>;
     /**
      * What the module may run beside the open lane of a configured agent's session: an ephemeral
      * turn on the harness one of its turns ran on (topic titles). Undefined when no lane is open
