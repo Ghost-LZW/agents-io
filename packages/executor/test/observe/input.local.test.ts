@@ -930,8 +930,10 @@ describe('Antigravity mid-turn delivery #IN-11', () => {
 });
 
 describe('a terminal that takes input while it works (observe-only §5.8) #IN-11', () => {
-  it('declared for Claude Code, Antigravity and Codex; the box under its spinner takes a message, never while a menu or question shows #IN-11', () => {
-    expect(TYPES_WHILE_WORKING).toEqual({ 'claude-code': true, codex: true, agy: true });
+  it('declared for five supported terminals; the Claude composer takes input under a spinner, never in a menu or question #IN-11', () => {
+    expect(Object.keys(TYPES_WHILE_WORKING).filter(k => TYPES_WHILE_WORKING[k as keyof typeof TYPES_WHILE_WORKING]).sort()).toEqual([
+      'agy', 'claude-code', 'codex', 'gemini', 'opencode',
+    ]);
     expect(typeableBox('claude-code', screen({ working: true }))).toEqual({ kind: 'idle', box: '' });
     expect(typeableBox('claude-code', screen({ working: true, box: 'a draft' }))).toEqual({ kind: 'idle', box: 'a draft' });
     expect(typeableBox('claude-code', screen({ working: true, dialog: true }))).toBeUndefined();
