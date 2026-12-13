@@ -223,7 +223,8 @@ describe('a bridge harness: media and launches', () => {
     expect(calls(record).find((c) => c.call === 'blobs')!.seen).toEqual([`${ref}: stat image/png 8 true; get image/png 8 89504e470d0a1a0a`, 'lark-file:om_1/k: stat none; get error not_found']);
   });
 
-  it("a launched session's env reaches the program as it declares: 'open' in the session's open, 'own-process' on a copy of the program of the session's own (its env, its cwd), shut down with the lane #LA-3", async () => {
+  // Keep the two launch modes independent. Each starts a daemon and real bridge processes.
+  function launchFixture() {
     const dir = realpathSync(tmp());
     const ws = join(dir, 'ws');
     mkdirSync(join(ws, 'a'), { recursive: true });
@@ -235,12 +236,20 @@ describe('a bridge harness: media and launches', () => {
       await until(() => w.gw.hub.log.read(sessionKey, 0).some((e) => e.body.t === 'turn.completed'), 5000);
     };
 
+    return { dir, ws, agents, turn };
+  }
+
+  it("a launched session's env reaches the shared program in its open #LA-3", async () => {
+    const { dir, ws, agents, turn } = launchFixture();
     const opens = join(dir, 'open.jsonl');
     const o = await start(join(dir, 'o'), { plug: bridge(opens) }, agents('plug'));
     await turn(o, 'L1');
     expect(calls(opens).filter((c) => c.call === 'start')).toHaveLength(1);
     expect(calls(opens).find((c) => c.call === 'open')).toMatchObject({ sessionKey: 'L1', cwd: join(ws, 'a'), env: { FOO: 'bar' } });
+  });
 
+  it("a launched session's env and cwd reach its own process, shut down with the lane #LA-3", async () => {
+    const { dir, ws, agents, turn } = launchFixture();
     const owns = join(dir, 'own.jsonl');
     const w = await start(join(dir, 'w'), { plug: bridge(owns, { DECLARES: JSON.stringify({ sessionEnv: 'own-process' }) }) }, agents('plug'));
     await turn(w, 'L2');
