@@ -22,8 +22,12 @@ export function forkInput(events: Iterable<SessionEvent>, args: SessionForkArgs,
     if (here) {
       if (event.audience === 'internal' || event.level === 'debug') return;
       if (args.mode === 'edit') {
-        if (body.t !== 'input.admitted' || body.disposition === 'observe_only' || !body.input) return;
-        if (args.attachments) for (const c of body.input.content) {
+        // Earlier observed terminals wrote a user_message item without an input.admitted event.
+        const blocks = body.t === 'input.admitted' && body.disposition !== 'observe_only' ? body.input?.content :
+          body.t === 'item.completed' && event.turnId?.startsWith('o:') && body.item.type === 'user_message' && !body.item.from
+            ? body.item.content ?? [] : undefined;
+        if (!blocks) return;
+        if (args.attachments) for (const c of blocks) {
           if (c.type === 'image' || c.type === 'file' || c.type === 'audio') media.push(c);
         }
         found = true;
