@@ -208,7 +208,7 @@ export const catalogListed = (name: string, bare: ReadonlySet<string>): string =
  * share a name on more than one harness (catalog-multi-harness: a machine's providers may list the
  * same model id on several). Undefined picks whichever entry the catalog lists first (its machine's
  * own default for that id); given, an exact-name entry of that kind wins, else an alt the catalog
- * names `<name>:<kind>` (xm's own convention for them), else the default still, so a harness that
+ * names `<name>:<kind>`, else the default still, so a harness that
  * does not run it is refused by the caller (`harness_unavailable`), not here.
  */
 export function resolveName(raw: string, machine: string, names: readonly ConfigName[], catalog?: CatalogView, wantKind?: string): ResolvedName {
@@ -287,7 +287,7 @@ function providerOf(v: unknown): { provider?: CatalogProvider } {
 }
 
 /**
- * The machine's provider a catalog entry runs on (`{kind: "provider", id}`, xm's catalog filled from what the machines
+ * The machine's provider a catalog entry runs on (`{kind: "provider", id}`, a catalog built from what the machines
  * report): its id as that machine reported it, started as `session.create`'s `provider` is; undefined for any other.
  */
 export function machineProviderOf(v: unknown): string | undefined {

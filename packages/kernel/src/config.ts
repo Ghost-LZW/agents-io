@@ -2849,5 +2849,5 @@ export function resolveSessionRetention(r: { enabled?: boolean; deadAfterMinutes
 
 /** A session dead at its start (its harness gone, no turn completed) is archived this long after its last event. */
 export const DEFAULT_SESSION_DEAD_AFTER_MINUTES = 10;
-/** A session ended (its harness gone, nothing waiting on it) is archived this long after its last event: what xm shows as recently ended. */
+/** A session ended (its harness gone, nothing waiting on it) is archived this long after its last event. */
 export const DEFAULT_SESSION_ENDED_AFTER_DAYS = 3;

@@ -10020,7 +10020,7 @@ ${a.summary}` }],
     const owners = this.ownerPrincipals();
     if (!this.ownerOrHost(origin, owners)) {
       const who = origin.principal?.id ?? 'this caller';
-      return refusal('forbidden', `setting the role of ${key} is the owner's alone (${who} is not the owner): ask the owner, who sets it with \`aio role set <session> <label>\` or from xm`, { sessionKey: key, reason: 'not_owner' });
+      return refusal('forbidden', `Only the owner can set the role of ${key}. ${who} can ask the owner to use \`aio role set <session> <label>\` or their client.`, { sessionKey: key, reason: 'not_owner' });
     }
     const card = cleaned !== null && opts.card ? cleanRoleCard(opts.card) : undefined;
     if (card && !card.ok) return refusal('invalid_frame', card.message, card.detail);
@@ -14691,7 +14691,7 @@ ${a.summary}` }],
       }
       case 'session.role.set':
         // A role is the owner's word on what an agent is to him (SI-11), never the agent's own claim.
-        return { ok: false, code: 'forbidden', message: 'a role is the owner\'s to set or clear (aio role set / clear on the host, or from xm), never a session\'s: ask the owner; aio role list shows the roles', retryable: false };
+        return { ok: false, code: 'forbidden', message: 'Only the owner can set or clear a role. Ask the owner to use aio role set or aio role clear. Use aio role list to see existing roles.', retryable: false };
       case 'machine.state.set': {
         // `aio machine down|up` from an agent of the owner's (never a shared, isolated or guest's session): set by it.
         if (!check(MachineStateSetRequest, raw)) return badSchema(MachineStateSetRequest, raw);

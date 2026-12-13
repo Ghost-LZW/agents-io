@@ -227,7 +227,7 @@ function madeBySelf(target: string, by: string | undefined): boolean {
 }
 
 /**
- * A link's name as xm takes one (1 to 64 bytes of UTF-8; no control or format character, no line or paragraph
+ * A valid link name (1 to 64 bytes of UTF-8, no control or format character, no line or paragraph
  * separator, no `/` or `:`, no space at either end), and without `@`, so that `<from>@<link>` splits back the same
  * way: what may follow the last `@` of a far address (RF-25).
  */

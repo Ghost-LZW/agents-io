@@ -1048,8 +1048,8 @@ export type KernelMethodOutcome =
 
 /**
  * Reach across deployments (feature `reach.far`, INVARIANTS RF-25, docs/HOSTS.md §4.57): a tell, an ask, or the answer
- * to an ask, between a session of this deployment and one of another deployment that a module links this one to (xm's
- * owner-trusted link). `target` is a session key or a `role:<label>` address as the side it goes to names it, without
+ * to an ask, between two sessions on deployments connected by a module over an owner-trusted link.
+ * `target` is a session key or a `role:<label>` address as the side it goes to names it, without
  * the link's name; `from` is the sending session's key as its own side names it: the receiving side shows it as
  * `<from>@<link>`, `<link>` being what the receiving side calls the link back. `hop` carries the loop guard across.
  * `answer` is an asked session's turn (its event and one line), sent back to the asking session (`target`).
@@ -1072,7 +1072,7 @@ export interface FarRelay {
 /**
  * `KernelContext.far` (feature `reach.far`): the module that links deployments relays `<target>@<link>` addresses
  * out (`relay`), and hands in what a session of a linked deployment sent here (`receive`). The kernel trusts the
- * module to call `receive` only for what came over a link the owner trusts as the owner (xm: `by.link.owner`) from an
+ * module to call `receive` only for what came over a link the owner trusts as the owner (`by.link.owner`) from an
  * agent of that deployment, never for a person's or another tenant's request: what it receives goes in with the
  * owner's standing, from `<from>@<link>`, never as the owner.
  */

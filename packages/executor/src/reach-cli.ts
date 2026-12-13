@@ -147,7 +147,7 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   tell: `usage: aio tell <target> <line…> [--body <text>] [--id <clientId>] [--hop <n>] [--from <session>] [--kind problem] [--json]
   send a notice (expect: none) to another session; never needs a waiter; prints delivered, queued or
   unknown_recipient (exit 65); target owner: a one-line letter (<=200 chars) delivered by the owner's rules;
-  target role:<label> (e.g. "role:xm lead"): whichever session holds that role now (aio role list); while
+  target role:<label> (e.g. "role:app lead"): whichever session holds that role now (aio role list); while
   none does, the notice is held and given to the next session the owner gives the role
   --kind problem    a letter to the owner only: it reports what is wrong with your task, brief or environment
                     (a missing file, a credential that fails, a tool that fails silently); the owner sees it as a problem
@@ -237,10 +237,10 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
        aio role handover <label…> --to <session key> [--handoff <pointer>] [--line "<text>"] [--json]
   list: the sessions you can reach that the owner gave a role (a free label such as "coordinator"), one line each:
   role, session, machine, state, the role's scope and handoff; --json: { roles: [{ session, role, machine, state, card }] }.
-  Only the owner sets or clears a role (aio role set / clear on the host, or from xm): from a session they are refused (exit 77).
+  Only the owner can set or clear a role using aio role set / clear on the host or an owner client. A session gets exit 77.
   handover: hand a role you hold to the session that takes over from you, in one step: the role moves; your waits,
   listeners and queued items, and the sessions you dispatched, follow it; it is sent the role's card and
-  --handoff (where you wrote the handoff, e.g. handoffs:xm.md@e594b28). Manual owner conversations stay open.
+  --handoff (where you wrote the handoff, e.g. handoffs:app.md@e594b28). Manual owner conversations stay open.
   Other holders retire. Write the handoff first.
   role:<label> is an address (aio tell role:<label> …): it always reaches the role's current holder`,
   notify: `usage: aio notify
@@ -1950,7 +1950,7 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
       case 'role': {
         const [op, ...more] = rest;
         if (op === 'set' || op === 'clear') {
-          throw new ReachCliError('forbidden', 'a role is the owner\'s to set or clear (aio role set / clear on the host, or from xm): ask the owner', 77);
+          throw new ReachCliError('forbidden', 'Only the owner can set or clear a role. Ask the owner to use aio role set or aio role clear on the host or in their client.', 77);
         }
         if (op === 'handover') {
           const label = more.join(' ').trim();

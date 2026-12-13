@@ -2031,7 +2031,7 @@ export function cleanRole(raw: string): { ok: true; role: string } | { ok: false
 
 /**
  * A role's card (feature `session.role.card`, INVARIANTS SI-12), kept on the host per role label: what the role leads
- * (`scope`, one line) and where its handoff is (`handoff`, a pointer such as `handoffs:xm.md@e594b28`). Every session
+ * (`scope`, one line) and where its handoff is (`handoff`, a pointer such as `handoffs:app.md@e594b28`). Every session
  * given the role is sent it once.
  */
 export const RoleCard = Type.Object(

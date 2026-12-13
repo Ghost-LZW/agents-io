@@ -7,8 +7,8 @@ import type { LogFn } from './gateway.js';
  * 1. Dead at start: its harness is gone (known not running), it had turns and none of them completed but failed, and
  *    nothing happened in it for `deadAfterMs` (default 10 min). Archived, and its upstream told once (a `notice`
  *    `session.archived`, routed by the default notice-upstream rule like any session notice).
- * 2. Ended: its harness is gone and nothing happened in it for `endedAfterMs` (default 3 days, what xm shows as
- *    recently ended). Archived with a quiet record (an IO item that went to nobody).
+ * 2. Ended: its harness is gone and nothing happened in it for `endedAfterMs` (default 3 days).
+ *    Archived with a quiet record (an IO item that went to nobody).
  * 3. Never by this: a session with a role, a harness that runs or cannot be told, an open request, queued input
  *    (its own or a tell or ask waiting for it), a live wait on it or of it, a retire in progress, the owner's session,
  *    the local default session, a backend's (keyed by its id) or the owner's feed, a session a binding names, one a channel conversation feeds, one
