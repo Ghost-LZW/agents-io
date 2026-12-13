@@ -63,7 +63,7 @@ export type InputResState = 'accepted' | 'unconfirmed' | 'blocked' | 'failed' | 
 
 /** A step journaled before its bytes (fsync). */
 export type InputStep =
-  | { step: 'intent'; turnId: string; fp: string; offset: number; inputIds: string[]; nativeId?: string; slash?: string; steer?: CodexSteer; agy?: AgyDelivery }
+  | { step: 'intent'; turnId: string; fp: string; offset: number; inputIds: string[]; nativeId?: string; nativeRpc?: true; slash?: string; steer?: CodexSteer; agy?: AgyDelivery }
   | { step: 'pasted'; turnId: string }
   | { step: 'entered'; turnId: string; n: number; offset?: number; alternate?: true };
 
@@ -105,6 +105,7 @@ export interface InputState {
   offset: number;
   inputIds: string[];
   nativeId?: string;
+  nativeRpc?: true;
   slash?: string;
   step: 'intent' | 'pasted' | 'entered';
   steer?: CodexSteer;
@@ -598,6 +599,10 @@ export class PaneInput {
         continue;
       }
       if (s.res) continue;
+      if (s.nativeRpc) {
+        this.endResumed(s, 'The executor restarted before Codex App confirmed the turn. Check the chat before sending again.');
+        continue;
+      }
       // `intent` too: a crash between the paste and its `pasted` record leaves only the intent.
       if (s.step !== 'entered') this.staleFp = s.fp;
       const d: Delivery = { turnId: s.turnId, inputIds: s.inputIds, fp: s.fp, ...(s.slash !== undefined ? { slash: s.slash } : {}), offset: s.offset, found: false, done: false };

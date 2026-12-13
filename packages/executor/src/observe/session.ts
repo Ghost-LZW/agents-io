@@ -11,13 +11,15 @@ import type {
   RunSpec,
   SteerResult,
 } from '@agents-io/protocol';
+import { renderInputs, RpcClosedError } from '@agents-io/harness-codex';
+import { appCommand, type AppTarget } from '../codex-app.js';
 import type { PaneHerdr } from '../pane/herdr.js';
 import { declaredPaneCaps, paneDriverForScreen, type PaneTerminalCaps } from '../pane/drivers.js';
-import { fileKeyOf, ownersMatch, type ClaudeOrigin, type ObservedLocal } from './discover.js';
+import { fileKeyOf, isDesktopOwner, ownersMatch, type ClaudeOrigin, type ObservedLocal } from './discover.js';
 import type { ObservedKind } from './bind.js';
 import { PaneCards, type CardsPace, type OpenCard } from './cards.js';
 import { TYPES_WHILE_WORKING } from './screen.js';
-import { attachDirOf, attachmentStager, ensureAttachDir, PaneInput, STAGED_KINDS, type AttachmentStore, type InputPace, type InputState, type InputStep } from './input.js';
+import { attachDirOf, attachmentStager, ensureAttachDir, PaneInput, STAGED_KINDS, type AttachmentStore, type InputPace, type InputRes, type InputState, type InputStep, type StageAttachmentFn } from './input.js';
 import type { Observer } from './observer.js';
 import { herdrPane, type InputPane, type PaneKey } from './pane.js';
 import { ScreenWatch } from './watch.js';
@@ -98,7 +100,7 @@ export interface ObsCursor {
   n: number;
   /** Key of the transcript line at `turnStart` (guards reopen across in-place rewrites/checkpoints). */
   turnKey?: string;
-  /** The terminal agent's process (`pid:<pid>:<start>`): a reopen waits for it while it lives. */
+  /** The terminal process (`pid:<pid>:<start>`) or the desktop's home and conversation key. */
   owner?: string;
   /** The choiceless request open then (herdr's `blocked`): a reopen resolves it once herdr says otherwise. */
   blocked?: { requestId: string; turnId?: string };
@@ -124,7 +126,7 @@ export const OBSERVE_REOPEN_OPTION = 'observeReopen';
 export const INPUT_OPTION = 'paneInput';
 
 export interface InputOption {
-  step(s: InputStep): void;
+  step(s: InputStep | InputRes): void;
   resume?: InputState[];
   /** A card's or a stop's key (increment 5), journaled (fsync) under its command's cid before it is pressed. Absent: no key is pressed. */
   key?(cid: string, key: PaneKey): void;
@@ -261,6 +263,8 @@ export class ObserveHarness implements HarnessAdapter {
     const put = store?.put && this.o.promptImages !== 'reference' ? store.put.bind(store) : undefined;
     const extra = { ...attachments, ...(put ? { putBlob: put } : {}) };
     const live = (await this.o.observer.snapshot(1000)).find((l) => l.entry.kind === kind && l.entry.bound && l.entry.nativeId === id && l.path !== undefined);
+    if (reopen && isDesktopOwner(cursor?.owner) && live?.owner !== cursor.owner)
+      throw coded('observe_gone', 'Open the original conversation in Codex App on this Mac.');
     const pin = kind === 'claude-code' && cursor?.nativeId === id ? cursor.claudePin : undefined;
     if (reopen && pin === null && (!live || cursor?.owner !== live.owner)) throw coded('observe_gone', 'the original Claude launch was not proved');
     const pinnedPath = pin ? this.o.observer.discovery.pinnedClaudeTranscript(pin.home, id, cursor?.cwd) : undefined;
@@ -382,6 +386,14 @@ export function whereLine(w: ObservedLocal['entry']['where'] | undefined): strin
 export function declarationOf(target: ObservedLocal | undefined, input = false, cards = false, attachments = false, typeAhead = false, paneCaps?: PaneTerminalCaps): ObserveDeclaration {
   const w = target?.entry.where;
   const where = whereLine(w);
+  if (target?.codexApp) {
+    const native = input && target.entry.input === 'native';
+    return {
+      input: native ? 'native' : 'none', answers: 'none', interrupt: native ? 'native' : 'none',
+      client: 'codex-app', fidelity: 'transcript', where, attachments: native && attachments ? [...STAGED_KINDS] : [],
+      note: native ? 'Messages go to this conversation. Answer requests in Codex App.' : 'Read only. Send messages in Codex App.',
+    };
+  }
   const pane = w?.mux === 'herdr' && w.pane ? { mux: 'herdr', ...(w.server ? { server: w.server } : {}), id: w.pane } : undefined;
   const meta = target?.entry;
   const declared = declaredPaneCaps(paneCaps, input);
@@ -569,6 +581,8 @@ export class ObserveSession implements HarnessSession {
   private replaying = false;
   /** Typed input (increment 4), when this executor types into herdr panes. */
   private readonly input: PaneInput | undefined;
+  private readonly stage: StageAttachmentFn | undefined;
+  private awaitingReceipt = false;
   /** Menus as cards and stop (increment 5), where typed input goes. */
   private readonly cards: PaneCards | undefined;
   /** Shared screen-card polling and choiceless blocked-request state. */
@@ -613,7 +627,7 @@ export class ObserveSession implements HarnessSession {
     const interactiveKind: ObservedKind = o.kind;
     const port = o.input;
     // Attachments are staged as for a pane-hosted session (one input path): into this binding's directory.
-    const stage = attachmentStager(o.attachments?.store, () => (o.attachments ? ensureAttachDir(o.attachments.dir) : undefined));
+    const stage = this.stage = attachmentStager(o.attachments?.store, () => (o.attachments ? ensureAttachDir(o.attachments.dir) : undefined));
     // Its model, effort and plan mode change as its terminal UI's own slash commands (one input path with a pane session).
     const controls = paneDriverForScreen(interactiveKind).controlCommands;
     if (port)
@@ -728,6 +742,7 @@ export class ObserveSession implements HarnessSession {
 
   /** Typed into its herdr pane (§5.3 steps 1-4; the rest follows on its own), or refused with actionable words. */
   async startTurn(turnId: string, inputs: InputRecord[], run?: RunSpec): Promise<void> {
+    if (this.target?.codexApp) return this.startDesktopTurn(this.target.codexApp, turnId, inputs);
     await this.typeable();
     // A changed model, effort or mode first, as its own slash commands (the same typed-input path as a pane session's).
     await this.input!.applyRun(run);
@@ -735,6 +750,52 @@ export class ObserveSession implements HarnessSession {
     if (this.tail) this.drain();
     await this.input!.start(turnId, inputs, this.tail?.offset ?? 0);
     this.wake?.();
+  }
+
+  /** A Desktop turn has an exact server receipt. Hold the tail until we can bind that id, since
+   * task_started may be flushed before the RPC returns. No prompt matching or second delivery. */
+  private async startDesktopTurn(target: AppTarget, turnId: string, inputs: InputRecord[]): Promise<void> {
+    const port = this.o.input;
+    const input = this.input;
+    if (!port || !input || this.target?.entry.input !== 'native') throw this.readOnly();
+    const blocks = await renderInputs(inputs, {
+      preface: false,
+      resolveMedia: block => {
+        if (!this.stage) throw coded('input_unavailable', 'This connection cannot stage attachments for Codex App');
+        return this.stage(block);
+      },
+    });
+    await appCommand(target, async (rpc, current) => {
+      if (this.closing || this.done || current.id !== this.native || this.target?.entry.input !== 'native' ||
+          this.target.codexApp?.server.socket !== target.server.socket || this.target.pid !== target.server.pid ||
+          this.target.entry.nativeId !== this.native || !this.o.alive(target.server.pid)) throw this.exitedNow();
+      this.drain();
+      if (current.state !== 'idle' || this.parser.turnOpen || this.awaitingReceipt) throw coded('agent_blocked', 'Codex App is already working in this conversation');
+      const intent = {
+        step: 'intent' as const, nativeRpc: true as const, nativeId: this.native, turnId,
+        inputIds: inputs.map(i => i.inputId), fp: '', offset: this.tail?.offset ?? 0,
+      };
+      port.step(intent);
+      this.awaitingReceipt = true;
+      try {
+        const response = await rpc.request<{ turn: { id: string } }>('turn/start', { threadId: this.native, input: blocks }).catch(err => {
+          if (err instanceof RpcClosedError) return;
+          port.step({ step: 'res', turnId, state: 'failed' });
+          throw err;
+        });
+        const turn = response?.turn;
+        if (!turn || typeof turn.id !== 'string' || !turn.id) {
+          port.step({ step: 'res', turnId, state: 'unconfirmed' });
+          throw coded('delivery_unconfirmed', 'Codex App did not return a turn id. Check the conversation before sending again.');
+        }
+        const res = { state: 'accepted' as const, nativeTurn: `o:${turn.id}` };
+        port.step({ step: 'res', turnId, ...res });
+        input.resume([{ ...intent, res }]);
+      } finally {
+        this.awaitingReceipt = false;
+        this.wake?.();
+      }
+    });
   }
 
   /**
@@ -880,6 +941,17 @@ export class ObserveSession implements HarnessSession {
    * only: nothing is sent (OV-3); its turn ends by its own events either way.
    */
   async interrupt(turnId: string): Promise<void> {
+    if (this.target?.codexApp) {
+      if (!this.input || this.target.entry.input !== 'native') throw this.readOnly();
+      const native = this.parser.turnId;
+      if (!native?.startsWith('o:') || (this.input.hostOf(native) ?? native) !== turnId) return;
+      const target = this.target.codexApp;
+      return appCommand(target, async (rpc, current) => {
+        if (this.closing || this.done || this.parser.turnId !== native || current.state === 'idle' || current.id !== this.native ||
+            this.target?.codexApp?.server.socket !== target.server.socket || this.target.pid !== target.server.pid || this.target.entry.input !== 'native') return;
+        await rpc.request('turn/interrupt', { threadId: this.native, turnId: native.slice(2) });
+      });
+    }
     if (!this.cards || !this.parser.turnOpen || this.parser.turnId === undefined) return;
     const open = this.input?.hostOf(this.parser.turnId) ?? this.parser.turnId;
     if (open !== turnId) return;
@@ -956,7 +1028,8 @@ export class ObserveSession implements HarnessSession {
       this.skipTo = undefined;
     }
     if (e.body.t === 'session.ready' && e.body.model) this.emittedModel = e.body.model;
-    const owner = this.target?.owner ?? this.awaiting?.owner;
+    const priorOwner = this.o.cursor?.owner;
+    const owner = this.target?.owner ?? this.awaiting?.owner ?? (isDesktopOwner(priorOwner) ? priorOwner : undefined);
     const place = this.placeNow();
     const prior = e.native as Record<string, unknown> | undefined;
     const obs: ObsCursor = {
@@ -1095,7 +1168,7 @@ export class ObserveSession implements HarnessSession {
   }
 
   private declarationNow(): ObserveDeclaration {
-    const input = this.input !== undefined && this.inputPane() !== undefined;
+    const input = this.input !== undefined && (this.target?.codexApp !== undefined || this.inputPane() !== undefined);
     const typeAhead = TYPES_WHILE_WORKING[this.o.kind] && (this.o.kind !== 'codex' || (this.parser instanceof CodexTranscriptParser && this.target?.entry.sessionKind !== 'subagent'));
     return declarationOf(this.target, input, input && this.cards !== undefined && this.takesCards(), this.o.attachments?.store.available === true, typeAhead, paneDriverForScreen(this.o.kind).terminalCaps());
   }
@@ -1172,6 +1245,7 @@ export class ObserveSession implements HarnessSession {
   }
 
   private drain(): void {
+    if (this.awaitingReceipt) return;
     for (;;) {
       const r = this.tail!.poll();
       if (r.rewritten) this.input?.rolloutRewritten(r.rewritten === 'lost');
@@ -1223,7 +1297,7 @@ export class ObserveSession implements HarnessSession {
     this.drain();
     this.skipTo = undefined;
     // An explicit re-follow/re-adopt from a cursor immediately emits `session.bound` so the host clears `ended_at` right away.
-    if (!this.o.reopen && this.o.cursor !== undefined && this.declaration === '') {
+    if ((!this.o.reopen || this.target?.codexApp) && this.o.cursor !== undefined && this.declaration === '') {
       this.signal([this.bound()]);
     }
     // A reopen whose cursor did not carry this model (e.g. from an older executor before `session.ready` was emitted):
@@ -1288,8 +1362,14 @@ export class ObserveSession implements HarnessSession {
         }
       }
       if (this.input) await this.input.poll();
-      const herdrBlocked = this.target?.herdr?.detected === true && this.target.herdr.status === 'blocked';
-      await this.watch.poll(this.parser.turnOpen || this.input?.busy === true, herdrBlocked);
+      if (this.target?.codexApp) {
+        this.watch.sync(this.target.entry.state === 'requires_action', {
+          immediate: true, title: 'Codex App is waiting for an answer', text: 'Review the request in Codex App on this Mac.',
+        });
+      } else {
+        const herdrBlocked = this.target?.herdr?.detected === true && this.target.herdr.status === 'blocked';
+        await this.watch.poll(this.parser.turnOpen || this.input?.busy === true, herdrBlocked);
+      }
       await this.pause();
     }
     if (!this.closing) this.finish();
@@ -1322,14 +1402,14 @@ export class ObserveSession implements HarnessSession {
    * transiently lacks binding evidence now (a reopen), or the scan failed; `gone`: it exited.
    */
   private async look(dead: boolean): Promise<ObservedLocal | 'wait' | 'gone'> {
-    if (dead && (this.target || this.awaiting)) return 'gone';
+    if (dead && (this.target || this.awaiting) && !this.target?.codexApp) return 'gone';
     const owner = this.target?.owner ?? this.awaiting?.owner;
     const findNow = (entries: readonly ObservedLocal[]) =>
       owner !== undefined
         ? entries.find((l) => ownersMatch(l.owner, owner))
         : entries.find((l) => l.entry.bound && l.entry.nativeId === this.native && l.path !== undefined) ??
           (!this.target ? entries.find((l) => l.entry.nativeId === this.native) : undefined);
-    let list = await this.o.observer.snapshot(this.o.pace.scanMs);
+    let list = await this.o.observer.snapshot(dead && this.target?.codexApp ? 0 : this.o.pace.scanMs);
     this.listedFrom = this.o.observer.listedFrom;
     if (this.o.observer.failed) return 'wait';
     let now = findNow(list);

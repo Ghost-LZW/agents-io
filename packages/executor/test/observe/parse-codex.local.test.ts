@@ -176,6 +176,18 @@ describe('Codex passive rollout parser (observe-only §15)', () => {
     ]);
   });
 
+  it('keeps a Codex App composer message in the chat before and after a shared-server input', () => {
+    const turns = [['app-1', 'composer', 'from the app\n'], ['rpc', null, 'from the other client'], ['app-2', 'composer', 'back in the app\n']];
+    const events = parseLines(turns.flatMap(([id, trigger, text]) => [
+      { type: 'event_msg', payload: { type: 'task_started', turn_id: id, turn_attribution: { turn_trigger: trigger } } },
+      { type: 'event_msg', payload: { type: 'item_completed', turn_id: id, item: { type: 'UserMessage', id, ...(trigger ? { client_id: id } : {}), content: [{ type: 'text', text }] } } },
+      { type: 'event_msg', payload: { type: 'task_complete', turn_id: id } },
+    ]));
+    expect(events.flatMap(e => e.body.t === 'turn.started' ? [e.body.initiator] : [])).toEqual(['foreign', 'foreign', 'foreign']);
+    expect(events.flatMap(e => e.body.t === 'item.completed' && e.body.item.type === 'user_message' ? [e.body.item.title] : []))
+      .toEqual(['from the app', 'from the other client', 'back in the app']);
+  });
+
   it('classifies harness-injected UserMessage lines as quiet notices and drops pure context/reminder wrappers', () => {
     const events = parseLines([
       { timestamp: '2026-12-05T10:00:00.000Z', type: 'event_msg', payload: { type: 'task_started', turn_id: 't-env' } },

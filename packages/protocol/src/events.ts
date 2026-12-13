@@ -365,6 +365,8 @@ export const ObserveDeclaration = Type.Object(
     answers: Type.String(),
     interrupt: Type.String(),
     fidelity: Type.String(),
+    /** A desktop client of the observed session, when known. Display only. */
+    client: Type.Optional(Type.Literal('codex-app')),
     where: Type.Optional(Type.String()),
     pane: Type.Optional(ObservePane),
     note: Type.Optional(Type.String()),

@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import { authoritativeConversationId, canonicalHarnessKind, type ExecObservedChild } from '@agents-io/protocol';
+import { appThreads, recordedAppServer, type AppTarget } from '../codex-app.js';
 import { base32 } from '../ids.js';
 import { transcriptKinds, transcriptLocator, type TranscriptLocator } from '../transcripts.js';
 import { Binder, WINDOW_SEC, type BindCandidate, type BindChoice, type BindFiles, type BindProc, type Binding, type LaunchedPane, type ObservedKind } from './bind.js';
@@ -499,6 +500,10 @@ export function procStartMatches(
   return sec !== undefined && Math.abs(sec - startSec) <= 1;
 }
 
+/** Desktop ownership is tied to the Codex home and thread, independent of the server PID.
+ * It must never be interpreted as a process to signal or a pane to relaunch. */
+export const isDesktopOwner = (owner: string | undefined): owner is `desktop:${string}` => owner?.startsWith('desktop:') === true;
+
 const OWNER_KEY = /^pid:(\d+):(\d+)$/;
 
 /** Whether two `pid:<pid>:<startSec>` owner keys name the same process (with ±1 s `ps lstart` tolerance). */
@@ -565,8 +570,8 @@ export interface ObservedEntry {
   where: Where;
   /** In a herdr pane herdr's `agent_status` (`blocked` → `requires_action`), else the registry's status. */
   state: 'running' | 'idle' | 'requires_action' | 'unknown';
-  /** `pane`: in a herdr pane herdr answered for, with `observe.input: "pane"` (typed input, increment 4); else `none`. */
-  input: 'none' | 'pane';
+  /** `pane` types into a verified terminal pane. `native` sends directly to a verified app thread. */
+  input: 'none' | 'pane' | 'native';
   note?: string;
   /**
    * herdr did not answer for its pane in the last scan (slow, or incomplete): its pane, state and
@@ -613,6 +618,8 @@ function claudeOrigin(dir: string, command: string): ClaudeOrigin | undefined {
 
 /** What `--follow` needs beside the entry; never sent anywhere. */
 export interface ObservedLocal {
+  /** A user thread on the dedicated local Desktop server. Never part of the wire entry. */
+  codexApp?: AppTarget;
   claudeOrigin?: ClaudeOrigin;
   entry: ObservedEntry;
   pid: number;
@@ -647,6 +654,7 @@ export interface OpenProcessFiles {
 }
 
 export interface DiscoverOptions {
+  codexApp?: 'native' | 'read' | 'off';
   claudeConfigDirs?: readonly string[];
   codexHomes?: readonly string[];
   agyHomes?: readonly string[];
@@ -1546,7 +1554,8 @@ export class Discovery {
     }
     this.holders = holders;
     const launchedList = [...(this.o.launched?.() ?? [])];
-    const bindings = this.binder.round(procs, this.files(meta), this.o.excluded?.() ?? [], launchedList);
+    const excluded = new Set(this.o.excluded?.() ?? []);
+    const bindings = this.binder.round(procs, this.files(meta), excluded, launchedList);
     this.saveBinder();
     const hiddenHosted = new Set<string>();
     for (const [owner, b] of bindings) {
@@ -1618,6 +1627,11 @@ export class Discovery {
       };
       const origin = m.dir && entry.bound && m.reg?.sessionId === entry.nativeId ? claudeOrigin(m.dir, m.row.command) : undefined;
       list.push({ entry, pid: m.row.pid, startSec: p.startSec, owner: p.owner, ...(origin ? { claudeOrigin: origin } : {}), ...(p.blocked !== undefined ? { blocked: true } : {}), ...(p.evidenceUnavailable === true ? { evidenceUnavailable: true } : {}), ...(b.bound && b.path ? { path: b.path } : {}), ...(p.cwd ? { cwd: p.cwd } : {}), ...(m.herdr ? { herdr: m.herdr } : {}) });
+    }
+    if (this.o.codexApp !== 'off') {
+      for (const pane of launchedList) excluded.add(pane.id);
+      for (const local of list) if (local.entry.nativeId) excluded.add(`${local.entry.kind}:${local.entry.nativeId}`);
+      outside += await this.addDesktop(list, byPid, excluded);
     }
     this.attachChildren(list, detectedChildren, openCodexSubagentPaths, now);
     list.sort((a, b) => a.startSec - b.startSec || a.pid - b.pid);
@@ -2147,6 +2161,54 @@ export class Discovery {
   /** Walk `<codexHome>/sessions/YYYY/MM/DD/rollout-*.jsonl`; when `recentOnly`, keep only files modified within 14 days. */
   private walkCodexRollouts(recentOnly: boolean): { path: string; mtimeMs: number; birthMs: number }[] {
     return walkCodexRolloutsInDirs(this.getCodexDirs(), recentOnly, this.o.now);
+  }
+
+  /** One owner per (home, thread), even when many threads share a single server process. */
+  private async addDesktop(list: ObservedLocal[], rows: ReadonlyMap<number, PsRow>, excluded: Set<string>): Promise<number> {
+    let outside = 0;
+    // The desktop can be started after this executor, creating a previously absent home.
+    const homes = this.o.codexHomes ?? defaultCodexHomes(process.env, this.home);
+    for (const home of homes) {
+      const server = recordedAppServer(home);
+      if (!server) continue;
+      const row = rows.get(server.pid);
+      if (!row || !row.command.includes(`--listen unix://${server.socket}`)) continue;
+      const threads = await appThreads(server).catch(() => undefined);
+      if (!threads) {
+        // A missed RPC must not end live sessions on a busy server. A successful scan can
+        // still tell the difference between a loaded thread and one the app has unloaded.
+        for (const prev of this.last?.list ?? []) {
+          if (prev.codexApp?.server.socket === server.socket && prev.pid === server.pid) this.liveOwnersSet.add(prev.owner);
+        }
+        continue;
+      }
+      for (const thread of threads) {
+        const key = `codex:${thread.id}`;
+        const owner = `desktop:${refOf(server.home)}:${thread.id}`;
+        const where: Where = { mux: 'none', terminal: 'Codex App' };
+        this.liveOwnersSet.add(owner);
+        this.holders.set(key, [...(this.holders.get(key) ?? []), { owner, pid: server.pid, startSec: row.startSec, agentsIo: false, where }]);
+        if (excluded.has(key)) continue;
+        if (!this.inRoots(thread.cwd, thread.cwd)) {
+          outside++;
+          continue;
+        }
+        excluded.add(key);
+        list.push({
+          owner, pid: server.pid, startSec: row.startSec, path: thread.path, cwd: thread.cwd,
+          codexApp: { server, thread },
+          entry: {
+            ref: refOf(owner), harness: 'observe-codex', kind: 'codex', harnessKind: 'codex',
+            nativeId: thread.id, conversationId: thread.id, bound: true, live: true,
+            startedAt: thread.startedAt, cwd: this.short(thread.cwd), state: thread.state,
+            where, client: 'codex-app',
+            ...(thread.version ? { version: thread.version } : {}),
+            input: this.o.codexApp === 'read' ? 'none' : 'native',
+          },
+        });
+      }
+    }
+    return outside;
   }
 
   private inRoots(cwd: string, real: string | undefined): boolean {

@@ -101,6 +101,7 @@ export function addObserveInstances(
     ...(s.agyHomes ? { agyHomes: s.agyHomes } : {}),
     cwdRoots: cfg.cwdRoots,
     herdr: s.herdr,
+    codexApp: s.kinds.includes('codex') ? s.input === 'none' ? 'read' : 'native' : 'off',
     ...(s.herdrPath ? { herdrPath: s.herdrPath } : {}),
     ...(o.ps ? { ps: o.ps } : {}),
     ...(o.excluded ? { excluded: o.excluded } : {}),

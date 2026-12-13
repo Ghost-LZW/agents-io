@@ -17023,6 +17023,7 @@ ${a.summary}` }],
       ...(paneShown ? { pane: paneShown } : {}),
       ...(tabShown ? { tab: tabShown } : {}),
       hosting,
+      ...(hosting === 'terminal' && !takeover && (liveObsEntry ? liveObsEntry.client : row?.observe?.client) === 'codex-app' ? { client: 'codex-app' as const } : {}),
       // Feature `session.running` (SI-7): derived here, beside `state` and `caps.available`; left out when it cannot be told.
       ...(running === undefined ? {} : { running }),
       ...(instance !== undefined ? { harness: { ...(kind ? { kind } : {}), instance, ...(place?.target ? { target: place.target } : {}), ...(version !== undefined ? { version } : {}) } } : {}),

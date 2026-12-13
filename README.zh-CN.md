@@ -119,6 +119,13 @@ curl -fsSL https://github.com/<this repo>/releases/download/exec-v<version>/inst
 之后在那台机器上都是 `aio exec …`（`aio exec run`、`aio exec status`、`aio exec --help`）。宿主一侧见
 [守护进程的 README](packages/daemon/README.md#executors-a-harness-on-another-machine-remote)（英文）。
 
+### 在 macOS 上连接 Codex App
+
+在这台 Mac 上运行 `aio exec codex-app start`，用 `aio exec codex-app status --json`
+确认 `connected: true`。在 App 中打开一个本地对话，执行器就能跟进这个对话并向它发送消息。
+如果之前是从普通图标启动的，请先正常退出 App，再用上面的命令启动。
+[桌面连接指南](packages/daemon/README.md#codex-app-on-macos)介绍了验证方法和版本要求。
+
 ### 测试
 
 ```sh

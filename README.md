@@ -122,6 +122,14 @@ After that, everything there is `aio exec …` (`aio exec run`, `aio exec status
 The [daemon's README](packages/daemon/README.md#executors-a-harness-on-another-machine-remote) covers
 the host side.
 
+### Codex App on macOS
+
+Run `aio exec codex-app start` on the Mac and confirm `connected: true` with
+`aio exec codex-app status --json`. Open a local chat in the app. The executor
+can follow it and send messages to that same thread. If the app was already
+running on its own, quit it normally first. See the [desktop guide](packages/daemon/README.md#codex-app-on-macos)
+for setup, verification and build compatibility.
+
 ### Tests
 
 ```sh

@@ -664,7 +664,8 @@ export class CodexTranscriptParser {
         if (this.turn) this.complete('completed');
         const rawTurn = typeof p.turn_id === 'string' && p.turn_id ? p.turn_id : `${this.o.fileKey}:${ord}`;
         const trigger = p.turn_attribution?.turn_trigger;
-        const initiator: 'foreign' | 'harness' = trigger === undefined || trigger === null || trigger === 'user' ? 'foreign' : 'harness';
+        // Desktop uses "composer" for human input. Background and system turns stay quiet.
+        const initiator: 'foreign' | 'harness' = trigger === undefined || trigger === null || trigger === 'user' || trigger === 'composer' ? 'foreign' : 'harness';
         const turnId = `o:${rawTurn}`;
         // Defer emitting `turn.started` until the first turn item (typically `UserMessage`) so `PaneInput.lineEvents`
         // sees `turn.started` alongside the prompt receipt on the same line.

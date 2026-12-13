@@ -101,7 +101,7 @@ import { cleanMuxLabel } from './observe/herdr.js';
 import type { Observer } from './observe/observer.js';
 import type { InputRes, InputState } from './observe/input.js';
 import { INPUT_OPTION, isObsCursor, OBSERVE_CURSOR_OPTION, OBSERVE_REOPEN_OPTION, type InputOption, type ObsCursor } from './observe/session.js';
-import { findClaudeTranscriptInDirs, harnessOf, launchPathKey, procChildren, procStat, procState, type ClaudeOrigin } from './observe/discover.js';
+import { findClaudeTranscriptInDirs, harnessOf, isDesktopOwner, launchPathKey, procChildren, procStat, procState, type ClaudeOrigin } from './observe/discover.js';
 import type { ObservedKind } from './observe/bind.js';
 import { claudeLaunchHome, paneDriverFor, type PaneDriver } from './pane/drivers.js';
 import { transcriptLocator, type TranscriptLocator } from './transcripts.js';
@@ -409,7 +409,7 @@ export class HostRuntime {
     this.transcripts = transcriptLocator(o.config.pane ?? {}, o.pane?.env ?? process.env, () => this.cfg.instances.values());
     this.unwatch = this.observer?.onChange(() => {
       this.sendObserved();
-      if (this.observeReopenPending) {
+      if (this.observeReopenPending || this.returningDesktop()) {
         void this.reopenObserved().catch((e: unknown) => this.log('error', `reopening observed sessions: ${e instanceof Error ? e.message : String(e)}`));
       }
     });
@@ -2037,6 +2037,7 @@ export class HostRuntime {
     const native = b.nativeId;
     const kind = this.cfg.instances.get(b.harness)?.kind as ObservedKind | undefined;
     if (native === undefined || kind === undefined) return { ok: false, gone: true, why: 'its conversation is not known' };
+    if (isDesktopOwner(b.obs?.owner)) return { ok: false, why: DESKTOP_REOPEN };
     const pin = kind === 'claude-code' && isObsCursor(b.obs) && b.obs.nativeId === native ? b.obs.claudePin : undefined;
     const manualId = /^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/.test(native) ? native : '<session-id>';
     const manual = `cannot verify its original Claude launcher, home and profile: run claude --resume ${manualId} manually from the original directory with that profile`;
@@ -2107,9 +2108,30 @@ export class HostRuntime {
       this.emit(b, { ts: Date.now(), level: 'debug', audience: 'status', durability: 'durable', body: { t: 'session.state', state: 'idle' } });
     } else if (this.observeExited.get(b.bid) !== again.why) {
       this.observeExited.set(b.bid, again.why);
-      note(`${said}; it cannot start again here yet: ${again.why}`);
+      if (isDesktopOwner(b.obs?.owner) && b.nativeId) {
+        // Retain the chat and its cursor while its writer is unavailable. The next live binding
+        // reports the actual capabilities of the reconnected thread.
+        this.emit(b, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: {
+          t: 'session.bound', nativeId: b.nativeId,
+          observe: { client: 'codex-app', where: 'Codex App', fidelity: 'transcript', input: 'none', answers: 'none', interrupt: 'none', note: DESKTOP_REOPEN },
+        } });
+        note(DESKTOP_REOPEN);
+      } else note(`${said}; it cannot start again here yet: ${again.why}`);
     }
     return true;
+  }
+
+  /** A dormant desktop binding holds no harness slot or file watcher. Re-follow it as soon as
+   * the exact home and conversation reappear, without waiting for the next host message. */
+  private returningDesktop(): boolean {
+    if (!this.observeExited.size || !this.observer || this.observer.failed) return false;
+    const owners = new Set<string>();
+    for (const bid of this.observeExited.keys()) {
+      const b = this.journal.bindings.get(bid);
+      if (b && !b.ended && isDesktopOwner(b.obs?.owner)) owners.add(b.obs.owner);
+    }
+    if (owners.size) return this.observer.discovery.latestEntries().some(e => e.bound && owners.has(e.owner));
+    return false;
   }
 
   /** True when the current host link advertised `feature` in `welcome.features`. */
@@ -3315,7 +3337,7 @@ export class HostRuntime {
     if (b && !b.ended && c.pane === undefined && this.isObserve(c.harness)) {
       if (this.observeExited.has(b.bid) && this.isObserve(b.harness) && !this.live.has(b.bid)) {
         const again = this.observedAgain(b);
-        if (!again.ok) return fail(execError('input_unavailable', `the terminal agent exited and cannot start again here: ${again.why}`));
+        if (!again.ok) return fail(execError('input_unavailable', isDesktopOwner(b.obs?.owner) ? again.why : `the terminal agent exited and cannot start again here: ${again.why}`));
       }
       if (b.open.pane !== undefined && !this.isObserve(b.harness) && this.journal.panes.has(b.bid)) {
         const { harness: _h, cwd: _c, resume: _r, run: _run, instructions: _i, disallowedTools: _d, isolatedPosture: _p, options: _o, pane: _pn, namedModel: _n, ...envelope } = c;
@@ -3717,7 +3739,7 @@ export class HostRuntime {
     // An observed terminal agent that exited and could not start again then (decision 68): tried again now.
     if (this.observeExited.has(b.bid) && this.isObserve(b.harness) && !b.ended && !this.live.has(b.bid)) {
       const again = this.observedAgain(b);
-      if (!again.ok) return this.result(b, c, { ok: false, error: execError('input_unavailable', `the terminal agent exited and cannot start again here: ${again.why}; nothing was typed`) });
+      if (!again.ok) return this.result(b, c, { ok: false, error: execError('input_unavailable', isDesktopOwner(b.obs?.owner) ? again.why : `the terminal agent exited and cannot start again here: ${again.why}; nothing was typed`) });
     }
     const inst = instanceOf(this.cfg, b.harness);
     if (!inst.ok) return this.result(b, c, { ok: false, error: inst.error });
@@ -3930,6 +3952,7 @@ export class HostRuntime {
 
   /** What the session said while it opened (a `turn.adopted`), now under its binding's new esid. */
   private opened(b: BindingState): void {
+    this.observeExited.delete(b.bid);
     const held = this.opening.get(b.bid) ?? [];
     this.opening.delete(b.bid);
     for (const ev of held) this.onEvent(this.live.get(b.bid)?.instance ?? b.harness, b.bid, ev);
@@ -4745,6 +4768,7 @@ function forHost(e: HarnessEvent, hostFeatures: ReadonlySet<string>): HarnessEve
  * The closing notice of an observed terminal agent that exited with no conversation to start again
  * (decision 68: one that has one stays startable); the host ends the session on it.
  */
+const DESKTOP_REOPEN = 'Open this conversation in Codex App to reconnect it.';
 const GONE_EXIT = 'the terminal agent exited and its conversation is gone from this machine';
 
 /** A path's real path, or the path as it is when it cannot be resolved. */

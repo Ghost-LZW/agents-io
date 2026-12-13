@@ -487,6 +487,10 @@
             }
           ]
         },
+        "client": {
+          "const": "codex-app",
+          "type": "string"
+        },
         "running": {
           "type": "boolean"
         },

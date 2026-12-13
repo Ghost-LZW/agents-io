@@ -65,6 +65,7 @@ function configured(configPath: string | undefined, err: (s: string) => void): D
     const f = readConfigFile(configPath);
     const o = f.observe ?? {};
     return {
+      codexApp: o.enabled === false || (o.harnesses && !o.harnesses.includes('codex')) ? 'off' : o.input === 'none' ? 'read' : 'native',
       ...(f.cwdRoots ? { cwdRoots: f.cwdRoots.map(expandHome) } : {}),
       ...(o.claudeConfigDirs ? { claudeConfigDirs: o.claudeConfigDirs.map(expandHome) } : {}),
       ...(o.codexHomes ? { codexHomes: o.codexHomes.map(expandHome) } : {}),

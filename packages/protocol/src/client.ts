@@ -1425,6 +1425,9 @@ export const Placement = Type.Object(
      * `startedBy`. An older daemon said `terminal` for every hand-started one and set `observed`.
      */
     hosting: Type.Optional(Type.Union([Type.Literal('headless'), Type.Literal('pane'), Type.Literal('terminal')])),
+    /** A desktop session uses the existing external-UI placement (terminal without a pane).
+     * This client identifies the UI for display. Input and Stop come only from the session caps. */
+    client: Type.Optional(Type.Literal('codex-app')),
     /**
      * Feature `session.running` (INVARIANTS SI-7): a process of its harness holds the session now, so
      * a message is answered without starting one. Derived from what this host already holds, never

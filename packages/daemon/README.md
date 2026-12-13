@@ -703,6 +703,39 @@ rejected), also across a restart or upgrade of the daemon, and run when it is ba
 `executors` section a `remote` instance refuses to open, and nothing waits. Not
 yet: the host dialing a machine that listens.
 
+### Codex App on macOS
+
+Use the same macOS login and `CODEX_HOME` as the local executor. For an app already
+running on its own server, finish any work and quit normally. In another terminal run
+
+```sh
+aio exec codex-app start
+aio exec codex-app status --json
+aio exec observe --json
+```
+
+The launcher uses the CLI bundled with ChatGPT or Codex in Applications. It starts
+or reuses one App Server for this Codex home on a private Unix socket. The desktop
+and executor each have their own WebSocket connection to that server. There is no
+TCP listener. Only this launch gets `CODEX_APP_SERVER_WS_URL`. This override depends
+on the desktop build. Check `connected: true` after upgrades. `server: true` alone
+only means the server answered. Starting again while connected reuses the app.
+A running app on a different server stays open and `start` exits with code 75.
+
+Open a local conversation in the shared app, or send the first message in a new one.
+Look for `client: "codex-app"` in `aio exec observe --json` and use its `conversationId`.
+The executor follows loaded, persistent user chats within its configured Codex homes
+and working directories. Existing host access rules apply. It reads the transcript,
+sends to the exact thread and stops by turn ID. Questions and approvals stay in the app.
+An explicit `observe.input: "none"` disables delivery. No terminal pane is required.
+
+After quitting, use `aio exec codex-app start` to reconnect. The ordinary icon may
+launch a separate server. The shared server can keep running when the window closes.
+A conversation held by another server must be released there before it can be opened
+here. A shared history directory alone does not give two servers the same live thread.
+
+### Terminal agents
+
 **Agents in a new herdr tab** (docs/HOSTS.md §4.21): `aio new --on box-a --pane "Fix the README"`
 (or the chat's `/new --on box-a --pane Fix the README`) runs Claude Code's own terminal UI in a new
 herdr tab on box-a, with the session's model and an id the executor chose; its first message is the

@@ -4267,6 +4267,10 @@
                         "fidelity": {
                           "type": "string"
                         },
+                        "client": {
+                          "const": "codex-app",
+                          "type": "string"
+                        },
                         "where": {
                           "type": "string"
                         },
@@ -9717,6 +9721,10 @@
                           "type": "string"
                         },
                         "fidelity": {
+                          "type": "string"
+                        },
+                        "client": {
+                          "const": "codex-app",
                           "type": "string"
                         },
                         "where": {

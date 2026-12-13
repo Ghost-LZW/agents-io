@@ -3020,6 +3020,10 @@
                 "fidelity": {
                   "type": "string"
                 },
+                "client": {
+                  "const": "codex-app",
+                  "type": "string"
+                },
                 "where": {
                   "type": "string"
                 },

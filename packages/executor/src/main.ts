@@ -59,10 +59,10 @@ import { REACH_CLI_COMMANDS, runReachCli } from './reach-cli.js';
 /** The name the usage lines give: `aio exec` when reached through `aio` (the daemon sets it), else aio-exec. */
 export const EXEC_PROG_ENV = 'AIO_EXEC_PROG';
 
-const usage = (prog: string) => `usage: ${prog} join <invite link> [--no-run] | run | keep [--slots-dir <dir>] [--seed <dir>] [--link] [--probation <dur>] | version [--json] | check [--json] | update <source> [--sha256 <hex>] [--force] [--retry] [--wait] [--wait-probation] [--slots-dir <dir>] [--json] | reload [--wait] [--wait-probation] [--probation <dur>] [--timeout <dur>] [--slots-dir <dir>] [--json] | rollback [--wait] [--wait-probation] [--slots-dir <dir>] [--json] | keeper-reload [--slots-dir <dir>] [--json] | status [--slots-dir <dir>] [--json] | observe [--follow <ref>] [--json] | pane (default [pane|headless] | startup-policy [set [--trust ask|auto|clear] [--cosmetic ask|auto|clear] [--bypass-warning ask|auto|clear] [--api-key ask|auto|clear] [--hooks ask|auto|clear] [--trust-root <path> ...] [--clear-trust-roots] | clear]) [--json] | models [set --list "<cmd>" --resolve "<cmd>" [--timeout <ms>] | clear] [--json] | panes clean [--dry-run] [--json] | secret (set <name> [--json] | list [--json] | rm <name> [--json]) [--dir <path>] | skill (install | status | remove) [--dir <path>] [--json]   [--state <dir>] [--config <file>] [--verbose]
+const usage = (prog: string) => `usage: ${prog} join <invite link> [--no-run] | run | keep [--slots-dir <dir>] [--seed <dir>] [--link] [--probation <dur>] | version [--json] | check [--json] | update <source> [--sha256 <hex>] [--force] [--retry] [--wait] [--wait-probation] [--slots-dir <dir>] [--json] | reload [--wait] [--wait-probation] [--probation <dur>] [--timeout <dur>] [--slots-dir <dir>] [--json] | rollback [--wait] [--wait-probation] [--slots-dir <dir>] [--json] | keeper-reload [--slots-dir <dir>] [--json] | status [--slots-dir <dir>] [--json] | observe [--follow <ref>] [--json] | codex-app (start | status) [--json] | pane (default [pane|headless] | startup-policy [set [--trust ask|auto|clear] [--cosmetic ask|auto|clear] [--bypass-warning ask|auto|clear] [--api-key ask|auto|clear] [--hooks ask|auto|clear] [--trust-root <path> ...] [--clear-trust-roots] | clear]) [--json] | models [set --list "<cmd>" --resolve "<cmd>" [--timeout <ms>] | clear] [--json] | panes clean [--dry-run] [--json] | secret (set <name> [--json] | list [--json] | rm <name> [--json]) [--dir <path>] | skill (install | status | remove) [--dir <path>] [--json]   [--state <dir>] [--config <file>] [--verbose]
 exit codes: 0 done, 1 failed (no executor config here: ${prog} join first), 2 usage, 65 refused, 69 no keeper, 75 busy / executor runs here, 124 timeout`;
 
-const JSON_COMMANDS = new Set(['observe', 'status', 'pane', 'models', 'panes', 'version', 'check', 'update', 'reload', 'rollback', 'keeper-reload', 'secret', 'skill']);
+const JSON_COMMANDS = new Set(['codex-app', 'observe', 'status', 'pane', 'models', 'panes', 'version', 'check', 'update', 'reload', 'rollback', 'keeper-reload', 'secret', 'skill']);
 const TIMEOUT_COMMANDS = new Set(['models', 'update', 'reload', 'rollback', 'keeper-reload']);
 const SLOTS_COMMANDS = new Set(['keep', 'status', 'update', 'reload', 'rollback', 'keeper-reload']);
 const WAIT_COMMANDS = new Set(['update', 'reload', 'rollback']);
@@ -218,7 +218,7 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
   if (values.dir !== undefined) return (process.stderr.write(`${prog}: --dir is an option of secret and skill\n${USAGE}\n`), 2);
   if (values.socket !== undefined) return (process.stderr.write(`${prog}: --socket is an option of pane-launch\n${USAGE}\n`), 2);
   if (cmd !== 'observe' && values.follow !== undefined) return (process.stderr.write(`${prog}: --follow is an option of observe\n${USAGE}\n`), 2);
-  if (values.json && !JSON_COMMANDS.has(cmd)) return (process.stderr.write(`${prog}: --json is an option of observe, status, pane, models, panes clean, secret, skill (and version, check, update, reload, rollback, keeper-reload)\n${USAGE}\n`), 2);
+  if (values.json && !JSON_COMMANDS.has(cmd)) return (process.stderr.write(`${prog}: --json is an option of codex-app, observe, status, pane, models, panes clean, secret, skill (and version, check, update, reload, rollback, keeper-reload)\n${USAGE}\n`), 2);
   if (cmd !== 'pane' && (values.trust !== undefined || values.cosmetic !== undefined || values['bypass-warning'] !== undefined || values['api-key'] !== undefined || values.hooks !== undefined || values['trust-root'] !== undefined || values['clear-trust-roots'])) return (process.stderr.write(`${prog}: --trust, --cosmetic, --bypass-warning, --api-key, --hooks, --trust-root and --clear-trust-roots are options of pane startup-policy\n${USAGE}\n`), 2);
   if (cmd !== 'models' && (values.list !== undefined || values.resolve !== undefined)) return (process.stderr.write(`${prog}: --list and --resolve are options of models set\n${USAGE}\n`), 2);
   if (!TIMEOUT_COMMANDS.has(cmd) && values.timeout !== undefined) return (process.stderr.write(`${prog}: --timeout is an option of models set, update, reload, rollback, or keeper-reload\n${USAGE}\n`), 2);
@@ -243,6 +243,10 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
     process.stderr.write(`${prog} ${level}: ${msg}\n`);
   };
 
+  if (cmd === 'codex-app') {
+    const { codexAppCommand } = await import('./codex-app-cli.js');
+    return codexAppCommand(rest, env, values.json === true, prog);
+  }
   if (cmd === 'version') {
     const { runVersionCommand } = await import('./keep.js');
     return runVersionCommand({ json: values.json === true, env, prog });
@@ -864,7 +868,8 @@ The host's commands (aio serve, aio attach, aio input, …) come with the daemon
                                                roll back to the standby slot
   aio exec keeper-reload                       reload the keeper supervisor in place without cutting the executor
   aio exec status [--slots-dir <dir>] [--json] which hosts, token state, and keeper slot status
-  aio exec observe [--follow <ref>] [--json]   the terminal agents started by hand here
+  aio exec observe [--follow <ref>] [--json]   local agents in terminals and Codex App
+  aio exec codex-app (start | status) [--json]   share Codex App conversations on this Mac
   aio exec pane default [pane|headless] [--json]
                                                whether a session created here without --pane or
                                                --headless opens in a new herdr tab (default headless)
