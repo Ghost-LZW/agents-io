@@ -19,6 +19,7 @@ import { methodsFrom, webLink, terminalArgs, type AcpAuthHooks, type AcpInspecti
 import { extensionCapabilities, obj, str, promptFailure } from './dialects.js';
 import { cancelled } from './questions.js';
 import { recordStream, type AcpTranscriptTap } from './record.js';
+import { steeringMode } from './steering.js';
 import { AcpSession, type AcpLink, type AcpPrompt } from './session.js';
 
 /*
@@ -233,6 +234,7 @@ export class AcpHarness implements HarnessAdapter {
   private proc: Proc | undefined;
   private starting: Promise<Proc> | undefined;
   private ended = false;
+  private inspecting = false;
   private readonly log: AcpLog;
   private readonly requestTimeoutMs: number;
   /** What sessions showed: the session modes the agent offers, the commands it advertises. */
@@ -411,7 +413,7 @@ export class AcpHarness implements HarnessAdapter {
           flavorFor({ name: name?.replace(/@[0-9][^/]*$/, '') }).name).find(name => name !== 'generic')
         : this.flavor.name;
       const init = await within(
-        conn.agent.request<InitializeResponse>('initialize', { protocolVersion: PROTOCOL_VERSION, clientCapabilities: { ...extensionCapabilities(expected ?? 'generic'), ...(elicitation ? { elicitation: { form: {}, url: {} } } : {}) }, clientInfo: CLIENT_INFO }),
+        conn.agent.request<InitializeResponse>('initialize', { protocolVersion: PROTOCOL_VERSION, clientCapabilities: { ...(this.inspecting ? { auth: { terminal: true } } : {}), ...extensionCapabilities(expected ?? 'generic'), ...(elicitation ? { elicitation: { form: {}, url: {} } } : {}) }, clientInfo: CLIENT_INFO }),
         this.requestTimeoutMs,
         'initialize',
       );
@@ -439,7 +441,26 @@ export class AcpHarness implements HarnessAdapter {
 
   /** Management probes run without the session's tools or credentials. No user turn is submitted. */
   async inspect(cwd: string, methodId?: string): Promise<AcpInspection> {
-    let p = await this.connect();
+    this.inspecting = true;
+    let p: Proc;
+    try {
+      p = await this.connect();
+    } catch (error) {
+      // fx requires credentials before initialize and therefore cannot advertise
+      // its own authentication methods. Reuse the configured executable only.
+      const cmd = this.o.command.replace(/\.exe$/i, '').split(/[\\/]/).pop();
+      if (cmd !== 'fx' || this.o.args?.[0] !== 'acp' || !/\bfx (?:needs access|login)\b/i.test(errMsg(error))) throw error;
+      if (methodId === 'fx-login' && this.o.login) {
+        await this.o.login.terminal(['login'], {}, true);
+        return this.inspect(cwd);
+      }
+      return {
+        state: 'login', flavor: 'fx', version: 'fx', failure: 'authentication_required',
+        features: [], choices: [], commands: [],
+        methods: [{ type: 'terminal', id: 'fx-login', name: 'fx login' },
+          { type: 'env_var', id: 'fx-env', name: 'Vercel AI Gateway', vars: ['AI_GATEWAY_API_KEY'] }],
+      };
+    }
     let methods = methodsFrom(p.init.authMethods);
     if (methodId) {
       const method = methods.find(m => m.id === methodId);
@@ -457,7 +478,7 @@ export class AcpHarness implements HarnessAdapter {
     const caps = p.init.agentCapabilities ?? {};
     const features = Object.entries({ resume: caps.loadSession, list: caps.sessionCapabilities?.list,
       close: caps.sessionCapabilities?.close, images: caps.promptCapabilities?.image,
-      audio: caps.promptCapabilities?.audio, steer: this.flavor.promptSteers, instructions: caps.sessionCapabilities?.systemPrompt })
+      audio: caps.promptCapabilities?.audio, steer: !!steeringMode(this.flavor, p.init), instructions: caps.sessionCapabilities?.systemPrompt })
       .filter(([, supported]) => supported).map(([key]) => key);
     const info: AcpInspection = { flavor: this.flavor.name, version: (await this.probe()).version, methods, features,
       state: 'ready', choices: [], commands: [] };
@@ -505,8 +526,7 @@ export class AcpHarness implements HarnessAdapter {
     return {
       version: p.init.agentInfo?.version ? `${p.init.agentInfo.name} ${p.init.agentInfo.version}` : (p.init.agentInfo?.name ?? 'unknown'),
       caps: {
-        // agy acp accepts a concurrent prompt as a steer. Generic ACP only supports a single prompt.
-        steer: this.flavor.promptSteers ? 'native' : 'none',
+        steer: steeringMode(this.flavor, p.init) ? 'native' : 'none',
         interrupt: true,
         approvals: true,
         questions: this.o.elicitation !== false,
@@ -689,6 +709,7 @@ export class AcpHarness implements HarnessAdapter {
       },
       ...(this.o.blobs ? { blobs: this.o.blobs } : {}),
       ...(p.init.agentInfo?.version ? { agentVersion: p.init.agentInfo.version } : {}),
+      steering: steeringMode(this.flavor, p.init),
       support: a.promptCapabilities ?? {},
       closes: !!a.sessionCapabilities?.close,
       loads: a.loadSession === true,

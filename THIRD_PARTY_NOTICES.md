@@ -2,7 +2,7 @@
 
 ## Orca
 
-ACP dialects, wire examples and event normalization in harness/acp are based in part on [Orca](https://github.com/stablyai/orca/tree/8be040abdd882bc7f56ff72f34b4031d5e5a3a93/src/main/acp/acp-dialects). Native terminal discovery and transcript parsing in packages/executor/src/observe also reference Orca's [AI Vault scanners](https://github.com/stablyai/orca/tree/8be040abdd882bc7f56ff72f34b4031d5e5a3a93/src/main/ai-vault/scanners).
+ACP dialects, wire examples and event normalization in harness/acp are based in part on [Orca](https://github.com/stablyai/orca/tree/8be040abdd882bc7f56ff72f34b4031d5e5a3a93/src/main/acp/acp-dialects). Delivery handling references [Orca’s steering lifecycle](https://github.com/stablyai/orca/blob/8be040abdd882bc7f56ff72f34b4031d5e5a3a93/src/main/acp/turns/acp-pending-steers.ts). Native terminal discovery and transcript parsing in packages/executor/src/observe also reference Orca's [AI Vault scanners](https://github.com/stablyai/orca/tree/8be040abdd882bc7f56ff72f34b4031d5e5a3a93/src/main/ai-vault/scanners).
 
 MIT License
 
@@ -28,7 +28,7 @@ SOFTWARE.
 
 ## T3 Code
 
-ACP registry installation, sign-in and model discovery take inspiration from [T3 Code](https://github.com/pingdotgg/t3code/tree/a81d67db2623b570d643fe12b064104a62d2bd74/packages/provider-acp-registry).
+ACP registry installation, sign-in and model discovery take inspiration from [T3 Code](https://github.com/pingdotgg/t3code/tree/a81d67db2623b570d643fe12b064104a62d2bd74/packages/provider-acp-registry). The [Kiro](https://github.com/pingdotgg/t3code/blob/a81d67db2623b570d643fe12b064104a62d2bd74/packages/provider-kiro/src/server/adapter.ts) and [fx](https://github.com/pingdotgg/t3code/blob/a81d67db2623b570d643fe12b064104a62d2bd74/packages/provider-fx/src/server/adapter.ts) adapters inform steering and delivery receipts.
 
 MIT License
 

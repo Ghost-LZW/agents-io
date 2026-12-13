@@ -40,7 +40,7 @@ when it decides to. An agent answering another protocol version is refused, clea
 
 | `HarnessCaps` / declaration | From |
 |---|---|
-| `steer` | Antigravity accepts another prompt during the turn. Other dialects queue inputs until their current prompt ends. |
+| `steer` | Negotiated `_session/steering`, Kiro v3 `_session/steer`, fx marked prompts or Antigravity concurrent prompts. Other agents queue until the current turn ends. |
 | `interrupt` | `session/cancel` (every request the agent waits on is answered cancelled first, as the protocol asks; the turn ends when the prompt answers `cancelled`, or after 15 s anyway, as interrupted, `cancel_timeout`). A prompt the agent goes on with after that keeps the session: ACP updates carry no turn id, so what it streams is `native` (in no turn) and the next turn's `session/prompt` waits for it to answer, at most another 15 s (`cancelTimeoutMs`); still no answer, the session is closed and opened again and a `continuity` notice says which: the same session is loaded again only with `session/close` answered, `loadSession`, and then the prompt answered too, within another 15 s (an agent may take close as the `session/cancel` it ignored, and a prompt still running would stream into the session loaded under the same id); otherwise a new one is started and bound, its context given in full in the next preface, and nothing the old one goes on with reaches it (INVARIANTS LN-2, DL-3). A session closed while the agent has not answered its prompt (it would not stop, or the session closed mid-turn) leaves that prompt with the agent process: until it answers, what it streams reaches no session, and that session id is not loaded again (see `resume`). |
 | `approvals` | `session/request_permission` → `request.opened` (kind `file_change` for edit/delete/move tools, else `tool_approval`); `allow_once` picks the agent's one-time allow option and never a wider one, `allow_session` its "always" option (else the one-time one), `deny` its reject option (else the `cancelled` outcome), `native` an option by `{ optionId }`; the "always" options are the request's `suggestions`. A decision that picks nothing offered is answered as a deny and `respond` says so. |
 | `questions` | `elicitation/create` in form mode → `request.opened` kind `question` (the agent asks its user, as Codex's `requestUserInput`: the host asks the turn's person, a question card in the chat, and never approves it for them, on an owner's bypass turn either), one question per field (choices by their titles); an `answer` goes back typed (numbers, booleans, a choice's `const`), a `deny` as `decline`. Only with `elicitation` on. URL elicitations are declined. |
@@ -90,6 +90,11 @@ The explicit `flavor` selects a dialect. Otherwise `initialize.agentInfo` select
 `generic` follows standard ACP. `claude` also recognizes Claude's agent tools and compaction.
 `agy` supports concurrent prompt steering, interaction questions, child sessions and swarm activity.
 `opencode`, `kilo` and `mimo` recognize background shells and child-session updates.
+Claude, Codex, OpenCode, Pi and OMP can advertise the steering extension. The host
+requests injection only while a prompt is active. It can queue an explicit refusal.
+An uncertain response stays unconfirmed. Kiro v3 confirms text injection with a
+matching message ID. fx supports text steering when it advertises the feature.
+The setup client negotiates terminal sign-in separately from command execution.
 `grok` understands x.ai background and child notifications and question requests.
 `cursor` maps grouped questions to the native option IDs and reports plans.
 `qwen-code` decodes its question form in a permission frame. These go to the human,

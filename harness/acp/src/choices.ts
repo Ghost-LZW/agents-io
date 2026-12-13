@@ -38,6 +38,10 @@ export function acpChoices(value: unknown): AcpChoice[] {
       const key = str(r.modelId ?? r.id);
       return key ? [{ value: key, label: str(r.name) ?? key }] : [];
     });
+    // pi-acp mirrors thought_level in the legacy mode selector for old clients.
+    // "Thinking: off" is not a permission mode or a profile.
+    const effort = found.find(o => o.kind === 'effort');
+    if (kind === 'mode' && effort && options.every(o => /^Thinking:\s/i.test(o.label) && effort.options.some(v => v.value === o.value))) continue;
     if (options.length) found.push({ kind, id: kind, current: str(list['current' + noun + 'Id']), options, legacy: true });
   }
   return found;

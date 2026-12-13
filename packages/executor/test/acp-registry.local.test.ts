@@ -15,7 +15,7 @@ const source = [
   "let call; lines.on('line',line=>{",
   "if(auth==='terminal'){fs.writeFileSync(flag,'OK');process.exit(0)}",
   "const {id,method,params,result}=JSON.parse(line);",
-  "if(method==='initialize')return send({id,result:{protocolVersion:1,agentInfo:{name:'opencode',version},agentCapabilities:{loadSession:true,sessionCapabilities:{list:{}}},authMethods:[{id:'web',name:'Web'},{id:'cli',name:'CLI',type:'terminal',args:['terminal']}]}});",
+  "if(method==='initialize')return send({id,result:{protocolVersion:1,agentInfo:{name:'opencode',version},agentCapabilities:{loadSession:true,sessionCapabilities:{list:{}}},authMethods:[{id:'web',name:'Web'},...(params.clientCapabilities?.auth?.terminal?[{id:'cli',name:'CLI',type:'terminal',args:['terminal']}]:[])]}});",
   "if(method==='authenticate'){call=id;return send({method:'elicitation/create',id:999,params:{mode:'url',message:'Visit',url:'https://example.invalid/sign-in',elicitationId:'example'}})}",
   "if(id===999){if(result.action==='accept')fs.writeFileSync(flag,'OK');return send({id:call,result:{}})}",
   "if(method==='session/new'&&!fs.existsSync(flag))return send({id,error:{code:-32000,message:'Authentication required'}});",

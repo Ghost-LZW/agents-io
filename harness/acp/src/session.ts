@@ -34,6 +34,7 @@ import { AsyncQueue } from './queue.js';
 import { AcpHistory } from './history.js';
 import { cancelled, readQuestion, type AgentQuestion } from './questions.js';
 import { acpChoices, acpChoiceValue, type AcpChoice } from './choices.js';
+import { SteeringReceipts, type SteeringMode } from './steering.js';
 import { BackgroundJobs } from './background.js';
 import { isOpenCode, natural, normalizeCall, normalizeOutput, obj, promptFailure, str, type Fields } from './dialects.js';
 import { ChildActivity, agyFields, agyOutput } from './agy-activity.js';
@@ -43,7 +44,7 @@ import { ChildActivity, agyFields, agyOutput } from './agy-activity.js';
  * `session/prompt`: its `session/update` notifications map to events until the prompt answers with
  * a stop reason. Updates outside a turn (the replay of `session/load`, commands and modes the agent
  * advertises between turns) update capabilities. Only an explicit first import brings earlier
- * messages to the session log. Antigravity accepts an additional prompt mid-turn. Other agents queue.
+ * messages to the session log. Additional input follows the agent's negotiated steering contract.
  * ACP interrupts with `session/cancel` and asks permission (`session/request_permission`)
  * and questions (`elicitation/create`) as requests that live only while the agent process does.
  * Updates carry no turn id, so a prompt the agent goes on with after its turn ended (the cancel timed
@@ -72,6 +73,7 @@ export interface AcpLink {
   readonly flavor: Required<Omit<AcpFlavor, 'matches' | 'displayName'>>;
   readonly blobs?: BlobAccess;
   readonly support: PromptSupport;
+  readonly steering?: SteeringMode;
   readonly agentVersion?: string;
   /** The agent takes `session/close`. */
   readonly closes: boolean;
@@ -147,6 +149,7 @@ interface Turn {
   answered: Promise<void>;
   /** It has. */
   isAnswered: boolean;
+  receipts?: SteeringReceipts;
 }
 
 const EPHEMERAL = new Set<Body['t']>(['text.delta', 'item.progress', 'headline']);
@@ -253,14 +256,14 @@ export class AcpSession implements HarnessSession {
 
   /** What `session/new` or `session/load` answered: the session's modes and config options. */
   setup(o: { modes?: SessionModeState | null; configOptions?: SessionConfigOption[] | null }): void {
-    if (o.modes)
+    this.choices = acpChoices(o);
+    if (o.modes && this.choices.some(c => c.kind === 'mode'))
       this.mode = {
         current: o.modes.currentModeId,
         base: o.modes.currentModeId,
         available: o.modes.availableModes.map((m) => m.id),
         offered: o.modes.availableModes.map((m) => ({ id: m.id, name: m.name, ...(m.description !== undefined ? { description: m.description } : {}) })),
       };
-    this.choices = acpChoices(o);
     this.learnChoices();
     const model = this.choices.find(c => c.kind === 'model')?.current;
     const effort = this.choices.find(c => c.kind === 'effort')?.current;
@@ -337,9 +340,10 @@ export class AcpSession implements HarnessSession {
       (value) => ({ ok: true as const, value }),
       (error: unknown) => ({ ok: false as const, error }),
     )]);
-    const settled = ordered.then(([, result]) => {
+    const settled = ordered.then(async ([, result]) => {
       const last = t.answered === settled;
       if (last) this.promptAnswered(t);
+      if (last && t.receipts) await t.receipts.settle();
       if (t.done) return;
       if (result.ok) {
         const r = result.value;
@@ -352,7 +356,8 @@ export class AcpSession implements HarnessSession {
         const o = turnOutcome(res.stopReason);
         // A usage or text update can still belong to the previous prompt. Only this RPC's
         // own answer acknowledges the steer. A cancel or a malformed answer proves nothing.
-        if (steered && o.status !== 'interrupted' && o.status !== 'ambiguous') {
+        const fx = obj(obj(obj(res)?._meta)?.fx);
+        if (steered && fx?.steering !== 'dropped' && o.status !== 'interrupted' && o.status !== 'ambiguous') {
           this.emit({ t: 'input.consumed', inputIds: steered, turnId: t.turnId }, { turnId: t.turnId });
         }
         if (!last) return;
@@ -569,18 +574,29 @@ export class AcpSession implements HarnessSession {
   }
 
   async steer(inputs: InputRecord[], expectedTurnId: string): Promise<SteerResult> {
-    if (!this.link.flavor.promptSteers) return 'unsupported';
+    const mode = this.link.steering ?? (this.link.flavor.promptSteers ? 'prompt' : undefined);
+    if (!mode) return 'unsupported';
     const t = this.turn;
-    if (!t || t.done || this.closed || this.link.gone) return 'no_active_turn';
+    if (!t || t.done || t.isAnswered || this.closed || this.link.gone) return 'no_active_turn';
     if (t.turnId !== expectedTurnId) return 'stale';
     if (t.interrupted || this.requests.size || inputs.length !== 1 || isNativeCommand(inputs[0]!)) return 'not_steerable';
+    if ((mode === 'kiro' || mode === 'fx') && inputs[0]!.content.some(c => c.type !== 'text')) return 'not_steerable';
     // Rendering an attachment can outlive the turn. Do not advance the session's preface
     // memo or write to a later turn while waiting for it.
     const prompt = await renderPrompt(inputs, { ...(this.link.blobs ? { blobs: this.link.blobs } : {}), support: this.link.support });
-    if (this.turn !== t || t.done || this.closed || this.link.gone) return 'stale';
+    if (this.turn !== t || t.isAnswered || t.done || this.closed || this.link.gone) return 'stale';
     if (t.interrupted || this.requests.size) return 'not_steerable';
+    if (mode === 'extension' || mode === 'kiro') {
+      t.receipts ??= new SteeringReceipts(this.link, this.sessionId, inputId => {
+        if (this.turn !== t || t.done) return;
+        this.consume(t);
+        this.emit({ t: 'input.consumed', inputIds: [inputId], turnId: t.turnId }, { turnId: t.turnId });
+      });
+      return t.receipts.inject(mode, inputs[0]!.inputId, prompt);
+    }
     try {
-      this.followPrompt(t, this.link.prompt({ sessionId: this.sessionId, prompt }), inputs.map(i => i.inputId));
+      const extra = mode === 'fx' ? { _meta: { fx: { steer: true } } } : {};
+      this.followPrompt(t, this.link.prompt({ sessionId: this.sessionId, prompt, ...extra }), inputs.map(i => i.inputId));
     } catch {
       // The transport might have accepted the bytes. Never replay that steer as a new turn.
       return 'unconfirmed';
@@ -819,6 +835,7 @@ export class AcpSession implements HarnessSession {
         this.link.learned({ commands: (u.availableCommands as AcpCommand[]) ?? [] });
         return;
       case 'current_mode_update':
+        if (this.link.flavor.name === 'pi' && !this.mode.available.length && this.choices.some(c => c.kind === 'effort')) return;
         this.mode.current = u.currentModeId as string;
         return;
       case 'config_option_update':
@@ -826,6 +843,8 @@ export class AcpSession implements HarnessSession {
         return;
       case 'session_info_update': {
         const kiro = obj(obj(u._meta)?.kiro);
+        if (this.link.steering === 'kiro' && n.sessionId === this.sessionId && !this.stale && this.turn && !this.turn.done)
+          this.turn.receipts?.kiroUpdate(kiro);
         const percent = kiro?.usagePercentage ?? obj(kiro?.contextUsage)?.usagePercentage;
         if (this.turn && this.link.flavor.name === 'kiro' && typeof percent === 'number' && percent >= 0 && percent <= 100)
           this.turn.usage = { ...obj(this.turn.usage), usagePercentage: percent };

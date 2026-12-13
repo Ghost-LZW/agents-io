@@ -21,7 +21,7 @@ export interface AcpInspection {
 }
 export interface AcpAuthHooks {
   url(url: string, signal: AbortSignal): Promise<boolean>;
-  terminal(args: string[], env: Record<string, string>): Promise<void>;
+  terminal(args: string[], env: Record<string, string>, replaceAcp?: boolean): Promise<void>;
 }
 
 export function webLink(value: unknown): string | undefined {

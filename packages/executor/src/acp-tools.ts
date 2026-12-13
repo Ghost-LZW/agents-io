@@ -2,10 +2,10 @@
  * See THIRD_PARTY_NOTICES.md for the T3 Code provider package used as a reference. */
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { createWriteStream } from 'node:fs';
+import { constants, createWriteStream } from 'node:fs';
 import { ensurePrivateDir } from '@agents-io/protocol';
-import { chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, stat } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { access, chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, stat } from 'node:fs/promises';
+import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
@@ -100,14 +100,26 @@ async function stageBinary(spec: Binary, stage: string, request: typeof fetch, s
   return path;
 }
 
-async function stagePackage(kind: 'npx' | 'uvx', spec: Package, stage: string, env: NodeJS.ProcessEnv, signal: AbortSignal) {
+// The Pi registry package is a protocol adapter. Respect a configured or
+// system Pi first. Otherwise install its companion CLI in the same private
+// stage so it never depends on npm having added .bin to the executor's PATH.
+async function needsPi(env: NodeJS.ProcessEnv) {
+  if (env.PI_ACP_PI_COMMAND) return false;
+  for (const dir of (env.PATH ?? '').split(delimiter).filter(isAbsolute)) {
+    const path = join(dir, process.platform === 'win32' ? 'pi.cmd' : 'pi');
+    if (await access(path, constants.X_OK).then(() => true, () => false)) return false;
+  }
+  return true;
+}
+
+async function stagePackage(kind: 'npx' | 'uvx', spec: Package, stage: string, env: NodeJS.ProcessEnv, signal: AbortSignal, pi: boolean) {
   const pm = kind === 'npx' ? (process.platform === 'win32' ? 'npm.cmd' : 'npm') : 'uv';
   const name = spec.package.replace(/(?:@|==)[^/@]+$/, '');
   if (!/^(?:@[\w.-]+\/)?[\w-][\w.-]*$/.test(name) || !/^(?:@[\w.-]+\/)?[\w-][\w.-]*(?:(?:@|==)[\w+.-]+)?$/.test(spec.package))
     throw new SetupError('Invalid registry package reference.');
   const bin = join(stage, kind === 'npx' ? 'node_modules/.bin' : 'bin');
   const args = kind === 'npx'
-    ? ['install', '--prefix', stage, '--no-audit', '--no-fund', '--no-save', spec.package]
+    ? ['install', '--prefix', stage, '--no-audit', '--no-fund', '--no-save', spec.package, ...(pi ? ['@earendil-works/pi-coding-agent'] : [])]
     : ['tool', 'install', spec.package.replace(/@([^/]+)$/, '==$1')];
   try {
     await run(pm, args, { cwd: stage, signal, env: { ...env, UV_TOOL_DIR: join(stage, 'tools'), UV_TOOL_BIN_DIR: bin }, maxBuffer: 8 * 1024 * 1024 });
@@ -140,9 +152,16 @@ export async function installTool(root: string, agent: RegistryAgent, env: NodeJ
   const stage = await mkdtemp(join(parent, agent.version.replace(/[^\w.+-]/g, '_') + '-'));
   const signal = AbortSignal.timeout(10 * 60_000);
   try {
+    const pi = s.kind === 'npx' && agent.id === 'pi-acp' && /^pi-acp@/.test(s.spec.package) && !s.spec.env?.PI_ACP_PI_COMMAND && await needsPi(env);
     const command = s.kind === 'binary' ? await stageBinary(s.spec, stage, request, signal)
-      : await stagePackage(s.kind, s.spec, stage, env, signal);
-    return { command, args: s.spec.args ?? [], env: s.spec.env ?? {} };
+      : await stagePackage(s.kind, s.spec, stage, env, signal, pi);
+    const toolEnv = { ...s.spec.env };
+    if (pi) {
+      const companion = local(stage, 'node_modules/.bin/' + (process.platform === 'win32' ? 'pi.cmd' : 'pi'));
+      local(await realpath(stage), await realpath(companion));
+      toolEnv.PI_ACP_PI_COMMAND = companion;
+    }
+    return { command, args: s.spec.args ?? [], env: toolEnv };
   } catch (e) {
     await rm(stage, { recursive: true, force: true }).catch(() => {});
     if (e instanceof SetupError) throw e;

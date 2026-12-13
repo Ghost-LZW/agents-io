@@ -161,7 +161,7 @@ export class AcpRegistry {
     if (action === 'status' || action === 'reply' || action === 'cancel') {
       const op = this.ops.get(string(params.operation) ?? '');
       if (!op || op.host !== host) throw new SetupError('This operation has expired. Refresh the installed list.');
-      if (action === 'reply') op.login?.reply(typeof params.text === 'string' ? params.text : undefined);
+      if (action === 'reply') op.login?.reply(typeof params.text === 'string' ? params.text : undefined, string(params.key));
       if (action === 'cancel' && op.login) {
         op.login.cancel();
         void op.adapter?.dispose();
@@ -255,7 +255,8 @@ export class AcpRegistry {
           try { entry.authMethod = (await fresh.inspect(cwd.value)).state === 'login' ? method : undefined; }
           finally { await fresh.dispose(); }
         }
-        entry.probe = { ...await adapter.probe(), declares: declaresOf(adapter), methods: [] };
+        entry.probe = info.state === 'login' && info.flavor === 'fx' ? undefined :
+          { ...await adapter.probe(), declares: declaresOf(adapter), methods: [] };
         const next = await this.instance(entry);
         ensurePrivateDir(join(this.root, 'installed'));
         writePrivateFile(this.file(name), JSON.stringify(entry));
