@@ -13,7 +13,7 @@ import type {
 } from '@agents-io/protocol';
 import type { PaneHerdr } from '../pane/herdr.js';
 import { declaredPaneCaps, paneDriverForScreen, type PaneTerminalCaps } from '../pane/drivers.js';
-import { fileKeyOf, ownersMatch, type ObservedLocal } from './discover.js';
+import { fileKeyOf, ownersMatch, type ClaudeOrigin, type ObservedLocal } from './discover.js';
 import type { ObservedKind } from './bind.js';
 import { PaneCards, type CardsPace, type OpenCard } from './cards.js';
 import { TYPES_WHILE_WORKING } from './screen.js';
@@ -91,6 +91,7 @@ import { SubagentWatch } from './subagents.js';
 
 /** The transcript cursor an observe session's event carries (`native.obs`). */
 export interface ObsCursor {
+  claudePin?: (ClaudeOrigin & { harness: string; launcher: string; viaProvider?: true }) | null;
   nativeId: string;
   fileKey: string;
   turnStart: number;
@@ -144,6 +145,10 @@ export const isObsCursor = (v: unknown): v is ObsCursor => {
   if (!c || typeof c !== 'object' || typeof c.nativeId !== 'string' || typeof c.fileKey !== 'string' || !Number.isSafeInteger(c.turnStart) || !Number.isSafeInteger(c.n)) return false;
   if (c.turnKey !== undefined && typeof c.turnKey !== 'string') return false;
   if (c.owner !== undefined && typeof c.owner !== 'string') return false;
+  const pin = c.claudePin;
+  if (pin != null && (typeof pin.home !== 'string' || !pin.home.startsWith('/') || typeof pin.harness !== 'string' || !pin.harness ||
+      typeof pin.launcher !== 'string' || !/^[a-f0-9]{64}$/.test(pin.launcher) || (pin.settings !== undefined && !/^[a-f0-9]{64}$/.test(pin.settings)) ||
+      (pin.viaProvider !== undefined && pin.viaProvider !== true))) return false;
   const b = c.blocked;
   if (b !== undefined && !(!!b && typeof b === 'object' && typeof b.requestId === 'string' && (b.turnId === undefined || typeof b.turnId === 'string'))) return false;
   const k = c.card;
@@ -256,6 +261,12 @@ export class ObserveHarness implements HarnessAdapter {
     const put = store?.put && this.o.promptImages !== 'reference' ? store.put.bind(store) : undefined;
     const extra = { ...attachments, ...(put ? { putBlob: put } : {}) };
     const live = (await this.o.observer.snapshot(1000)).find((l) => l.entry.kind === kind && l.entry.bound && l.entry.nativeId === id && l.path !== undefined);
+    const pin = kind === 'claude-code' && cursor?.nativeId === id ? cursor.claudePin : undefined;
+    if (reopen && pin === null && (!live || cursor?.owner !== live.owner)) throw coded('observe_gone', 'the original Claude launch was not proved');
+    const pinnedPath = pin ? this.o.observer.discovery.pinnedClaudeTranscript(pin.home, id, cursor?.cwd) : undefined;
+    if (pin && (!pinnedPath || (live && (live.claudeOrigin?.home !== pin.home || live.claudeOrigin.settings !== pin.settings || live.path !== pinnedPath)))) {
+      throw coded('observe_gone', `cannot verify the original Claude home and profile; run claude --resume ${id} manually with the original profile`);
+    }
     let s: ObserveSession;
     if (live) {
       s = new ObserveSession({ ...this.sessionOptions(kind), target: live, nativeId: id, path: live.path!, ...(cursor ? { cursor } : {}), ...(reopen ? { reopen: true } : {}), ...(input ? { input } : {}), ...extra, run: args.run });
@@ -264,7 +275,7 @@ export class ObserveHarness implements HarnessAdapter {
       // caller to retry on the next scan instead of ending the session; otherwise drain what it wrote
       // while awaiting its process (or looking up by native id when no cursor was recorded).
       const nativeId = cursor?.nativeId ?? id;
-      const path = reopen ? this.o.observer.discovery.findTranscript(nativeId, kind) : undefined;
+      const path = reopen ? pinnedPath ?? this.o.observer.discovery.findTranscript(nativeId, kind) : undefined;
       if (reopen && this.o.observer.failed && (!cursor?.owner || !path)) {
         throw coded('observe_unavailable', 'could not verify terminal agents right now (scan failed)');
       }

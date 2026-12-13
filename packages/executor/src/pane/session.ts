@@ -135,6 +135,7 @@ export interface PaneFollow {
 }
 
 export interface PaneOpenOption {
+  claudeHome?: string;
   pane: ExecPaneOpen;
   /** The driven instance the terminal UI is of. */
   instance: Instance;
@@ -735,7 +736,7 @@ export class PaneSession implements HarnessSession {
     } catch {}
     this.realCwd = real;
     this.kind = this.driver.screenKind(o.opt.instance);
-    this.configDirs = [...this.driver.dataDirs(o.opt.instance, o.deps.env, o.deps.settings)];
+    this.configDirs = o.opt.claudeHome ? [o.opt.claudeHome] : [...this.driver.dataDirs(o.opt.instance, o.deps.env, o.deps.settings)];
     const initReader = this.driver.createTranscriptReader({ fileKey: 'init', cwd: this.realCwd });
     const port = o.opt.input;
     const paneHandle = (): InputPane | undefined =>
@@ -820,6 +821,7 @@ export class PaneSession implements HarnessSession {
   }
 
   private addDataDirs(dirs: readonly string[]): void {
+    if (this.o.opt.claudeHome) return;
     for (const dir of dirs) if (dir && !this.configDirs.includes(dir)) this.configDirs.push(dir);
   }
 
@@ -1066,6 +1068,11 @@ export class PaneSession implements HarnessSession {
         d.env,
       );
       this.keepSettingsFile(command.settingsFile);
+      if (opt.claudeHome) {
+        const home = command.env.CLAUDE_CONFIG_DIR ?? join(command.env.HOME ?? '', '.claude');
+        if (!isAbsolute(home) || !existsSync(home) || realpathSync(home) !== opt.claudeHome)
+          throw coded('input_unavailable', `the Claude home changed; run claude --resume ${resume} manually with the original profile`);
+      }
     } catch (e) {
       this.phase = 'pending';
       const err = e as Error;

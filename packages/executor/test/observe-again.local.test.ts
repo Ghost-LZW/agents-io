@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { execCid, type ExecEv } from '@agents-io/protocol';
@@ -29,22 +29,39 @@ afterEach(async () => {
   cleanup = [];
 });
 
-async function machine(o: { kills?: [number, string][] } = {}) {
+async function machine(o: {
+  kills?: [number, string][];
+  duplicate?: boolean;
+  shared?: boolean;
+  discoveryOnly?: boolean;
+  profile?: boolean;
+  conflict?: boolean;
+  added?: boolean;
+  unsupported?: boolean;
+  elsewhere?: boolean;
+} = {}) {
   const host = new FakeHost();
   cleanup.push(() => host.close());
   const url = await host.ready();
   const base = tmp('aio-obs-again-');
   const c = claudeDir(base);
+  const other = claudeDir(join(base, 'second'));
+  const profile = join(base, 'profile.json');
+  if (o.profile) writeFileSync(profile, '{}');
   const claude = join(base, 'bin', 'claude');
   mkdirSync(join(base, 'bin'));
   writeFileSync(claude, '#!/bin/sh\necho "2.1.322 (Claude Code)"\n');
   chmodSync(claude, 0o755);
   // The driven instance starts Claude Code from the home the person's conversation is kept in.
   const s = setup(url, {
-    harnesses: { claude: { use: 'claude-code', executable: claude, configDir: c.dir, env: {} } },
+    harnesses: {
+      ...(o.duplicate || o.shared ? { alternate: { use: 'claude-code', executable: claude, configDir: o.shared ? c.dir : other.dir, env: {} } } : {}),
+      claude: { use: 'claude-code', executable: claude, configDir: o.added ? undefined : o.discoveryOnly ? other.dir : c.dir, env: {}, ...(o.profile ? { settings: profile } : {}) },
+    },
     pane: { startTimeoutMs: 1000 },
-    observe: { claudeConfigDirs: [c.dir], harnesses: ['claude-code'], herdrPath: join(base, 'no-herdr') },
+    observe: { claudeConfigDirs: [other.dir, c.dir], harnesses: ['claude-code'], herdrPath: join(base, 'no-herdr') },
   });
+  if (o.added) writeFileSync(join(s.stateDir, 'providers.json'), JSON.stringify({ added: [{ kind: 'claude-code', path: c.dir }] }));
   // claude in herdr pane w1:p1: herdr's server (50) → the pane's shell (101) → claude; `gone` once it exited.
   const proc = { gone: false };
   const ps = () =>
@@ -54,11 +71,13 @@ async function machine(o: { kills?: [number, string][] } = {}) {
         : [
             { pid: 50, ppid: 1, startSec: T - 1000, command: 'herdr server' },
             { pid: 101, ppid: 50, startSec: T - 60, command: '-zsh' },
-            { pid: PID, ppid: 101, startSec: T, command: 'claude' },
+            { pid: PID, ppid: 101, startSec: T, command: o.unsupported ? 'claude --settings=untrusted-alias' : o.profile ? `claude --settings ${profile}` : 'claude' },
           ],
     );
   c.registry(PID, { sessionId: SESSION, cwd: s.work, procStartSec: T, status: 'idle' });
-  writeTurn(c.dir, s.work, SESSION, 'an earlier question', 'an earlier answer', { n: 1 });
+  if (o.conflict) other.registry(PID, { sessionId: SESSION, cwd: s.work, procStartSec: T, status: 'idle' });
+  writeTurn(o.elsewhere ? other.dir : c.dir, s.work, SESSION, 'an earlier question', 'an earlier answer', { n: 1 });
+  if (o.duplicate) writeTurn(other.dir, s.work, SESSION, 'unrelated', 'copy', { n: 1 });
   // A new tab's shell is this process (the in-process launcher reports `process.pid`).
   const f = fakeHerdr({ shellPid: 101, terminals: { 'term-1': 'w1:p1' }, paneProc: { 'w1:p2': { shell: process.pid } } });
   // What Claude Code does when it is started again: its registry file, then the message as its next turn.
@@ -72,7 +91,7 @@ async function machine(o: { kills?: [number, string][] } = {}) {
     const r = await f.exec(p, a, t);
     return r.ok ? r.stdout : undefined;
   };
-  const exec = await startExecutor({
+  const start = () => startExecutor({
     stateDir: s.stateDir,
     configPath: s.configPath,
     log: quietLog([]),
@@ -97,10 +116,20 @@ async function machine(o: { kills?: [number, string][] } = {}) {
         : {}),
     },
   });
+  let exec = await start();
   cleanup.push(() => exec.stop());
   await host.hello();
   host.send({ t: 'resume', acks: {}, racks: {}, bindings: {}, jidKnown: true, syncN: 1 });
-  return { host, herdr: f.state, proc, c, s, exec };
+  const restart = async (change?: () => void) => {
+    await exec.stop();
+    proc.gone = true;
+    change?.();
+    exec = await start();
+    await host.hello(2);
+    host.send({ t: 'resume', acks: {}, racks: {}, bindings: { [B]: 'keep' }, jidKnown: true, syncN: 2 });
+    return exec.runtimes.get(HOST_ID)!.journal;
+  };
+  return { host, herdr: f.state, proc, c, other, s, exec, restart, profile };
 }
 
 const open = { cid: execCid.open(B, 1, 1), n: 1, op: 'open' as const, bid: B, gen: 1, he: 1, harness: 'observe-claude', resume: SESSION, run };
@@ -108,6 +137,97 @@ const turn = (n: number, turnId: string, text: string) => ({ cid: execCid.startT
 const ofTurn = (evs: ExecEv[], turnId: string) => evs.filter((e) => e.e.turnId === turnId || (e.e.body as { turnId?: string }).turnId === turnId).map((e) => e.e.body);
 
 describe('an adopted terminal agent that exited starts again like a pane session (decision 68)', () => {
+  it('uses the live registry home instead of the first copy of a UUID', async () => {
+    const m = await machine({ duplicate: true });
+    expect(await m.host.cmd(open)).toMatchObject({ ok: true });
+    const journal = m.exec.runtimes.get(HOST_ID)!.journal;
+    await m.host.waitFor(() => journal.bindings.get(B)?.obs?.pane);
+    m.proc.gone = true;
+    await m.host.waitFor(() => journal.panes.get(B)?.again, 8000);
+    expect(journal.bindings.get(B)?.harness).toBe('claude');
+  });
+
+  it('restarts on the same configured settings profile, without a live registry', async () => {
+    const m = await machine({ shared: true, profile: true });
+    expect(await m.host.cmd(open)).toMatchObject({ ok: true });
+    await m.host.waitFor(() => m.exec.runtimes.get(HOST_ID)!.journal.bindings.get(B)?.obs?.pane);
+    const journal = await m.restart(() => renameSync(join(m.c.dir, 'sessions'), join(m.c.dir, 'old')));
+    await m.host.waitFor(() => journal.panes.get(B)?.again, 8000);
+    expect(journal.bindings.get(B)?.harness).toBe('claude');
+    expect(await m.host.cmd(turn(2, 'turn_1', 'continue'))).toMatchObject({ ok: true });
+    expect(m.herdr.starts).toHaveLength(1);
+    expect(flag(m.herdr.starts[0]!.argv, '--settings')).toBe(m.profile);
+    expect(m.herdr.starts[0]!.env.CLAUDE_CONFIG_DIR).toBe(m.c.dir);
+    expect(JSON.stringify(m.host.all())).not.toContain('claudePin');
+  });
+
+  it('does not switch to another UUID copy when the original home disappears across restart', async () => {
+    const m = await machine({ duplicate: true });
+    expect(await m.host.cmd(open)).toMatchObject({ ok: true });
+    await m.host.waitFor(() => m.exec.runtimes.get(HOST_ID)!.journal.bindings.get(B)?.obs?.pane);
+    const journal = await m.restart(() => renameSync(m.c.dir, `${m.c.dir}-gone`));
+    await m.host.waitFor(() => m.host.evs(B).find((ev) => ev.e.body.t === 'notice' && ev.e.body.message.includes('cannot start again')), 8000);
+    expect(await m.host.cmd(turn(2, 'turn_1', 'queued'))).toMatchObject({ ok: false, error: { code: 'input_unavailable', message: expect.stringContaining(`claude --resume ${SESSION}`) } });
+    expect(journal.bindings.get(B)?.inputs.size).toBe(0);
+    expect(m.herdr.tabs).toEqual([]);
+  });
+
+  it('preserves an unambiguous added home through the provider plan', async () => {
+    const m = await machine({ added: true });
+    expect(await m.host.cmd(open)).toMatchObject({ ok: true });
+    await m.host.waitFor(() => m.exec.runtimes.get(HOST_ID)!.journal.bindings.get(B)?.obs?.pane);
+    const journal = await m.restart();
+    await m.host.waitFor(() => journal.panes.get(B)?.again, 4000);
+    expect(journal.bindings.get(B)?.open.run.provider).toContain('claude-code:');
+    expect(await m.host.cmd(turn(2, 'turn_1', 'continue'))).toMatchObject({ ok: true });
+    expect(m.herdr.starts[0]!.env.CLAUDE_CONFIG_DIR).toBe(realpathSync(m.c.dir));
+  });
+
+  it('keeps a known launcher when another instance now shares its home', async () => {
+    const m = await machine();
+    expect(await m.host.cmd(open)).toMatchObject({ ok: true });
+    await m.host.waitFor(() => m.exec.runtimes.get(HOST_ID)!.journal.bindings.get(B)?.obs?.pane);
+    const journal = await m.restart(() => {
+      const config = JSON.parse(readFileSync(m.s.configPath, 'utf8'));
+      config.harnesses = { alternate: config.harnesses.claude, ...config.harnesses };
+      writeFileSync(m.s.configPath, JSON.stringify(config));
+    });
+    await m.host.waitFor(() => journal.panes.get(B)?.again, 4000);
+    expect(journal.bindings.get(B)?.harness).toBe('claude');
+  });
+
+  it('rechecks the effective launch home after a deferred pane restart', async () => {
+    const m = await machine({ duplicate: true });
+    expect(await m.host.cmd(open)).toMatchObject({ ok: true });
+    await m.host.waitFor(() => m.exec.runtimes.get(HOST_ID)!.journal.bindings.get(B)?.obs?.pane);
+    m.proc.gone = true;
+    await m.host.waitFor(() => m.exec.runtimes.get(HOST_ID)!.journal.panes.get(B)?.again);
+    const journal = await m.restart(() => {
+      const config = JSON.parse(readFileSync(m.s.configPath, 'utf8'));
+      config.harnesses.claude.configDir = m.other.dir;
+      writeFileSync(m.s.configPath, JSON.stringify(config));
+    });
+    expect(await m.host.cmd(turn(2, 'turn_1', 'queued'))).toMatchObject({ ok: false, error: { code: 'input_unavailable', message: expect.stringContaining(`claude --resume ${SESSION}`) } });
+    expect(journal.bindings.get(B)?.inputs.size).toBe(0);
+    expect(m.herdr.tabs).toEqual([]);
+  });
+
+  it.each([{ shared: true }, { discoveryOnly: true }, { conflict: true }, { unsupported: true }, { elsewhere: true }])('refuses unproved launches %j before input', async (options) => {
+    const m = await machine(options);
+    expect(await m.host.cmd(open)).toMatchObject({ ok: true });
+    const journal = m.exec.runtimes.get(HOST_ID)!.journal;
+    await m.host.waitFor(() => journal.bindings.get(B)?.obs?.pane);
+    m.proc.gone = true;
+    await m.host.waitFor(() => m.host.evs(B).find((ev) => ev.e.body.t === 'notice' && ev.e.body.message.startsWith('the terminal agent exited')), 8000);
+    const queued = turn(2, 'turn_1', 'queued');
+    const refused = await m.host.cmd(queued);
+    expect(refused).toMatchObject({ ok: false, error: { code: 'input_unavailable', message: expect.stringContaining(`claude --resume ${SESSION}`) } });
+    expect(await m.host.cmd(queued)).toEqual({ ...refused, replayed: true });
+    expect(ofTurn(m.host.evs(B), 'turn_1').some((body) => body.t === 'input.consumed')).toBe(false);
+    expect(journal.bindings.get(B)?.inputs.size).toBe(0);
+    expect(m.herdr.tabs).toEqual([]);
+  });
+
   it('its binding is not closed; the next message resumes the same conversation in one new herdr tab in its directory and home, and is typed there', async () => {
     const m = await machine();
     expect(await m.host.cmd(open)).toMatchObject({ ok: true, value: { mode: 'opened' } });

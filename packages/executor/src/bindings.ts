@@ -97,10 +97,10 @@ import { hasProcessSettings, ModelSource, type Resolution } from './models.js';
 import { cleanMuxLabel } from './observe/herdr.js';
 import type { Observer } from './observe/observer.js';
 import type { InputRes, InputState } from './observe/input.js';
-import { INPUT_OPTION, isObsCursor, OBSERVE_CURSOR_OPTION, OBSERVE_REOPEN_OPTION, type InputOption } from './observe/session.js';
-import { harnessOf, procChildren, procStat, procState } from './observe/discover.js';
+import { INPUT_OPTION, isObsCursor, OBSERVE_CURSOR_OPTION, OBSERVE_REOPEN_OPTION, type InputOption, type ObsCursor } from './observe/session.js';
+import { findClaudeTranscriptInDirs, harnessOf, launchPathKey, procChildren, procStat, procState, type ClaudeOrigin } from './observe/discover.js';
 import type { ObservedKind } from './observe/bind.js';
-import { paneDriverFor, type PaneDriver } from './pane/drivers.js';
+import { claudeLaunchHome, paneDriverFor, type PaneDriver } from './pane/drivers.js';
 import { transcriptLocator, type TranscriptLocator } from './transcripts.js';
 import { carryTranscript, targetHomeOf } from './transcript-copy.js';
 import { alive as pidAlive, PANE_OPTION, PaneHarness, type PaneDeps, type PaneEndHow, type PaneFollow, type PaneHolder, type PaneOpenOption, type PaneSession } from './pane/session.js';
@@ -1115,9 +1115,18 @@ export class HostRuntime {
       }
     }
     const driver = this.paneDriver(inst);
+    const pin = isObsCursor(b?.obs) ? b.obs.claudePin : undefined;
+    if (pin && b?.nativeId && !this.matchesClaudePin(pin, inst, body, b.nativeId)) {
+      return { ok: false, error: execError('input_unavailable', `cannot verify the original Claude launch; run claude --resume ${b.nativeId} manually with the original profile; nothing was typed`) };
+    }
     const how = await this.paneHow(bid, b, inst, args.cwd, { ...(o.atStart ? { atStart: true } : {}), ...(o.noTab ? {} : { maxAgeMs: o.defer || o.atStart ? 3000 : 0 }) });
     if (!how.ok) return how;
     if (how.ended) return { ok: true, how: 'ended' };
+    if (pin && how.follow?.hand && !how.follow.gone && b?.nativeId) {
+      const origin = this.observer?.claudeOrigin(`pid:${how.follow.pid}:${how.follow.startSec}`, b.nativeId);
+      if (origin?.home !== pin.home || origin.settings !== pin.settings)
+        return { ok: false, error: execError('input_unavailable', `cannot verify the terminal holding this conversation; run claude --resume ${b.nativeId} manually with the original profile; nothing was typed`) };
+    }
     const p = this.journal.panes.get(bid)!;
     if (how.again && o.noTab) {
       const where = this.paneWhere(bid);
@@ -1150,6 +1159,7 @@ export class HostRuntime {
     const hooks = this.paneHooks(bid, p.cid, inst.kind);
     const opt: PaneOpenOption = {
       pane: body.pane ?? { start: 'turn' },
+      ...(pin ? { claudeHome: pin.home } : {}),
       instance: inst,
       // A start again's tab counts against its open (PL-9).
       hooks: how.again ? { ...hooks, tab: (cid) => (this.paneTabbed.add(bid), hooks.tab(cid)) } : hooks,
@@ -1966,6 +1976,49 @@ export class HostRuntime {
     return this.cfg.instances.get(harness)?.mode === 'observe';
   }
 
+  private pinClaude(origin: ClaudeOrigin, requested?: string): ObsCursor['claudePin'] {
+    const deps = this.paneDeps;
+    if (!deps) return undefined;
+    const candidates = [...this.cfg.instances.values()].filter((inst) => inst.kind === 'claude-code' && inst.mode !== 'observe');
+    const matches = candidates.filter((inst) => {
+      const home = claudeLaunchHome(inst, deps.env);
+      const settings = (inst.launch as { settings?: unknown } | undefined)?.settings;
+      return home && realOr(home) === origin.home && (settings === undefined ? !origin.settings : typeof settings === 'string' && launchPathKey(settings) === origin.settings);
+    });
+    let inst = matches.length === 1 ? matches[0] : undefined;
+    if (!matches.length) {
+      const bases = candidates.filter((base) => {
+        const launch = base.launch as { configDir?: string; settings?: unknown } | undefined;
+        const home = claudeLaunchHome(base, deps.env);
+        return !launch?.settings && ((!launch?.configDir && !base.env.CLAUDE_CONFIG_DIR) || (home && realOr(home) === origin.home));
+      });
+      inst = bases.length === 1 ? bases[0] : undefined;
+    }
+    if (!inst || inst.unavailable) return undefined;
+    return { ...origin, harness: inst.name, launcher: launchPathKey(paneDriverFor('claude-code')!.executablePath(inst) ?? 'claude'), ...(requested || !matches.length ? { viaProvider: true } : {}) };
+  }
+
+  private pinnedProvider(origin: ClaudeOrigin, requested?: string): string | undefined {
+    const providers = findProviders(providerContextOf(this.cfg, this.stateDir, this.env)).filter((candidate) => {
+      if (candidate.report.kind !== 'claude-code' || candidate.homeAbs !== origin.home || candidate.report.broken) return false;
+      if (requested && requested !== candidate.report.id) return false;
+      const file = candidate.fileAbs;
+      if (origin.settings) return !!file && !!candidate.addedAs?.length && launchPathKey(file) === origin.settings;
+      return !file || realOr(file) === realOr(join(origin.home, 'settings.json'));
+    });
+    return providers.length === 1 ? providers[0]!.report.id : undefined;
+  }
+
+  private matchesClaudePin(pin: NonNullable<ObsCursor['claudePin']>, inst: Instance, body: OpenBody, native: string): boolean {
+    const home = claudeLaunchHome(inst, this.paneDeps!.env);
+    const settings = (inst.launch as { settings?: unknown } | undefined)?.settings;
+    if (inst.kind !== 'claude-code' || inst.name !== pin.harness || !!body.run.provider !== !!pin.viaProvider || !home || realOr(home) !== pin.home) return false;
+    if (body.run.env && ('CLAUDE_CONFIG_DIR' in body.run.env || 'HOME' in body.run.env)) return false;
+    if (launchPathKey(paneDriverFor('claude-code')!.executablePath(inst) ?? 'claude') !== pin.launcher) return false;
+    if (settings === undefined ? pin.settings !== undefined : typeof settings !== 'string' || launchPathKey(settings) !== pin.settings || !existsSync(settings)) return false;
+    return findClaudeTranscriptInDirs([home], native, body.cwd) !== undefined;
+  }
+
   /**
    * An observed terminal agent exited (decision 68: a session the host started and one it follows
    * from a terminal a person opened are one kind): its binding becomes a pane binding of the same
@@ -1981,26 +2034,34 @@ export class HostRuntime {
     const native = b.nativeId;
     const kind = this.cfg.instances.get(b.harness)?.kind as ObservedKind | undefined;
     if (native === undefined || kind === undefined) return { ok: false, gone: true, why: 'its conversation is not known' };
-    const transcript = this.observer?.discovery.findTranscript(native, kind);
+    const pin = kind === 'claude-code' && isObsCursor(b.obs) && b.obs.nativeId === native ? b.obs.claudePin : undefined;
+    const manualId = /^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/.test(native) ? native : '<session-id>';
+    const manual = `cannot verify its original Claude launcher, home and profile: run claude --resume ${manualId} manually from the original directory with that profile`;
+    if (kind === 'claude-code' && !pin) return { ok: false, why: manual };
+    const transcript = pin ? this.observer?.discovery.pinnedClaudeTranscript(pin.home, native, b.obs?.cwd) : this.observer?.discovery.findTranscript(native, kind);
+    if (pin && !transcript) return { ok: false, why: manual };
     if (transcript === undefined) return { ok: false, gone: true, why: `its conversation ${native} is gone from this machine` };
     const d = this.paneDeps;
     if (!d) return { ok: false, why: `this executor opens no herdr tabs (its config ${this.cfg.path} has no pane section, or the launcher cannot run here): add one, then send again` };
     const driverKind = kind === 'agy' ? 'acp' : kind;
     const driver = paneDriverFor(driverKind);
     const insts = driver ? [...this.cfg.instances.values()].filter((i) => i.mode !== 'observe' && !i.unavailable && i.kind === driverKind && (d.settings.kinds as string[]).includes(i.kind) && driver.supports(i).ok) : [];
+    if (pin && !insts.length) return { ok: false, why: manual };
     if (!driver || !insts.length) return { ok: false, why: `no ${kind} harness in ${this.cfg.path} runs in a herdr tab (pane.kinds: ${d.settings.kinds.join(', ') || 'none'}): add one, then send again` };
     // The home its conversation is kept in: an instance that starts from that home, else that home's provider.
     const real = realOr(transcript);
     const holds = (dir: string | undefined) => dir !== undefined && real.startsWith(`${realOr(dir)}${sep}`);
     const own = (i: Instance) => driver.dataDirs(i, d.env, { ...d.settings, claudeConfigDirs: [], codexHomes: [], agyHomes: [] })[0];
-    const homes = findProviders(providerContextOf(this.cfg, this.stateDir, this.env))
+    const homes = pin ? [] : findProviders(providerContextOf(this.cfg, this.stateDir, this.env))
       .filter((p) => p.report.kind === kind && holds(p.homeAbs))
       .sort((x, y) => x.report.id.length - y.report.id.length);
-    let inst = insts.find((i) => {
+    let inst = pin ? insts.find((candidate) => candidate.name === pin.harness) : insts.find((i) => {
       const o = own(i);
       return o !== undefined ? holds(o) : homes.some((p) => p.defaultHome);
     });
-    let provider: string | undefined;
+    if (pin && !inst) return { ok: false, why: manual };
+    let provider = pin?.viaProvider ? this.pinnedProvider(pin, b.open.run.provider) : undefined;
+    if (pin?.viaProvider && !provider) return { ok: false, why: manual };
     if (!inst && homes[0]) {
       inst = insts[0]!;
       provider = homes[0].report.id;
@@ -2011,8 +2072,9 @@ export class HostRuntime {
     const { provider: _p, ...run } = b.open.run;
     const body: OpenBody = { harness: inst.name, cwd, run: { ...run, ...(provider !== undefined ? { provider } : {}) }, pane: { start: 'turn' } };
     const plan = this.planOpen(body);
-    if (!plan.ok) return { ok: false, why: plan.error.message };
-    if (driver.findTranscript(this.paneDirs(plan.value.instance, driver), native, plan.value.args.cwd) === undefined)
+    if (!plan.ok) return { ok: false, why: pin ? manual : plan.error.message };
+    if (pin && !this.matchesClaudePin(pin, plan.value.instance, body, native)) return { ok: false, why: manual };
+    if (!pin && driver.findTranscript(this.paneDirs(plan.value.instance, driver), native, plan.value.args.cwd) === undefined)
       return { ok: false, why: `${inst.name} does not find conversation ${native} where it starts from: add its home as a provider (aio providers add <home>), then send again` };
     const owner = /^pid:(\d+):(\d+)$/.exec(b.obs?.owner ?? '');
     const at = b.obs?.pane;
@@ -3630,6 +3692,10 @@ export class HostRuntime {
     const refused = refusedField(c, inst.value);
     if (refused) return this.result(b, c, { ok: false, error: refused });
     let run = c.run ? runFor(c.run, inst.value) : undefined;
+    if (isObsCursor(b.obs) && b.obs.claudePin && b.open.pane && run &&
+        ((run.env && ('CLAUDE_CONFIG_DIR' in run.env || 'HOME' in run.env)) || (run.provider !== undefined && run.provider !== b.open.run.provider))) {
+      return this.result(b, c, { ok: false, error: execError('input_unavailable', `cannot override the original Claude home; run claude --resume ${b.obs.nativeId} manually with the original profile; nothing was typed`) });
+    }
 
     // (3) One turn at a time: a turn still ending is waited for (bounded), a running one is `busy`. A terminal that
     // takes a message while it works (IN-11) is the exception: the message is typed into it (its pane's checks decide).
@@ -3987,7 +4053,17 @@ export class HostRuntime {
     const native = ev.native as { obs?: unknown; input?: unknown } | undefined;
     if (native && (native.obs !== undefined || native.input !== undefined)) {
       const { native: _native, ...rest } = ev;
-      this.emit(b, rest as HarnessEvent, undefined, isObsCursor(native.obs) ? native.obs : undefined);
+      const obs = isObsCursor(native.obs) ? { ...native.obs } : undefined;
+      if (obs) {
+        delete obs.claudePin;
+        const prior = isObsCursor(b.obs) && b.obs.nativeId === obs.nativeId ? b.obs.claudePin : undefined;
+        if (prior !== undefined) obs.claudePin = prior;
+        else if (this.isObserve(instance) && this.cfg.instances.get(instance)?.kind === 'claude-code') {
+          const origin = obs.owner ? this.observer?.claudeOrigin?.(obs.owner, obs.nativeId) : undefined;
+          obs.claudePin = origin ? this.pinClaude(origin, b.open.run.provider) ?? null : null;
+        }
+      }
+      this.emit(b, rest as HarnessEvent, undefined, obs);
       const res = native.input as InputRes | undefined;
       if (res?.step === 'res' && typeof res.turnId === 'string') this.journal.append({ k: 'input', bid, ...res });
     } else this.emit(b, ev);

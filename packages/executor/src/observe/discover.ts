@@ -591,8 +591,29 @@ export interface ObservedEntry {
   candidates?: BindChoice[];
 }
 
+export interface ClaudeOrigin {
+  home: string;
+  settings?: string;
+}
+
+export function launchPathKey(path: string): string {
+  return createHash('sha256').update(path).digest('hex');
+}
+
+function claudeOrigin(dir: string, command: string): ClaudeOrigin | undefined {
+  const flags = [...command.matchAll(/(?:^|\s)--settings(?:=|\s+|$)(\S*)/g)];
+  const file = flags[0]?.[1];
+  if (flags.length && (flags.length !== 1 || !file?.startsWith('/') || /\s--\s/.test(command.slice(0, flags[0]!.index! + 1)))) return undefined;
+  try {
+    return { home: realpathSync(dir), ...(file ? { settings: launchPathKey(file) } : {}) };
+  } catch {
+    return undefined;
+  }
+}
+
 /** What `--follow` needs beside the entry; never sent anywhere. */
 export interface ObservedLocal {
+  claudeOrigin?: ClaudeOrigin;
   entry: ObservedEntry;
   pid: number;
   startSec: number;
@@ -786,6 +807,11 @@ export class Discovery {
   /** The config dirs it reads (for a transcript found by id alone). */
   get configDirs(): readonly string[] {
     return this.dirs;
+  }
+
+  pinnedClaudeTranscript(home: string, nativeId: string, cwd?: string): string | undefined {
+    const dir = this.dirs.find((candidate) => realOrSelf(candidate) === home);
+    return dir ? findClaudeTranscriptInDirs([dir], nativeId, cwd) : undefined;
   }
 
   /**
@@ -1444,7 +1470,7 @@ export class Discovery {
           }
         : anc.where;
       const herdrSilent = anc.where.mux === 'herdr' && this.herdr !== undefined && !pane;
-      meta.set(owner, { row, where, ...(reg ? { reg } : {}), ...(found && live ? { dir: found.dir } : {}), ...(openPath ? { openPath } : {}), ...(pane ? { herdr: pane } : {}), ...(herdrSilent ? { herdrSilent } : {}), ...(pane && herdrStale.has(row.pid) ? { herdrStale: true as const } : {}) });
+      meta.set(owner, { row, where, ...(reg ? { reg } : {}), ...(found && live && !found.ambiguous ? { dir: found.dir } : {}), ...(openPath ? { openPath } : {}), ...(pane ? { herdr: pane } : {}), ...(herdrSilent ? { herdrSilent } : {}), ...(pane && herdrStale.has(row.pid) ? { herdrStale: true as const } : {}) });
     }
     // Collect direct (non-fallback) explicit holders across TTY and headless processes first so
     // branch-(b) subagent-parent fallbacks resolve order-independently and never hijack a live
@@ -1590,7 +1616,8 @@ export class Discovery {
         ...(m.reg?.entrypoint ? { client: m.reg.entrypoint.slice(0, 64) } : {}),
         ...(!b.bound && b.candidates?.length ? { candidates: b.candidates.map((c) => ({ ...c })) } : {}),
       };
-      list.push({ entry, pid: m.row.pid, startSec: p.startSec, owner: p.owner, ...(p.blocked !== undefined ? { blocked: true } : {}), ...(p.evidenceUnavailable === true ? { evidenceUnavailable: true } : {}), ...(b.bound && b.path ? { path: b.path } : {}), ...(p.cwd ? { cwd: p.cwd } : {}), ...(m.herdr ? { herdr: m.herdr } : {}) });
+      const origin = m.dir && entry.bound && m.reg?.sessionId === entry.nativeId ? claudeOrigin(m.dir, m.row.command) : undefined;
+      list.push({ entry, pid: m.row.pid, startSec: p.startSec, owner: p.owner, ...(origin ? { claudeOrigin: origin } : {}), ...(p.blocked !== undefined ? { blocked: true } : {}), ...(p.evidenceUnavailable === true ? { evidenceUnavailable: true } : {}), ...(b.bound && b.path ? { path: b.path } : {}), ...(p.cwd ? { cwd: p.cwd } : {}), ...(m.herdr ? { herdr: m.herdr } : {}) });
     }
     this.attachChildren(list, detectedChildren, openCodexSubagentPaths, now);
     list.sort((a, b) => a.startSec - b.startSec || a.pid - b.pid);
@@ -2181,11 +2208,14 @@ export class Discovery {
    * process's start (live) wins, wherever it is; else the first one found (stale). Read again only
    * when it changed.
    */
-  private registry(pid: number, startSec: number): { dir: string; reg: ClaudeRegistry; live: boolean } | undefined {
+  private registry(pid: number, startSec: number): { dir: string; reg: ClaudeRegistry; live: boolean; ambiguous?: boolean } | undefined {
     let stale: { dir: string; reg: ClaudeRegistry; live: boolean } | undefined;
-    const pickOf = (dir: string, reg: ClaudeRegistry) => {
+    let matched: typeof stale;
+    const consider = (dir: string, reg: ClaudeRegistry) => {
       const live = procStartMatches(reg.rawProcStart ?? reg.procStartSec, pid, startSec, this.o.procStartTicks);
-      return { dir, reg, live };
+      if (!live) stale ??= { dir, reg, live };
+      else if (!matched) matched = { dir, reg, live };
+      else if (realOrSelf(matched.dir) !== realOrSelf(dir)) return { ...matched, ambiguous: true };
     };
     for (const dir of this.dirs) {
       const path = join(dir, 'sessions', `${pid}.json`);
@@ -2198,9 +2228,8 @@ export class Discovery {
       const cached = this.registryCache.get(path);
       if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
         if (!cached.reg) continue;
-        const r = pickOf(dir, cached.reg);
-        if (r.live) return r;
-        stale ??= r;
+        const conflict = consider(dir, cached.reg);
+        if (conflict) return conflict;
         continue;
       }
       let reg: ClaudeRegistry | undefined;
@@ -2223,11 +2252,10 @@ export class Discovery {
       }
       this.registryCache.set(path, { mtimeMs: st.mtimeMs, size: st.size, reg });
       if (!reg) continue;
-      const r = pickOf(dir, reg);
-      if (r.live) return r;
-      stale ??= r;
+      const conflict = consider(dir, reg);
+      if (conflict) return conflict;
     }
-    return stale;
+    return matched ?? stale;
   }
 
   private files(meta: Map<string, { dir?: string; openPath?: string }>): BindFiles {

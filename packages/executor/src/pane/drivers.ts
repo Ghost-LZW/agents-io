@@ -178,6 +178,11 @@ function mapHerdrStatus(s: string | undefined): 'busy' | 'idle' | undefined {
   return undefined;
 }
 
+export function claudeLaunchHome(inst: Instance, env: Readonly<Record<string, string | undefined>>): string | undefined {
+  const merged = mergedInstEnv(inst, env);
+  return (inst.launch as { configDir?: string } | undefined)?.configDir ?? merged.CLAUDE_CONFIG_DIR ?? (merged.HOME ? join(merged.HOME, '.claude') : undefined);
+}
+
 const claudeDriver: PaneDriver = {
   kind: 'claude-code',
   transcriptKind: 'claude-code',

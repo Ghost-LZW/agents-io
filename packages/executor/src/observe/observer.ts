@@ -119,6 +119,10 @@ export class Observer {
     return this.scanned;
   }
 
+  claudeOrigin(owner: string, nativeId: string) {
+    return this.list.find((local) => local.owner === owner && local.entry.nativeId === nativeId)?.claudeOrigin;
+  }
+
   /** When the last good scan began (epoch ms): what its list says (herdr's status too) was read after this. */
   get listedFrom(): number | undefined {
     return this.scanned ? this.from : undefined;
