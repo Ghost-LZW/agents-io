@@ -4,9 +4,9 @@ import { safeAttachmentLabel, safeAttachmentMime, type ContentBlock, type Harnes
 import { ensurePrivateDirectory } from '../blobs.js';
 import type { PaneControlCommands } from '../pane/drivers.js';
 import { claudeInputLine, type ClaudeInputLine } from './parse-claude.js';
-import { codexDigest, codexInputLine, CodexReceipts } from './parse-codex.js';
+import { codexDigest, codexInputLine, codexOpensTurn, CodexReceipts } from './parse-codex.js';
 import type { InputPane } from './pane.js';
-import { boxHolds, isCollapsed, isFeedbackPrompt, readScreen, SCREEN_LINES, typeableBox, TYPES_WHILE_WORKING, type PaneScreen, type ScreenKind } from './screen.js';
+import { boxHolds, CODEX_PASTE_LINES, exactTallCodexPaste, isCollapsed, isFeedbackPrompt, readScreen, SCREEN_LINES, typeableBox, TYPES_WHILE_WORKING, type PaneScreen, type ScreenKind } from './screen.js';
 
 /*
  * Typed input into a terminal agent's pane (docs/design/observe-only §5.3, §5.4, increment 4; herdr
@@ -489,6 +489,7 @@ interface Delivery {
   busy?: boolean;
   steer?: CodexSteer;
   entered?: boolean;
+  interrupted?: boolean;
   steerBoundary?: boolean;
   wake?: () => void;
 }
@@ -555,6 +556,7 @@ export class PaneInput {
     if (!this.codex) return;
     if (lost) this.codex = new CodexReceipts();
     const delivery = this.delivery;
+    if (delivery && !delivery.entered) delivery.interrupted = true;
     if (delivery?.steer && !delivery.done) this.settle(delivery, 'unconfirmed', 'ambiguous', 'delivery_unconfirmed', 'the rollout changed while delivering the message; it is not sent again');
   }
 
@@ -823,7 +825,10 @@ export class PaneInput {
     const text = d.text!;
     await sleep(delayFor(text, this.pace));
     if (d.found || d.done || this.closed) return;
-    const raw = await pane.read(SCREEN_LINES);
+    const tall = pasted && this.kind === 'codex' && !d.steer && !text.startsWith('/') && text.split('\n').length >= SCREEN_LINES - 4;
+    const status = tall ? await pane.status() : undefined;
+    if (d.found || d.done || this.closed) return;
+    const raw = await pane.read(tall ? CODEX_PASTE_LINES : SCREEN_LINES);
     if (d.found || d.done || this.closed) return;
     const sc = raw !== undefined ? readScreen(this.kind, raw) : ({ kind: 'unknown' } as const);
     // The box to check: the idle one, or (a terminal that takes input while it works, IN-11) the box under its spinner.
@@ -833,7 +838,8 @@ export class PaneInput {
       this.staleFp = d.fp;
       return this.settle(d, 'blocked', 'failed', 'agent_blocked', `herdr did not confirm the paste into ${pane.where()}; not sent: if our text shows in its input box, press Enter there or clear it`);
     }
-    if (!box || !holdsOurs(box, text)) {
+    const extended = tall && (status === 'idle' || status === 'done') && sc.kind === 'unknown' && raw !== undefined && exactTallCodexPaste(raw, text);
+    if (!extended && (!box || !holdsOurs(box, text))) {
       if (raw !== undefined && sc.kind === 'unknown') {
         this.o.log?.('info', `refused unknown after paste (${pane.where()}):\n${formatBoundedScreenLog(raw)}`);
       }
@@ -841,11 +847,11 @@ export class PaneInput {
       const why = sc.kind === 'dialog' ? 'a question showed in its terminal' : sc.kind === 'working' && !box ? 'it started working' : sc.kind === 'unknown' ? 'its screen changed' : 'its input box holds more than our message (someone typing)';
       return this.settle(d, 'blocked', 'failed', 'agent_blocked', `our message was pasted into ${pane.where()} but not sent: ${why}; our text is in its input box: press Enter there or clear it`);
     }
-    if (!(await this.enter(d, pane, 1))) return;
+    if (!(await this.enter(d, pane, 1, extended))) return;
     if (d.steer) return;
     if (await this.waitFound(d, this.pace.receiptMs)) return;
     // Step 7: one more Enter only while exactly our text is in the box and no dialog shows.
-    const again = await pane.read(SCREEN_LINES);
+    const again = extended ? undefined : await pane.read(SCREEN_LINES);
     if (d.found || d.done || this.closed) return;
     const box2 = again !== undefined ? this.boxOf(again, d) : undefined;
     if (box2 && holdsOurs(box2, text)) {
@@ -861,11 +867,17 @@ export class PaneInput {
    * someone else's, or another agent in it, gets nothing), journaled (fsync) before it. False: the
    * delivery ended here (not sent, our text in the box) or meanwhile.
    */
-  private async enter(d: Delivery, pane: InputPane, n: number): Promise<boolean> {
+  private async enter(d: Delivery, pane: InputPane, n: number, extended = false): Promise<boolean> {
     const status = d.steer ? await pane.status() : undefined;
     const screen = d.steer ? await pane.read(SCREEN_LINES) : undefined;
     const holds = await pane.holds();
+    if (extended && holds && !d.done && !this.closed) this.o.drain?.();
     if (d.found || d.done || this.closed) return false;
+    if (extended && (d.interrupted || this.codex?.active)) {
+      this.staleFp = d.fp;
+      this.settle(d, 'blocked', 'failed', 'agent_blocked', `the terminal input or turn changed in ${pane.where()}; not sent`);
+      return false;
+    }
     if (!holds) {
       this.settle(d, 'blocked', 'failed', 'agent_blocked', `our message was pasted into ${pane.where()} but not sent: the pane no longer holds the agent this session follows`);
       return false;
@@ -969,6 +981,9 @@ export class PaneInput {
     const watching = d !== undefined && !d.done && !d.found && offset >= d.offset && (!d.steer || d.entered);
     const il = watching || this.awaitTurn || this.control || this.codex ? this.inputLine(value) : undefined;
     const receipt = this.codex?.read(value, offset, parsed, il);
+    if (watching && this.codex && !d.entered && (il || codexOpensTurn(value) || parsed.some(event =>
+      event.body.t === 'turn.started' || event.body.t === 'turn.completed' || event.body.t === 'request.opened'
+    ))) d.interrupted = true;
     // A control command's receipt (`applyRun`): its record, then its output.
     if (this.control && il?.k === 'command' && il.name === this.control.slash) this.control.sawCommand = true;
     else if (this.control && il?.k === 'stdout') this.control.sawStdout = true;

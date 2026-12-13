@@ -31,6 +31,7 @@ export type ClaudeScreen = PaneScreen;
 
 /** How many rows to inspect after trimming empty space below the UI. */
 export const SCREEN_LINES = 40;
+export const CODEX_PASTE_LINES = 80;
 
 const RULE = /^\s*─{8,}\s*$/;
 const FENCE = /^\s*[╌─]{8,}\s*$/;
@@ -152,8 +153,8 @@ export function visibleTail(text: string, count: number): string[] {
 }
 
 /** Normalise the bottom `SCREEN_LINES` lines with trailing blanks removed. */
-function tailLines(text: string): { raw: string[]; lines: string[] } {
-  const raw = visibleTail(text, SCREEN_LINES);
+function tailLines(text: string, count = SCREEN_LINES): { raw: string[]; lines: string[] } {
+  const raw = visibleTail(text, count);
   const lines = raw.map((l) => strip(plain(l).replace(/\u00a0/g, ' ')));
   return { raw, lines };
 }
@@ -363,8 +364,8 @@ function sideMain(raw: string[], lines: string[]): string | undefined {
 }
 
 /** Codex's bottom-most `› ` (or `> `) input box with its status/shortcut footer below (`end` is the closing boundary). */
-function findCodexBox(raw: string[], lines: string[]): { start: number; end: number; text: string } | undefined {
-  for (let start = lines.length - 2; start >= Math.max(0, lines.length - SCREEN_LINES); start -= 1) {
+function findCodexBox(raw: string[], lines: string[], limit = SCREEN_LINES): { start: number; end: number; text: string } | undefined {
+  for (let start = lines.length - 2; start >= Math.max(0, lines.length - limit); start -= 1) {
     const l = lines[start]!;
     if (!CODEX_PROMPT.test(l) || CODEX_MENU_LINE.test(l)) continue;
     const shaded = CODEX_BG.test(raw[start]!);
@@ -394,6 +395,23 @@ function findCodexBox(raw: string[], lines: string[]): { start: number; end: num
     return { start, end: bodyEnd, text: codexBoxText(lines.slice(start, bodyEnd)) };
   }
   return undefined;
+}
+
+export function exactTallCodexPaste(screen: string, text: string): boolean {
+  const { raw, lines } = tailLines(screen, CODEX_PASTE_LINES);
+  if (lines.length <= SCREEN_LINES || sideMain(raw, lines) !== undefined || hasCodexWorking(lines)) return false;
+  if (lines.some(row => CODEX_OVERLAY.test(row) || CODEX_DIALOG_FOOTER.test(row) || CODEX_PROMPT_TITLE.test(row.trim()))) return false;
+  const box = findCodexBox(raw, lines, CODEX_PASTE_LINES);
+  if (!box || box.start >= lines.length - SCREEN_LINES || box.start < 1) return false;
+  if (!RULE.test(lines[box.start - 1]!) || !RULE.test(lines[box.end]!)) return false;
+  const footer = lines.slice(box.end + 1);
+  if (!CODEX_STATUS.test(footer[0] ?? '') || footer.slice(1).some(row => !CODEX_FOOTER.test(row))) return false;
+  const rows = text.split('\n');
+  return rows.length === box.end - box.start && rows.every((row, index) => {
+    const expected = `${index === 0 ? '› ' : '  '}${row}`.trimEnd();
+    const at = box.start + index;
+    return lines[at] === expected && strip(unmuted(raw[at]!)) === expected;
+  });
 }
 
 function codexBoxText(body: string[]): string {

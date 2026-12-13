@@ -4,7 +4,7 @@ import type { HarnessEvent } from '@agents-io/protocol';
 import { Journal } from '../../src/journal.js';
 import { PaneInput, type InputStep } from '../../src/observe/input.js';
 import { codexInputLine, CodexTranscriptParser } from '../../src/observe/parse-codex.js';
-import { typeableBox } from '../../src/observe/screen.js';
+import { readCodexScreen, typeableBox, visibleTail } from '../../src/observe/screen.js';
 import { bid, input as message, run, tmp } from '../helpers.js';
 
 const spinner = '• Working (3s • esc to interrupt)';
@@ -16,7 +16,7 @@ function fixture(receiptMs = 150, opened = true) {
   const parser = new CodexTranscriptParser({ fileKey: 'synthetic' });
   const events: HarnessEvent[] = [];
   const steps: InputStep[] = [];
-  const state = { screen: composer(), status: 'working' as 'working' | 'blocked' | 'idle', offset: 0 };
+  const state = { screen: composer(), status: 'working' as 'working' | 'blocked' | 'idle', offset: 0, holds: true };
   const paste = vi.fn(async (text: string) => {
     state.screen = composer(text);
     return true;
@@ -26,7 +26,7 @@ function fixture(receiptMs = 150, opened = true) {
     kind: 'codex',
     inputLine: codexInputLine,
     rolloutOffset: () => state.offset,
-    pane: () => ({ where: () => 'fake', read: async () => state.screen, status: async () => state.status, holds: async () => true, paste, enter, key: async () => true }),
+    pane: () => ({ where: () => 'fake', read: async lines => visibleTail(state.screen, lines).join('\n'), status: async () => state.status, holds: async () => state.holds, paste, enter, key: async () => true }),
     step: step => steps.push(step),
     emit: batch => events.push(...batch),
     pace: { delayMs: [5, 5, 5], receiptMs, resumeMs: receiptMs, unknownRetries: 0 },
@@ -45,6 +45,72 @@ function fixture(receiptMs = 150, opened = true) {
   const consumed = () => events.filter(event => event.body.t === 'input.consumed').map(event => event.body);
   return { state, events, steps, paste, enter, input, line, start, submitted, consumed };
 }
+
+describe('Codex 0.177.1 tall idle paste', () => {
+  const rows = Array.from({ length: 10 }, (_, num) => [
+    `段落${num} 混合 ASCII 示例内容`, `> 引用${num} Sample quoted text`, '> 第二行 CJK 测试 example', '',
+  ]).flat().concat('done');
+  const text = rows.join('\n');
+  const rule = '─'.repeat(100);
+  const frame = (body: string[]) => [rule, `\x1b[1m›\x1b[0m ${body.join('\n  ')}`, rule, footer, '  ⚠ 1 warning · f2 to view'].join('\n');
+  const pasted = async (body = rows) => {
+    const test = fixture(8000, false);
+    test.state.status = 'idle';
+    test.state.screen = frame(['']);
+    await test.start(body.join('\n'));
+    test.state.screen = frame(body);
+    return test;
+  };
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it.each([37, 38, 41, 45])('proves the entire visible %i-row paste without changing general screen classification', async count => {
+    const body = [...rows, ...rows].slice(0, count - 1).concat('done');
+    const test = await pasted(body);
+    expect(readCodexScreen(test.state.screen).kind).toBe(count === 37 ? 'idle' : 'unknown');
+    await vi.advanceTimersByTimeAsync(5);
+    expect(test.enter).toHaveBeenCalledTimes(1);
+    expect(test.paste).toHaveBeenCalledTimes(1);
+    test.input.close();
+  });
+
+  it('never re-enters an extended proof on a later length-only match', async () => {
+    const test = await pasted();
+    await vi.advanceTimersByTimeAsync(5);
+    test.state.screen = frame([`[Pasted Content ${text.length} chars]`]);
+    await vi.advanceTimersByTimeAsync(15000);
+    expect(test.enter).toHaveBeenCalledTimes(1);
+    expect(test.paste).toHaveBeenCalledTimes(1);
+    test.input.close();
+  });
+
+  it.each(['24 rows', 'suffix', 'edited', 'extra', 'missing rule', 'no footer', 'dialog', 'pending', 'working', 'blocked', 'replaced', 'transition', 'other input', 'rewrite', 'exit', 'cleared'])('does not enter: %s', async change => {
+    const test = await pasted();
+    const { state } = test;
+    if (change === '24 rows') state.screen = `\n${rule}\n› ${rows.slice(20).join('\n  ')}\n${rule}`;
+    if (change === 'suffix') state.screen = frame(rows.slice(4));
+    if (change === 'edited') state.screen = frame(rows).replace('引用0', '引用X');
+    if (change === 'extra') state.screen = frame(['my draft', ...rows]);
+    if (change === 'missing rule') state.screen = frame(rows).slice(rule.length);
+    if (change === 'no footer') state.screen = frame(rows).split(footer)[0]!;
+    if (change === 'dialog') state.screen += '\n  Press enter to confirm';
+    if (change === 'pending') state.screen += '\n  ⇧← pending question';
+    if (change === 'working') state.screen = `${spinner}\n${state.screen}`;
+    if (change === 'blocked') state.status = 'blocked';
+    if (change === 'replaced') state.holds = false;
+    if (change === 'transition') test.line({ type: 'task_started', turn_id: 'terminal' });
+    if (change === 'other input') test.line({ type: 'user_message', message: 'mine' });
+    if (change === 'rewrite') test.input.rolloutRewritten(false);
+    if (change === 'exit') test.input.exited('fake');
+    if (change === 'cleared') test.input.cleared('fake', 'switched');
+    await vi.advanceTimersByTimeAsync(15000);
+    expect(test.enter).not.toHaveBeenCalled();
+    expect(test.paste).toHaveBeenCalledTimes(1);
+    test.line(prompt(text, 'late', 'terminal'));
+    expect(test.consumed()).toEqual([]);
+    test.input.close();
+  });
+});
 
 describe('Codex working composer #IN-11', () => {
   describe('submitted during a long tool', () => {
