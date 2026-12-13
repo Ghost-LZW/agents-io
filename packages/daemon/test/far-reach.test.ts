@@ -58,35 +58,36 @@ async function linked() {
 }
 
 describe('a tell or an ask to <target>@<link> reaches another deployment (reach.far) #RF-25', () => {
-  it('the company lead tells role:xm 负责人@home: the home lead is woken, from the far session, on the owner\'s behalf; its answer by tell comes back #RF-25', async () => {
+  it('an urgent tell reaches a far role on the owner\'s behalf and the far session can send back #RF-25', async () => {
     expect(FEATURES).toContain('reach.far');
     const { company, home, sent } = await linked();
     const co = await company.client();
     await co.createSession({ sessionKey: 's:assistant:lead' });
-    await co.setSessionRole('s:assistant:lead', '公司负责人');
+    await co.setSessionRole('s:assistant:lead', 'company lead');
     const ho = await home.client();
     await ho.createSession({ sessionKey: 's:xm' });
-    await ho.setSessionRole('s:xm', 'xm 负责人');
+    await ho.setSessionRole('s:xm', 'project lead');
 
     // Each was woken with its role's card first.
     await until(() => turnsDone(home, 's:xm') === 1 && turnsDone(company, 's:assistant:lead') === 1);
     const lead = await connectSession(company, 's:assistant:lead');
-    const told = await lead.tell({ target: 'role:xm 负责人@home', line: 'handover for the home deployment', body: 'see handoffs:company.md@abc' });
-    expect(told).toMatchObject({ delivery: 'delivered', channel: 'input', role: 'xm 负责人', to: 's:xm@home' });
-    expect(sent[0]).toMatchObject({ from: 'company', link: 'home', call: { kind: 'tell', target: 'role:xm 负责人', from: 's:assistant:lead' } });
+    const told = await lead.tell({ target: 'role:project lead@home', line: 'handover for the home deployment', urgent: true, topic: 'project-1', body: 'see handoffs:company.md@abc' });
+    expect(told).toMatchObject({ delivery: 'delivered', channel: 'input', role: 'project lead', to: 's:xm@home' });
+    expect(sent[0]).toMatchObject({ from: 'company', link: 'home', call: { kind: 'tell', urgent: true, topic: 'project-1', target: 'role:project lead', from: 's:assistant:lead' } });
     await until(() => turnsDone(home, 's:xm') === 2);
     const wake = wakes(home, 's:xm').at(-1);
     expect(wake!.text).toContain('from=s:assistant:lead@company: handover for the home deployment');
     expect(wake!.text).toContain('see handoffs:company.md@abc');
-    expect(wake!.text).toContain('answer with aio tell s:assistant:lead@company');
+    expect(wake!.text).not.toContain('aio tell');
+    expect(wake!.text).toContain('urgent topic=project-1');
     // Owner standing (the link trusts the other side's owner), but the sender is the far session, never the owner.
     expect(wake!.principal).toBe('me');
     const item = home.gw.listen.manager.db.prepare("SELECT from_id AS fromId FROM listen_items WHERE target = 's:xm' AND summary = 'handover for the home deployment'").get() as { fromId: string };
     expect(item.fromId).toBe('s:assistant:lead@company');
 
-    // The home lead answers the way the wake says: the name it was told from reaches back.
+    // The qualified sender is a valid target for an independent notice.
     const xm = await connectSession(home, 's:xm');
-    expect(await xm.tell({ target: 's:assistant:lead@company', line: 'taken over' })).toMatchObject({ delivery: 'delivered' });
+    expect(await xm.tell({ target: 's:assistant:lead@company', line: 'taken over', urgent: true })).toMatchObject({ delivery: 'delivered' });
     await until(() => turnsDone(company, 's:assistant:lead') === 2);
     expect(wakes(company, 's:assistant:lead').at(-1)!.text).toContain('from=s:xm@home: taken over');
   });
@@ -149,7 +150,7 @@ describe('a tell or an ask to <target>@<link> reaches another deployment (reach.
     expect(answers.at(-1)).toMatchObject({ ok: false, retryable: true });
     // A session whose own name has an @ in it stays local.
     await co.createSession({ sessionKey: 's:local@home' });
-    expect(await a.tell({ target: 's:local@home', line: 'here' })).toMatchObject({ delivery: 'delivered' });
+    expect(await a.tell({ target: 's:local@home', line: 'here' })).toMatchObject({ delivery: 'queued', reason: 'quiet' });
     expect(sent.length).toBe(before);
     // Without a relay (no module links deployments) the name is a local one, unknown here.
     const lone = await daemon({ script: ok });
@@ -170,10 +171,24 @@ describe('a tell or an ask to <target>@<link> reaches another deployment (reach.
   });
 
   it('a tell to a role nobody holds there is held for the role; an ask is unknown_recipient #RF-25', async () => {
-    const { company } = await linked();
+    const { company, home, sent } = await linked();
     await (await company.client()).createSession({ sessionKey: 's:a' });
     const a = await connectSession(company, 's:a');
-    expect(await a.tell({ target: 'role:nobody@home', line: 'later' })).toMatchObject({ delivery: 'queued', role: 'nobody' });
+    expect(await a.tell({ target: 'role:nobody@home', line: 'later', topic: 'flow-2', urgent: false, body: 'the full notice' })).toMatchObject({ delivery: 'queued', role: 'nobody' });
     expect(await a.ask({ target: 'role:nobody@home', line: 'now?', waiter: { session: 's:a' } })).toMatchObject({ delivery: 'unknown_recipient', role: 'nobody' });
+    expect(sent[0]!.call).toMatchObject({ kind: 'tell', topic: 'flow-2', urgent: false });
+    const owner = await home.client();
+    await owner.createSession({ sessionKey: 's:b' });
+    await owner.setSessionRole('s:b', 'nobody');
+    await until(() => turnsDone(home, 's:b') === 1);
+    expect(wakes(home, 's:b')[0]!.text).not.toContain('later');
+    const next = await a.tell({ target: 's:b@home', line: 'more', topic: 'flow-2' });
+    expect(next).toMatchObject({ delivery: 'queued', reason: 'quiet' });
+    expect(wakes(home, 's:b')).toHaveLength(1);
+    const b = await connectSession(home, 's:b');
+    expect((await b.listenNext({ kinds: ['tell'] })).items).toMatchObject([
+      { from: 's:a@company', topic: 'flow-2', urgent: false, summary: 'later', body: 'the full notice' },
+      { from: 's:a@company', topic: 'flow-2', id: next.itemId, summary: 'more' },
+    ]);
   });
 });

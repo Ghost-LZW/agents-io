@@ -48,6 +48,7 @@ import {
   ListenConsentRequest,
   ListenListRequest,
   ListenNextRequest,
+  ListenSummaryRequest,
   ListenStopRequest,
   ListenHoldRequest,
   ListenTimerAddRequest,
@@ -2597,6 +2598,16 @@ export class Gateway {
         // topic tools are the built-in modules' (`tool-modules.ts`), over the kernel's watches, schedules,
         // live and topic handover.
         ...(moduleTools.length ? { modules: moduleTools } : {}),
+        reach: async (session, op, args) => {
+          if (!this.isOurSession(session) || !this.sessionExists(session) || this.isSessionEnded(session)) {
+            throw new ToolError(`session ${session} does not exist or is closed`);
+          }
+          const isolated = this.moduleSessionIsolated.get(session) === true || this.isSharedListenSession(session);
+          const caller = { session, agent: this.agentOfSession(session), isolated, machineId: null, via: 'token' as const };
+          const result = await this.serveSessionRpc(caller, op, args, { machineId: null });
+          if (!result.ok) throw new ToolError(`${result.code}: ${result.message}`);
+          return result.value;
+        },
         answerRequest: async (sessionKey, args) => {
           const cmd: SessionResolveCmd =
             args.action === 'pass_on'
@@ -11196,7 +11207,8 @@ ${a.summary}` }],
     }
 
     const origin = caller.self !== undefined ? agentOrigin(key, this.agentOfSession(key)) : caller.origin;
-    const told = await this.listen.tell(origin, { target: to, line, ...(pointer !== undefined ? { body: `handoff: ${pointer}` } : {}) });
+    // Retirement waits for acceptance (PL-13). This is an interactive handoff, even from an agent.
+    const told = await this.listen.tell(origin, { target: to, line, urgent: true, ...(pointer !== undefined ? { body: `handoff: ${pointer}` } : {}) });
     if (!told.ok) return told;
     const t = told.value as { delivery: string; itemId?: string; reason?: string };
     if (t.delivery === 'unknown_recipient' || t.itemId === undefined) return refusal('unknown_recipient', `cannot hand off to ${to}: ${t.reason ?? 'unknown session'}; ${key} stays open`, { sessionKey: key, to });
@@ -14652,6 +14664,11 @@ ${a.summary}` }],
         if (!check(ListenAddRequest, payload)) return badSchema(ListenAddRequest, payload);
         if (payload.target !== S) return { ok: false, code: 'forbidden', message: `session ${S} may only operate ${S}`, retryable: false };
         return nonRetryable(await this.listen.add(origin, payload));
+      }
+      case 'listen.summary': {
+        const payload = { ...raw, target: raw.target ?? S };
+        if (!check(ListenSummaryRequest, payload)) return badSchema(ListenSummaryRequest, payload);
+        return nonRetryable(await this.listen.summary(origin, payload));
       }
       case 'listen.next': {
         const payload = { ...raw, target: raw.target ?? S };

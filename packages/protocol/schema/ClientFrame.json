@@ -4033,6 +4033,15 @@
         "id": {
           "type": "string"
         },
+        "topic": {
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^(?=.*\\S)[^\\x00-\\x1f\\x7f-\\x9f]+$",
+          "type": "string"
+        },
+        "urgent": {
+          "type": "boolean"
+        },
         "target": {
           "minLength": 1,
           "maxLength": 512,
@@ -4534,6 +4543,48 @@
           "type": "number"
         },
         "type": {
+          "const": "listen.summary",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "target": {
+          "minLength": 1,
+          "maxLength": 512,
+          "type": "string"
+        },
+        "cursor": {
+          "pattern": "^[0-9]{1,16}$",
+          "type": "string"
+        },
+        "limit": {
+          "minimum": 1,
+          "maximum": 100,
+          "type": "integer"
+        },
+        "topic": {
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^(?=.*\\S)[^\\x00-\\x1f\\x7f-\\x9f]+$",
+          "type": "string"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "target"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
           "const": "listen.next",
           "type": "string"
         },
@@ -4543,6 +4594,12 @@
         "target": {
           "minLength": 1,
           "maxLength": 512,
+          "type": "string"
+        },
+        "topic": {
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^(?=.*\\S)[^\\x00-\\x1f\\x7f-\\x9f]+$",
           "type": "string"
         },
         "waitMs": {

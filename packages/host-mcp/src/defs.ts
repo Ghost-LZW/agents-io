@@ -1,12 +1,15 @@
 import { z } from 'zod';
+import { LISTEN_LIMITS, LISTEN_SUMMARY_MAX, TELL_TOPIC_MAX, TELL_TOPIC_PATTERN } from '@agents-io/protocol';
+
+const tellTopic = z.string().min(1).max(TELL_TOPIC_MAX).regex(TELL_TOPIC_PATTERN).optional().describe('Stable task or flow id, matched exactly');
 
 const ROUTE =
   'Destination: "current" (the conversation this turn came from) or a route key `channel:account:conversation[:thread]` from get_channel_context. Only the current conversation and routes the owner preregistered are allowed; anything else is refused.';
 
 /**
  * Tool contract. Names are stable; descriptions are written so a model uses the
- * tools correctly with no extra skill or prompt. The first six are the kernel's own
- * (`KERNEL_TOOL_NAMES`, offered by every endpoint); the others come in groups
+ * tools correctly with no extra skill or prompt. The kernel offers its output and reach tools
+ * (`KERNEL_TOOL_NAMES`), then the others come in groups
  * (`TOOL_GROUPS`) that run over a control: the host's (`HostToolsOptions.watches` /
  * `live` / `topics`), or a module's that offers the group (`TOOL_GROUP_DEFS`).
  */
@@ -57,6 +60,35 @@ export const TOOL_DEFS = {
     input: {
       route: z.string().describe('"current" or a route key'),
       text: z.string().describe('Message text'),
+    },
+  },
+  agent_tell: {
+    description: 'Send a one-way notice from your session to a session, role:<label> or <target>@<link>. Quiet by default unless the recipient opted into push. Use urgent only for an interruption that cannot wait. Target owner writes an owner letter.',
+    input: {
+      target: z.string().min(1).max(512),
+      line: z.string().min(1).max(LISTEN_LIMITS.lineMaxChars),
+      body: z.string().max(LISTEN_LIMITS.bodyMaxChars).optional(),
+      topic: tellTopic,
+      urgent: z.boolean().optional(),
+      clientId: z.string().min(1).max(256).optional().describe('Reuse for a retry of the same notice'),
+      kind: z.literal('problem').optional().describe('Owner letters only'),
+    },
+  },
+  listen_summary: {
+    description: 'Preview unread tells in your session without claiming anything. Each page groups notices by topic or sender with counts, a sample and ids. Pass nextCursor as cursor to continue. Use listen_next for the full text.',
+    input: {
+      topic: tellTopic,
+      cursor: z.string().regex(/^[0-9]{1,16}$/).optional(),
+      limit: z.number().int().min(1).max(LISTEN_SUMMARY_MAX).optional(),
+    },
+    readOnly: true,
+  },
+  listen_next: {
+    description: 'Claim the oldest queued tells in your session, including bodies. Repeat until items is empty at a dependency or acceptance check. Or supply item alone to read a specific item by id and claim it if pending.',
+    input: {
+      item: z.string().min(1).max(128).optional(),
+      topic: tellTopic,
+      maxBatch: z.number().int().min(1).max(LISTEN_LIMITS.maxBatch).optional(),
     },
   },
   watch_add: {
@@ -195,8 +227,9 @@ export const TOOL_DEFS = {
 export type ToolName = keyof typeof TOOL_DEFS;
 export const TOOL_NAMES = Object.keys(TOOL_DEFS) as ToolName[];
 
-/** The kernel's own tools, in `TOOL_DEFS` order: every endpoint offers them (to the agents that have tools). */
-export const KERNEL_TOOL_NAMES = ['get_channel_context', 'send_file', 'ask_choice', 'mention', 'reply_to', 'send_message'] as const satisfies readonly ToolName[];
+/** The kernel's own tools, in `TOOL_DEFS` order. Standalone output-only endpoints can omit reach. */
+export const REACH_TOOL_NAMES = ['agent_tell', 'listen_summary', 'listen_next'] as const satisfies readonly ToolName[];
+export const KERNEL_TOOL_NAMES = ['get_channel_context', 'send_file', 'ask_choice', 'mention', 'reply_to', 'send_message', ...REACH_TOOL_NAMES] as const satisfies readonly ToolName[];
 
 /**
  * The tool groups of `TOOL_DEFS` beyond the kernel's own, each in `TOOL_DEFS` order (the groups

@@ -96,6 +96,7 @@ export const METHODS = [
   { name: 'session.ask', access: w, audience: client },
   { name: 'listen.add', access: w, audience: client },
   { name: 'listen.list', access: r, audience: client },
+  { name: 'listen.summary', access: r, audience: client },
   { name: 'listen.stop', access: w, audience: client },
   { name: 'listen.hold', access: w, audience: client },
   { name: 'listen.next', access: w, audience: client },

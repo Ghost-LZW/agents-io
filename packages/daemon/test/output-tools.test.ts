@@ -117,7 +117,7 @@ describe('dev-gateway host output tools', () => {
     expect(resolve(['send_message', 'send_message']).agents.chat).toMatchObject({ tools: true, toolNames: ['send_message'] });
   });
 
-  it('with no module active, an unknown name\'s error names it and lists the kernel\'s 18 tools in catalog order, as before the catalog (core-slimming G6) #CF-6', () => {
+  it('an unknown name lists the kernel and bundled tools in catalog order #CF-6', () => {
     const resolve = (tools: unknown) => resolveConfig({ agents: { chat: { harness: 'claude-code', tools } }, defaultAgent: 'chat' }, { env: {}, baseDir: '/base', cwd: '/work' });
     let message: string | undefined;
     try {
@@ -126,7 +126,7 @@ describe('dev-gateway host output tools', () => {
       message = (e as Error).message;
     }
     expect(message).toBe(
-      'agents.chat.tools: unknown tool "nope", "x" (tools: get_channel_context, send_file, ask_choice, mention, reply_to, send_message, watch_add, watch_remove, watch_list, schedule_add, schedule_remove, schedule_list, timer_set, timer_list, timer_cancel, live_join, live_say, live_leave, session_rotate, session_list, session_switch, mailbox_pals, mailbox_thread, mailbox_send)',
+      'agents.chat.tools: unknown tool "nope", "x" (tools: get_channel_context, send_file, ask_choice, mention, reply_to, send_message, agent_tell, listen_summary, listen_next, watch_add, watch_remove, watch_list, schedule_add, schedule_remove, schedule_list, timer_set, timer_list, timer_cancel, live_join, live_say, live_leave, session_rotate, session_list, session_switch, mailbox_pals, mailbox_thread, mailbox_send)',
     );
   });
 });

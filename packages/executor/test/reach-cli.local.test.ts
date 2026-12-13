@@ -93,6 +93,37 @@ function makeTmpDir(): string {
 }
 
 describe('executor reach-cli process proof, default socket, formatting, and exit codes', () => {
+  it('sends urgency and topic separately and previews tells without falling through to a consuming pull #RF-24', async () => {
+    const sockPath = join(makeTmpDir(), 'reach.sock');
+    const env = { AIO_SOCKET: sockPath, AIO_SESSION_PASS: 'test-pass' };
+    const { calls } = await startReachStub(sockPath, (type) => {
+      if (type === 'session.hello' || type === 'caller.whoami') return { ok: true, value: { session: 's:me' } };
+      if (type === 'session.tell') return { ok: true, value: { delivery: 'queued', itemId: 'li_1', reason: 'quiet' } };
+      if (type === 'listen.summary') return { ok: true, value: {
+        target: 's:me', count: 1, groups: [{ topic: 'plan 1', count: 1, ids: ['li_1'], sample: { id: 'li_1', from: 's:a', summary: 'done' } }],
+        hasMore: true, nextCursor: '7',
+      } };
+      if (type === 'listen.next') return { ok: true, value: { target: 's:me', items: [], remaining: 0 } };
+      return { ok: false, code: 'unsupported', message: type };
+    });
+    expect((await runReach(['tell', 'role:lead', 'urgent in text'], env)).out).toContain('queued li_1 (quiet)');
+    expect((await runReach(['tell', 's:a@peer', 'one', '--urgent', '--topic', 'plan 1', '--id', 'r1'], env)).code).toBe(0);
+    const tells = calls.filter((c) => c.type === 'session.tell');
+    expect(tells[0]!.body).not.toHaveProperty('urgent');
+    expect(tells[1]!.body).toMatchObject({ target: 's:a@peer', line: 'one', urgent: true, topic: 'plan 1', clientId: 'r1' });
+    const summary = await runReach(['listen', '--summary', '--topic', 'plan 1', '--limit', '1', '--cursor', '6'], env);
+    expect(summary.out).toContain("aio listen --summary --topic 'plan 1' --cursor 7");
+    expect(summary.out).toContain('aio listen --once --item li_1');
+    expect(summary.out).toContain("aio listen --once --for tell --topic 'plan 1'");
+    expect(calls.find((c) => c.type === 'listen.summary')!.body).toEqual({ target: 's:me', topic: 'plan 1', limit: 1, cursor: '6' });
+    expect((await runReach(['listen', '--summary', '--item', 'li_1'], env)).code).toBe(2);
+    expect((await runReach(['listen', '--topic', 'plan 1', '--for', 'ask'], env)).code).toBe(2);
+    expect((await runReach(['listen', '--cursor', '7'], env)).code).toBe(2);
+    expect(calls.some((c) => c.type === 'listen.next')).toBe(false);
+    expect((await runReach(['listen', '--once', '--for', 'tell', '--topic', 'plan 1'], env)).code).toBe(0);
+    expect(calls.at(-1)).toMatchObject({ type: 'listen.next', body: { kinds: ['tell'], topic: 'plan 1', once: true } });
+  });
+
   it('rejects explicit blank keys before discovering an executor', async () => {
     for (const args of [['tell', ' ', 'hello'], ['schedule', 'list', '--session', ''], ['listen', 'add', '--child', 'a, ,b']]) {
       expect(await runReach(args, {})).toMatchObject({ code: 2, err: expect.stringContaining('blank') });
@@ -329,7 +360,9 @@ describe('executor reach-cli help (an agent finds every option)', () => {
   it('aio <command> --help shows that command\'s options, names only options the CLI reads, and covers every routed command', async () => {
     const tell = await runReach(['tell', '--help'], {});
     expect(tell.code).toBe(0);
-    for (const flag of ['--body <text>', '--id <clientId>', '--hop <n>', '--json']) expect(tell.out).toContain(flag);
+    for (const flag of ['--body <text>', '--id <clientId>', '--hop <n>', '--urgent', '--topic <id>', '--json']) expect(tell.out).toContain(flag);
+    const listen = await runReach(['listen', '--help'], {});
+    for (const text of ['--summary', '--cursor <c>', '--topic <id>', '--once --for tell', '--item <id>']) expect(listen.out).toContain(text);
     expect(tell.out).toMatch(/retry/);
     expect(tell.out).toMatch(/^exit codes: /m);
 

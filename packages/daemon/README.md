@@ -625,6 +625,19 @@ private package `@agents-io/daemon-e2e` (`packages/daemon-e2e`) now, which expor
   write nothing; the credentials stay in the env file, unreferenced, and the
   message names them (remove them by hand).
 
+## Quiet notices between sessions
+
+An agent can send `aio tell role:lead "build ready" --topic build-42 --body "Details for acceptance"`.
+It stays available across restarts and role changes. Only add `--urgent` if the recipient should be
+interrupted. A matching push listener may deliver ordinary notices immediately. Holds and listener
+choices still apply to urgent notices.
+
+Use `aio listen --summary [--json]` for a non-consuming page of unread tells. Use
+`aio listen --once --item <id>` for a full notice. At a dependency or acceptance check, repeat
+`aio listen --once --for tell` until empty. Add `--topic build-42` to select just that flow.
+The session-bound MCP tools `agent_tell`, `listen_summary` and `listen_next` expose the same
+operations under the existing agent tool configuration. See [HOSTS §4.35](../../docs/HOSTS.md).
+
 ## External MCP endpoint (agents outside the daemon)
 
 Off unless configured. Agents that do not run in this daemon (a Claude Code or Codex
@@ -1360,7 +1373,7 @@ lifecycle has five steps:
    `applied: "restart"`.
 
 The daemon assembles from the kernel's entries and the active modules' (a module that is off is
-not there at all): the model tool catalog (`toolCatalog`: the kernel's six tools,
+not there at all): the model tool catalog (`toolCatalog`: the kernel's output and reach tools,
 `KERNEL_TOOL_NAMES`, in `TOOL_DEFS` order, then the modules'; `agents.<name>.tools` may list a
 module's tool while it is on, and naming one of a module that is off is a config error saying
 which module, `"watch_add" is a tool of module tools.watch, which is off`), the chat command
@@ -1825,7 +1838,7 @@ What changed for embedders with core-slimming G6 step 3 (the watch, live and top
 
 - `builtinModules` registers `tools.watch`, `tools.live` and `tools.topics` (`watchToolsModule`,
   `liveToolsModule`, `topicToolsModule`, `src/tool-modules.ts`) after `topic-title` and before
-  `external-mcp`, so their tools come after the kernel's six in the order they always had. Their
+  `external-mcp`, so their tools come after the kernel's output and reach tools in catalog order. Their
   sections are `watchTools`, `liveTools`, `topicTools` (only `enabled`; absent means on, so
   existing configs offer the same tools; `{ "enabled": false }` turns a group off). `ConfigFile`
   has them after `topicTitles`, before `externalMcp`; `GET /api/status` `modules` lists them.
@@ -1834,7 +1847,7 @@ What changed for embedders with core-slimming G6 step 3 (the watch, live and top
   carry what the modules' `inputHint` gives.
 - An embedder that gives `Gateway.start` a `ModuleRegistry` of its own gets these tools only when
   it registers the modules (start from `builtinModules.modules`, as for the topic titles); with a
-  registry without them the agents are offered the kernel's six tools and no topic hint. A config
+  registry without them the agents are offered the kernel's output and reach tools and no topic hint. A config
   without `modules` at all (built by hand) still has them: `Gateway.start` gives the built-in
   modules without a field their defaults (on).
 - New: the hook `inputHint` (served), `ModuleHost.inputHint`, `KernelContext.watches`,
@@ -2037,7 +2050,7 @@ What changed for embedders with the live tools offered only where a live can be 
 - A behaviour change (ROADMAP §1 principle 2): `tools.live` offers `live_join`, `live_say` and
   `live_leave` only while some running channel can open a live (its adapter has
   `ChannelAdapter.openLive`; a channel counts until its `start` ends or it is removed, also while
-  it reconnects). Without one an agent with `tools: true` lists 15 tools (the fixture
+  it reconnects). Without one an agent with `tools: true` lists 21 tools (the fixture
   `packages/host-mcp/test/fixtures/tools-list-no-live.json`), one whose `tools` list names a live
   tool does not list it then (still no config error; one naming only live tools gets an empty
   `tools/list`, not an error), a call answers MCP's `Tool live_join not found`, and

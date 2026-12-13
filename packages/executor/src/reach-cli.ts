@@ -22,6 +22,7 @@ import {
   formatWhoamiLine,
   itemsFrameLine,
   listenItemLines,
+  listenSummaryLines,
   maintenanceText,
   parseRuleDuration,
   parseUntil,
@@ -54,6 +55,7 @@ import type {
   ListenHoldResult,
   ListenListResult,
   ListenNextResult,
+  ListenSummaryResult,
   ListenTimer,
   Listener,
   RequestKind,
@@ -112,10 +114,10 @@ const REACH_EXIT_CODES = `exit codes: 0 ok, 2 usage, 65 refused (the code says w
 const REACH_CLI_USAGE = `usage: aio <command> [options]      aio <command> --help: that command's options
   whoami     which session you are, on which machine, and the limits that bind you
   agents     the sessions you can reach
-  tell       send a notice to another session
+  tell       send a quiet notice to another session (--urgent to wake it)
   ask        send a request to another session (needs a waiter)
   retire     your work is done (archived) or parked (waits on the owner or an event; resumed by the reply)
-  listen     receive tells, answers and child events; add, list and stop listeners
+  listen     check unread tells with --summary, pull items or manage listeners
   timer      durable follow-up timers that wake you
   wait       block until another session's turn or run ends
   schedule   recurring turns for your session
@@ -144,11 +146,15 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   of your listeners expires (times in ms since the epoch)`,
   agents: `usage: aio agents [--json]
   the sessions you can reach, one line each; \`you\` marks yours; --json: { agents, truncated? }`,
-  tell: `usage: aio tell <target> <line…> [--body <text>] [--id <clientId>] [--hop <n>] [--from <session>] [--kind problem] [--json]
+  tell: `usage: aio tell <target> <line…> [--urgent] [--topic <id>] [--body <text>] [--id <clientId>] [--hop <n>] [--from <session>] [--kind problem] [--json]
   send a notice (expect: none) to another session; never needs a waiter; prints delivered, queued or
   unknown_recipient (exit 65); target owner: a one-line letter (<=200 chars) delivered by the owner's rules;
   target role:<label> (e.g. "role:app lead"): whichever session holds that role now (aio role list); while
   none does, the notice is held and given to the next session the owner gives the role
+  target <session|role:label>@<link> reaches the linked deployment. Agent notices are quiet by
+  default and need no listener. A matching push listener can deliver them immediately.
+  --urgent          request a wake even after a recent pull. Holds and listeners still apply.
+  --topic <id>      group notices by exact task or flow id (1-256 characters). Neither flag changes owner letters.
   --kind problem    a letter to the owner only: it reports what is wrong with your task, brief or environment
                     (a missing file, a credential that fails, a tool that fails silently); the owner sees it as a problem
   --body <text>     a longer body after the line (the line and body caps: aio whoami --json)
@@ -167,7 +173,7 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   <line>            one line (<=200 chars): what was done and what is left
   --done            say it is done: nothing left
   --park <what>     say it is parked, and what it waits for (one line)
-  --waits-on <who>  owner (default) or event (a timer, a tell, a rule you set before retiring)
+  --waits-on <who>  owner (default) or event (a timer, an urgent tell, a rule you set before retiring)
   --handoff <ptr>   where the handoff is written (a workstream handoff file: path or repo:path@commit). It is read
                     here: an open handoff (status not closed, or items under Left or Waiting on the owner) PARKS
                     the session unless someone takes it over (--to); one that cannot be read parks unless --done.
@@ -183,7 +189,8 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   the session holding that role now (none holds it: unknown_recipient, exit 65; a tell is held instead)
   --waiter me       the answer comes back to you (needed unless you listen for answers: aio listen add --for answer)
   --body, --id, --hop, --from: as aio tell; the same rates and caps apply`,
-  listen: `usage: aio listen [next] [<target>] [--once] [--wait | --timeout <dur>] [--for <kinds>] [--child <key>] [--max <n>] [--json]
+  listen: `usage: aio listen [next] [<target>] [--once] [--topic <id>] [--wait | --timeout <dur>] [--for <kinds>] [--child <key>] [--max <n>] [--json]
+       aio listen --summary [--target <key>] [--topic <id>] [--cursor <c>] [--limit <1..100>] [--json]
        aio listen --once --item <id> [--json]
        aio listen wait [<target>] [--timeout <dur>] [--for <kinds>] [--child <key>] [--max <n>] [--json]
        aio listen add [<target>] [--via queue|wait|exit|input|line] [--for <kinds>] [--child <k1,k2>] [--ttl <dur>] [--note <text>] [--id <id>] [--json]
@@ -198,8 +205,10 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   --for: a comma list of tell, session, timer, ask, answer, mail, ref.read, request; --ttl: how long a
   listener lives (each listener's expiry: aio whoami --json); a hand-opened terminal is typed into
   (line, input) as one framed line while it is idle, at most 4 an hour, and asks no consent;
-  not listening (no listener, no pull in the last minute), a tell, an ask or a role card comes to you
-  as input: a new turn when idle, else at your next input point; hold on keeps them for a pull`,
+  --summary shows a page of unread tells by topic or sender with sample and ids. Consumes nothing.
+  At dependency or acceptance, repeat aio listen --once --for tell until empty. Add --topic <id>
+  to drain only that task. Requests stay untouched. Asks, urgent tells and role cards can wake you.
+  hold on keeps interactive items for a pull. Ordinary agent tells stay quiet without a push listener.`,
   timer: `usage: aio timer set [--at <iso>] [--id <clientId>] [--target <key>] <delay> <note…> [--json]
        aio timer list [--all] [--json] | cancel <timerId> | pause <timerId> | resume <timerId>
   a durable timer that wakes your session with <note> (<delay>: 90s, 10m, 2h, …; or --at an ISO time),
@@ -640,6 +649,7 @@ async function pollListenNext(
     maxBatch?: number;
     kinds?: ListenKind[];
     child?: string;
+    topic?: string;
     item?: string;
     jsonOut: boolean;
     emptyMsg?: string;
@@ -661,6 +671,7 @@ async function pollListenNext(
       ...(o.maxBatch !== undefined ? { maxBatch: o.maxBatch } : {}),
       ...(o.kinds ? { kinds: o.kinds } : {}),
       ...(o.child !== undefined ? { child: o.child } : {}),
+      ...(o.topic !== undefined ? { topic: o.topic } : {}),
     });
     return show(r);
   }
@@ -676,6 +687,7 @@ async function pollListenNext(
       ...(o.maxBatch !== undefined ? { maxBatch: o.maxBatch } : {}),
       ...(o.kinds ? { kinds: o.kinds } : {}),
       ...(o.child !== undefined ? { child: o.child } : {}),
+      ...(o.topic !== undefined ? { topic: o.topic } : {}),
     });
     if (last.items.length > 0) return show(last);
   }
@@ -726,6 +738,9 @@ export const REACH_CLI_OPTIONS = {
   timeout: { type: 'string' },
   max: { type: 'string' },
   once: { type: 'boolean' },
+  summary: { type: 'boolean' },
+  urgent: { type: 'boolean' },
+  topic: { type: 'string' },
   item: { type: 'string' },
   wait: { type: 'boolean' },
   all: { type: 'boolean' },
@@ -1081,10 +1096,12 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
           ...(values.from !== undefined ? { from: values.from } : {}),
           ...(values.id !== undefined ? { clientId: values.id } : {}),
           ...(hop !== undefined ? { hop } : {}),
+          ...(values.urgent ? { urgent: true } : {}),
+          ...(values.topic !== undefined ? { topic: values.topic } : {}),
           ...(values.kind !== undefined ? { kind: values.kind as LetterKind } : {}),
         });
         if (jsonOut) print(r);
-        else process.stdout.write(`${r.delivery}${r.itemId ? ` ${r.itemId}` : ''}\n`);
+        else process.stdout.write(`${r.delivery}${r.itemId ? ` ${r.itemId}` : ''}${r.reason === 'quiet' ? ' (quiet)' : ''}\n`);
         return r.delivery === 'unknown_recipient' ? 65 : 0;
       }
 
@@ -1141,6 +1158,28 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
         const op = !sub || values.once === true ? 'next' : sub;
         const args = !sub ? lrest : sub === 'next' ? lrest : op === 'next' ? rest : lrest;
         const targetOf = async (pos?: string) => pos ?? values.target ?? values.session ?? (await selfOf());
+        const topic = values.topic;
+        if (topic !== undefined && (op !== 'next' && op !== 'wait' || values.item !== undefined || values.child !== undefined || (values.for ?? 'tell') !== 'tell')) {
+          throw new ReachCliError('usage', '--topic filters a batch of tells only', 2);
+        }
+        if (!values.summary && (values.cursor !== undefined || values.limit !== undefined)) {
+          throw new ReachCliError('usage', '--cursor and --limit are for --summary. Use --max to limit a pull.', 2);
+        }
+        if (values.summary) {
+          if (op !== 'next' || values.wait || values.timeout !== undefined || values.item !== undefined || values.child !== undefined || values.max !== undefined || (values.for ?? 'tell') !== 'tell') {
+            throw new ReachCliError('usage', 'usage: aio listen --summary [--target <key>] [--topic <id>] [--cursor <c>] [--limit <1..100>] [--json]', 2);
+          }
+          const target = await targetOf(args[0]);
+          const r = await client.call<ListenSummaryResult>('listen.summary', {
+            target,
+            ...(topic !== undefined ? { topic } : {}),
+            ...(values.cursor !== undefined ? { cursor: values.cursor } : {}),
+            ...(values.limit !== undefined ? { limit: Number(values.limit) } : {}),
+          });
+          if (jsonOut) print(r);
+          else for (const line of listenSummaryLines(r, args[0] ?? values.target ?? values.session, topic)) process.stdout.write(line + '\n');
+          return 0;
+        }
 
         switch (op) {
           case 'next': {
@@ -1148,7 +1187,7 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
             const totalMs = values.timeout !== undefined ? parseDurationMs(values.timeout) : values.wait ? EXEC_RPC_LIMITS.maxPollWaitMs : 0;
             const maxBatch = values.max !== undefined ? Number(values.max) : undefined;
             if (maxBatch !== undefined && (!Number.isInteger(maxBatch) || maxBatch < 1)) throw new ReachCliError('usage', '--max must be positive', 2);
-            const kinds = values.for !== undefined ? parseKinds(values.for) : undefined;
+            const kinds = topic !== undefined ? ['tell' as const] : values.for !== undefined ? parseKinds(values.for) : undefined;
             return await pollListenNext(client, {
               target,
               totalMs,
@@ -1157,6 +1196,7 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
               ...(maxBatch !== undefined ? { maxBatch } : {}),
               ...(kinds ? { kinds } : {}),
               ...(values.child !== undefined ? { child: values.child } : {}),
+              ...(topic !== undefined ? { topic } : {}),
               jsonOut,
             });
           }
@@ -1165,13 +1205,14 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
             const totalMs = values.timeout !== undefined ? parseDurationMs(values.timeout) : EXEC_RPC_LIMITS.maxPollWaitMs;
             const maxBatch = values.max !== undefined ? Number(values.max) : undefined;
             if (maxBatch !== undefined && (!Number.isInteger(maxBatch) || maxBatch < 1)) throw new ReachCliError('usage', '--max must be positive', 2);
-            const kinds = values.for !== undefined ? parseKinds(values.for) : undefined;
+            const kinds = topic !== undefined ? ['tell' as const] : values.for !== undefined ? parseKinds(values.for) : undefined;
             return await pollListenNext(client, {
               target,
               totalMs,
               ...(maxBatch !== undefined ? { maxBatch } : {}),
               ...(kinds ? { kinds } : {}),
               ...(values.child !== undefined ? { child: values.child } : {}),
+              ...(topic !== undefined ? { topic } : {}),
               jsonOut,
               emptyMsg: 'timed out with no items',
             });
@@ -1218,7 +1259,7 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
               process.stdout.write(
                 h.hold
                   ? `${h.target}: held for a pull (aio listen); ${h.pending} pending; aio listen hold off to be woken again\n`
-                  : `${h.target}: woken as input when not listening; ${h.pending} pending; aio listen hold on to hold for a pull\n`,
+                  : `${h.target}: interactive wakes enabled, agent notices quiet; ${h.pending} pending; aio listen hold on to hold for a pull\n`,
               );
             return 0;
           }

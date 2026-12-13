@@ -1052,10 +1052,11 @@ export type KernelMethodOutcome =
  * `target` is a session key or a `role:<label>` address as the side it goes to names it, without
  * the link's name; `from` is the sending session's key as its own side names it: the receiving side shows it as
  * `<from>@<link>`, `<link>` being what the receiving side calls the link back. `hop` carries the loop guard across.
+ * Relay a tell's `topic` and `urgent` verbatim, including false. The receiver applies its own listener and hold.
  * `answer` is an asked session's turn (its event and one line), sent back to the asking session (`target`).
  */
 export type FarCall =
-  | { kind: 'tell'; target: string; from: string; line: string; body?: string; hop?: number; clientId?: string }
+  | { kind: 'tell'; target: string; from: string; line: string; body?: string; hop?: number; clientId?: string; urgent?: boolean; topic?: string }
   | { kind: 'ask'; target: string; from: string; line: string; body?: string; hop?: number; clientId?: string; requestId: string }
   | { kind: 'answer'; target: string; from: string; event: 'needs_you' | 'turn' | 'finished' | 'failed'; line: string; clientId: string };
 

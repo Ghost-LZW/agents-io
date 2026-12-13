@@ -43,6 +43,7 @@ import {
   ListenHoldFields,
   ListenListFields,
   ListenNextFields,
+  ListenSummaryFields,
   ListenStopFields,
   ListenTimerAddFields,
   ListenTimerCancelFields,
@@ -1122,6 +1123,8 @@ export const ClientFrame = Type.Union([
   Type.Object({ v: V, type: Type.Literal('listen.stop'), id: Type.String(), ...ListenStopFields }),
   /** Read or set whether a session holds what is addressed to it for a pull instead of being woken (feature `reach.wake`, RF-24). Value: `ListenHoldResult`. */
   Type.Object({ v: V, type: Type.Literal('listen.hold'), id: Type.String(), ...ListenHoldFields }),
+  /** Inspect unread tells without claiming anything (feature `reach.quiet`). Value: `ListenSummaryResult`. */
+  Type.Object({ v: V, type: Type.Literal('listen.summary'), id: Type.String(), ...ListenSummaryFields }),
   /** Claim (or long-poll for) the next batch of pending items (feature `reach.listen`). Value: `ListenNextResult`. */
   Type.Object({ v: V, type: Type.Literal('listen.next'), id: Type.String(), ...ListenNextFields }),
   /** Request, echo-verify, revoke, or check pane-typing consent (feature `reach.listen.line`, RF-17, OV-4). Value: `ListenConsent`. */

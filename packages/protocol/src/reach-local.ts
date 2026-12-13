@@ -15,7 +15,7 @@ import { homedir, tmpdir, uptime } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import type { CallerWhoamiAnswer } from './client.js';
 import { ensurePrivateDir } from './keyfile.js';
-import type { AgentsListAnswer, ListenItem, SessionChallengeResult } from './reach.js';
+import type { AgentsListAnswer, ListenItem, ListenSummaryResult, SessionChallengeResult } from './reach.js';
 
 /*
  * The plain half of agent reach (reach.ts has the schemas): its constants and limits, the framing
@@ -30,10 +30,15 @@ export const LISTEN_KINDS = ['tell', 'session', 'timer', 'ask', 'answer', 'mail'
 /** How pending items are delivered to a listening session (`ListenChannelVia`). */
 export const LISTEN_CHANNELS = ['queue', 'wait', 'exit', 'input', 'line'] as const;
 
-/** Bounds & defaults for listening, tell/ask, and timers. */
 /** The kinds a letter to the owner may carry (`LetterKind` in wait.ts, the same list): `aio tell owner --kind problem`. */
 export const LETTER_KINDS = ['problem'] as const;
 
+/** A caller's task or flow identifier. Preserve it verbatim, including case. */
+export const TELL_TOPIC_PATTERN = /^(?=.*\S)[^\x00-\x1f\x7f-\x9f]+$/;
+export const TELL_TOPIC_MAX = 256;
+export const LISTEN_SUMMARY_MAX = 100;
+
+/** Bounds & defaults for listening, tell/ask, and timers. */
 export const LISTEN_LIMITS = {
   /** Maximum active listeners per target session. */
   perTarget: 3,
@@ -41,7 +46,7 @@ export const LISTEN_LIMITS = {
   defaultMinutes: 120,
   /** Maximum listener lifetime in minutes (24 h). */
   maxMinutes: 1440,
-  /** Maximum pending items queued per target session. */
+  /** Maximum interactive items per target. Quiet tells do not spend these slots. */
   pendingCap: 50,
   /** Maximum items claimed in one batch delivery. */
   maxBatch: 20,
@@ -80,8 +85,8 @@ export const LISTEN_LIMITS = {
   /** Single-use echo consent challenge TTL (60 s). */
   consentChallengeMs: 60_000,
   /**
-   * A session that pulled (`listen.next`) within this long listens (RF-24): what is addressed to it waits for its next
-   * pull instead of waking it as input.
+   * After a pull (`listen.next`), matching kinds wait for its next poll (RF-24).
+   * An urgent tell bypasses this grace. A summary never starts it.
    */
   pullGraceMs: 60_000,
 } as const;
@@ -105,7 +110,7 @@ export function cleanOneLine(raw: string, maxChars: number): string {
  * control characters, never starts with `!` or `#`. It ends with the command that reads what it
  * points at in full ({@link listenLineCommand}): the one item by id, or every typed item not yet read.
  */
-export function formatListenLine(items: readonly Pick<ListenItem, 'id' | 'kind' | 'expect' | 'from' | 'summary'>[]): string {
+export function formatListenLine(items: readonly Pick<ListenItem, 'id' | 'kind' | 'expect' | 'from' | 'summary' | 'urgent'>[]): string {
   const max = LISTEN_LIMITS.paneLineMaxChars;
   const tail = ` — run ${listenLineCommand(items)}`;
   if (!items.length) return `[aio wake] pending items${tail}`;
@@ -113,7 +118,7 @@ export function formatListenLine(items: readonly Pick<ListenItem, 'id' | 'kind' 
   const tag = latest.expect === 'reply' || latest.kind === 'request' ? '[aio request]' : latest.kind === 'timer' ? '[aio timer]' : latest.kind === 'session' ? '[aio session]' : '[aio notice]';
   const from = cleanOneLine(latest.from, 40).replaceAll('"', "'");
   const countPrefix = items.length > 1 ? `${items.length} items (latest from ${from}): "` : `from ${from}: "`;
-  const head = `${tag} ${countPrefix}`;
+  const head = `${tag} ${items.some((i) => i.urgent) ? 'urgent ' : ''}${countPrefix}`;
   const budget = max - head.length - 1 - tail.length; // 1 for closing quote
   if (budget <= 4) {
     return cleanOneLine(`${tag} ${items.length} item${items.length === 1 ? '' : 's'}${tail}`, max);
@@ -137,16 +142,38 @@ export function listenLineCommand(items: readonly Pick<ListenItem, 'id'>[]): str
  * `REQ(<kind>)` for one that expects a reply), then each line of its body as `  | <line>`, control
  * characters and escape sequences removed.
  */
-export function listenItemLines(items: readonly Pick<ListenItem, 'id' | 'kind' | 'expect' | 'from' | 'summary' | 'body'>[]): string[] {
+export function listenItemLines(items: readonly Pick<ListenItem, 'id' | 'kind' | 'expect' | 'from' | 'summary' | 'body' | 'topic' | 'urgent'>[]): string[] {
   const lines: string[] = [];
   for (const item of items) {
     const tag = item.expect === 'reply' ? `REQ(${item.kind})` : item.kind;
-    lines.push(`${item.id}\t${tag}\t${item.from}\t${item.summary}`);
+    const flags = `${item.urgent ? ' urgent' : ''}${item.topic ? ' topic=' + item.topic : ''}`;
+    lines.push(`${item.id}\t${tag}${flags}\t${item.from}\t${item.summary}`);
     if (!item.body) continue;
     for (const bl of item.body.split(/\r?\n/)) {
       // eslint-disable-next-line no-control-regex
       lines.push(`  | ${bl.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]/g, '').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, ' ')}`);
     }
+  }
+  return lines;
+}
+
+/** Human-facing counterpart to listen.summary. Only the sample id is printed, JSON carries every id. */
+export function listenSummaryLines(r: ListenSummaryResult, target?: string, topic?: string): string[] {
+  const quote = (s: string) => /^[\w.:/@-]+$/.test(s) ? s : "'" + s.replaceAll("'", "'\\''") + "'";
+  const scope = target ? ` --target ${quote(cleanOneLine(target, 512))}` : '';
+  const filter = topic ? ` --topic ${quote(topic)}` : '';
+  const lines = [`${r.count} unread tell${r.count === 1 ? '' : 's'} on this page for ${cleanOneLine(r.target, 512)}`];
+  for (const group of r.groups) {
+    const sample = group.sample;
+    const sender = cleanOneLine(sample.from, 512);
+    const label = group.topic ? `topic=${group.topic} (sample from ${sender})` : `from=${sender}`;
+    lines.push(`${group.count}\t${label}\t${sample.id}\t${sample.urgent ? '[urgent] ' : ''}${sample.summary}`);
+  }
+  if (r.nextCursor) lines.push(`${r.hasMore ? 'Next page' : 'New arrivals'}: aio listen --summary${scope}${filter} --cursor ${r.nextCursor}`);
+  if (r.count) {
+    lines.push(`Inspect without claiming with aio items --original li:${r.groups[0]!.sample.id}`);
+    lines.push(`Claim one with aio listen --once${scope} --item ${r.groups[0]!.sample.id}`);
+    lines.push(`At a dependency or acceptance check, repeat aio listen --once --for tell${scope}${filter} until empty`);
   }
   return lines;
 }
@@ -164,6 +191,7 @@ export function formatListenSystemInput(items: readonly ListenItem[]): string {
     const from = cleanOneLine(item.from, 80);
     const summary = cleanOneLine(item.summary, LISTEN_LIMITS.lineMaxChars);
     lines.push(`- [${label}] from=${from}: ${summary}`);
+    if (item.urgent || item.topic) lines.push(`  ${[item.urgent && 'urgent', item.topic && 'topic=' + item.topic].filter(Boolean).join(' ')}`);
     if (item.child) lines.push(`  child: ${cleanOneLine(item.child, 120)}${item.event ? ` (${cleanOneLine(item.event, 40)})` : ''}`);
     if (item.body) {
       for (const bl of item.body.split(/\r?\n/)) lines.push(`  | ${bl}`);
@@ -174,18 +202,13 @@ export function formatListenSystemInput(items: readonly ListenItem[]): string {
 
 /**
  * Format what wakes a session that does not listen (RF-24) as its input: the items framed as
- * {@link formatListenSystemInput} frames them (who each is from, untrusted), then one line on how to answer and how
- * to have such items held for a pull instead.
+ * {@link formatListenSystemInput} frames them. Only requests have an answer, carried by the turn.
  */
 export function formatWakeInput(items: readonly ListenItem[]): string {
-  const asks = items.some((i) => i.expect === 'reply');
-  // A role's card comes from the role itself (`role:<label>`): nobody to answer there.
-  const all = [...new Set(items.map((i) => cleanOneLine(i.from, 80)))];
-  const senders = all.filter((f) => f && !f.includes(' ') && !f.startsWith('role:'));
-  const reply = senders.length === 1 ? `answer with aio tell ${senders[0]} <line>; ` : senders.length > 1 ? 'answer with aio tell <sender> <line>; ' : '';
+  const asks = items.some((i) => i.kind === 'ask' && i.expect === 'reply');
   return [
     formatListenSystemInput(items),
-    `[delivered as input because you are not listening (aio listen); ${asks ? 'what you answer in this turn goes back to the asker; ' : ''}${reply}to hold such items for a pull instead: aio listen hold]`,
+    `[Delivered as input. ${asks ? 'For REQUEST items only, what you answer in this turn goes back to the asker. ' : ''}To hold future wakes for a pull, run aio listen hold on.]`,
   ].join('\n');
 }
 

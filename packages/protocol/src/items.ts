@@ -3,6 +3,7 @@ import { ITEMS_LIMIT_MAX } from './items-format.js';
 import { ChannelAccountProfile, ChannelPlace } from './places.js';
 import { IoNoticeUpstream } from './rules.js';
 import { LetterKind } from './wait.js';
+import { TELL_TOPIC_MAX, TELL_TOPIC_PATTERN } from './reach-local.js';
 
 export * from './items-format.js';
 
@@ -88,12 +89,16 @@ export const IoItemDestination = Type.Union([
       kind: Type.Literal('agent'),
       sessionKey: Type.String(),
       agent: Type.Optional(Type.String()),
+      /** Reach records use the observed delivery method, or quiet while parked. Unknown on legacy rows. */
       mode: Type.Optional(
         Type.Union([
           Type.Literal('dispatch'),
           Type.Literal('context'),
           Type.Literal('digest'),
           Type.Literal('wake'),
+          Type.Literal('pull'),
+          Type.Literal('listen'),
+          Type.Literal('quiet'),
           Type.Literal('observe'),
           Type.Literal('answer'),
           Type.Literal('wait'),
@@ -147,7 +152,8 @@ export const IoItemRecord = Type.Object(
     inputId: Type.Optional(Type.String()),
     eventId: Type.Optional(Type.String()),
     summary: Type.Optional(Type.String()),
-    topic: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
+    topic: Type.Optional(Type.String({ minLength: 1, maxLength: TELL_TOPIC_MAX, pattern: TELL_TOPIC_PATTERN.source })),
+    urgent: Type.Optional(Type.Boolean()),
     hasBody: Type.Optional(Type.Boolean()),
     /** Only returned for a single authorized originalId lookup. Never part of a page or stream. */
     body: Type.Optional(Type.String()),

@@ -237,7 +237,7 @@ describe('aio retire: work that still waits parks the session instead of putting
     expect((await listed(user, key))?.parked).toBeUndefined();
   });
 
-  it('a session waiting on an event parks without a letter, and what is addressed to it resumes it #PL-14', async () => {
+  it('a session waiting on an event parks without a letter, and an urgent event resumes it #PL-14', async () => {
     const w = await daemon({ raw: inboxRules });
     const owner = await w.client();
     await owner.createSession({ sessionKey: 's:watcher' });
@@ -249,8 +249,9 @@ describe('aio retire: work that still waits parks the session instead of putting
     expect(r.parked?.letterId).toBeUndefined();
     expect((await owner.noticesRead({})).notices.some((n) => n.block.event === 'notice' && n.block.text.startsWith('Parked'))).toBe(false);
 
-    // The event: a tell wakes it (RF-24) as input, which ends the parking.
-    await other.tell({ target: 's:watcher', line: 'build finished' });
+    await other.tell({ target: 's:watcher', line: 'build in progress' });
+    expect((await listed(owner, 's:watcher'))?.parked?.waitsOn).toBe('event');
+    await other.tell({ target: 's:watcher', line: 'build finished', urgent: true });
     await eventually(async () => (await listed(owner, 's:watcher'))?.parked === undefined, 5_000);
   });
 

@@ -91,7 +91,11 @@
           "topic": {
             "minLength": 1,
             "maxLength": 256,
+            "pattern": "^(?=.*\\S)[^\\x00-\\x1f\\x7f-\\x9f]+$",
             "type": "string"
+          },
+          "urgent": {
+            "type": "boolean"
           },
           "hasBody": {
             "type": "boolean"
@@ -291,6 +295,18 @@
                         },
                         {
                           "const": "wake",
+                          "type": "string"
+                        },
+                        {
+                          "const": "pull",
+                          "type": "string"
+                        },
+                        {
+                          "const": "listen",
+                          "type": "string"
+                        },
+                        {
+                          "const": "quiet",
                           "type": "string"
                         },
                         {

@@ -1,0 +1,288 @@
+import { describe, expect, it, vi } from 'vitest';
+import { LocalClient } from '@agents-io/kernel';
+import { LISTEN_LIMITS, type ListenItem, type ListenNextResult, type ListenSummaryResult, type SessionTellResult } from '@agents-io/protocol';
+import type { FakeTurnScript } from '@agents-io/testkit';
+import { runReachCli } from '../../executor/src/reach-cli.js';
+import { cli } from './cli-helpers.js';
+import { cleanups, daemon, until, type World } from './helpers.js';
+import { mcpCall, mcpTools } from './output-tools-helpers.js';
+
+const ok: FakeTurnScript = async (t) => {
+  t.emit({ t: 'text.snapshot', text: 'ready', final: true }, { audience: 'answer' });
+};
+const turns = (w: World, key: string) => w.gw.hub.log.read(key, 0).filter((e) => e.body.t === 'turn.completed').length;
+const inputs = (w: World, key: string) => w.gw.hub.log.read(key, 0).filter((e) => e.body.t === 'input.admitted');
+const pass = (w: World, sessionKey: string) =>
+  w.gw.sessionTokens.mint({ hostId: 'h_aaaaaaaaaaaaaaaa', sessionKey, agent: 'default', machineId: null, bid: null }).token;
+async function session(w: World, key: string) {
+  const c = await LocalClient.connect(w.config.socketPath, { token: pass(w, key) });
+  cleanups.push(() => c.close());
+  return c;
+}
+
+/** The actual session shim and host CLI, both speaking to this test's temporary gateway. */
+async function shim<T>(w: World, key: string, args: string[]): Promise<T> {
+  let out = '';
+  const stdout = vi.spyOn(process.stdout, 'write').mockImplementation((s) => ((out += String(s)), true));
+  try {
+    const code = await runReachCli([...args, '--json'], { AIO_SOCKET: w.config.socketPath, AIO_SESSION_PASS: pass(w, key) });
+    expect(code, out).toBe(0);
+    return JSON.parse(out) as T;
+  } finally {
+    stdout.mockRestore();
+  }
+}
+async function host(w: World, args: string[]) {
+  const result = await cli([...args, '--socket', w.config.socketPath]);
+  expect(result.code, result.err).toBe(0);
+  return result.out;
+}
+
+describe('durable agent notices #RF-16 #RF-24', () => {
+  it('retains 10 × 10 independent tells across interactive traffic, restart and role handover, then drains exactly once #RF-24 #RF-23 #SI-12', async () => {
+    let now = Date.now() - 240_000;
+    const gateway = { reachListen: { now: () => now } };
+    let release!: () => void;
+    const busy = new Promise<void>((done) => { release = done; });
+    const w = await daemon({ gateway, script: async (t) => {
+      if (t.inputs.some((i) => i.content.some((c) => c.type === 'text' && c.text === 'in progress'))) await busy;
+      await ok(t);
+    } });
+    const owner = await w.client();
+    expect(await owner.features()).toContain('reach.quiet');
+    expect(w.gw.listen.manager.limits.pendingCap).toBe(50);
+    const workers = Array.from({ length: 10 }, (_, i) => 's:worker-' + i);
+    const target = 's:first';
+    const role = 'role:lead';
+    const to = 's:next';
+    for (const sessionKey of [...workers, target, to, 's:caller']) await owner.createSession({ sessionKey });
+    await owner.setSessionRole(target, 'lead');
+    await until(() => turns(w, target) === 1);
+    await owner.input(target, 'in progress');
+    await until(() => w.gw.hub.snapshot(target).turn);
+    const senders = await Promise.all(workers.map((k) => session(w, k)));
+    const expected: { id: string; from: string; summary: string; body: string; topic?: string }[] = [];
+    try {
+      for (let round = 0; round < 10; round++) {
+        // Real rate limits. Six sends per sender per minute, ten per pair in fifteen minutes.
+        now += 11_000;
+        for (const [i, c] of senders.entries()) {
+          const from = workers[i]!;
+          const summary = `progress ${round} by ${i} (urgent in prose)`;
+          const body = `step ${round}\ndetails from ${from}`;
+          const topic = i < 5 ? 'flow-build' : i < 9 ? 'flow-test' : undefined;
+          const clientId = 'step-' + round;
+          const res = i === 0 && round === 0
+            ? await shim<SessionTellResult>(w, from, ['tell', role, summary, '--body', body, '--topic', topic!, '--id', clientId])
+            : await c.tell({ target: role, line: summary, clientId, body, ...(topic ? { topic } : {}) });
+          expect(res).toMatchObject({ delivery: 'queued', reason: 'quiet', itemId: expect.any(String), to: target, queued: expected.length + 1 });
+          expected.push({ id: res.itemId!, from, summary, body, ...(topic ? { topic } : {}) });
+        }
+      }
+      expect(await senders[0]!.tell({ target: role, line: 'retry', urgent: true, clientId: 'step-0' }))
+        .toMatchObject({ delivery: 'queued', reason: 'quiet', itemId: expected[0]!.id, queued: 100 });
+      await w.gw.listen.idle();
+      expect(inputs(w, target)).toHaveLength(2); // Only the role card and the human turn.
+      expect(turns(w, target)).toBe(1);
+    } finally {
+      release();
+    }
+    await until(() => turns(w, target) === 2);
+    const holder = await session(w, target);
+    await expect(senders[0]!.listenSummary({ target })).rejects.toMatchObject({ code: 'forbidden' });
+    const before = await holder.listenSummary({ target });
+    expect(before.count).toBe(100);
+    expect(before.hasMore).toBe(false);
+    expect(before.groups).toMatchObject([
+      { topic: 'flow-build', count: 50, sample: { id: expected[94]!.id, summary: expected[94]!.summary } },
+      { topic: 'flow-test', count: 40, sample: { id: expected[98]!.id } },
+      { from: workers[9], count: 10, sample: { id: expected[99]!.id } },
+    ]);
+    expect(JSON.stringify(before)).not.toContain('details from');
+    expect(before.groups.flatMap((g) => g.ids).sort()).toEqual(expected.map((i) => i.id).sort());
+    const records = (await owner.itemsList({ kind: 'tell', sessionKey: target, limit: 150 })).items;
+    const parked = records.filter((r) => r.destinations.some((d) => d.kind === 'agent' && d.mode === 'quiet'));
+    expect(parked).toHaveLength(100);
+    expect(parked.filter((r) => r.topic === 'flow-build')).toHaveLength(50);
+    expect(parked.every((r) => r.urgent === undefined && !r.wentToNobody)).toBe(true);
+
+    // Neither a summary nor a tell-only pull may suppress a blocking question. An urgent tell bypasses pull grace.
+    expect((await holder.listenNext({ target, kinds: ['tell'], topic: 'absent' })).items).toEqual([]);
+    const urgent = await shim<SessionTellResult>(w, 's:caller', ['tell', role, 'interrupt', '--urgent', '--topic', 'flow-test', '--id', 'urgent-1']);
+    expect(urgent).toMatchObject({ delivery: 'delivered', channel: 'input' });
+    await until(() => turns(w, target) === 3);
+    const caller = await session(w, 's:caller');
+    expect(await caller.tell({ target: role, line: 'retry', clientId: 'urgent-1' })).toMatchObject({ itemId: urgent.itemId, delivery: 'delivered' });
+    const ask = await caller.ask({ target: role, line: 'accept this change?', waiter: { session: 's:caller' }, clientId: 'ask-1' });
+    expect(ask).toMatchObject({ delivery: 'delivered', channel: 'input', waitId: expect.any(String) });
+    await until(() => turns(w, 's:caller') === 1 && turns(w, target) === 4);
+    expect(inputs(w, target)).toHaveLength(4);
+    expect(JSON.stringify(inputs(w, target))).not.toContain('details from');
+    expect(await holder.listenSummary({ target })).toEqual(before);
+    const interactive = (await owner.itemsList({ sessionKey: target, kinds: ['tell', 'ask'], limit: 150 })).items;
+    expect(interactive.find((r) => r.id === 'li:' + urgent.itemId)).toMatchObject({
+      topic: 'flow-test', urgent: true, destinations: [{ mode: 'wake', outcome: 'delivered' }],
+    });
+    expect(interactive.find((r) => r.id === 'li:' + ask.itemId)).toMatchObject({ destinations: [{ mode: 'wake' }] });
+    expect(interactive.some((r) => r.wentToNobody)).toBe(false);
+    await w.stop();
+
+    now += 75_000;
+    const resumed = await daemon({ dir: w.dir, gateway, script: ok });
+    const admin = await resumed.client();
+    expect(await admin.listenSummary({ target })).toEqual(before);
+    expect((await admin.roleHandover({ role: 'lead', to, handoff: 'docs/project.md' })).moved).toMatchObject({ items: 100, listeners: 0 });
+    await until(() => turns(resumed, to) === 1);
+    expect(inputs(resumed, to)).toHaveLength(1);
+    expect(JSON.stringify(inputs(resumed, to))).not.toContain('details from');
+    expect((await admin.listenSummary({ target })).count).toBe(0);
+    expect(await (await session(resumed, workers[0]!)).tell({ target: role, line: 'retry after move', clientId: 'step-0' }))
+      .toMatchObject({ itemId: expected[0]!.id, queued: 100, to });
+    const preview = await shim<ListenSummaryResult>(resumed, to, ['listen', '--summary', '--limit', '37']);
+    expect(preview).toMatchObject({ count: 37, hasMore: true, nextCursor: expect.any(String) });
+    const rest = JSON.parse(await host(resumed, ['listen', '--summary', '--target', to, '--cursor', preview.nextCursor!, '--json'])) as ListenSummaryResult;
+    expect(rest).toMatchObject({ count: 63, hasMore: false });
+    expect(await admin.listenSummary({ target: to, cursor: rest.nextCursor })).toMatchObject({ count: 0, hasMore: false, nextCursor: rest.nextCursor });
+    expect([...preview.groups, ...rest.groups].flatMap((g) => g.ids).sort()).toEqual(expected.map((i) => i.id).sort());
+    const plain = await host(resumed, ['listen', '--summary', '--target', to, '--topic', 'flow-test']);
+    expect(plain).toContain('40 unread tells');
+    expect(plain).toContain(`aio listen --once --target ${to} --item ${expected[98]!.id}`);
+    expect(plain).toContain(`aio listen --once --for tell --target ${to} --topic flow-test`);
+
+    const original = 'li:' + expected[98]!.id;
+    expect(plain).toContain(`aio items --original ${original}`);
+    expect(await shim(resumed, to, ['items', '--original', original]))
+      .toMatchObject({ items: [{ id: original, body: expected[98]!.body, topic: 'flow-test' }] });
+    expect(await shim(resumed, target, ['items', '--original', original])).toMatchObject({ items: [] });
+    for (const item of expected) {
+      const id = 'li:' + item.id;
+      expect(resumed.gw.ioItems.listOfSession(to, { originalId: id })).toMatchObject({
+        ok: true, value: { items: [{ id, summary: item.summary, body: item.body, destinations: [{ mode: 'quiet' }] }] },
+      });
+    }
+    expect((await admin.listenSummary({ target: to })).count).toBe(100);
+    const first = await shim<ListenNextResult>(resumed, to, ['listen', '--once', '--item', expected[0]!.id]);
+    expect(first.remaining).toBe(99);
+    const drained: ListenItem[] = [...first.items];
+    for (let page = 0; page < 5; page++) {
+      const next = await shim<ListenNextResult>(resumed, to, ['listen', '--once', '--for', 'tell']);
+      expect(next.items).toHaveLength(Math.min(LISTEN_LIMITS.maxBatch, 99 - page * LISTEN_LIMITS.maxBatch));
+      drained.push(...next.items);
+    }
+    expect(drained).toMatchObject(expected);
+    expect(new Set(drained.map((i) => i.id)).size).toBe(100);
+    expect(drained.every((i) => i.target === to && i.state === 'delivered')).toBe(true);
+    expect(JSON.parse(await host(resumed, ['listen', '--target', to, '--once', '--for', 'tell', '--json']))).toMatchObject({ items: [], remaining: 0 });
+    expect((await admin.listenSummary({ target: to })).count).toBe(0);
+    const after = (await admin.itemsList({ kind: 'tell', sessionKey: to, limit: 150 })).items;
+    expect(after.filter((r) => r.destinations.some((d) => d.kind === 'agent' && d.mode === 'pull' && d.outcome === 'delivered'))).toHaveLength(100);
+    expect(after.some((r) => r.wentToNobody)).toBe(false);
+    expect(await shim(resumed, to, ['items', '--original', original])).toMatchObject({
+      items: [{ id: original, body: expected[98]!.body, destinations: [{ mode: 'pull' }] }],
+    });
+  }, 20_000);
+
+  it('honors explicit push even for parked notices, stops at expiry and never infers urgency or a historical method #RF-24 #RF-23', async () => {
+    let now = Date.now() - 120_000;
+    const w = await daemon({ script: ok, gateway: { reachListen: { now: () => now } } });
+    const owner = await w.client();
+    const target = 's:receiver';
+    for (const sessionKey of ['s:source', target]) await owner.createSession({ sessionKey });
+    const from = await session(w, 's:source');
+    const c = await session(w, target);
+    const first = await from.tell({ target, line: 'now!', topic: 'flow', urgent: false });
+    expect(first).toMatchObject({ delivery: 'queued', reason: 'quiet' });
+    await c.listenAdd({ target, channel: { via: 'input' }, kinds: ['tell'], ttlMinutes: 1 });
+    await until(() => turns(w, target) === 1);
+    expect(await from.tell({ target, line: 'progress', topic: 'flow' })).toMatchObject({ delivery: 'delivered', channel: 'input' });
+    await until(() => turns(w, target) === 2);
+    const record = async () => (await owner.itemsList({ kind: 'tell', sessionKey: target })).items.find((r) => r.id === 'li:' + first.itemId);
+    expect(await record()).toMatchObject({ topic: 'flow', urgent: false, destinations: [{ mode: 'listen', outcome: 'delivered' }] });
+    now += 65_000;
+    expect(await from.tell({ target, line: 'urgent' })).toMatchObject({ delivery: 'queued', reason: 'quiet' });
+    w.gw.listen.manager.retryDeferred();
+    await w.gw.listen.idle();
+    expect(inputs(w, target)).toHaveLength(2);
+    expect((await c.listenNext({ target, item: 'li:' + first.itemId })).items[0]).toMatchObject({ urgent: false, topic: 'flow' });
+    expect((await record())?.destinations).toMatchObject([{ mode: 'listen' }]);
+    // Rows from before delivery tracking lack evidence, even if a listener exists today.
+    w.gw.listen.manager.db.prepare('UPDATE listen_items SET delivery_mode = NULL, urgent = NULL, topic = NULL WHERE id = ?').run(first.itemId!);
+    const legacy = await record();
+    expect(legacy!.destinations[0]).not.toHaveProperty('mode');
+    expect(legacy).not.toHaveProperty('urgent');
+    expect(legacy).not.toHaveProperty('topic');
+    const direct = JSON.parse(await host(w, ['tell', target, 'human note', '--json']));
+    expect(direct).toMatchObject({ delivery: 'delivered', channel: 'input' });
+    await until(() => turns(w, target) === 3);
+    expect(JSON.parse(await host(w, ['tell', target, 'explicit sender', '--from', 's:source', '--topic', 'flow', '--json'])))
+      .toMatchObject({ delivery: 'queued', reason: 'quiet' });
+    expect(JSON.parse(await host(w, ['tell', target, 'interrupt', '--urgent', '--topic', 'flow', '--json'])))
+      .toMatchObject({ delivery: 'delivered', channel: 'input' });
+    await until(() => turns(w, target) === 4);
+    expect((await c.listenSummary({ target })).count).toBe(2);
+  });
+
+  it('keeps queued tells silent when the listener expires and drains only the chosen topic alongside a waiting ask #RF-24', async () => {
+    let now = Date.now() - 180_000;
+    const w = await daemon({ script: ok, gateway: { reachListen: { now: () => now } } });
+    const admin = await w.client();
+    const target = 's:recipient';
+    for (const sessionKey of ['s:sender', target]) await admin.createSession({ sessionKey });
+    const sender = await session(w, 's:sender');
+    const recipient = await session(w, target);
+    await recipient.listenAdd({ target, channel: { via: 'queue' }, ttlMinutes: 1, kinds: ['tell'] });
+    const a = await sender.tell({ target, line: 'first', topic: 'build' });
+    const b = await sender.tell({ target, line: 'second', topic: 'test', body: 'full details' });
+    expect(a.channel).toBe('queue');
+    now += 61_000;
+    w.gw.listen.manager.retryDeferred();
+    await w.gw.listen.idle();
+    expect(inputs(w, target)).toEqual([]);
+    expect((await recipient.listenList({ target })).listeners).toEqual([]);
+    await recipient.listenHold({ target, hold: true });
+    const ask = await sender.ask({ target, line: 'ready?', waiter: { session: 's:sender' } });
+    const preview = await host(w, ['listen', '--summary', '--target', target, '--json']);
+    expect(JSON.parse(preview)).toMatchObject({ count: 2, groups: [{ ids: [a.itemId] }, { ids: [b.itemId] }] });
+    expect(preview).not.toContain('ready?');
+    expect(await host(w, ['listen', '--target', target, '--once', '--for', 'tell', '--topic', 'test']))
+      .toContain(`${b.itemId}\ttell topic=test\ts:sender\tsecond\n  | full details`);
+    expect((await recipient.listenNext({ target, kinds: ['tell'] })).items).toMatchObject([{ id: a.itemId }]);
+    expect((await recipient.listenNext({ target, kinds: ['tell'] })).items).toEqual([]);
+    expect((await recipient.listenNext({ target, kinds: ['ask'] })).items).toMatchObject([{ id: ask.itemId, summary: 'ready?' }]);
+    expect(inputs(w, target)).toEqual([]);
+  });
+
+  it('reaches the same session-scoped operations over real MCP and leaves unanswered asks out of the preview and drain #CF-6 #RF-24', async () => {
+    const w = await daemon({ script: ok, raw: { outputTools: true } });
+    const owner = await w.client();
+    const target = 's:reader';
+    for (const key of ['s:sender', target]) {
+      await owner.input(key, 'begin');
+      await until(() => turns(w, key) === 1);
+    }
+    const binding = (key: string) => w.harness.sessions.find((s) => s.args.sessionKey === key)!.args.mcp;
+    const a = binding('s:sender');
+    const b = binding(target);
+    expect(await mcpTools(a)).toEqual(expect.arrayContaining(['agent_tell', 'listen_summary', 'listen_next']));
+    const args = { target, topic: 'flow', line: 'progress', body: 'full text' };
+    const sent = await mcpCall(a, 'agent_tell', args, 'notice');
+    expect(sent.isError, sent.text).toBe(false);
+    const id = JSON.parse(sent.text).itemId;
+    expect(JSON.parse((await mcpCall(a, 'agent_tell', args, 'notice')).text)).toMatchObject({ itemId: id, queued: 1 });
+    expect(JSON.parse((await mcpCall(a, 'listen_summary', {}, 'own')).text).count).toBe(0);
+    await owner.listenHold({ target, hold: true });
+    await owner.ask({ target, line: 'question', waiter: { person: 'me', route: 'none' } });
+    const summary = JSON.parse((await mcpCall(b, 'listen_summary', { topic: 'flow' }, 'summary')).text);
+    expect(summary).toMatchObject({ count: 1, groups: [{ ids: [id], topic: 'flow', sample: { from: 's:sender' } }] });
+    expect(JSON.parse((await mcpCall(b, 'listen_next', { topic: 'flow' }, 'next')).text))
+      .toMatchObject({ items: [{ id, topic: 'flow', body: 'full text' }], remaining: 1 });
+    expect(JSON.parse((await mcpCall(b, 'listen_next', {}, 'empty')).text)).toMatchObject({ items: [], remaining: 1 });
+    expect(JSON.parse((await mcpCall(b, 'listen_next', { item: id }, 'read')).text)).toMatchObject({ items: [{ id, body: 'full text' }] });
+    expect((await owner.listenNext({ target, kinds: ['ask'] })).items).toMatchObject([{ kind: 'ask', summary: 'question' }]);
+    await owner.listenHold({ target, hold: false });
+    expect(JSON.parse((await mcpCall(a, 'agent_tell', { ...args, urgent: true }, 'urgent')).text))
+      .toMatchObject({ delivery: 'delivered', channel: 'input' });
+    await until(() => turns(w, target) === 2);
+    expect(inputs(w, target)).toHaveLength(2);
+  });
+});

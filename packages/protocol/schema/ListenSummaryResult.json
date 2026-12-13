@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/ListenSummaryResult",
+  "type": "object",
+  "required": [
+    "target",
+    "count",
+    "groups",
+    "hasMore"
+  ],
+  "properties": {
+    "target": {
+      "type": "string"
+    },
+    "count": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "groups": {
+      "maxItems": 100,
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "count",
+          "ids",
+          "sample"
+        ],
+        "properties": {
+          "topic": {
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "^(?=.*\\S)[^\\x00-\\x1f\\x7f-\\x9f]+$",
+            "type": "string"
+          },
+          "from": {
+            "type": "string"
+          },
+          "count": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "ids": {
+            "maxItems": 100,
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "sample": {
+            "type": "object",
+            "required": [
+              "id",
+              "from",
+              "summary",
+              "createdAt"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "from": {
+                "type": "string"
+              },
+              "summary": {
+                "maxLength": 240,
+                "type": "string"
+              },
+              "createdAt": {
+                "type": "number"
+              },
+              "urgent": {
+                "type": "boolean"
+              }
+            }
+          }
+        }
+      }
+    },
+    "hasMore": {
+      "type": "boolean"
+    },
+    "nextCursor": {
+      "type": "string"
+    }
+  }
+}

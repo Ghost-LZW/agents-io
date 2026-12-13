@@ -2,7 +2,7 @@ import { Type, type Static } from '@sinclair/typebox';
 import { SessionTaskCounts } from './task-runs.js';
 import { ObservePane } from './events.js';
 import { WakeStandingKind } from './inbound.js';
-import { LISTEN_LIMITS } from './reach-local.js';
+import { LISTEN_LIMITS, LISTEN_SUMMARY_MAX, TELL_TOPIC_MAX, TELL_TOPIC_PATTERN } from './reach-local.js';
 import { LetterKind, Waiter } from './wait.js';
 
 export * from './reach-local.js';
@@ -118,6 +118,14 @@ export const Listener = Type.Object({
 });
 export type Listener = Static<typeof Listener>;
 
+const TellTopic = Type.String({ minLength: 1, maxLength: TELL_TOPIC_MAX, pattern: TELL_TOPIC_PATTERN.source });
+const TellMetadata = {
+  /** Sender's stable task or flow id. */
+  topic: Type.Optional(TellTopic),
+  /** Only an explicit true requests a wake for a one-way agent notice. */
+  urgent: Type.Optional(Type.Boolean()),
+};
+
 /** One queued or delivered item for a target session. */
 export const ListenItem = Type.Object({
   id: Type.String({ minLength: 1 }),
@@ -127,6 +135,7 @@ export const ListenItem = Type.Object({
   expect: ListenExpect,
   from: Type.String({ minLength: 1, maxLength: 512 }),
   summary: Type.String({ maxLength: LISTEN_LIMITS.lineMaxChars }),
+  ...TellMetadata,
   body: Type.Optional(Type.String({ maxLength: LISTEN_LIMITS.ruleBodyMaxChars })),
   child: Type.Optional(Type.String({ maxLength: 512 })),
   event: Type.Optional(Type.String({ maxLength: 64 })),
@@ -194,6 +203,7 @@ export type ListenConsent = Static<typeof ListenConsent>;
 
 /** `session.tell`: send a fire-and-forget notice (`expect: "none"`). Never requires a waiter. */
 export const SessionTellFields = {
+  ...TellMetadata,
   target: Type.String({ minLength: 1, maxLength: 512 }),
   line: Type.String({ minLength: 1, maxLength: LISTEN_LIMITS.lineMaxChars }),
   body: Type.Optional(Type.String({ maxLength: LISTEN_LIMITS.bodyMaxChars })),
@@ -348,8 +358,8 @@ export const ListenListResult = Type.Object({
 export type ListenListResult = Static<typeof ListenListResult>;
 
 /**
- * `listen.hold` (feature `reach.wake`, RF-24): whether a session holds what is addressed to it (tells, asks, session
- * events) for a pull instead of being woken with it as input while it does not listen. `hold` absent: only read it.
+ * `listen.hold` (feature `reach.wake`, RF-24) keeps interactive items for a pull, including urgent tells.
+ * A hold never changes the default for quiet history. Omit `hold` to read the setting.
  */
 export const ListenHoldFields = {
   target: Type.String({ minLength: 1, maxLength: 512 }),
@@ -360,7 +370,7 @@ export type ListenHoldRequest = Static<typeof ListenHoldRequest>;
 
 export const ListenHoldResult = Type.Object({
   target: Type.String(),
-  /** True: held for a pull (`aio listen`); false: woken as input while it does not listen (the default). */
+  /** True: hold interactive items for a pull. Ordinary agent tells always default to quiet. */
   hold: Type.Boolean(),
   since: Type.Optional(Type.Integer()),
   madeBy: Type.Optional(Type.String()),
@@ -376,19 +386,55 @@ export const ListenStopFields = {
 export const ListenStopRequest = Type.Object(ListenStopFields);
 export type ListenStopRequest = Static<typeof ListenStopRequest>;
 
+/** A non-consuming page of unread tells, grouped within that page. No pull grace or listener required. */
+export const ListenSummaryFields = {
+  target: Type.String({ minLength: 1, maxLength: 512 }),
+  cursor: Type.Optional(Type.String({ pattern: '^[0-9]{1,16}$' })),
+  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: LISTEN_SUMMARY_MAX })),
+  topic: Type.Optional(TellTopic),
+};
+export const ListenSummaryRequest = Type.Object(ListenSummaryFields);
+export type ListenSummaryRequest = Static<typeof ListenSummaryRequest>;
+
+export const ListenSummaryResult = Type.Object({
+  target: Type.String(),
+  count: Type.Integer({ minimum: 0 }),
+  groups: Type.Array(Type.Object({
+    /** Group by topic where given, otherwise by sender. */
+    topic: Type.Optional(TellTopic),
+    from: Type.Optional(Type.String()),
+    count: Type.Integer({ minimum: 1 }),
+    ids: Type.Array(Type.String(), { maxItems: LISTEN_SUMMARY_MAX }),
+    sample: Type.Object({
+      id: Type.String(),
+      from: Type.String(),
+      summary: Type.String({ maxLength: LISTEN_LIMITS.lineMaxChars }),
+      createdAt: Type.Number(),
+      urgent: Type.Optional(Type.Boolean()),
+    }),
+  }), { maxItems: LISTEN_SUMMARY_MAX }),
+  hasMore: Type.Boolean(),
+  /** Last sequence seen, also usable to check for new arrivals after the last page. */
+  nextCursor: Type.Optional(Type.String()),
+});
+export type ListenSummaryResult = Static<typeof ListenSummaryResult>;
+
 /**
  * `listen.next`: pull (or long-poll) the next batch for a target session: the items typed into its
- * pane that it has not read yet (a pane line carries no body), then pending items; or one item by id.
+ * pane that it has not read yet (a pane line carries no body), then pending items, or one item by id.
+ * A tells-only pull merges unread pane and pending notices in original sequence order.
  */
 export const ListenNextFields = {
   target: Type.String({ minLength: 1, maxLength: 512 }),
+  /** Limit a batch to tells bearing this exact task or flow id. */
+  topic: Type.Optional(TellTopic),
   waitMs: Type.Optional(Type.Integer({ minimum: 0, maximum: LISTEN_LIMITS.maxWaitMs })),
   once: Type.Optional(Type.Boolean()),
   maxBatch: Type.Optional(Type.Integer({ minimum: 1, maximum: LISTEN_LIMITS.maxBatch })),
   kinds: Type.Optional(Type.Array(ListenKind, { minItems: 1 })),
   child: Type.Optional(Type.String({ minLength: 1, maxLength: 512 })),
   /**
-   * One item sent to `target`, by id, whatever became of it (a line typed into a pane names it):
+   * One item sent to `target`, by listen id or the corresponding `li:` id from items.list:
    * returned with its body and marked read, claimed if still pending; `not_found` otherwise.
    */
   item: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),

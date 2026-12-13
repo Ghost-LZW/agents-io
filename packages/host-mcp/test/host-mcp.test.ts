@@ -7,7 +7,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import type { ContentBlock, ReplyRoute } from '@agents-io/protocol';
 import { Hub, MemorySessionLog, Outbox, defaultPolicy } from '@agents-io/session';
 import { FakeChannel, defaultChannelCaps } from '@agents-io/testkit';
-import { HostMcpServer, HostTools, MemoryBlobStore, OUTPUT_EVENT, TOOL_NAMES, ToolError, agentOrigin, type OutputRecord } from '../src/index.js';
+import { HostMcpServer, HostTools, MemoryBlobStore, OUTPUT_EVENT, REACH_TOOL_NAMES, TOOL_NAMES, ToolError, agentOrigin, type OutputRecord } from '../src/index.js';
 import { B, SK, admit, call, input, route, turnOf, watchWorld, world } from './host-mcp-helpers.js';
 
 describe('HostTools', () => {
@@ -292,7 +292,7 @@ describe('HostMcpServer (streamable HTTP)', () => {
     await s.listen();
     const client = await connect(s.url, s.mcpFor({ sessionKey: SK, generation: 1, harnessId: 'fake' }).token);
     const listed = await client.listTools();
-    expect(listed.tools.map((t) => t.name).sort()).toEqual(TOOL_NAMES.filter((n) => !n.startsWith('watch_') && !n.startsWith('schedule_') && !n.startsWith('timer_') && !n.startsWith('session_') && !n.startsWith('live_')).sort());
+    expect(listed.tools.map((t) => t.name).sort()).toEqual(TOOL_NAMES.filter((n) => !REACH_TOOL_NAMES.some((t) => t === n) && !n.startsWith('watch_') && !n.startsWith('schedule_') && !n.startsWith('timer_') && !n.startsWith('session_') && !n.startsWith('live_')).sort());
     for (const t of listed.tools) expect(t.description!.length).toBeGreaterThan(80);
     const args = { name: 'send_message', arguments: { route: 'current', text: 'via mcp' }, _meta: { 'claudecode/toolUseId': 'toolu_abc' } };
     const r1 = await client.callTool(args);

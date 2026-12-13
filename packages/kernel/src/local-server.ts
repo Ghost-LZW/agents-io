@@ -191,6 +191,7 @@ export interface LocalHost {
   readonly listenFrames?: Pick<KernelListen, 'tell' | 'ask' | 'add' | 'list' | 'stopListener' | 'next' | 'consent' | 'addTimer' | 'listTimers' | 'cancelTimer'> & {
     pauseTimer?(origin: Origin, f: ListenTimerPauseRequest): Promise<Outcome>;
     resumeTimer?(origin: Origin, f: ListenTimerResumeRequest): Promise<Outcome>;
+    summary?: KernelListen['summary'];
     /** `listen.hold` (feature `reach.wake`, RF-24). */
     hold?(origin: Origin, f: ListenHoldRequest): Promise<Outcome>;
   };

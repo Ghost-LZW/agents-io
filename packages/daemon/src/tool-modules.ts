@@ -3,7 +3,7 @@ import { TOOL_GROUP_DEFS, liveToolHandlers, scheduleToolHandlers, timerToolHandl
 import { TOPIC_TOOLS_HINT } from '@agents-io/session';
 
 /*
- * The model tools beyond the kernel's own six, as built-in feature modules (core-slimming G6 step 3;
+ * The model tools beyond the kernel's output and reach tools, as built-in feature modules (core-slimming G6 step 3;
  * `bundle.ts` registers them, nothing else in the daemon imports them): the watch tools
  * (`watch_add`, `watch_remove`, `watch_list`), the schedule tools (`schedule_add`,
  * `schedule_remove`, `schedule_list`), the live tools (`live_join`, `live_say`, `live_leave`) and

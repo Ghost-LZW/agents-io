@@ -334,9 +334,14 @@ describe('Wake, listen, timers, tell, ask, and pane consent (RF-16, RF-17, WN-9)
     expect(w2.gw.listen.manager.getTimer(hostedTimer.id)).toMatchObject({ state: 'fired', deliveredAt: expect.any(Number) });
 
     const c2 = await w2.connect();
+    const timerDestination = async (id: string) => (await c2.itemsList({ kind: 'timer', since: 0 })).items.find((r) => r.id === 'lt:' + id)?.destinations[0];
+    expect(await timerDestination(hostedTimer.id)).toMatchObject({ outcome: 'delivered', mode: 'wake' });
+    expect(await timerDestination(obsTimer.id)).toMatchObject({ outcome: 'queued' });
+    expect(await timerDestination(obsTimer.id)).not.toHaveProperty('mode');
     const pulled = await c2.listenNext({ target: 'observe:later', once: true });
     expect(pulled.items).toHaveLength(1);
     expect(pulled.items[0]).toMatchObject({ kind: 'timer', timerId: obsTimer.id, summary: 'observed follow up' });
+    expect(await timerDestination(obsTimer.id)).toMatchObject({ outcome: 'delivered', mode: 'pull' });
   });
 
   it('types into an observed pane without consent, does not burn linePerHour on deferral, retries on idle, logs observe.typed; the compatibility echo consent still verifies, writes a wait-free owner feed row, and its revoke stops pane listeners #RF-17 #WN-9', async () => {

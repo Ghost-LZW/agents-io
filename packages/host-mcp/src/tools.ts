@@ -117,6 +117,8 @@ export interface ChoiceRecord extends ChoiceData {
 }
 
 export interface HostToolsOptions {
+  /** Dispatch as the MCP binding's own session, with the same checks as a session RPC. */
+  reach?(session: string, op: 'session.tell' | 'listen.summary' | 'listen.next', args: Record<string, unknown>): Promise<unknown>;
   hub: Hub;
   outbox: Outbox;
   policy: Required<Pick<Policy, 'outbound'>>;
@@ -194,7 +196,7 @@ export interface HostToolsOptions {
   /**
    * Tools of the host's active modules (core-slimming G6), offered after the kernel's own, in
    * this order; a module that is off is not here. Names are unique and none is a kernel tool's
-   * (the kernel's six, `KERNEL_TOOL_NAMES`, and a group's whose control the host passed). A tool
+   * (the kernel's `KERNEL_TOOL_NAMES`, and a group's whose control the host passed). A tool
    * that is one of `TOOL_GROUP_DEFS` is listed and checked as `TOOL_DEFS` has it. A module may
    * offer some of its tools only at times (`ModuleTools.offered`).
    */
@@ -491,6 +493,10 @@ export class HostTools {
     return !!this.o.topics;
   }
 
+  get hasReach(): boolean {
+    return !!this.o.reach;
+  }
+
   /** Whether the opt-in `answer_request` tool has a wired host handler (`CF-6`, `RQ-8`). */
   get hasAnswerRequest(): boolean {
     return typeof this.o.answerRequest === 'function';
@@ -498,6 +504,17 @@ export class HostTools {
 
   /** Run one tool. Returns the JSON text result; throws ToolError for anything the model should fix. */
   async call(b: ToolBinding, name: string, args: Record<string, unknown>, meta: CallMeta = {}): Promise<string> {
+    if (this.o.reach) {
+      if (name === 'agent_tell') {
+        const clientId = args.clientId ?? (meta.toolCallId ? 'mcp:' + createHash('sha256').update(meta.toolCallId).digest('hex') : undefined);
+        return json(await this.o.reach(b.sessionKey, 'session.tell', { ...args, ...(clientId !== undefined ? { clientId } : {}) }));
+      }
+      if (name === 'listen_summary') return json(await this.o.reach(b.sessionKey, 'listen.summary', args));
+      if (name === 'listen_next') {
+        if (args.item !== undefined && (args.topic !== undefined || args.maxBatch !== undefined)) throw new ToolError('use item alone');
+        return json(await this.o.reach(b.sessionKey, 'listen.next', { ...args, once: true, kinds: ['tell'] }));
+      }
+    }
     if (name === 'answer_request') {
       return json(await this.answerRequest(b, args));
     }

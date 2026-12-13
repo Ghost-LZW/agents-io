@@ -2163,7 +2163,7 @@ function runDefaultsProvider(listed: readonly ListedModule[], switches: readonly
 }
 
 /**
- * The model tools agents may list (`agents.<name>.tools`): the kernel's six, then the modules' that
+ * The model tools agents may list (`agents.<name>.tools`): the kernel's output and reach tools, then the modules' that
  * are on (the watch, live and topic tools are the built-in modules'), in that order; and whose tools are off.
  */
 interface ToolCatalog {

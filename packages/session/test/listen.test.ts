@@ -804,3 +804,177 @@ describe('Rule items to a terminal the host follows (decision 68)', () => {
     mgr.close();
   });
 });
+
+describe('quiet tell history #RF-16 #RF-24', () => {
+  const progress = (target: string, summary: string, topic = 'build') => ({
+    target, from: 's:builder', kind: 'tell' as const, expect: 'none' as const, agentTell: true, skipRateCheck: true,
+    summary, topic, body: 'details of ' + summary, clientId: summary,
+  });
+
+  it('migrates pending counts once without inventing historical delivery or topic metadata #RF-16 #RF-24', () => {
+    const path = tempDb();
+    const legacy = new DatabaseSync(path);
+    legacy.exec(`
+      CREATE TABLE listen_items (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, target TEXT NOT NULL,
+        kind TEXT NOT NULL, expect TEXT NOT NULL, from_id TEXT NOT NULL, summary TEXT NOT NULL,
+        body TEXT, child TEXT, event TEXT, request_id TEXT, timer_id TEXT, client_id TEXT, hop INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL, delivered_at INTEGER, state TEXT NOT NULL
+      );
+      INSERT INTO listen_items (id, target, kind, expect, from_id, summary, created_at, delivered_at, state) VALUES
+        ('li_pending', 's:a', 'tell', 'none', 's:b', 'pending', 1, NULL, 'pending'),
+        ('li_done', 's:a', 'tell', 'none', 's:b', 'done', 2, 3, 'delivered');
+    `);
+    legacy.close();
+    const mgr = new ListenManager({ path });
+    expect(mgr.pendingCounts()).toEqual({ 's:a': 1 });
+    expect(mgr.delivery('li_done')).toEqual({ state: 'delivered', mode: null });
+    expect(mgr.readItem('s:a', 'li_done')).not.toHaveProperty('topic');
+    expect(mgr.readItem('s:a', 'li_done')).not.toHaveProperty('urgent');
+    expect(mgr.enqueue(progress('s:a', 'new')).ok).toBe(true);
+    mgr.close();
+    const next = new ListenManager({ path });
+    expect(next.pendingCounts()).toEqual({ 's:a': 2 });
+    expect(next.claimBatch('s:a', 20, ['tell']).items.map((i) => i.summary)).toEqual(['pending', 'new']);
+    expect(next.delivery('li_pending')).toEqual({ state: 'delivered', mode: 'pull' });
+    expect(next.pendingCount('s:a')).toBe(0);
+    next.close();
+  });
+
+  it('pages past a thousand notices to reach a late topic, child, push listener, timer and urgent wake, then moves every unread row #RF-24 #SI-12', async () => {
+    let now = 100_000;
+    const pushed: string[] = [];
+    const wakes: string[] = [];
+    const timers: string[] = [];
+    const mgr = new ListenManager({
+      now: () => now,
+      mayWake: () => true,
+      mayDeliverDirect: () => true,
+      onWake: (_target, batch) => { wakes.push(...batch.map((i) => i.summary)); return 'delivered'; },
+      onDeliver: (_listener, batch) => { pushed.push(...batch.map((i) => i.summary)); return 'delivered'; },
+      onDeliverTimer: (i) => { timers.push(i.id); return 'delivered'; },
+    });
+    const target = 's:primary';
+    const next = 's:next';
+    mgr.start();
+    const ids: string[] = [];
+    for (let n = 0; n < 1_035; n++) {
+      const item = mgr.enqueue(progress(target, 'step-' + n));
+      if (!item.ok) throw new Error(item.message);
+      ids.push(item.item.id);
+    }
+    mgr.retryDeferred();
+    expect(wakes).toEqual([]);
+    expect(mgr.pendingCount(target)).toBe(ids.length);
+    let cursor: string | undefined;
+    const seen: string[] = [];
+    for (let page = 0; page < 11; page++) {
+      const result = mgr.summary({ target, ...(cursor ? { cursor } : {}) });
+      expect(result.count).toBe(page < 10 ? 100 : 35);
+      expect(result.hasMore).toBe(page < 10);
+      seen.push(...result.groups[0]!.ids);
+      cursor = result.nextCursor;
+    }
+    expect(seen).toEqual(ids);
+    const late = mgr.enqueue(progress(target, 'final check', 'other'));
+    if (!late.ok) throw new Error(late.message);
+    expect(mgr.summary({ target, cursor })).toMatchObject({ count: 1, groups: [{ ids: [late.item.id] }] });
+    expect(mgr.summary({ target, topic: 'other' })).toMatchObject({ count: 1, groups: [{ ids: [late.item.id] }] });
+    expect((await mgr.next(target, { topic: 'other', kinds: ['tell'] })).items).toMatchObject([{ id: late.item.id, body: 'details of final check' }]);
+    mgr.addListener({ target, channel: { via: 'queue' }, madeBy: 'cli', kinds: ['session'] });
+    mgr.enqueue({ target, from: 's:child', kind: 'session', expect: 'none', child: 's:child', summary: 'done' });
+    expect(mgr.claimBatch(target, 1, ['session'], 's:child').items).toMatchObject([{ summary: 'done' }]);
+    mgr.addListener({ target, channel: { via: 'input' }, madeBy: 'cli', kinds: ['ask'] });
+    mgr.enqueue({ target, from: 's:caller', kind: 'ask', expect: 'reply', summary: 'accept?' });
+    await mgr.idle();
+    expect(pushed).toEqual(['accept?']);
+    mgr.enqueue({ ...progress(target, 'halt'), urgent: true });
+    await mgr.idle();
+    expect(wakes).toEqual(['halt']);
+    expect(mgr.addTimer({ target, delayMs: 1_000, madeBy: 'cli', note: 'next check' }).ok).toBe(true);
+    now += 1_000;
+    const [fired] = mgr.fireDueTimers();
+    await mgr.idle();
+    expect(timers).toEqual([fired!.id]);
+    expect(mgr.delivery(fired!.id)).toEqual({ state: 'delivered', mode: 'wake' });
+    expect(mgr.retarget(target, next)).toEqual({ items: ids.length, dropped: 0, listeners: 0 });
+    expect(mgr.pendingCounts()).toEqual({ [next]: ids.length });
+    const drained: string[] = [];
+    for (let i = 0; i < Math.ceil(ids.length / 20); i++) {
+      const batch = mgr.claimBatch(next, 20, ['tell']);
+      drained.push(...batch.items.map((item) => item.id));
+      expect(batch.remaining).toBe(ids.length - drained.length);
+    }
+    expect(drained).toEqual(ids);
+    expect(mgr.pendingCounts()).toEqual({});
+    expect(wakes).toEqual(['halt']);
+    mgr.close();
+  });
+
+  it('keeps the 50 interactive slots independent in both directions, including rule and timer pressure #RF-16', () => {
+    let now = 500_000;
+    const mgr = new ListenManager({ now: () => now });
+    const target = 's:full';
+    const ask = { target, kind: 'ask', expect: 'reply', from: 's:caller', skipRateCheck: true } as const;
+    const first = mgr.enqueue(progress(target, 'first'));
+    if (!first.ok) throw new Error(first.message);
+    for (let i = 0; i < 47; i++) expect(mgr.enqueue({ ...ask, summary: 'question ' + i }).ok).toBe(true);
+    for (let i = 0; i < 3; i++) expect(mgr.enqueue({ ...progress(target, 'live-' + i), urgent: true }).ok).toBe(true);
+    expect(mgr.enqueueRuleItem({
+      target, expect: 'reply', from: 'rule:delegate', summary: 'decide', requestId: 'req_1', clientId: 'delegate-1',
+      meta: { ruleId: 'delegate', stepIndex: 0, inputId: 'in_1', standing: 'answer' },
+    }).ok).toBe(true);
+    expect(mgr.addTimer({ target, delayMs: 1_000, madeBy: 'cli', note: 'check' }).ok).toBe(true);
+    now += 1_000;
+    expect(mgr.fireDueTimers()).toHaveLength(1);
+    expect(mgr.enqueue({ ...ask, summary: 'last question' }).ok).toBe(true);
+    expect(mgr.enqueue({ ...ask, summary: 'over cap' })).toMatchObject({ ok: false, code: 'queue_full' });
+    expect(mgr.enqueue(progress(target, 'second'))).toMatchObject({ ok: true, pendingCount: 52 });
+    expect(mgr.delivery(first.item.id)).toEqual({ state: 'pending', mode: 'quiet' });
+    expect(mgr.claimBatch(target, 20, ['tell']).items.map((i) => i.summary)).toEqual(['first', 'second']);
+    expect(mgr.pendingCount(target)).toBe(50);
+    expect(mgr.db.prepare("SELECT summary FROM listen_items WHERE state = 'dropped' ORDER BY seq").all())
+      .toEqual([{ summary: 'live-0' }, { summary: 'live-1' }, { summary: 'live-2' }]);
+    mgr.close();
+  });
+
+  it('interleaves quiet, listener-typed and held urgent tells in sequence and never claims the same ids twice #RF-17 #RF-24', async () => {
+    const mgr = new ListenManager();
+    const target = 's:reader';
+    const items = ['quiet', 'typed', 'urgent', 'last'].map((s) => {
+      const r = mgr.enqueue({ ...progress(target, s), ...(s === 'urgent' ? { urgent: true } : {}) });
+      if (!r.ok) throw new Error(r.message);
+      return r.item;
+    });
+    const typed = items[1]!.id;
+    mgr.markDelivered([typed], 123, false, 'listen');
+    mgr.markTyped([typed]);
+    expect(mgr.summary({ target })).toMatchObject({ count: 4, groups: [{ ids: items.map((i) => i.id), sample: { summary: 'urgent', urgent: true } }] });
+    const pull = () => mgr.next(target, { maxBatch: 2, kinds: ['tell'] });
+    const batches = await Promise.all([pull(), pull(), pull()]);
+    expect(batches.map((b) => b.items.map((i) => i.summary))).toEqual([['quiet', 'typed'], ['urgent', 'last'], []]);
+    expect(mgr.readItem(target, typed)).toMatchObject({ deliveredAt: 123, body: 'details of typed' });
+    expect(mgr.delivery(typed)?.mode).toBe('listen');
+    expect(mgr.summary({ target }).count).toBe(0);
+    mgr.close();
+  });
+
+  it('gives a matching long poll priority over urgency and bypasses stale grace and nonmatching polls #RF-24', async () => {
+    const wakes: string[] = [];
+    const mgr = new ListenManager({
+      mayWake: () => true,
+      onWake: (_, batch) => { wakes.push(...batch.map((i) => i.summary)); return 'delivered'; },
+    });
+    mgr.start();
+    const target = 's:waiting';
+    const pull = mgr.next(target, { waitMs: 2_000, topic: 'build', kinds: ['tell'] });
+    mgr.enqueue({ ...progress(target, 'other', 'test'), urgent: true });
+    mgr.enqueue({ ...progress(target, 'for poll'), urgent: true });
+    expect((await pull).items).toMatchObject([{ summary: 'for poll' }]);
+    mgr.enqueue({ ...progress(target, 'after poll'), urgent: true });
+    await mgr.idle();
+    expect(wakes).toEqual(['other', 'after poll']);
+    expect(mgr.pendingCount(target)).toBe(0);
+    mgr.close();
+  });
+});

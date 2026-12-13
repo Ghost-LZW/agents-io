@@ -63,9 +63,9 @@ async function offered(raw: Record<string, unknown>, o: { canLive?: boolean } = 
 }
 
 describe('the watch, live and topic tools as modules', () => {
-  it('the bundled aio offers them, on by default: an agent with tools: true lists the 18 tools byte for byte as before they were modules where a channel can open a live, the same without live_* where none can, and its inputs of a current topic carry the hint #CF-6', async () => {
+  it('the bundled aio offers all 24 tools where a channel can open a live, omits live_* where none can and includes the current topic hint #CF-6', async () => {
     const { w, listed, input } = await offered({ outputTools: true }, { canLive: true });
-    // The `tools/list` answer captured from the code before the tool catalog existed (packages/host-mcp/test/catalog.test.ts).
+    // The full tools/list contract shared with packages/host-mcp/test/catalog.test.ts.
     expect(JSON.stringify(listed, null, 2) + '\n').toBe(readFileSync(FIXTURE, 'utf8'));
     expect(listed.tools.map((t) => t.name)).toEqual(TOOL_NAMES);
     // No running channel can open a live (a plain FakeChannel, as the public lark-bot): the same answer without the three.

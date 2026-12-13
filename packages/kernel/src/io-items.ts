@@ -113,6 +113,9 @@ interface RawListenItemRow {
   kind: string;
   from_id: string;
   summary: string;
+  topic: string | null;
+  urgent: number | null;
+  delivery_mode: 'quiet' | 'wake' | 'listen' | 'pull' | null;
   child: string | null;
   event: string | null;
   request_id: string | null;
@@ -123,6 +126,7 @@ interface RawListenItemRow {
 }
 
 interface RawListenTimerRow {
+  delivery_mode: RawListenItemRow['delivery_mode'];
   id: string;
   target: string;
   note: string;
@@ -1055,7 +1059,7 @@ export class IoItemStore {
     let curAt = initialCursor ? Math.min(until, initialCursor.at) : until;
     let { curRawId, strictBefore } = prefixedStreamBoundary(initialCursor, 'li:');
     const stmt = this.d.listenDb.prepare(`
-      SELECT id, target, kind, from_id, summary, body IS NOT NULL AS has_body, ${original ? 'body,' : ''} child, event, request_id, created_at, delivered_at, state
+      SELECT id, target, kind, from_id, summary, body IS NOT NULL AS has_body, ${original ? 'body,' : ''} child, event, request_id, created_at, delivered_at, state, topic, urgent, delivery_mode
       FROM listen_items
       WHERE ${original ? 'id = ? AND' : lookup ? 'id IN (SELECT value FROM json_each(?)) AND' : ''} kind IN ('tell', 'ask') AND created_at >= ? AND (
         (? = 0 AND created_at <= ?)
@@ -1098,6 +1102,8 @@ export class IoItemStore {
           stream.buffer.push({
             id: `li:${r.id}`,
             kind: r.kind === 'ask' ? 'ask' : 'tell',
+            ...(r.topic !== null ? { topic: r.topic } : {}),
+            ...(r.urgent !== null ? { urgent: r.urgent === 1 } : {}),
             at: r.created_at,
             code: r.kind,
             sessionKey: r.target,
@@ -1113,7 +1119,8 @@ export class IoItemStore {
               {
                 kind: 'agent',
                 sessionKey: r.target,
-                mode: 'wake',
+                // No evidence of the delivery method on old rows, or on an interactive item still waiting.
+                ...(r.delivery_mode && !wentToNobody ? { mode: r.delivery_mode } : {}),
                 outcome,
               },
               ...(wentToNobody ? [{ kind: 'nobody' as const, reason: 'dropped' }] : []),
@@ -1139,7 +1146,8 @@ export class IoItemStore {
     let curAt = initialCursor ? Math.min(until, initialCursor.at) : until;
     let { curRawId, strictBefore } = prefixedStreamBoundary(initialCursor, 'lt:');
     const stmt = this.d.listenDb.prepare(`
-      SELECT id, target, note, state, created_at, fired_at, delivered_at, delivery_error, made_by
+      SELECT id, target, note, state, created_at, fired_at, delivered_at, delivery_error, made_by,
+        (SELECT delivery_mode FROM listen_items WHERE timer_id = listen_timers.id ORDER BY seq DESC LIMIT 1) AS delivery_mode
       FROM listen_timers
       WHERE state IN ('fired', 'dropped') AND fired_at IS NOT NULL AND fired_at >= ? AND (
         (? = 0 AND fired_at <= ?)
@@ -1173,7 +1181,7 @@ export class IoItemStore {
           const dropped = r.state === 'dropped';
           const outcome: Extract<IoItemDestination, { kind: 'agent' }>['outcome'] = dropped
             ? 'dropped'
-            : r.delivered_at !== null
+            : r.delivered_at !== null || r.delivery_mode === 'pull'
               ? 'delivered'
               : 'queued';
           const fromSession = r.made_by.startsWith('session:') ? r.made_by.slice('session:'.length) : undefined;
@@ -1194,7 +1202,7 @@ export class IoItemStore {
               {
                 kind: 'agent',
                 sessionKey: r.target,
-                mode: 'wake',
+                ...(r.delivery_mode && !dropped ? { mode: r.delivery_mode } : {}),
                 outcome,
                 ...(cleanReason(r.delivery_error) !== undefined ? { reason: cleanReason(r.delivery_error)! } : {}),
               },

@@ -79,7 +79,7 @@ export const builtinChannels = new ChannelRegistry(
  * The built-in feature modules (core-slimming G6), in the order their tools, commands, features and
  * status entries come after the kernel's own, and the order they start (they stop in reverse).
  * Topic titles made by the model (on unless `topicTitles: { enabled: false }`; a host-level
- * feature, decision 16) come first. Then the model tools beyond the kernel's six, each group on
+ * feature, decision 16) come first. Then the model tools beyond the kernel's output and reach tools, each group on
  * unless its section says `enabled: false`, in the order the tools were always listed: the watch
  * tools (`watchTools`), the schedule tools (`scheduleTools`), the live tools (`liveTools`), the
  * topic tools (`topicTools`). Then the

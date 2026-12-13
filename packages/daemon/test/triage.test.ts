@@ -571,11 +571,13 @@ describe('triage: a headless session opened for the owner runs a non-owner turn 
     await owner.input('s:billing', 'warm up');
     await until(() => turns().length === 1, 5000);
     expect(opens()).toEqual(['bypass']);
-    // A tell from another of the owner's sessions wakes it with the owner's standing (RF-24): same binding.
+    // Only an urgent tell from another of the owner's sessions wakes it with the owner's standing (RF-24).
     const { token } = w.gw.sessionTokens.mint({ hostId: 'h_aaaaaaaaaaaaaaaa', sessionKey: 's:garden', agent: 'default', machineId: null, bid: null });
     const garden = await LocalClient.connect(w.config.socketPath, { token });
     cleanups.push(() => garden.close());
-    await garden.tell({ target: 's:billing', line: 'the pump invoice is in' });
+    expect(await garden.tell({ target: 's:billing', line: 'waiting on the invoice' })).toMatchObject({ delivery: 'queued', reason: 'quiet' });
+    expect(turns()).toHaveLength(1);
+    await garden.tell({ target: 's:billing', line: 'the pump invoice is in', urgent: true });
     await until(() => turns().length === 2, 5000);
     expect(opens()).toEqual(['bypass']);
     // A non-owner's message triage routes to it: planned restricted, so the same native session is opened

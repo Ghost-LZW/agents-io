@@ -21,9 +21,7 @@ import {
 
 /*
  * The tool catalog (core-slimming G6): the kernel's tools, then the active modules'. With no module
- * active what an endpoint offers is exactly what it offered before the catalog existed: the fixture
- * is the `tools/list` answer captured from the code before the change, byte for byte (since the
- * merge of origin/main b9b35ed: that code's, with every control, the schedule tools included).
+ * active the fixture is the raw `tools/list` answer with every control, including session reach.
  * `tools-list-no-live.json` is the same answer without the three live tools: what a deployment
  * where no running channel can open a live lists (the daemon's `tools.live` withholds them then).
  */
@@ -43,6 +41,7 @@ const refuse = async (): Promise<never> => {
 /** Host tools with every control (watches, schedules, timers, topics, live), or with `o` over none. */
 function hostTools(
   o: Partial<HostToolsOptions> = {
+    reach: refuse,
     watches: { add: refuse, remove: refuse, list: () => [] },
     schedules: { put: refuse, remove: refuse, list: () => [] },
     timers: { add: refuse, list: () => ({ timers: [], streak: { count: 0, max: 5 } }), cancel: refuse },
@@ -67,13 +66,13 @@ async function toolsList(s: HostMcpServer, names?: string[]): Promise<{ tools: {
 }
 
 describe('the host MCP tool catalog', () => {
-  it('with every control and no module, tools: true lists the 18 kernel tools in TOOL_DEFS order, byte for byte (names, descriptions, input schemas, annotations) #CF-6', async () => {
+  it('with every control and no module, tools: true lists the 24 kernel tools in TOOL_DEFS order, byte for byte (names, descriptions, input schemas, annotations) #CF-6', async () => {
     const s = new HostMcpServer({ tools: hostTools() });
     servers.push(s);
     const listed = await toolsList(s);
     expect(JSON.stringify(listed, null, 2) + '\n').toBe(readFileSync(FIXTURE, 'utf8'));
     expect(listed.tools.map((t) => t.name)).toEqual(TOOL_NAMES);
-    expect(TOOL_NAMES).toHaveLength(21);
+    expect(TOOL_NAMES).toHaveLength(24);
   });
 
   it('the catalog is the kernel tools whose control the host passed, in TOOL_DEFS order, then nothing else; an agent list picks from it #CF-6', async () => {
@@ -85,7 +84,7 @@ describe('the host MCP tool catalog', () => {
     expect((await toolsList(s, ['session_list', 'send_message'])).tools.map((t) => t.name)).toEqual(['send_message', 'session_list']);
   });
 
-  it('modules that offer the tool groups (TOOL_GROUP_DEFS, run by watchToolHandlers / scheduleToolHandlers / liveToolHandlers / topicToolHandlers), with no control of the host\'s, list the same 18 tools byte for byte; a group the host passed a control for is the kernel\'s #CF-6', async () => {
+  it('modules that offer the tool groups (TOOL_GROUP_DEFS, run by watchToolHandlers / scheduleToolHandlers / liveToolHandlers / topicToolHandlers), with no control of the host\'s, list the same 24 tools byte for byte; a group the host passed a control for is the kernel\'s #CF-6', async () => {
     const groups: ModuleTools[] = [
       { module: 'tools.watch', tools: TOOL_GROUP_DEFS.watch, handlers: watchToolHandlers(undefined) },
       { module: 'tools.schedules', tools: TOOL_GROUP_DEFS.schedules, handlers: scheduleToolHandlers(undefined) },
@@ -93,7 +92,7 @@ describe('the host MCP tool catalog', () => {
       { module: 'tools.live', tools: TOOL_GROUP_DEFS.live, handlers: liveToolHandlers(undefined) },
       { module: 'tools.topics', tools: TOOL_GROUP_DEFS.topics, handlers: topicToolHandlers(undefined) },
     ];
-    const tools = hostTools({ modules: groups });
+    const tools = hostTools({ reach: refuse, modules: groups });
     expect(toolCatalog(tools).map((t) => [t.name, t.module])).toEqual([
       ...KERNEL_TOOL_NAMES.map((n) => [n, undefined]),
       ...TOOL_GROUPS.watch.map((n) => [n, 'tools.watch']),
@@ -124,7 +123,7 @@ describe('the host MCP tool catalog', () => {
     expect(() => toolCatalog(hostTools({ watches: { add: refuse, remove: refuse, list: () => [] }, modules: [groups[0]!] }))).toThrow('module tools.watch: tool "watch_add" is a kernel tool');
   });
 
-  it('a module that offers some of its tools only at times (ModuleTools.offered) is asked at every request: what it withholds then is neither listed nor callable, the next tools/list of the same token lists it once offered; without the live tools the answer is the 18 without them, byte for byte; an offered that throws withholds all of its tools #CF-6', async () => {
+  it('a module that offers some of its tools only at times (ModuleTools.offered) is asked at every request: what it withholds then is neither listed nor callable, the next tools/list of the same token lists it once offered; without the live tools the answer is the 24 without them, byte for byte; an offered that throws withholds all of its tools #CF-6', async () => {
     let canLive = false;
     let broken = false;
     let asked = 0;
@@ -145,7 +144,7 @@ describe('the host MCP tool catalog', () => {
       },
       { module: 'tools.topics', tools: TOOL_GROUP_DEFS.topics, handlers: topicToolHandlers(undefined) },
     ];
-    const tools = hostTools({ modules: groups });
+    const tools = hostTools({ reach: refuse, modules: groups });
     // What may be offered is the whole catalog; what is withheld is asked each time.
     expect(toolCatalog(tools).map((t) => t.name)).toEqual(TOOL_NAMES);
     expect([...tools.withheld()]).toEqual([...TOOL_GROUPS.live]);

@@ -259,7 +259,7 @@ describe('the kernel with no modules (coreRegistries, the embedder\'s channel an
     expect(again.items.map((i) => [i.channelRef, i.cursor])).toEqual([['channel:fake/p2', r1.items[1]!.cursor]]);
   });
 
-  it('nothing a module adds is there: the owner-commands commands are ordinary messages and /help is the kernel\'s; the model tools are the kernel\'s six, with no topic hint; host.hello lists the kernel\'s features; no external MCP endpoint; /api/bots/lark is an unknown route #CT-2 #CF-6 #PR-1', async () => {
+  it('nothing a module adds is there: the owner-commands commands are ordinary messages and /help is the kernel\'s; the model tools are the kernel\'s output and reach tools, with no topic hint; host.hello lists the kernel\'s features; no external MCP endpoint; /api/bots/lark is an unknown route #CT-2 #CF-6 #PR-1', async () => {
     const holder: { h?: FakeHarness } = {};
     const listed: string[][] = [];
     const inputs: InputRecord[] = [];

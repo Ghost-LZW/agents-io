@@ -4,6 +4,7 @@ import {
   CONSENT_CODE_PATTERN,
   LISTEN_KINDS,
   LISTEN_LIMITS,
+  LISTEN_SUMMARY_MAX,
   cleanOneLine,
   restoreEach,
   type ListenChannel,
@@ -14,6 +15,8 @@ import {
   type RestoreFailure,
   type RestoreLog,
   type ListenNextResult,
+  type ListenSummaryRequest,
+  type ListenSummaryResult,
   type ListenState,
   type ListenTimer,
   type ListenTimerState,
@@ -34,8 +37,8 @@ import {
  *   (up to `maxBatch`).
  * - At most one active push delivery at a time per target session (`inFlight` lock); items arriving
  *   during a delivery queue up and drain in the next batch once the active delivery completes.
- * - Pending cap (`pendingCap`, default 50) drops the oldest pending notice (`expect: "none"`) and
- *   NEVER drops a pending request (`expect: "reply"`).
+ * - The interactive cap (`pendingCap`, default 50) never counts or evicts quiet tells. Their
+ *   pending rows are durable history, sharing the same sequence, claims and dedup as other items.
  * - Long-poll `next()` leaves items pending if the caller disconnects before receiving them.
  * - Durable timers fire atomically (timer state + listen_item in one transaction), catching up
  *   immediately on startup after a crash or restart.
@@ -156,9 +159,9 @@ export interface ListenManagerOptions {
     markDelivered: () => void,
   ) => Promise<PushDeliveryOutcome> | PushDeliveryOutcome;
   /**
-   * Whether an addressed item (`WAKE_KINDS`: a tell, an ask, a session event, …) may wake `target` now through
-   * `onWake` (INVARIANTS RF-24). Asked only for a target that does not listen for the item's kind (no live listener,
-   * no pull in progress or within `pullGraceMs`) and does not hold its items for a pull (`setHold`). Absent: never.
+   * Whether an interactive item may wake `target` now through `onWake` (RF-24). Quiet history never gets
+   * here. A hold, a matching listener or an active matching pull takes precedence. Urgency bypasses
+   * the grace between polls. Absent: never.
    */
   mayWake?: (target: string, item: ListenItem) => boolean;
   /** Invalidate an item by id. Read it after the outer transaction commits. */
@@ -206,6 +209,10 @@ export interface EnqueueItemInput {
   expect: ListenExpect;
   from: string;
   summary: string;
+  /** Set only by the authenticated tell producer, independently of wake standing (RF-24). */
+  agentTell?: boolean;
+  topic?: string;
+  urgent?: boolean;
   body?: string;
   child?: string;
   event?: string;
@@ -313,6 +320,9 @@ type RawItem = {
   expect: ListenExpect;
   from_id: string;
   summary: string;
+  topic: string | null;
+  urgent: number | null;
+  delivery_mode: 'quiet' | 'wake' | 'listen' | 'pull' | null;
   body: string | null;
   child: string | null;
   event: string | null;
@@ -370,9 +380,16 @@ type DeliveryWork =
   | { kind: 'wake'; batch: ListenItem[] }
   | { kind: 'listener'; listener: Listener; batch: ListenItem[] };
 
+const INTERACTIVE = "state = 'pending' AND delivery_mode IS NULL";
+const TYPED_UNREAD = "state = 'delivered' AND typed_at IS NOT NULL AND read_at IS NULL";
+const UNREAD_TELLS = `kind = 'tell' AND (state = 'pending' OR (${TYPED_UNREAD}))`;
+const DROPPABLE = `${INTERACTIVE} AND expect = 'none' AND kind NOT IN ('timer', 'request')`;
+type ListenFilter = { kinds?: readonly ListenKind[]; child?: string; topic?: string };
+type PullOptions = ListenFilter & { waitMs?: number; once?: boolean; maxBatch?: number };
+
 /**
- * The kinds addressed to a session that wake it when it does not listen (RF-24): everything but a timer (its own
- * direct path) and a rule item (`request`, its own direct path).
+ * Interactive items of these kinds can wake a session (RF-24). Timers and rule items have their
+ * own direct paths. A tell parked in quiet history is never an interactive item.
  */
 export const WAKE_KINDS: ReadonlySet<ListenKind> = new Set<ListenKind>(['tell', 'ask', 'answer', 'session', 'mail', 'ref.read']);
 
@@ -435,6 +452,8 @@ function toItem(r: RawItem): ListenItem {
     expect: r.expect,
     from: r.from_id,
     summary: r.summary,
+    ...(r.topic !== null ? { topic: r.topic } : {}),
+    ...(r.urgent !== null ? { urgent: r.urgent === 1 } : {}),
     ...(r.body !== null ? { body: r.body } : {}),
     ...(r.child !== null ? { child: r.child } : {}),
     ...(r.event !== null ? { event: r.event } : {}),
@@ -517,9 +536,9 @@ export class ListenManager {
   /** In-flight delivery promises, for `idle()` / clean shutdown. */
   private readonly activeDeliveries = new Map<string, Promise<void>>();
   /** Long-poll pull waiters per target. */
-  private readonly pullWaiters = new Map<string, Set<() => void>>();
+  private readonly pullWaiters = new Map<string, Map<() => void, ListenFilter>>();
   /** When each target last pulled (`next`): a session that pulled within `pullGraceMs` listens (RF-24). */
-  private readonly lastPulledAt = new Map<string, number>();
+  private readonly lastPulledAt = new Map<string, Map<ListenKind, number>>();
   /** Items created before this never wake (RF-24, `listen_meta.wake_since`). */
   private readonly wakeSince: number;
   /** Timer IDs that have already emitted a post-commit `'fired'` change notification. */
@@ -647,6 +666,40 @@ export class ListenManager {
     if (!itemCols.includes('read_at')) this.db.exec('ALTER TABLE listen_items ADD COLUMN read_at INTEGER');
     // RF-24: the sender's standing when it was queued ('owner'; NULL: anyone else's, and every item older than this).
     if (!itemCols.includes('standing')) this.db.exec('ALTER TABLE listen_items ADD COLUMN standing TEXT');
+    // An older row has no evidence of how it was delivered. Never infer that from the sender
+    // or a listener which may have gone away since. A pending 'quiet' row cannot wake or be evicted.
+    if (!itemCols.includes('delivery_mode')) this.db.exec('ALTER TABLE listen_items ADD COLUMN delivery_mode TEXT');
+    if (!itemCols.includes('topic')) this.db.exec('ALTER TABLE listen_items ADD COLUMN topic TEXT');
+    if (!itemCols.includes('urgent')) this.db.exec('ALTER TABLE listen_items ADD COLUMN urgent INTEGER');
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS listen_interactive ON listen_items (target, seq) WHERE ${INTERACTIVE};
+      CREATE INDEX IF NOT EXISTS listen_by_timer ON listen_items (timer_id, seq) WHERE timer_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS listen_pending_kind ON listen_items (target, kind, seq) WHERE state = 'pending';
+      CREATE INDEX IF NOT EXISTS listen_pending_child ON listen_items (target, child, seq) WHERE state = 'pending' AND child IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS listen_tell_unread ON listen_items (target, seq) WHERE ${UNREAD_TELLS};
+      CREATE INDEX IF NOT EXISTS listen_topic ON listen_items (target, topic, seq) WHERE topic IS NOT NULL AND (${UNREAD_TELLS});
+    `);
+    // pendingCount is in the hot path of every send and claim. Keep it independent of the size
+    // of the unread history. The triggers follow retarget, admission and rollback in the same DB.
+    if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'listen_pending_counts'").get()) {
+      this.tx(() => this.db.exec(`
+        CREATE TABLE listen_pending_counts (target TEXT PRIMARY KEY, n INTEGER NOT NULL) WITHOUT ROWID;
+        INSERT INTO listen_pending_counts SELECT target, COUNT(*) FROM listen_items WHERE state = 'pending' GROUP BY target;
+        CREATE TRIGGER listen_pending_insert AFTER INSERT ON listen_items WHEN NEW.state = 'pending' BEGIN
+          INSERT INTO listen_pending_counts VALUES (NEW.target, 1) ON CONFLICT(target) DO UPDATE SET n = n + 1;
+        END;
+        CREATE TRIGGER listen_pending_change AFTER UPDATE OF state, target ON listen_items BEGIN
+          UPDATE listen_pending_counts SET n = n - 1 WHERE OLD.state = 'pending' AND target = OLD.target;
+          DELETE FROM listen_pending_counts WHERE target = OLD.target AND n = 0;
+          INSERT INTO listen_pending_counts SELECT NEW.target, 1 WHERE NEW.state = 'pending'
+            ON CONFLICT(target) DO UPDATE SET n = n + 1;
+        END;
+        CREATE TRIGGER listen_pending_delete AFTER DELETE ON listen_items WHEN OLD.state = 'pending' BEGIN
+          UPDATE listen_pending_counts SET n = n - 1 WHERE target = OLD.target;
+          DELETE FROM listen_pending_counts WHERE target = OLD.target AND n = 0;
+        END;
+      `));
+    }
     this.db.exec('CREATE INDEX IF NOT EXISTS listen_items_typed_unread ON listen_items (target, seq) WHERE typed_at IS NOT NULL AND read_at IS NULL');
 
     const listenerCols = (this.db.prepare('PRAGMA table_info(listeners)').all() as { name: string }[]).map((c) => c.name);
@@ -681,33 +734,40 @@ export class ListenManager {
       // Items
       iByDedup: p('SELECT * FROM listen_items WHERE target = ? AND from_id = ? AND client_id = ?'),
       iInsert: p(
-        'INSERT INTO listen_items (id, target, kind, expect, from_id, summary, body, child, event, request_id, timer_id, client_id, hop, created_at, delivered_at, state, meta_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)',
+        'INSERT INTO listen_items (id, target, kind, expect, from_id, summary, body, child, event, request_id, timer_id, client_id, hop, created_at, delivered_at, state, meta_json, standing, topic, urgent, delivery_mode) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)',
       ),
       iById: p('SELECT * FROM listen_items WHERE id = ?'),
+      iDelivery: p('SELECT state, delivery_mode AS mode FROM listen_items WHERE id = ?'),
       iRetarget: p("UPDATE listen_items SET target = ? WHERE id = ? AND state = 'pending'"),
-      iSetStanding: p('UPDATE listen_items SET standing = ? WHERE id = ?'),
       iStanding: p('SELECT standing FROM listen_items WHERE id = ?'),
-      iPendingCount: p("SELECT COUNT(*) AS n FROM listen_items WHERE target = ? AND state = 'pending'"),
-      iPendingNoticeCount: p("SELECT COUNT(*) AS n FROM listen_items WHERE target = ? AND state = 'pending' AND expect = 'none' AND kind != 'timer' AND kind != 'request'"),
-      iPendingCounts: p("SELECT target, COUNT(*) AS n FROM listen_items WHERE state = 'pending' GROUP BY target"),
-      iOldestNotice: p("SELECT id FROM listen_items WHERE target = ? AND state = 'pending' AND expect = 'none' AND kind != 'timer' AND kind != 'request' ORDER BY seq ASC LIMIT 1"),
+      iPendingCount: p('SELECT n FROM listen_pending_counts WHERE target = ?'),
+      iPendingCounts: p('SELECT target, n FROM listen_pending_counts'),
+      iRetry: p(`SELECT target FROM listen_pending_counts c
+        WHERE EXISTS (SELECT 1 FROM listen_items INDEXED BY listen_interactive WHERE target = c.target AND ${INTERACTIVE})
+           OR EXISTS (SELECT 1 FROM listeners WHERE target = c.target AND state = 'active')`),
+      iInteractiveCount: p(`SELECT COUNT(*) AS n FROM listen_items INDEXED BY listen_interactive WHERE target = ? AND ${INTERACTIVE}`),
+      iPendingNoticeCount: p(`SELECT COUNT(*) AS n FROM listen_items INDEXED BY listen_interactive WHERE target = ? AND ${DROPPABLE}`),
+      iOldestNotice: p(`SELECT id FROM listen_items INDEXED BY listen_interactive WHERE target = ? AND ${DROPPABLE} ORDER BY seq LIMIT 1`),
       iDrop: p("UPDATE listen_items SET state = 'dropped' WHERE id = ?"),
       iDropPending: p("UPDATE listen_items SET state = 'dropped' WHERE id = ? AND state = 'pending'"),
       iDropByTimer: p("UPDATE listen_items SET state = 'dropped', delivered_at = NULL WHERE timer_id = ?"),
       iDropPendingForPause: p("UPDATE listen_items SET state = 'dropped', client_id = NULL WHERE id = ? AND state = 'pending'"),
-      iPending: p("SELECT * FROM listen_items WHERE target = ? AND state = 'pending' ORDER BY seq ASC LIMIT ?"),
-      iPendingTimers: p("SELECT * FROM listen_items WHERE target = ? AND state = 'pending' AND kind = 'timer' ORDER BY seq ASC LIMIT ?"),
-      iPendingRuleItems: p("SELECT * FROM listen_items WHERE target = ? AND state = 'pending' AND kind = 'request' AND meta_json IS NOT NULL ORDER BY seq ASC LIMIT ?"),
+      iMove: p("SELECT seq, id, kind, from_id, client_id, meta_json FROM listen_items WHERE target = ? AND state = 'pending' AND seq > ? ORDER BY seq LIMIT ?"),
+      iSummary: p(`SELECT seq, id, topic, urgent, from_id, summary, created_at FROM listen_items INDEXED BY listen_tell_unread
+        WHERE target = ? AND ${UNREAD_TELLS} AND seq > ? ORDER BY seq LIMIT ?`),
+      iSummaryTopic: p(`SELECT seq, id, topic, urgent, from_id, summary, created_at FROM listen_items INDEXED BY listen_topic
+        WHERE target = ? AND ${UNREAD_TELLS} AND topic = ? AND seq > ? ORDER BY seq LIMIT ?`),
+      iPendingTimers: p("SELECT * FROM listen_items INDEXED BY listen_pending_kind WHERE target = ? AND state = 'pending' AND kind = 'timer' ORDER BY seq ASC LIMIT ?"),
+      iPendingRuleItems: p("SELECT * FROM listen_items INDEXED BY listen_pending_kind WHERE target = ? AND state = 'pending' AND kind = 'request' AND meta_json IS NOT NULL ORDER BY seq ASC LIMIT ?"),
       iPendingRuleItemsByTarget: p("SELECT id FROM listen_items WHERE target = ? AND state = 'pending' AND kind = 'request'"),
       iPendingTimersByTarget: p("SELECT id, timer_id FROM listen_items WHERE target = ? AND state = 'pending' AND kind = 'timer' AND timer_id IS NOT NULL"),
       iPendingSelfTimers: p(
         "SELECT li.id AS item_id, li.timer_id AS timer_id FROM listen_items li JOIN listen_timers lt ON lt.id = li.timer_id WHERE li.target = ? AND li.state = 'pending' AND li.kind = 'timer' AND lt.made_by = ?",
       ),
-      iMarkDelivered: p("UPDATE listen_items SET state = 'delivered', delivered_at = ? WHERE id = ? AND state = 'pending'"),
-      iClaim: p("UPDATE listen_items SET state = 'delivered', delivered_at = ?, read_at = ? WHERE id = ? AND state = 'pending'"),
+      iMarkDelivered: p("UPDATE listen_items SET state = 'delivered', delivered_at = ?, delivery_mode = ? WHERE id = ? AND state = 'pending'"),
+      iClaim: p("UPDATE listen_items SET state = 'delivered', delivered_at = ?, read_at = ?, delivery_mode = 'pull' WHERE id = ? AND state = 'pending'"),
       iMarkTyped: p("UPDATE listen_items SET typed_at = COALESCE(typed_at, ?) WHERE id = ? AND state = 'delivered'"),
       iMarkRead: p('UPDATE listen_items SET read_at = COALESCE(read_at, ?) WHERE id = ?'),
-      iTypedUnread: p("SELECT * FROM listen_items WHERE target = ? AND state = 'delivered' AND typed_at IS NOT NULL AND read_at IS NULL ORDER BY seq ASC LIMIT ?"),
       // Consents
       cGet: p('SELECT * FROM listen_consents WHERE target = ?'),
       cPut: p(
@@ -774,12 +834,10 @@ export class ListenManager {
   /** Retry push delivery (and direct hosted timer / rule delivery) for any target with pending items. */
   retryDeferred(): void {
     if (!this.started || this.stopped || (!this.o.onDeliver && !this.o.onDeliverTimer && !this.o.onDeliverRuleItem && !this.o.onWake)) return;
-    const counts = this.pendingCounts();
+    const targets = this.q.iRetry!.all() as { target: string }[];
     restoreEach(
-      Object.keys(counts),
-      (target) => {
-        if (this.selectNextDelivery(target)) this.triggerDelivery(target);
-      },
+      targets.map((row) => row.target),
+      (target) => this.triggerDelivery(target),
       {
         kind: 'listen_target',
         keyOf: (t) => t,
@@ -802,7 +860,7 @@ export class ListenManager {
     this.timerHandle = undefined;
     if (this.sweepHandle) clearInterval(this.sweepHandle);
     this.sweepHandle = undefined;
-    for (const set of this.pullWaiters.values()) for (const wake of [...set]) wake();
+    for (const set of this.pullWaiters.values()) for (const wake of [...set.keys()]) wake();
     this.pullWaiters.clear();
   }
 
@@ -1016,7 +1074,7 @@ export class ListenManager {
     const now = this.now();
     const ended: Listener[] = [];
     this.tx(() => {
-      for (const raw of this.q.iPending!.all(from, 100_000) as RawItem[]) {
+      for (const raw of this.pages(this.q.iMove!, [from], 256)) {
         if (this.inFlightItems.has(raw.id) || raw.kind === 'timer') continue;
         if (raw.kind === 'request' && parseRuleMeta(raw.meta_json)?.standing === 'answer') continue;
         const dup = raw.client_id !== null && raw.client_id !== undefined && this.q.iByDedup!.get(to, raw.from_id, raw.client_id) !== undefined;
@@ -1059,8 +1117,8 @@ export class ListenManager {
     const listeners = rows
       .map(toListener)
       .filter((l) => f.includeEnded === true || l.state === 'active' || l.state === 'stale');
-    const allCounts = this.pendingCounts();
-    const pendingByTarget = f.target !== undefined ? (allCounts[f.target] ? { [f.target]: allCounts[f.target]! } : {}) : allCounts;
+    const count = f.target !== undefined ? this.pendingCount(f.target) : 0;
+    const pendingByTarget = f.target !== undefined ? (count ? { [f.target]: count } : {}) : this.pendingCounts();
     return { listeners, pendingByTarget };
   }
 
@@ -1134,47 +1192,96 @@ export class ListenManager {
     return undefined;
   }
 
+  /** Keyset pages remain valid as a claim or handover removes rows from the result set. */
+  private *pages(stmt: StatementSync, args: string[], size: number): Generator<RawItem> {
+    let after = 0;
+    for (;;) {
+      const rows = stmt.all(...args, after, size) as RawItem[];
+      yield* rows;
+      if (rows.length < size) return;
+      after = rows[rows.length - 1]!.seq;
+    }
+  }
+
+  /** Filter before LIMIT. Never scan a prefix of quiet tells looking for a different kind. */
+  private candidates(target: string, source: 'typed' | 'pending' | 'interactive' | 'unreadTell', f: ListenFilter = {}): Generator<RawItem> {
+    const kinds = f.kinds?.length ? dedupeKinds(f.kinds) : LISTEN_KINDS;
+    const interactive = source === 'interactive' || (source === 'pending' && !kinds.includes('tell'));
+    const where = source === 'typed' ? TYPED_UNREAD : source === 'unreadTell' ? UNREAD_TELLS
+      : interactive ? INTERACTIVE : "state = 'pending'";
+    const args = [target];
+    const filters: string[] = [where];
+    let index = source === 'typed' ? 'listen_items_typed_unread' : source === 'unreadTell' ? 'listen_tell_unread'
+      : interactive ? 'listen_interactive' : 'listen_items_target_state';
+    if (f.topic !== undefined) {
+      filters.push('topic = ?');
+      args.push(f.topic);
+      index = 'listen_topic';
+    }
+    if (f.child !== undefined) {
+      filters.push('child = ?');
+      args.push(f.child);
+      if (source === 'pending') index = 'listen_pending_child';
+    }
+    if (kinds.length !== LISTEN_KINDS.length && source !== 'unreadTell') {
+      filters.push(`kind IN (${kinds.map(() => '?').join(',')})`);
+      args.push(...kinds);
+      if (source === 'pending' && kinds.length === 1 && !f.child) index = 'listen_pending_kind';
+    }
+    // Only the filter shape varies. Every caller value (including each kind) is a bound parameter.
+    const sql = `SELECT * FROM listen_items INDEXED BY ${index}
+      WHERE target = ? AND ${filters.join(' AND ')} AND seq > ? ORDER BY seq LIMIT ?`;
+    return this.pages(this.q[sql] ??= this.db.prepare(sql), args, this.limits.maxBatch);
+  }
+
   private selectPushDelivery(target: string): { listener: Listener; batch: ListenItem[] } | undefined {
     if (!this.o.onDeliver) return undefined;
-    const pushListeners = this.activeListeners(target).filter((l) => PUSH_CHANNELS.has(l.channel.via));
-    if (!pushListeners.length) return undefined;
-    const rawPending = (this.q.iPending!.all(target, 1000) as RawItem[]).filter((r) => !this.inFlightItems.has(r.id));
-    const pending: ListenItem[] = [];
-    for (const raw of rawPending) {
-      const item = toItem(raw);
-      // An item delivered directly is never offered to a push listener as well.
-      if (raw.kind === 'timer' && this.o.onDeliverTimer && this.mayDeliverDirect(target, item)) continue;
-      if (raw.kind === 'request') {
-        const meta = parseRuleMeta(raw.meta_json);
-        // A session that takes rule items as input never sees its `answer` items (nor, with direct rule delivery, any) on generic push listeners.
-        if (meta && this.mayDeliverDirect(target, item) && (meta.standing === 'answer' || this.o.onDeliverRuleItem)) continue;
+    for (const listener of this.activeListeners(target)) {
+      if (!PUSH_CHANNELS.has(listener.channel.via)) continue;
+      const batch: ListenItem[] = [];
+      for (const raw of this.candidates(target, 'pending', { kinds: listener.kinds })) {
+        if (this.inFlightItems.has(raw.id)) continue;
+        const item = toItem(raw);
+        // A direct timer/rule delivery must not also go to a generic push listener.
+        if (raw.kind === 'timer') {
+          if (batch.length || (this.o.onDeliverTimer && this.mayDeliverDirect(target, item))) continue;
+          // One at a time for the observed pane's self-wake streak.
+          return { listener, batch: [item] };
+        }
+        if (raw.kind === 'request') {
+          const meta = parseRuleMeta(raw.meta_json);
+          if (meta && this.mayDeliverDirect(target, item) && (meta.standing === 'answer' || this.o.onDeliverRuleItem)) continue;
+        }
+        batch.push(item);
+        if (batch.length === this.limits.maxBatch) break;
       }
-      pending.push(item);
-    }
-    if (!pending.length) return undefined;
-    for (const listener of pushListeners) {
-      const matching = pending.filter((i) => listener.kinds.includes(i.kind));
-      if (!matching.length) continue;
-      // On observed targets, deliver `kind === 'timer'` items one-by-one so Phase 2 enforces
-      // `maxConsecutiveSelfWakes` accurately per timer without batching past the streak cap.
-      if (matching[0]!.kind === 'timer') {
-        return { listener, batch: [matching[0]!] };
-      }
-      const batch = matching.filter((i) => i.kind !== 'timer').slice(0, this.limits.maxBatch);
-      if (batch.length > 0) return { listener, batch };
+      if (batch.length) return { listener, batch };
     }
     return undefined;
   }
 
-  /**
-   * Whether `target` listens for `kind` (RF-24): a live listener for it, a pull in progress, or a pull within
-   * `pullGraceMs` (a session pulling in a loop, between two pulls). Such a session keeps its pull.
-   */
-  listensFor(target: string, kind: ListenKind): boolean {
-    if (this.activeListeners(target, kind).length > 0) return true;
-    if ((this.pullWaiters.get(target)?.size ?? 0) > 0) return true;
-    const at = this.lastPulledAt.get(target);
+  /** A matching live pull takes precedence even over urgency. Only the grace between polls is bypassed. */
+  private pulling(target: string, kind: ListenKind, item?: ListenItem): boolean {
+    for (const f of this.pullWaiters.get(target)?.values() ?? []) {
+      if (f.kinds?.length && !f.kinds.includes(kind)) continue;
+      if (f.child !== undefined && item && f.child !== item.child) continue;
+      if (f.topic !== undefined && (kind !== 'tell' || (item && f.topic !== item.topic))) continue;
+      return true;
+    }
+    if (item?.urgent) return false;
+    const at = this.lastPulledAt.get(target)?.get(kind);
     return at !== undefined && this.now() - at < this.limits.pullGraceMs;
+  }
+
+  listensFor(target: string, kind: ListenKind): boolean {
+    return this.activeListeners(target, kind).length > 0 || this.pulling(target, kind);
+  }
+
+  private notePull(target: string, f: ListenFilter): void {
+    const times = this.lastPulledAt.get(target) ?? new Map<ListenKind, number>();
+    const now = this.now();
+    for (const k of f.topic !== undefined ? ['tell' as const] : f.kinds?.length ? f.kinds : LISTEN_KINDS) times.set(k, now);
+    this.lastPulledAt.set(target, times);
   }
 
   /**
@@ -1206,15 +1313,11 @@ export class ListenManager {
     if (!this.o.onWake || !this.o.mayWake || target.startsWith('role:')) return undefined;
     if (this.getHold(target)) return undefined;
     const batch: ListenItem[] = [];
-    const listening = new Map<ListenKind, boolean>();
-    for (const raw of this.q.iPending!.all(target, 1000) as RawItem[]) {
-      if (this.inFlightItems.has(raw.id) || !WAKE_KINDS.has(raw.kind as ListenKind) || Number(raw.created_at) < this.wakeSince) continue;
-      const kind = raw.kind as ListenKind;
-      let l = listening.get(kind);
-      if (l === undefined) listening.set(kind, (l = this.listensFor(target, kind)));
-      if (l) continue;
+    const listening = new Set(this.activeListeners(target).flatMap((l) => l.kinds));
+    for (const raw of this.candidates(target, 'interactive')) {
+      if (this.inFlightItems.has(raw.id) || !WAKE_KINDS.has(raw.kind) || raw.created_at < this.wakeSince || listening.has(raw.kind)) continue;
       const item = toItem(raw);
-      if (!this.o.mayWake(target, item)) continue;
+      if (this.pulling(target, item.kind, item) || !this.o.mayWake(target, item)) continue;
       batch.push(item);
       if (batch.length >= this.limits.maxBatch) break;
     }
@@ -1407,11 +1510,11 @@ export class ListenManager {
 
     const now = this.now();
     const id = mintId('li');
+    const quiet = input.kind === 'tell' && input.expect === 'none' && input.agentTell === true && input.urgent !== true;
     let queueFull = false;
 
     this.tx(() => {
-      const count = this.pendingCount(target);
-      const dropNeeded = Math.max(0, count - this.limits.pendingCap + 1);
+      const dropNeeded = quiet ? 0 : Math.max(0, this.interactiveCount(target) - this.limits.pendingCap + 1);
       if (dropNeeded > 0) {
         const droppable = Number((this.q.iPendingNoticeCount!.get(target) as { n: number }).n);
         if (droppable < dropNeeded) {
@@ -1447,8 +1550,11 @@ export class ListenManager {
         now,
         'pending',
         null,
+        input.standing === 'owner' ? 'owner' : null,
+        input.topic ?? null,
+        input.urgent !== undefined ? Number(input.urgent) : null,
+        quiet ? 'quiet' : null,
       );
-      if (input.standing === 'owner') this.q.iSetStanding!.run('owner', id);
     });
 
     if (queueFull) {
@@ -1465,9 +1571,8 @@ export class ListenManager {
 
     // Kick push delivery FIRST (claims into `inFlightItems` synchronously before any await)
     // so concurrent pullers never claim the same item twice.
-    if (this.selectNextDelivery(target)) {
-      this.triggerDelivery(target);
-    }
+    // A parked notice alone must never kick an unrelated wake (including a deferred wake).
+    if (!quiet || this.activeListeners(target, 'tell').some((l) => PUSH_CHANNELS.has(l.channel.via))) this.triggerDelivery(target);
     this.wakePullers(target);
 
     return { ok: true, item, duplicate: false, pendingCount };
@@ -1503,7 +1608,7 @@ export class ListenManager {
     let queueFull = false;
 
     this.tx(() => {
-      const count = this.pendingCount(target);
+      const count = this.interactiveCount(target);
       const dropNeeded = Math.max(0, count - this.limits.pendingCap + 1);
       if (dropNeeded > 0) {
         const droppable = Number((this.q.iPendingNoticeCount!.get(target) as { n: number }).n);
@@ -1535,6 +1640,7 @@ export class ListenManager {
         now,
         'pending',
         metaJson,
+        null, null, null, null,
       );
     });
 
@@ -1567,8 +1673,16 @@ export class ListenManager {
     return dropped;
   }
 
+  delivery(id: string): { state: RawItem['state']; mode: RawItem['delivery_mode'] } | undefined {
+    return this.q.iDelivery!.get(id) as { state: RawItem['state']; mode: RawItem['delivery_mode'] } | undefined;
+  }
+
   pendingCount(target: string): number {
-    return Number((this.q.iPendingCount!.get(target) as { n: number }).n);
+    return Number((this.q.iPendingCount!.get(target) as { n: number } | undefined)?.n ?? 0);
+  }
+
+  private interactiveCount(target: string): number {
+    return Number((this.q.iInteractiveCount!.get(target) as { n: number }).n);
   }
 
   pendingCounts(): Record<string, number> {
@@ -1586,7 +1700,7 @@ export class ListenManager {
    * records `listen_timers.delivered_at` and increments the self-wake streak when self-set.
    * Returns how many rows transitioned.
    */
-  markDelivered(itemIds: readonly string[], at = this.now(), enforceLimit = false): number {
+  markDelivered(itemIds: readonly string[], at = this.now(), enforceLimit = false, mode?: 'wake' | 'listen'): number {
     if (!itemIds.length) return 0;
     let changed = 0;
     this.tx(() => {
@@ -1607,7 +1721,7 @@ export class ListenManager {
             }
           }
         }
-        const res = this.q.iMarkDelivered!.run(at, id);
+        const res = this.q.iMarkDelivered!.run(at, mode ?? null, id);
         if (Number(res.changes) > 0) {
           this.noteItem(id);
           changed += Number(res.changes);
@@ -1645,7 +1759,7 @@ export class ListenManager {
           throw new SelfWakeLimitError(target, cur.count, this.limits.maxConsecutiveSelfWakes);
         }
       }
-      const res = this.q.iMarkDelivered!.run(at, itemId);
+      const res = this.q.iMarkDelivered!.run(at, 'wake', itemId);
       this.q.tMarkDelivered!.run(at, timerId);
       changed = Number(res.changes);
       if (changed > 0 && isSelf) {
@@ -1692,40 +1806,76 @@ export class ListenManager {
     return recorded;
   }
 
+  /** Read only a page of metadata. No body, request, poll registration, read marker or wake. */
+  summary({ target, topic, cursor, limit = LISTEN_SUMMARY_MAX }: ListenSummaryRequest): ListenSummaryResult {
+    const size = Math.min(LISTEN_SUMMARY_MAX, Math.max(1, limit));
+    const after = Number(cursor ?? 0);
+    const rows = (topic === undefined
+      ? this.q.iSummary!.all(target, after, size + 1)
+      : this.q.iSummaryTopic!.all(target, topic, after, size + 1)) as RawItem[];
+    const hasMore = rows.length > size;
+    if (hasMore) rows.pop();
+    const groups = new Map<string, ListenSummaryResult['groups'][number]>();
+    for (const r of rows) {
+      const key = r.topic === null ? 'from:' + r.from_id : 'topic:' + r.topic;
+      const sample = {
+        id: r.id,
+        from: r.from_id,
+        summary: r.summary,
+        createdAt: r.created_at,
+        ...(r.urgent !== null ? { urgent: r.urgent === 1 } : {}),
+      };
+      let group = groups.get(key);
+      if (!group) {
+        group = { ...(r.topic === null ? { from: r.from_id } : { topic: r.topic }), ids: [], count: 0, sample };
+        groups.set(key, group);
+      }
+      group.ids.push(r.id);
+      group.count++;
+      // Prefer the most recent urgent sample if the session is holding one for a pull.
+      if (!group.sample.urgent || sample.urgent) group.sample = sample;
+    }
+    const last = rows.at(-1);
+    const nextCursor = last ? String(last.seq) : cursor;
+    return { target, groups: [...groups.values()], count: rows.length, hasMore, ...(nextCursor !== undefined ? { nextCursor } : {}) };
+  }
+
+  private claimable(raw: RawItem): boolean {
+    if (this.inFlightItems.has(raw.id)) return false;
+    // A hosted rule with answer standing belongs to its direct admission, never a batch pull.
+    return raw.kind !== 'request' || parseRuleMeta(raw.meta_json)?.standing !== 'answer' || !this.mayDeliverDirect(raw.target, toItem(raw));
+  }
+
   /**
-   * Take up to `maxBatch` items for `target` atomically in one transaction: first those typed into
-   * its pane that it has not read yet (the line carried no body), then pending items, which this
-   * marks `delivered`. All of them are marked read.
+   * Claim one page transactionally. A plain pull still drains unread pane lines first. A tell-only
+   * pull follows the original sequence across pending (quiet or interactive) and typed notices.
    */
-  claimBatch(target: string, maxBatch = this.limits.maxBatch, kinds?: readonly ListenKind[], child?: string): { items: ListenItem[]; remaining: number } {
+  claimBatch(target: string, maxBatch = this.limits.maxBatch, kinds?: readonly ListenKind[], child?: string, topic?: string): { items: ListenItem[]; remaining: number } {
     const cap = Math.min(Math.max(1, maxBatch), this.limits.maxBatch);
     const now = this.now();
-    const claimed: ListenItem[] = [];
-    const unread: ListenItem[] = [];
-    const wanted = (i: ListenItem) => (!kinds?.length || kinds.includes(i.kind)) && (child === undefined || i.child === child);
+    const items: ListenItem[] = [];
+    const claimedTimers: ListenItem[] = [];
+    const f = { kinds, child, topic };
+    const tells = topic !== undefined || (kinds?.length === 1 && kinds[0] === 'tell');
     this.tx(() => {
-      for (const item of (this.q.iTypedUnread!.all(target, 1000) as RawItem[]).map(toItem).filter(wanted).slice(0, cap)) {
-        this.q.iMarkRead!.run(now, item.id);
-        unread.push(item);
-      }
-      if (unread.length >= cap) return;
-      const rawCandidates = (this.q.iPending!.all(target, 1000) as RawItem[]).filter((raw) => {
-        if (this.inFlightItems.has(raw.id)) return false;
-        // Never allow `listen.next` pullers to steal agent-answer rule items of a session that takes them as input before `input.admitted` commits.
-        if (raw.kind === 'request' && parseRuleMeta(raw.meta_json)?.standing === 'answer' && this.mayDeliverDirect(target, toItem(raw))) return false;
-        return true;
-      });
-      const candidates = rawCandidates.map(toItem).filter(wanted).slice(0, cap - unread.length);
-      for (const item of candidates) {
-        const res = this.q.iClaim!.run(now, now, item.id);
-        if (Number(res.changes) > 0) {
-          claimed.push({ ...item, state: 'delivered', deliveredAt: now });
+      for (const source of tells ? ['unreadTell'] as const : ['typed', 'pending'] as const) {
+        for (const raw of this.candidates(target, source, f)) {
+          if (raw.state === 'delivered') {
+            // A pane line pointed at this body. Keep its original delivery time and method.
+            this.q.iMarkRead!.run(now, raw.id);
+            items.push(toItem(raw));
+          } else if (this.claimable(raw) && Number(this.q.iClaim!.run(now, now, raw.id).changes) > 0) {
+            const claimed = { ...toItem(raw), state: 'delivered' as const, deliveredAt: now };
+            items.push(claimed);
+            this.noteItem(raw.id);
+            if (raw.kind === 'timer') claimedTimers.push(claimed);
+          }
+          if (items.length === cap) return;
         }
       }
     });
-    for (const item of claimed) this.noteItem(item.id);
-    this.emitClaimedTimers(claimed, now);
-    return { items: [...unread, ...claimed], remaining: this.pendingCount(target) };
+    this.emitClaimedTimers(claimedTimers, now);
+    return { items, remaining: this.pendingCount(target) };
   }
 
   private emitClaimedTimers(claimed: readonly ListenItem[], now: number): void {
@@ -1777,20 +1927,20 @@ export class ListenManager {
    */
   async next(
     target: string,
-    o: { waitMs?: number; once?: boolean; maxBatch?: number; kinds?: ListenKind[]; child?: string } = {},
+    o: PullOptions = {},
     signal?: AbortSignal,
   ): Promise<ListenNextResult> {
     try {
       return await this.pull(target, o, signal);
     } finally {
       // A long poll that ends is a pull too: the grace (RF-24) counts from its end.
-      this.lastPulledAt.set(target, this.now());
+      this.notePull(target, o);
     }
   }
 
   private async pull(
     target: string,
-    o: { waitMs?: number; once?: boolean; maxBatch?: number; kinds?: ListenKind[]; child?: string },
+    o: PullOptions,
     signal?: AbortSignal,
   ): Promise<ListenNextResult> {
     if (signal?.aborted) {
@@ -1798,11 +1948,11 @@ export class ListenManager {
     }
     this.sweepExpired();
     this.q.lTouchPoll!.run(this.now(), target);
-    this.lastPulledAt.set(target, this.now());
+    this.notePull(target, o);
     const maxBatch = Math.min(Math.max(1, o.maxBatch ?? this.limits.maxBatch), this.limits.maxBatch);
     const waitMs = Math.min(Math.max(0, o.waitMs ?? 0), this.limits.maxWaitMs);
 
-    const first = this.claimBatch(target, maxBatch, o.kinds, o.child);
+    const first = this.claimBatch(target, maxBatch, o.kinds, o.child, o.topic);
     if (first.items.length > 0 || waitMs <= 0 || this.stopped || signal?.aborted) {
       return { target, items: first.items, remaining: first.remaining, ...(first.items.length === 0 && waitMs > 0 ? { timedOut: true } : {}) };
     }
@@ -1811,25 +1961,29 @@ export class ListenManager {
     while (!this.stopped && !signal?.aborted) {
       const remainingMs = deadline - this.now();
       if (remainingMs <= 0) break;
+      const set = this.pullWaiters.get(target) ?? new Map<() => void, ListenFilter>();
+      this.pullWaiters.set(target, set);
+      let done!: () => void;
       await new Promise<void>((resolve) => {
-        const set = this.pullWaiters.get(target) ?? new Set();
-        this.pullWaiters.set(target, set);
-        const done = () => {
+        done = () => {
           clearTimeout(t);
-          set.delete(done);
           signal?.removeEventListener('abort', done);
           resolve();
         };
         const t = setTimeout(done, remainingMs);
         t.unref?.();
-        set.add(done);
+        set.set(done, o);
         signal?.addEventListener('abort', done, { once: true });
       });
+      // A different kind can signal us too. Keep the matching pull registered until this
+      // continuation runs, so an urgent item arriving in the same tick still goes to the poll.
+      set.delete(done);
+      if (!set.size) this.pullWaiters.delete(target);
       if (signal?.aborted || this.stopped) {
         // Disconnect leaves items pending (never claims after abort).
         return { target, items: [], remaining: this.pendingCount(target) };
       }
-      const claimed = this.claimBatch(target, maxBatch, o.kinds, o.child);
+      const claimed = this.claimBatch(target, maxBatch, o.kinds, o.child, o.topic);
       if (claimed.items.length > 0) {
         return { target, items: claimed.items, remaining: claimed.remaining };
       }
@@ -1966,14 +2120,14 @@ export class ListenManager {
         const ids = batch.map((i) => i.id);
         let outcome: PushDeliveryOutcome = 'deferred';
         try {
-          outcome = await this.o.onWake!(target, batch, (some) => this.markDelivered(some ?? ids, this.now(), true));
+          outcome = await this.o.onWake!(target, batch, (some) => this.markDelivered(some ?? ids, this.now(), true, 'wake'));
         } catch (err) {
           this.o.onError?.(err, `wake:${target}`);
           outcome = 'deferred';
         }
         try {
           // Conditional no-op when the admission already committed the items' delivery.
-          if (outcome === 'delivered') this.markDelivered(ids, this.now(), false);
+          if (outcome === 'delivered') this.markDelivered(ids, this.now(), false, 'wake');
         } finally {
           for (const item of batch) this.inFlightItems.delete(item.id);
         }
@@ -2009,7 +2163,7 @@ export class ListenManager {
       let outcome: PushDeliveryOutcome | 'paused_limit' = 'deferred';
       const batchIds = batch.map((item) => item.id);
       try {
-        outcome = await this.o.onDeliver!(listener, batch, (ids) => this.markDelivered(ids ?? batchIds, this.now(), true));
+        outcome = await this.o.onDeliver!(listener, batch, (ids) => this.markDelivered(ids ?? batchIds, this.now(), true, 'listen'));
       } catch (err) {
         if (err instanceof SelfWakeLimitError) {
           outcome = 'paused_limit';
@@ -2022,7 +2176,7 @@ export class ListenManager {
       try {
         if (outcome === 'delivered') {
           // Conditional no-op when `onDeliver` already marked items delivered atomically (`WHERE state = 'pending'`).
-          this.markDelivered(batchIds, this.now(), false);
+          this.markDelivered(batchIds, this.now(), false, 'listen');
           for (const item of batch) {
             if (item.kind === 'timer' && item.timerId) {
               const latest = this.getTimer(item.timerId);
@@ -2053,7 +2207,7 @@ export class ListenManager {
   private wakePullers(target: string): void {
     const set = this.pullWaiters.get(target);
     if (!set) return;
-    for (const wake of [...set]) wake();
+    for (const wake of [...set.keys()]) wake();
   }
 
   // ---- Durable follow-up timers & self-wake streak accounting -------------
@@ -2387,7 +2541,7 @@ export class ListenManager {
         this.tx(() => {
           const res = this.q.tFire!.run(now, r.id);
           if (Number(res.changes) === 0) return;
-          let count = this.pendingCount(r.target);
+          let count = this.interactiveCount(r.target);
           while (count >= this.limits.pendingCap) {
             const oldest = this.q.iOldestNotice!.get(r.target) as { id: string } | undefined;
             if (!oldest) break;
@@ -2412,6 +2566,7 @@ export class ListenManager {
             now,
             'pending',
             null,
+            null, null, null, null,
           );
           created = true;
         });

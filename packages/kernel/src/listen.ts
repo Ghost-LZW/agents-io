@@ -6,6 +6,8 @@ import {
   LISTEN_KINDS,
   LETTER_KINDS,
   LISTEN_LIMITS,
+  TELL_TOPIC_MAX,
+  TELL_TOPIC_PATTERN,
   cleanOneLine,
   type CallerLimits,
   formatListenLine,
@@ -20,6 +22,7 @@ import {
   type ListenListRequest,
   type ListenNextRequest,
   type ListenNextResult,
+  type ListenSummaryRequest,
   type ListenStopRequest,
   type ListenTimer,
   type ListenTimerAddRequest,
@@ -210,6 +213,14 @@ const fail = (code: string, message: string, detail?: Record<string, unknown>): 
 const isHost = (o: Origin) => o.kind === 'system' && o.adapter === 'host';
 const isOwner = (o: Origin) => (o.principal?.labels ?? []).includes(OWNER_LABEL);
 
+/** Preserve explicit false across links and held roles. */
+function tellMetadata(f: Pick<SessionTellRequest, 'topic' | 'urgent'>) {
+  return {
+    ...(f.topic !== undefined ? { topic: f.topic } : {}),
+    ...(f.urgent !== undefined ? { urgent: f.urgent } : {}),
+  };
+}
+
 function madeBy(o: Origin): string {
   const self = agentSessionOf(o);
   if (self !== undefined) return `session:${self}`;
@@ -324,8 +335,7 @@ export class KernelListen {
 
   /** The state of one listen item (`pending`, `delivered`, …); undefined when there is no such item. */
   itemState(itemId: string): string | undefined {
-    const row = this.manager.db.prepare('SELECT state FROM listen_items WHERE id = ?').get(itemId) as { state: string } | undefined;
-    return row?.state;
+    return this.manager.delivery(itemId)?.state;
   }
 
   /** Drop a pending listen item if not yet delivered or claimed in-flight. */
@@ -562,6 +572,8 @@ export class KernelListen {
     const enq = this.manager.enqueue({
       target: f.target,
       kind: 'tell',
+      agentTell: self !== undefined || f.from !== undefined,
+      ...tellMetadata(f),
       expect: 'none',
       from,
       standing: this.standingOf(origin),
@@ -603,6 +615,8 @@ export class KernelListen {
     const enq = this.manager.enqueue({
       target,
       kind: 'tell',
+      agentTell: self !== undefined || f.from !== undefined,
+      ...tellMetadata(f),
       expect: 'none',
       from: self ?? f.from ?? madeBy(origin),
       standing: this.standingOf(origin),
@@ -834,6 +848,7 @@ export class KernelListen {
     if (!lim.ok) return this.refused(lim);
     const call: FarCall = {
       kind: 'tell',
+      ...tellMetadata(f),
       target: far.target,
       from: who.self,
       line: f.line,
@@ -924,6 +939,12 @@ export class KernelListen {
       return ok({ delivery: 'queued', itemId: res.item.id });
     }
     if (call.kind !== 'tell' && call.kind !== 'ask') return fail('bad_request', 'a far call is a tell, an ask or an answer');
+    if (call.kind === 'tell') {
+      if (call.urgent !== undefined && typeof call.urgent !== 'boolean') return fail('bad_request', 'urgent must be a boolean');
+      if (call.topic !== undefined && (typeof call.topic !== 'string' || call.topic.length > TELL_TOPIC_MAX || !TELL_TOPIC_PATTERN.test(call.topic))) {
+        return fail('bad_request', `topic must be a nonblank single-line id of at most ${TELL_TOPIC_MAX} characters`);
+      }
+    }
     if (call.hop !== undefined && (!Number.isInteger(call.hop) || call.hop < 0 || call.hop > 64)) return fail('bad_request', 'hop is an integer from 0 to 64');
     if (call.body !== undefined && (typeof call.body !== 'string' || call.body.length > LISTEN_LIMITS.bodyMaxChars)) return fail('bad_request', 'body is too long');
     if (call.line.length > LISTEN_LIMITS.lineMaxChars) return fail('bad_request', 'line is too long');
@@ -942,6 +963,8 @@ export class KernelListen {
         const enq = this.manager.enqueue({
           target: held,
           kind: 'tell',
+          agentTell: true,
+          ...tellMetadata(call),
           expect: 'none',
           from,
           standing: 'owner',
@@ -962,6 +985,8 @@ export class KernelListen {
       const enq = this.manager.enqueue({
         target,
         kind: 'tell',
+        agentTell: true,
+        ...tellMetadata(call),
         expect: 'none',
         from,
         standing: 'owner',
@@ -1175,11 +1200,22 @@ export class KernelListen {
     return ok(this.manager.stopListener(f.listenerId));
   }
 
+  async summary(origin: Origin, f: ListenSummaryRequest): Promise<Outcome> {
+    const authErr = await this.checkAccess(origin, f.target);
+    if (authErr) return authErr;
+    if (f.cursor !== undefined && !Number.isSafeInteger(Number(f.cursor))) return fail('bad_request', 'invalid summary cursor');
+    return ok(this.manager.summary(f));
+  }
+
   async next(origin: Origin, f: ListenNextRequest, signal?: AbortSignal): Promise<Outcome> {
     const authErr = await this.checkAccess(origin, f.target);
     if (authErr) return authErr;
+    if (f.topic !== undefined && (f.item !== undefined || f.child !== undefined || f.kinds?.some((k) => k !== 'tell'))) {
+      return fail('bad_request', 'topic filters a batch of tells only');
+    }
     if (f.item !== undefined) {
-      const item = this.manager.readItem(f.target, f.item);
+      // items.list prefixes the stable listen id with its source namespace.
+      const item = this.manager.readItem(f.target, f.item.startsWith('li:li_') ? f.item.slice(3) : f.item);
       if (!item) return fail('not_found', `${f.target} was sent no item ${f.item}`);
       return ok({ target: f.target, items: [item], remaining: this.manager.pendingCount(f.target) } satisfies ListenNextResult);
     }
@@ -1191,6 +1227,7 @@ export class KernelListen {
         ...(f.maxBatch !== undefined ? { maxBatch: f.maxBatch } : {}),
         ...(f.kinds !== undefined ? { kinds: f.kinds } : {}),
         ...(f.child !== undefined ? { child: f.child } : {}),
+        ...(f.topic !== undefined ? { topic: f.topic } : {}),
       },
       signal,
     );
@@ -1434,7 +1471,7 @@ export class KernelListen {
   }
 
   /**
-   * RF-24: what is addressed to a session that does not listen goes in as its input, as for a `via: "input"` listener:
+   * RF-24: eligible interactive items go in as the session's input, as for a `via: "input"` listener:
    * one framed input (who it is from, untrusted), queued, so an idle session starts a turn with it, a busy one takes it
    * at its next input point (typed ahead where its terminal takes that, else queued with `queuedWhy`). The loop guard
    * ran when each item was accepted (hops, pair window, rates).
@@ -1598,7 +1635,7 @@ export class KernelListen {
       const ids = items.map((i) => i.id);
       const outcome = await this.typeIntoPane(target, items, () => {
         if (markDelivered) markDelivered(ids);
-        else this.manager.markDelivered(ids);
+        else this.manager.markDelivered(ids, undefined, false, 'listen');
       });
       if (outcome === 'dead') {
         for (const item of items) {
@@ -1619,7 +1656,7 @@ export class KernelListen {
       const ids = items.map((i) => i.id);
       return this.d.deliverSystemInput(target, text, items, () => {
         if (markDelivered) markDelivered(ids);
-        else this.manager.markDelivered(ids);
+        else this.manager.markDelivered(ids, undefined, false, 'listen');
       });
     }
 
@@ -1762,17 +1799,23 @@ export class KernelListen {
   ): Promise<{ delivered: boolean; listenerId?: string; channel?: Listener['channel']['via']; reason?: string }> {
     const active = this.manager.activeListeners(target, kind);
     const primary = active[0];
-    // Allow woken microtask pullers or push delivery for THIS target to settle (never blocks on other targets).
+    // Let long pollers claim first. A quiet send need not wait for an unrelated admission on a busy target.
     await new Promise((r) => setImmediate(r));
-    await this.manager.idleTarget(target);
-    const row = this.manager.db.prepare('SELECT state FROM listen_items WHERE id = ?').get(itemId) as { state: string } | undefined;
+    let row = this.manager.delivery(itemId);
+    if (row?.state === 'pending' && (row.mode !== 'quiet' || primary?.channel.via === 'input' || primary?.channel.via === 'line')) {
+      await this.manager.idleTarget(target);
+      row = this.manager.delivery(itemId);
+    }
     const delivered = row?.state === 'delivered';
-    // RF-24: delivered with no listener is a wake, as the session's input; not delivered with none, held or not wakeable now.
+    if (delivered && row?.mode === 'wake') return { delivered, channel: 'input' };
+    if (delivered && row?.mode === 'pull' && (!primary || primary.channel.via === 'input' || primary.channel.via === 'line')) {
+      return { delivered, channel: 'queue' };
+    }
     const held = !delivered && !primary && this.manager.getHold(target) !== undefined;
     return {
       delivered,
-      ...(primary ? { listenerId: primary.id, channel: primary.channel.via } : delivered ? { channel: 'input' as const } : {}),
-      ...(!delivered && !primary ? { reason: held ? 'held_for_pull' : 'no_active_listener' } : {}),
+      ...(primary ? { listenerId: primary.id, channel: primary.channel.via } : {}),
+      ...(!delivered && !primary ? { reason: held ? 'held_for_pull' : row?.mode === 'quiet' ? 'quiet' : 'no_active_listener' } : {}),
     };
   }
 

@@ -150,6 +150,8 @@ import type {
   ListenListResult,
   ListenNextRequest,
   ListenNextResult,
+  ListenSummaryRequest,
+  ListenSummaryResult,
   ListenStopRequest,
   ListenTimer,
   ListenTimerAddRequest,
@@ -677,6 +679,13 @@ export class LocalClient {
     const r = await this.request({ type: 'listen.hold', ...req });
     if (!r.ok) throw LocalClient.failError(r);
     return r.value as ListenHoldResult;
+  }
+
+  /** One non-consuming page of unread tells (`listen.summary`, feature `reach.quiet`). */
+  async listenSummary(req: ListenSummaryRequest): Promise<ListenSummaryResult> {
+    const r = await this.request({ type: 'listen.summary', ...req });
+    if (!r.ok) throw LocalClient.failError(r);
+    return r.value as ListenSummaryResult;
   }
 
   /** Claim (or long-poll for) the next batch of pending items (`listen.next`, feature `reach.listen`). */

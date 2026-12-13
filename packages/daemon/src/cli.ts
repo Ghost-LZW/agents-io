@@ -39,6 +39,7 @@ import {
   installStdioEpipeGuard,
   itemsFrameLine,
   listenItemLines,
+  listenSummaryLines,
   maintenanceText,
   parseRuleDuration,
   parseUntil,
@@ -173,10 +174,13 @@ local ends (as the local principal)
                                                                        listeners expire)
   aio agents    [--json]                                              (the sessions you can reach, one line each; \`you\` marks yours;
                                                                        --json: AgentsListAnswer; 69 older daemon, 77 forbidden)
-  aio tell      <target> <line…> [--body <text>] [--from <session>] [--id <id>] [--kind problem] [--json]
+  aio tell      <target> <line…> [--urgent] [--topic <id>] [--body <text>] [--from <session>] [--id <id>] [--kind problem] [--json]
                                                                       (send a fire-and-forget NOTICE (expect: none) to another session, or target \`owner\`
                                                                        to write a one-line letter (<=200 chars) delivered by the owner's rules;
                                                                        --kind problem: the letter reports what is wrong with your task or environment;
+                                                                       agent notices stay quiet until pulled unless a push listener takes them.
+                                                                       --urgent requests a wake even after a recent pull. Holds and listeners still apply.
+                                                                       --topic groups a task or flow by exact id (1-256 characters). Neither flag changes owner letters.
                                                                        never requires a waiter; reports delivered, queued, or unknown_recipient;
                                                                        <session|role:label>@<link>: a session of another deployment an
                                                                        owner-trusted link joins (it sees you as <you>@<its name for the link>);
@@ -184,18 +188,22 @@ local ends (as the local principal)
   aio ask       <target> <line…> [--body <text>] [--from <session>] [--waiter <person|session>] [--id <id>] [--json]
                                                                       (send a REQUEST (expect: reply) to another session; requires a waiter or
                                                                        an active listener on --from (else 65 no_waiter); for a notice use aio tell)
-  aio listen    [--once] [--wait] [--timeout <dur>] [--target <key>] [--child <key>] [--max <n>] [--json]
+  aio listen    [--once] [--wait] [--timeout <dur>] [--target <key>] [--for <kinds>] [--topic <id>] [--child <key>] [--max <n>] [--json]
                                                                       (items typed into your terminal and not read yet, with their bodies, then pending ones)
+                --summary [--target <key>] [--topic <id>] [--cursor <c>] [--limit <1..100>] [--json]
+                                                                      (unread tells by topic or sender, one page with sample and ids. Consumes nothing.
+                                                                       At dependency or acceptance, repeat aio listen --once --for tell until empty.
+                                                                       Add --topic <id> to drain only that task. Requests stay untouched.)
                 --once --item <id> [--json]                           (one item sent to you, by id, whatever became of it)
                 wait [--timeout <dur>] [--for kinds] [--target <key>] [--child <key>] [--max <n>] [--json]
                 add [--target <key>] [--via queue|wait|exit|input|line] [--for tell,session,timer,ask,answer] [--child <k1,k2>] [--ttl <dur>] [--note <t>] [--id <id>] [--json]
                 status [--target <key>] [--all] [--json] | stop <id> [--json]
-                hold [on|off] <session key> [--json]                  (hold what is sent to it for a pull instead of waking it with it as input)
+                hold [on|off] [<session key>] [--json]                (hold what is sent to it for a pull instead of waking it with it as input)
                 timer add <target> <delay> <note…> [--id <id>] | timer list [--target <key>] [--all] | timer cancel <id>   [--json]
                                                                       (wake a session on tells, child session events, or durable timers;
                                                                        --once claims pending items (with --timeout/--wait: long-polls, exit 124 on timeout);
                                                                        a hand-opened terminal is typed into (line/input) as one line while idle, no consent asked;
-                                                                       with no listener and no pull in the last minute, a tell, an ask or a role card goes in as its input)
+                                                                       asks, urgent tells and role cards can wake a session. Ordinary agent tells wait for a pull.)
   aio answer    <session key | run id> <request id> (--allow [--always] | --always | --deny [why] | --choose 1[,2] | --text <answer> | --pass-on) [--note <text>] [--json]
                                                                       (answers an open request as owner, or as a delegated agent session under a rule grant;
                                                                        --always: owner-only allow for the rest of the session; --pass-on: delegated agent
@@ -710,6 +718,9 @@ export function parseCli(argv: string[]): CliArgs {
         text: { type: 'string' },
         consumer: { type: 'string' },
         once: { type: 'boolean' },
+        summary: { type: 'boolean' },
+        urgent: { type: 'boolean' },
+        topic: { type: 'string' },
         limit: { type: 'string' },
         'token-file': { type: 'string' },
         chain: { type: 'boolean' },
@@ -5259,13 +5270,13 @@ function listenErrorExit(e: CommandError, a?: CliArgs): number {
 }
 
 /**
- * `aio tell <target> <line…> [--body <text>] [--from <session>] [--id <id>] [--kind problem] [--json]`
+ * `aio tell <target> <line…> [--urgent] [--topic <id>] [--body <text>] [--from <session>] [--id <id>] [--kind problem] [--json]`
  * Fire-and-forget notice (`expect: "none"`). Never requires a waiter. `--kind`: a letter to the owner's kind.
  */
 async function tellCmd(a: CliArgs): Promise<number> {
   const [target, ...words] = a.rest;
   const line = words.join(' ').trim();
-  if (!target || !target.trim() || !line) throw new ConfigError('usage: aio tell <target> <line…> [--body <text>] [--from <session>] [--id <id>] [--kind problem] [--json]');
+  if (!target || !target.trim() || !line) throw new ConfigError('usage: aio tell <target> <line…> [--urgent] [--topic <id>] [--body <text>] [--from <session>] [--id <id>] [--kind problem] [--json]');
   const letterKind = str(a, 'kind');
   if (letterKind !== undefined) {
     if (!(LETTER_KINDS as readonly string[]).includes(letterKind)) {
@@ -5291,11 +5302,13 @@ async function tellCmd(a: CliArgs): Promise<number> {
       ...(str(a, 'from') !== undefined ? { from: str(a, 'from')! } : {}),
       ...(str(a, 'id') !== undefined ? { clientId: str(a, 'id')! } : {}),
       ...(hop !== undefined ? { hop } : {}),
+      ...(a.values.urgent ? { urgent: true } : {}),
+      ...(str(a, 'topic') !== undefined ? { topic: str(a, 'topic')! } : {}),
       ...(letterKind !== undefined ? { kind: letterKind as LetterKind } : {}),
     });
     if (a.values.json) print(r);
     else {
-      const extra = r.channel ? ` via ${r.channel}` : r.queued !== undefined ? ` (${r.queued} queued)` : r.reason ? ` (${r.reason})` : '';
+      const extra = r.reason === 'quiet' ? ' (quiet)' : r.channel ? ` via ${r.channel}` : r.queued !== undefined ? ` (${r.queued} queued)` : r.reason ? ` (${r.reason})` : '';
       console.log(`${r.delivery}${r.itemId ? ` ${r.itemId}` : ''}${extra}`);
     }
     return r.delivery === 'unknown_recipient' ? 65 : 0;
@@ -5470,7 +5483,7 @@ async function agentsCmd(a: CliArgs): Promise<number> {
 }
 
 /**
- * `aio listen [--once] [--wait] [--timeout <dur>] [--target <key>] [--json]`, `aio listen --once --item <id>`
+ * `aio listen --summary`, `aio listen --once --for tell [--topic <id>]`, `aio listen --once --item <id>`
  * `aio listen add|status|stop|hold|next|wait|consent|timer …`
  */
 async function listenCmd(a: CliArgs): Promise<number> {
@@ -5478,6 +5491,16 @@ async function listenCmd(a: CliArgs): Promise<number> {
   // Shortcut: `aio listen --once` or `aio listen` (no subcommand) behaves like `aio listen next`.
   const op = !sub || a.values.once === true ? 'next' : sub;
   const args = !sub ? rest : sub === 'next' ? rest : op === 'next' ? a.rest : rest;
+  const topic = str(a, 'topic');
+  if (topic !== undefined && (op !== 'next' && op !== 'wait' || str(a, 'item') !== undefined || str(a, 'child') !== undefined || (str(a, 'for') ?? 'tell') !== 'tell')) {
+    throw new ConfigError('aio listen: --topic filters a batch of tells only');
+  }
+  if (!a.values.summary && (a.values.cursor !== undefined || a.values.limit !== undefined)) {
+    throw new ConfigError('aio listen: --cursor and --limit are for --summary. Use --max to limit a pull.');
+  }
+  if (a.values.summary && (op !== 'next' || a.values.wait || a.values.timeout !== undefined || a.values.item !== undefined || a.values.child !== undefined || a.values.max !== undefined || (str(a, 'for') ?? 'tell') !== 'tell')) {
+    throw new ConfigError('usage: aio listen --summary [--target <key>] [--topic <id>] [--cursor <c>] [--limit <1..100>] [--json]');
+  }
   let client: LocalClient;
   try {
     client = await connectReach(a);
@@ -5489,12 +5512,23 @@ async function listenCmd(a: CliArgs): Promise<number> {
     switch (op) {
       case 'next': {
         const target = await listenTargetOf(a, client, args[0]);
+        if (a.values.summary) {
+          const r = await client.listenSummary({
+            target,
+            ...(topic !== undefined ? { topic } : {}),
+            ...(str(a, 'cursor') !== undefined ? { cursor: str(a, 'cursor')! } : {}),
+            ...(str(a, 'limit') !== undefined ? { limit: Number(str(a, 'limit')) } : {}),
+          });
+          if (a.values.json) print(r);
+          else for (const line of listenSummaryLines(r, args[0] ?? str(a, 'target') ?? str(a, 'session'), topic)) console.log(line);
+          return 0;
+        }
         const timeoutRaw = str(a, 'timeout');
         const waitMs = timeoutRaw !== undefined ? parseDuration(timeoutRaw) : a.values.wait === true ? EXEC_RPC_LIMITS.maxPollWaitMs : 0;
         const maxRaw = str(a, 'max');
         const maxBatch = maxRaw !== undefined ? Number(maxRaw) : undefined;
         if (maxBatch !== undefined && (!Number.isInteger(maxBatch) || maxBatch < 1)) throw new ConfigError('--max must be a positive integer');
-        const kinds = str(a, 'for') !== undefined ? parseListenKinds(str(a, 'for')!) : undefined;
+        const kinds = topic !== undefined ? ['tell' as const] : str(a, 'for') !== undefined ? parseListenKinds(str(a, 'for')!) : undefined;
         const child = str(a, 'child');
         const item = str(a, 'item');
         const once = a.values.once === true;
@@ -5519,6 +5553,7 @@ async function listenCmd(a: CliArgs): Promise<number> {
               ...(once ? { once: true } : {}),
               ...(maxBatch !== undefined ? { maxBatch } : {}),
               ...(kinds ? { kinds } : {}),
+              ...(topic !== undefined ? { topic } : {}),
               ...(child !== undefined ? { child } : {}),
             });
             if (last.items.length > 0) return printItems(last);
@@ -5530,6 +5565,7 @@ async function listenCmd(a: CliArgs): Promise<number> {
           ...(once ? { once: true } : {}),
           ...(maxBatch !== undefined ? { maxBatch } : {}),
           ...(kinds ? { kinds } : {}),
+          ...(topic !== undefined ? { topic } : {}),
           ...(child !== undefined ? { child } : {}),
         });
         return printItems(r);
@@ -5541,7 +5577,7 @@ async function listenCmd(a: CliArgs): Promise<number> {
         const maxRaw = str(a, 'max');
         const maxBatch = maxRaw !== undefined ? Number(maxRaw) : undefined;
         if (maxBatch !== undefined && (!Number.isInteger(maxBatch) || maxBatch < 1)) throw new ConfigError('--max must be a positive integer');
-        const kinds = str(a, 'for') !== undefined ? parseListenKinds(str(a, 'for')!) : undefined;
+        const kinds = topic !== undefined ? ['tell' as const] : str(a, 'for') !== undefined ? parseListenKinds(str(a, 'for')!) : undefined;
         const child = str(a, 'child');
         const deadline = Date.now() + totalMs;
         let lastResult: { target: string; items: unknown[]; remaining: number; timedOut?: boolean } = { target, items: [], remaining: 0, timedOut: true };
@@ -5557,16 +5593,14 @@ async function listenCmd(a: CliArgs): Promise<number> {
             waitMs: Math.min(left, 30_000),
             ...(maxBatch !== undefined ? { maxBatch } : {}),
             ...(kinds ? { kinds } : {}),
+            ...(topic !== undefined ? { topic } : {}),
             ...(child !== undefined ? { child } : {}),
           });
           lastResult = r;
           if (r.items.length > 0) {
             if (a.values.json) print(r);
             else {
-              for (const item of r.items) {
-                const tag = item.expect === 'reply' ? `REQ(${item.kind})` : item.kind;
-                console.log(`${item.id}\t${tag}\t${item.from}\t${item.summary}`);
-              }
+              for (const line of listenItemLines(r.items)) console.log(line);
             }
             return 0;
           }
@@ -5617,11 +5651,10 @@ async function listenCmd(a: CliArgs): Promise<number> {
       case 'hold': {
         // RF-24: a session holds what is addressed to it for a pull (`on`) or is woken with it as input (`off`).
         const [mode, pos] = args[0] === 'on' || args[0] === 'off' ? [args[0], args[1]] : [undefined, args[0]];
-        const target = pos ?? str(a, 'target') ?? str(a, 'session');
-        if (!target) throw new ConfigError('usage: aio listen hold [on|off] <session>');
+        const target = await listenTargetOf(a, client, pos);
         const h = await client.listenHold({ target, ...(mode !== undefined ? { hold: mode === 'on' } : {}) });
         if (a.values.json) print(h);
-        else console.log(`${h.target}\t${h.hold ? 'held for a pull' : 'woken as input when not listening'}\tpending=${h.pending}`);
+        else console.log(`${h.target}\t${h.hold ? 'held for a pull' : 'interactive wakes enabled, agent notices quiet'}\tpending=${h.pending}`);
         return 0;
       }
       case 'stop': {

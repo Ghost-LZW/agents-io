@@ -3,7 +3,7 @@ import type { IncomingMessage } from 'node:http';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { TurnProvenance } from '@agents-io/protocol';
 import type { z } from 'zod';
-import { OPT_IN_TOOL_DEFS, OPT_IN_TOOL_NAMES, TOOL_DEFS, TOOL_NAMES } from './defs.js';
+import { OPT_IN_TOOL_DEFS, OPT_IN_TOOL_NAMES, REACH_TOOL_NAMES, TOOL_DEFS, TOOL_NAMES } from './defs.js';
 import { McpHttpEndpoint } from './http.js';
 import { ToolError, type CallMeta, type HostTools, type ToolBinding } from './tools.js';
 
@@ -34,6 +34,7 @@ export interface ToolEntry {
 export function toolCatalog(tools: HostTools): ToolEntry[] {
   const kernel: ToolEntry[] = [];
   for (const name of TOOL_NAMES) {
+    if (!tools.hasReach && REACH_TOOL_NAMES.some((n) => n === name)) continue;
     if (name.startsWith('watch_') && !tools.hasWatches) continue;
     if (name.startsWith('schedule_') && !tools.hasSchedules) continue;
     if (name.startsWith('timer_') && !tools.hasTimers) continue;

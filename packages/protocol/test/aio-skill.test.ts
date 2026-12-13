@@ -50,8 +50,10 @@ describe('aio skill specification #SK-1', () => {
     expect(AIO_SKILL_TEXT).toContain('(`you`: yours)');
     expect(AIO_SKILL_TEXT).toContain('role:<label>');
     expect(AIO_SKILL_TEXT).toContain('aio role handover');
-    // RF-24: what is sent to a session that does not listen reaches it as input; it may hold it for a pull.
-    expect(AIO_SKILL_TEXT).toContain('Tells and asks come to you as input; `aio listen hold on`');
+    expect(AIO_SKILL_TEXT).toContain('quiet, one-way. `--topic <id>` groups, `--urgent` wakes');
+    expect(AIO_SKILL_TEXT).toContain('`aio listen --summary`');
+    expect(AIO_SKILL_TEXT).toContain('Repeat `aio listen --once --for tell` until empty. `aio listen hold on`');
+    expect(AIO_SKILL_TEXT).not.toContain('aio tell <sender>');
     // What #205 gave agents: rules scoped to their own session and a one-way letter to the owner.
     expect(AIO_SKILL_TEXT).toContain("- `aio rules`: your session's rules (list, add, remove, test).");
     expect(AIO_SKILL_TEXT).toContain('- `aio tell owner <line>`: a letter to the owner (<=200 chars)');

@@ -141,6 +141,18 @@
               "type": "string"
             },
             {
+              "const": "pull",
+              "type": "string"
+            },
+            {
+              "const": "listen",
+              "type": "string"
+            },
+            {
+              "const": "quiet",
+              "type": "string"
+            },
+            {
               "const": "observe",
               "type": "string"
             },

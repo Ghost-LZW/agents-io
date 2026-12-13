@@ -390,6 +390,7 @@ export async function answerMethod(
     f.type === 'listen.list' ||
     f.type === 'listen.stop' ||
     f.type === 'listen.hold' ||
+    f.type === 'listen.summary' ||
     f.type === 'listen.next' ||
     f.type === 'listen.consent' ||
     f.type === 'listen.timer.add' ||
@@ -415,6 +416,8 @@ export async function answerMethod(
           return await l.stopListener(origin(''), body as Parameters<KernelListen['stopListener']>[1]);
         case 'listen.hold':
           return l.hold ? await l.hold(origin(f.target), body as ListenHoldRequest) : { ok: false, code: 'unsupported', message: 'listen.hold is not supported by this server' };
+        case 'listen.summary':
+          return l.summary ? await l.summary(origin(f.target), body as Parameters<KernelListen['summary']>[1]) : { ok: false, code: 'unsupported', message: 'listen.summary is not supported by this server' };
         case 'listen.next':
           return await l.next(origin(f.target), body as Parameters<KernelListen['next']>[1], signal);
         case 'listen.consent':
