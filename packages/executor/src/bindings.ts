@@ -831,7 +831,7 @@ export class HostRuntime {
   }
 
   /** Whether `bid` is currently following a hand-opened terminal rather than an agents-io tab. */
-  private isHandPane(bid: string): boolean {
+  isHandPane(bid: string): boolean {
     return this.paneShown.has(bid) || this.journal.panes.get(bid)?.hand !== undefined;
   }
 

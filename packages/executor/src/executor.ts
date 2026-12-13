@@ -216,7 +216,9 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
     const driven = function* () {
       for (const r of runtimes.values())
         for (const b of r.journal.bindings.values()) {
-          if (b.ended || !r.hasLiveBinding(b.bid)) continue;
+          // Following a person's terminal uses the pane harness but does not launch its process.
+          // Hiding that native id would cut off the very observer that proves the caller (RF-18).
+          if (b.ended || !r.hasLiveBinding(b.bid) || (b.open.pane && r.isHandPane(b.bid))) continue;
           const inst = config.instances.get(b.harness);
           if (inst && inst.mode !== 'observe' && b.nativeId !== undefined) yield `${inst.kind}:${b.nativeId}`;
         }
@@ -235,7 +237,9 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
             const harness = b?.harness;
             const inst = harness !== undefined ? config.instances.get(harness) : undefined;
             const kind = p.kind ?? inst?.kind ?? 'claude-code';
-            const screenKind = paneDriverFor(kind)?.screenKind(inst);
+            // A former launch still identifies its own pid. Once we follow a different, hand-opened
+            // process, its conversation id alone must no longer exclude that process from observation.
+            const screenKind = r.isHandPane(p.bid) ? undefined : paneDriverFor(kind)?.screenKind(inst);
             yield {
               id: p.uuid !== undefined && screenKind ? `${screenKind}:${p.uuid}` : '',
               ...(p.pid !== undefined ? { pid: p.pid } : {}),

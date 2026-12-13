@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { classifyRequestRisk, execCid, type ExecEv, type HarnessEvent } from '@agents-io/protocol';
 import { type RunningExecutor } from '../src/executor.js';
 import { Journal } from '../src/journal.js';
+import { lstart, psText } from './observe/helpers.js';
 import { Binder, type BindFiles, type BindProc } from '../src/observe/bind.js';
 import { allowed, PaneHerdr, shellReady } from '../src/pane/herdr.js';
 import { cleanPanes } from '../src/pane/clean.js';
@@ -235,7 +236,7 @@ describe('the launcher and its socket #PL-9', () => {
 });
 
 /** `aio-exec run` in this process with a Claude Code instance, its config dir, and the in-process herdr. */
-type StartOptions = { herdr?: Partial<FakeHerdrState>; stub?: (s: StubStart, st: FakeHerdrState) => void; alive?: (pid: number) => boolean; config?: Record<string, unknown>; startTimeoutMs?: number; receiptMs?: number; execve?: boolean; paneOnly?: boolean; paneDefault?: 'pane' | 'headless'; claudeEnv?: Record<string, string | null>; proc?: PaneDeps['proc']; held?: PaneDeps['held']; kill?: PaneDeps['kill']; children?: PaneDeps['children']; hostFeatures?: string[] };
+type StartOptions = { observePs?: () => string; herdr?: Partial<FakeHerdrState>; stub?: (s: StubStart, st: FakeHerdrState) => void; alive?: (pid: number) => boolean; config?: Record<string, unknown>; startTimeoutMs?: number; receiptMs?: number; execve?: boolean; paneOnly?: boolean; paneDefault?: 'pane' | 'headless'; claudeEnv?: Record<string, string | null>; proc?: PaneDeps['proc']; held?: PaneDeps['held']; kill?: PaneDeps['kill']; children?: PaneDeps['children']; hostFeatures?: string[] };
 
 /** The pane options a test's `aio-exec run` gets (the same again after a restart). */
 const paneRun = (exec: FakeHerdrExec, o: StartOptions) => ({
@@ -267,6 +268,7 @@ async function start(o: StartOptions = {}) {
   const s = setup(url, {
     harnesses: { claude: { use: 'claude-code', ...(o.paneOnly ? { mode: 'pane' } : {}), executable: claude, configDir: claudeDir, env: o.claudeEnv ?? { ANTHROPIC_API_KEY: SECRET } }, fake: { use: 'bridge', command: process.execPath, args: [...loader, fakeHarness] } },
     pane: { startTimeoutMs: o.startTimeoutMs ?? 1000, ...(o.paneDefault ? { default: o.paneDefault } : {}) },
+    ...(o.observePs ? { observe: { claudeConfigDirs: [claudeDir], harnesses: ['claude-code'] } } : {}),
     ...o.config,
   });
   const app = join(s.work, 'app');
@@ -281,6 +283,7 @@ async function start(o: StartOptions = {}) {
     timers,
     self: ['/usr/bin/node', '/opt/aio-exec/main.js'],
     pane: paneRun(f.exec, o),
+    ...(o.observePs ? { observe: { ps: o.observePs, herdrExec: async () => undefined } } : {}),
   });
   cleanup.push(() => exec.stop());
   await host.hello();
@@ -1532,6 +1535,41 @@ describe('closing what it opened (session-placement §5.7; PL-9 as amended) #PL-
     expect(t.herdr.closed).toEqual(['w1:p2']);
     const closed = await t.host.waitFor(() => t.host.evs(B).find((e) => e.closed));
     expect(closed.e.body).toMatchObject({ message: expect.stringContaining('closed herdr w1:p2') });
+  }, 20_000);
+
+  it('following an interactive resume keeps the hand-opened process observable without attributing the old launch to it #RF-18', async () => {
+    const hand = process.pid + 7;
+    const start = Math.floor(Date.now() / 1000) - 2;
+    let resumed = false;
+    const t = await up({
+      alive: (pid) => resumed && pid === hand,
+      procOf: (pid) => (resumed && pid === hand ? { startSec: start, command: '/usr/local/bin/claude' } : undefined),
+      held: async () => resumed ? [{ pid: hand, startSec: start, agentsIo: false, where: 'herdr w2:p7', herdr: { server: 'default', pane: 'w2:p7', terminal: 'term-hand' } }] : [],
+      observePs: () => psText([
+        { pid: 100, ppid: 1, startSec: start - 40, command: 'Terminal' },
+        { pid: 200, ppid: 100, startSec: start - 30, command: '-zsh' },
+        ...(resumed ? [{ pid: hand, ppid: 200, startSec: start, command: 'claude' }] : []),
+      ]),
+    });
+    const first = t.rt.journal.panes.get(B)!;
+    const hostedOwner = `pid:${first.pid}:${first.start}`;
+    t.p.gone = true;
+    await t.host.waitFor(() => t.host.evs(B).find((e) => e.closed));
+    writeFileSync(join(t.claudeDir, 'sessions', `${hand}.json`), JSON.stringify({
+      pid: hand, sessionId: t.uuid, cwd: t.st.cwd, procStart: lstart(start), kind: 'interactive', entrypoint: 'cli', status: 'idle',
+    }));
+    t.herdr.terminals['term-hand'] = 'w2:p7';
+    t.herdr.paneProc = { 'w2:p7': { shell: hand - 1, fg: hand } };
+    resumed = true;
+    const observer = t.exec.observer!;
+    const owner = `pid:${hand}:${start}`;
+    const read = async () => (await observer.scan()).find((p) => p.owner === owner)?.entry;
+    expect(await read()).toMatchObject({ bound: true, nativeId: t.uuid });
+    expect(await t.host.cmd({ ...paneOpen(3, 2), cwd: t.app })).toMatchObject({ ok: true, value: { mode: 'rebound', pane: { id: 'w2:p7' } } });
+    expect(t.rt.hasLiveBinding(B)).toBe(true);
+    expect(await read()).toMatchObject({ bound: true, nativeId: t.uuid });
+    expect(observer.discovery.hiddenHostedOwners().has(owner)).toBe(false);
+    expect(observer.discovery.hiddenHostedOwners().has(hostedOwner)).toBe(true);
   }, 20_000);
 
   it('a terminal another hand opened that the session follows is one kind of session (decision 68): its agent ends as in its own tab (SIGTERM to the proven pid, session.closing first, one notice) and the tab stays on a close (tab kept); typed text refuses without force; a pid with another start time is never signalled; a headless binding is pane_unsupported headless #PL-9 #PL-7', async () => {
