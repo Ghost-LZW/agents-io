@@ -118,6 +118,7 @@ import { aliveNotZombie, closeHeldPane, closePane, endProcess, launcherRuns, liv
 import { readScreen } from './observe/screen.js';
 import { ExecutorItemDiffStore } from './item-diff-store.js';
 import { readObservedItemDiff } from './observe/item-diff.js';
+import { nativeKind } from './observe/native-kind.js';
 import { readObservedItemFull } from './observe/item-full.js';
 import { readItemChildren } from './observe/subagents.js';
 
@@ -4561,14 +4562,22 @@ export class HostRuntime {
     for (const cb of list) cb();
   }
 
-  /** Read on-demand item diff from the executor's transcript or harness adapter (SI-9). */
+  /** Resolve full text, child and diff requests with the same bound-session identity as the observer. */
+  private itemTranscript(nativeId: string, kind: string, cwd?: string) {
+    if (nativeKind(kind)) {
+      const path = this.observer?.discovery.findTranscript(nativeId, kind);
+      return path ? { path, kind } : undefined;
+    }
+    return this.transcripts(nativeId, kind, cwd);
+  }
+
   private async readTranscriptDiff(
     kind: string | undefined,
     nativeId: string | undefined,
     q: { itemId?: string; path?: string; cwd?: string },
   ): Promise<NativeItemDiffResult | undefined> {
     if (!kind || !nativeId) return undefined;
-    const t = this.transcripts(nativeId, kind, q.cwd);
+    const t = this.itemTranscript(nativeId, kind, q.cwd);
     if (t) return readObservedItemDiff(t.kind, t.path, { ...q, nativeId });
     for (const inst of this.cfg.instances.values()) {
       if (inst.kind !== kind) continue;
@@ -4602,8 +4611,8 @@ export class HostRuntime {
     const sessionKey = typeof args.sessionKey === 'string' ? args.sessionKey : '';
     let found: NativeItemFull | undefined;
     if (kind && nativeId) {
-      const t = this.transcripts(nativeId, kind, cwd);
-      if (t) found = await readObservedItemFull(t.kind, t.path, { itemId, ...(cwd ? { cwd } : {}) }).catch(() => undefined);
+      const t = this.itemTranscript(nativeId, kind, cwd);
+      if (t) found = await readObservedItemFull(t.kind, t.path, { itemId, nativeId, ...(cwd ? { cwd } : {}) }).catch(() => undefined);
       if (!found?.found) {
         for (const inst of this.cfg.instances.values()) {
           if (inst.kind !== kind) continue;
@@ -4645,8 +4654,7 @@ export class HostRuntime {
     const offset = typeof args.offset === 'number' ? args.offset : undefined;
     const limit = typeof args.limit === 'number' ? args.limit : undefined;
     const base = { sessionKey, itemId };
-    const opencode = kind === 'opencode' && nativeId ? this.observer?.discovery.findTranscript(nativeId, 'opencode') : undefined;
-    const t = opencode ? { path: opencode, kind: 'opencode' as const } : kind && nativeId ? this.transcripts(nativeId, kind) : undefined;
+    const t = kind && nativeId ? this.itemTranscript(nativeId, kind) : undefined;
     if (!t) return { ok: true, value: pageItemChildren(base, { found: false, items: [] }, offset, limit) };
     const found = await readItemChildren(t.kind, t.path, itemId, (id, k) => this.transcripts(id, k)?.path, undefined, args.includeMessages === true).catch(() => ({ found: false, items: [] }));
     return { ok: true, value: pageItemChildren(base, found, offset, limit) };

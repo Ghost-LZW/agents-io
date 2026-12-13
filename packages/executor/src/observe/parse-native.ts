@@ -1,15 +1,31 @@
 import { inlineAgentDetail, withReplyModel, type Body, type HarnessEvent, type ItemSummary } from '@agents-io/protocol';
 import { formOf, type OpenCodeForm } from './opencode-forms.js';
 import { observedEnd } from './end.js';
-import { digest, stringOf, type NativeRecord } from './native-records.js';
+import { digest, fileTool, nativeInput, nativeItemId, nativePath, stringOf, type NativeRecord } from './native-records.js';
 import type { ClaudeInputLine } from './parse-claude.js';
 
 export function nativeInputLine(row: unknown): ClaudeInputLine | undefined {
   const r = row as NativeRecord;
   if (r?.k === 'user' && !r.source && r.text) return { k: 'prompt', text: r.text };
 }
-const one = (s: string) => s.trim().replace(/\s+/g, ' ').slice(0, 200);
-const uid = (r: NativeRecord) => digest((r.source ?? '') + ':' + (r.call ?? r.key));
+const clip = (text: string, max = 8192) => (text.length <= max ? text : text.slice(0, max).replace(/[\uD800-\uDBFF]$/, ''));
+const one = (s: string) => clip(clip(s, 8192).trim().replace(/\s+/g, ' '), 200);
+function clipDetail(text: string) {
+  const shown = clip(text);
+  return { text: shown, ...(shown.length < text.length ? { cut: true as const, bytes: Buffer.byteLength(text) } : {}) };
+}
+function fullSizes(input: string, result: string | undefined, previous?: ItemSummary['full'], max = 8192) {
+  const sizes = { ...previous };
+  if (input) {
+    if (input.length > max) sizes.input = Buffer.byteLength(input);
+    else delete sizes.input;
+  }
+  if (result !== undefined) {
+    if (result.length > max) sizes.result = Buffer.byteLength(result);
+    else delete sizes.result;
+  }
+  return sizes.input !== undefined || sizes.result !== undefined ? { full: sizes } : {};
+}
 
 function summary(r: NativeRecord, itemId: string, previous?: ItemSummary): ItemSummary {
   const job = r.k === 'job';
@@ -17,17 +33,17 @@ function summary(r: NativeRecord, itemId: string, previous?: ItemSummary): ItemS
   const v = r.input ?? {};
   const sub = !!r.agent || /^(?:agent|task|subagent|workflow|delegate|spawn_agent)$/i.test(name);
   const shell = /^(?:run_shell_command|execute|shell|bash|terminal|exec_command|powershell|command|run_terminal_cmd)$/i.test(name);
-  const edit = /^(?:edit|edit_file|write|write_file|apply_patch|str_replace|multiedit|replace|patch|create_file|delete_file)$/i.test(name);
+  const edit = fileTool(name);
   const read = /^(?:read|read_file|list|list_directory|glob|grep|search|ls|rg)$/i.test(name);
-  const file = (stringOf(v.file_path) || stringOf(v.filePath) || stringOf(v.path) || stringOf(v.filename)).slice(0, 1024);
-  const what = (stringOf(v.description) || stringOf(v.command) || file || stringOf(v.pattern) || stringOf(v.query)).trim();
+  const file = clip(nativePath(v), 1024);
+  const what = nativeInput(v);
   const type = previous?.type ?? (sub ? 'subagent' : shell ? 'command' : edit ? 'file_change' : /^web_?search$/i.test(name) ? 'web_search' : 'tool');
   const run = r.status === 'interrupted' ? 'killed' : (r.status ?? 'running');
   const item: ItemSummary = {
     ...previous,
     type,
     itemId,
-    title: previous?.title || one(what || name),
+    title: previous?.title || one(stringOf(v.description) || what || name),
     status: r.declined
       ? 'declined'
       : run === 'failed' || (r.exit !== undefined && r.exit !== 0)
@@ -37,8 +53,9 @@ function summary(r: NativeRecord, itemId: string, previous?: ItemSummary): ItemS
           : run === 'running' && !job
             ? 'running'
             : 'completed',
-    ...(what ? { inputSummary: what.slice(0, 8192) } : {}),
-    ...(r.text ? { result: { preview: r.text.slice(0, 8192), truncated: r.text.length > 8192, isError: run === 'failed' } } : {}),
+    ...(what ? { inputSummary: clip(what) } : {}),
+    ...fullSizes(what, r.text, previous?.full),
+    ...(r.text ? { result: { preview: clip(r.text), truncated: r.text.length > 8192, isError: run === 'failed' } } : {}),
   };
   if (type === 'subagent') {
     const detail = previous?.detail?.kind === 'subagent' ? previous.detail : inlineAgentDetail(v, /^workflow$/i.test(name));
@@ -47,8 +64,8 @@ function summary(r: NativeRecord, itemId: string, previous?: ItemSummary): ItemS
       kind: 'subagent',
       ...(r.agent ? { agentId: r.agent } : {}),
       ...(job ? { run, background: true } : {}),
-      ...(typeof v.prompt === 'string' ? { prompt: { text: v.prompt.slice(0, 8192) } } : {}),
-      ...(r.text ? { report: { text: r.text.slice(0, 8192) } } : {}),
+      ...(typeof v.prompt === 'string' ? { prompt: clipDetail(v.prompt) } : {}),
+      ...(r.text ? { report: clipDetail(r.text) } : {}),
     };
   } else if (type === 'command') {
     if (job || r.exit !== undefined)
@@ -57,7 +74,7 @@ function summary(r: NativeRecord, itemId: string, previous?: ItemSummary): ItemS
         ...(r.exit !== undefined ? { exitCode: r.exit } : {}),
       };
   } else if (edit && file) {
-    item.detail = { kind: 'file', files: [{ path: file, op: /^delete/i.test(name) ? 'delete' : 'edit' }] };
+    item.detail = { kind: 'file', files: [{ path: file, op: /^delete/i.test(name) ? 'delete' : /^create/i.test(name) ? 'create' : 'edit' }] };
   } else if (read) {
     item.detail = {
       kind: 'read',
@@ -136,7 +153,7 @@ export class NativeParser {
     this.out = [];
     const r = value as NativeRecord;
     this.ts = r.ts || Date.now();
-    const id = 'n:' + this.fileKey + ':' + uid(r);
+    const id = nativeItemId(this.fileKey, r);
     const parent = r.source ? this.id(r.source) : undefined;
     if (r.model) this.modelId = r.model;
     if (r.usage && this.turnOpen && !parent) this.counts.set(r.key, r.usage);
@@ -149,17 +166,19 @@ export class NativeParser {
       this.waitsForIdle = r.untilIdle === true;
     }
     if ((r.k === 'user' || (r.k === 'text' && parent)) && r.text) {
-      const text = r.text.slice(0, 256 * 1024);
+      const text = clip(r.text, 256 * 1024);
       const item: ItemSummary = {
         itemId: id,
         type: r.k === 'user' ? 'user_message' : 'agent_message',
         status: 'completed',
         title: one(text),
+        ...fullSizes(r.k === 'user' ? r.text : '', r.k === 'text' ? r.text : undefined, undefined, 256 * 1024),
         ...(r.k === 'user' ? { inputSummary: text } : { result: { preview: text, truncated: text.length < r.text.length, isError: false } }),
       };
       this.emit({ t: 'item.completed', item }, id, parent, parent ? (this.taskTurns.get(parent) ?? this.turnId ?? this.closed) : this.turnId);
     } else if (r.k === 'text' && this.turnOpen && r.text) {
-      const text = r.text.slice(0, 512 * 1024);
+      const shown = clip(r.text, 512 * 1024);
+      const text = shown.length === r.text.length ? shown : shown + '\n<truncated ' + Buffer.byteLength(r.text.slice(shown.length)) + ' bytes>';
       this.answer = { id, text };
       this.emit({ t: 'text.snapshot', text, final: false }, id);
     } else if (r.k === 'job' || r.k === 'tool') {

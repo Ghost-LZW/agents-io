@@ -4,6 +4,8 @@ import { createInterface } from 'node:readline';
 import { readClaudeItemFullFile } from '@agents-io/harness-claude-code';
 import { readCodexItemFullFile } from '@agents-io/harness-codex';
 import { ITEM_FULL_LIMITS, type NativeItemFull } from '@agents-io/protocol';
+import { nativeKind } from './native-kind.js';
+import { readNativeFull } from './native-details.js';
 import type { ObservedKind } from './bind.js';
 import { agyCommandInput, decodeAgyArg } from './parse-agy.js';
 
@@ -114,8 +116,9 @@ export async function readAgyItemFullFile(path: string, q: { itemId: string }): 
 }
 
 /** One item of an observed session's transcript at `file`, of harness `kind`. */
-export async function readObservedItemFull(kind: ObservedKind, file: string, q: { itemId: string; cwd?: string }): Promise<NativeItemFull> {
+export async function readObservedItemFull(kind: ObservedKind, file: string, q: { itemId: string; cwd?: string; nativeId?: string }): Promise<NativeItemFull> {
   if (kind === 'claude-code') return readClaudeItemFullFile(file, q);
   if (kind === 'codex') return readCodexItemFullFile(file, q);
+  if (nativeKind(kind)) return readNativeFull(kind, file, q);
   return readAgyItemFullFile(file, q);
 }

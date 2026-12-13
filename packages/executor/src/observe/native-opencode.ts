@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { ITEM_FULL_LIMITS } from '@agents-io/protocol';
 import { databasePath, dbSession, parsed, validSession, when, withDb } from './native-history.js';
 import { RecordDecoder, stringOf, listOf, type NativeRecord } from './native-records.js';
 
@@ -7,8 +8,12 @@ function turns(db: DatabaseSync, v2: boolean, id: string, limit: number, bytes: 
   const parts = v2 ? 'session_part' : 'part';
   const order = v2 ? 'seq DESC' : 'time_created DESC,id DESC';
   const fields = v2 ? ',seq,type' : '';
+  // Never cut JSON in the middle of a string. A long command or output would
+  // otherwise drop the entire message, including its id and completion.
+  const column = 'CASE WHEN length(CAST(data AS blob))<=' + Math.min(bytes, ITEM_FULL_LIMITS.maxLineBytes) + ' THEN data END AS data';
   const part = db.prepare(
-    'SELECT substr(data,1,1048576) AS data' +
+    'SELECT ' +
+      column +
       (v2 ? ',type,call_id' : '') +
       ' FROM ' +
       parts +
@@ -20,7 +25,8 @@ function turns(db: DatabaseSync, v2: boolean, id: string, limit: number, bytes: 
   const batches: NativeRecord[][] = [];
   const iter = db
     .prepare(
-      'SELECT id,time_created,substr(data,1,1048576) AS data' +
+      'SELECT id,time_created,' +
+        column +
         fields +
         ' FROM ' +
         messages +
@@ -36,12 +42,12 @@ function turns(db: DatabaseSync, v2: boolean, id: string, limit: number, bytes: 
     const msg = parsed(row.data);
     if (!msg || typeof row.id !== 'string') continue;
     if (typeof row.seq === 'number') lastSeq = Math.max(lastSeq, row.seq);
-    bytes -= stringOf(row.data).length;
+    bytes -= Buffer.byteLength(stringOf(row.data));
     const role = row.type ?? msg.role;
     if (role === 'user' || role === 'assistant') {
       const content = [];
       for (const p of part.iterate(id, row.id)) {
-        bytes -= stringOf(p.data).length;
+        bytes -= Buffer.byteLength(stringOf(p.data));
         const bit = parsed(p.data);
         if (bit && !bit.synthetic && !bit.ignored) content.push({ type: p.type, callID: p.call_id, ...bit });
         if (bytes < 0) break;
@@ -60,10 +66,11 @@ function turns(db: DatabaseSync, v2: boolean, id: string, limit: number, bytes: 
     batches.push(records);
     if (bytes <= 0) break;
   }
-  return { rows: batches.reverse().flat(), lastSeq };
+  return { rows: batches.reverse().flat(), lastSeq, remaining: bytes };
 }
 
-function jobs(db: DatabaseSync, v2: boolean, id: string, rows: NativeRecord[], requested?: (call: string) => boolean) {
+type DetailLookup = { match: (row: NativeRecord) => boolean; children: boolean };
+function jobs(db: DatabaseSync, v2: boolean, id: string, rows: NativeRecord[], requested?: (call: string) => boolean, lookup?: DetailLookup) {
   const children = new Set<string>();
   const calls = new Map<string, NativeRecord>();
   for (const row of rows) {
@@ -76,14 +83,18 @@ function jobs(db: DatabaseSync, v2: boolean, id: string, rows: NativeRecord[], r
     }
   }
   const jobs: NativeRecord[] = [];
+  let extraBytes = ITEM_FULL_LIMITS.maxLineBytes as number;
   if (v2 && db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='job'").get()) {
     for (const job of db
       .prepare(
-        'SELECT id,child_session_id,kind,title,status,substr(output,1,16384) AS result,' +
+        'SELECT id,child_session_id,kind,title,status,substr(output,1,' +
+          (lookup ? ITEM_FULL_LIMITS.maxSourceChars : 16384) +
+          ') AS result,' +
           'substr(error,1,4096) AS error,time_created,time_updated FROM job WHERE session_id=? ORDER BY time_updated DESC LIMIT 64',
       )
       .iterate(id)) {
       if (!validSession(job.id)) continue;
+      if (lookup && (extraBytes -= Buffer.byteLength(stringOf(job.result))) < 0) break;
       const state = stringOf(job.status).toLowerCase();
       const agent = validSession(job.child_session_id) ? job.child_session_id : undefined;
       if (agent) children.add(agent);
@@ -95,7 +106,7 @@ function jobs(db: DatabaseSync, v2: boolean, id: string, rows: NativeRecord[], r
         job: job.id,
         ts: when(job.time_created),
         name: agent ? 'Task' : 'shell',
-        input: { description: stringOf(job.title) },
+        input: calls.get(job.id)?.input ?? { description: stringOf(job.title) },
         ...(agent ? { agent } : {}),
         status: /^(failed|error)$/.test(state)
           ? 'failed'
@@ -121,6 +132,7 @@ function jobs(db: DatabaseSync, v2: boolean, id: string, rows: NativeRecord[], r
     .join('');
   const childRows = db.prepare('SELECT id,time_created' + extra + ' FROM ' + table + ' WHERE parent_id=? ORDER BY time_updated DESC LIMIT 64').all(id);
   let remaining = 12;
+  const root = lookup && (!lookup.children || rows.some(lookup.match) || jobs.some(lookup.match));
   for (const child of childRows) {
     const agent = child.id;
     if (!validSession(agent)) continue;
@@ -145,22 +157,26 @@ function jobs(db: DatabaseSync, v2: boolean, id: string, rows: NativeRecord[], r
       };
       jobs.push(parent);
     }
-    if (!parent?.call || (requested ? !requested(parent.call) : remaining-- <= 0)) continue;
-    for (const r of turns(db, v2, agent, requested ? 512 : 48, requested ? 8 * 1024 * 1024 : 384 * 1024, 0).rows) {
+    if (!parent?.call || root || (requested ? !requested(parent.call) : !lookup && remaining-- <= 0)) continue;
+    if (lookup && extraBytes <= 0) break;
+    const batch = turns(db, v2, agent, requested || lookup ? 512 : 48, lookup ? extraBytes : requested ? 8 * 1024 * 1024 : 384 * 1024, 0);
+    if (lookup) extraBytes = batch.remaining;
+    for (const r of batch.rows) {
       if (r.k === 'user' || r.k === 'text' || r.k === 'tool') {
-        jobs.push({ ...r, key: agent + ':' + r.key, source: parent.call });
+        const row = { ...r, key: agent + ':' + r.key, source: parent.call };
+        if (!lookup || lookup.match(row)) jobs.push(row);
       }
     }
   }
   return jobs;
 }
 
-export function openCodeRows(path: string, lastSeq = 0, requested?: (call: string) => boolean) {
+export function openCodeRows(path: string, lastSeq = 0, requested?: (call: string) => boolean, lookup?: DetailLookup) {
   const id = dbSession(path);
   if (!validSession(id)) throw new Error('missing OpenCode session id');
   return withDb(databasePath(path), (db, v2) => {
-    const batch = turns(db, v2, id, 512, 8 * 1024 * 1024, Math.max(0, lastSeq - 48));
-    const tasks = jobs(db, v2, id, batch.rows, requested);
+    const batch = turns(db, v2, id, lookup ? 2048 : 512, lookup ? ITEM_FULL_LIMITS.maxLineBytes : 8 * 1024 * 1024, Math.max(0, lastSeq - 48));
+    const tasks = jobs(db, v2, id, batch.rows, requested, lookup);
     const active =
       v2 &&
       db

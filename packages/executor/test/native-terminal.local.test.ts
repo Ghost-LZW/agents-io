@@ -7,6 +7,9 @@ import { privateHomesEnv } from '@agents-io/testkit';
 import { answerOpenCode, formOf, openCodeMenu } from '../src/observe/opencode-forms.js';
 import { cardBody, optionOf, PaneCards } from '../src/observe/cards.js';
 import type { InputPane } from '../src/observe/pane.js';
+import { observeCommand } from '../src/observe/cli.js';
+import { readObservedItemFull } from '../src/observe/item-full.js';
+import { readObservedItemDiff } from '../src/observe/item-diff.js';
 import { readItemChildren } from '../src/observe/subagents.js';
 import { digest } from '../src/observe/native-records.js';
 import { argvSessionId, Discovery, harnessOf, fileKeyOf } from '../src/observe/discover.js';
@@ -505,6 +508,40 @@ it('advertises and adopts OpenCode on the executor wire, confirms a steer only f
     expect(bodies().filter((e) => e.t === 'turn.started')).toHaveLength(1);
     expect(pane.state.sent).toHaveLength(1);
     expect(pane.state.keys).toHaveLength(1);
+    const output = 'a'.repeat(1048577) + '🍋yes';
+    d.msg(7, 'user', { text: 'read output' });
+    d.msg(8, 'assistant', {}, [
+      { type: 'tool', tool: 'bash', callID: 'long', state: { status: 'completed', input: { description: 'Local test', command: 'emit' }, output } },
+      {
+        type: 'tool',
+        tool: 'edit',
+        callID: 'edit',
+        state: {
+          status: 'completed',
+          input: { filePath: join(test.work, 'a.ts'), oldString: 'a', newString: 'b' },
+          metadata: { diff: '@@ -12,1 +12,1 @@\n-a\n+b\n' },
+        },
+      },
+    ]);
+    d.msg(9, 'idle', { outcome: 'succeeded' });
+    const cmd = await host.waitFor(() => bodies().find((e) => e.t === 'item.completed' && e.item.type === 'command'));
+    expect(cmd).toMatchObject({
+      item: { title: 'Local test', inputSummary: 'emit', result: { truncated: true }, full: { result: Buffer.byteLength(output) } },
+    });
+    const key = 'n:' + fileKeyOf(session, d.path) + ':';
+    for (const [qid, op, params, value] of [
+      ['full', 'session.item.full', { itemId: key + digest(':long'), offset: 1048577, part: 'result' }, { available: true, text: '🍋yes' }],
+      [
+        'diff',
+        'session.item.diff',
+        { itemId: key + digest(':edit') },
+        { available: true, files: [{ path: 'a.ts', added: 1, removed: 1, hunks: [{ oldStart: 12 }] }] },
+      ],
+      ['file', 'session.diff.file', { path: 'a.ts' }, { entries: [{ itemId: key + digest(':edit'), available: true }] }],
+    ] as const) {
+      host.send({ t: 'q', qid, op, args: { ...params, bid: b, kind: 'opencode', cwd: test.work, sessionKey: 's_test', nativeId: session } });
+      expect(await host.waitFor(() => host.link.frames.find((f) => f.t === 'qr' && f.qid === qid))).toMatchObject({ ok: true, value });
+    }
   } finally {
     await proc.stop();
     await host.close();
@@ -520,7 +557,13 @@ it('reads only the requested direct child on demand and continues its Unicode re
   d.add('ses_foreign', 'ses_other');
   const report = 'x'.repeat(8191) + '🪴' + ' complete';
   d.msg(2, 'user', { text: 'actual instruction' }, [], 'ses_sub');
-  d.msg(3, 'assistant', {}, [{ type: 'tool', tool: 'read', callID: 'f', state: { status: 'completed', input: { path: 'README.md' } } }], 'ses_sub');
+  d.msg(
+    3,
+    'assistant',
+    {},
+    [{ type: 'tool', tool: 'read', callID: 'f', state: { status: 'completed', input: { path: 'README.md' }, output: 'found child' } }],
+    'ses_sub',
+  );
   d.msg(4, 'assistant', {}, [{ type: 'text', text: report }], 'ses_sub');
   const parentKey = 'n:' + fileKeyOf(session, d.path) + ':';
   const child = (id: string, messages = true) => readItemChildren('opencode', d.path, parentKey + digest(':' + id), () => undefined, undefined, messages);
@@ -528,6 +571,11 @@ it('reads only the requested direct child on demand and continues its Unicode re
   const page = await child('ses_sub');
   expect(page).toMatchObject({ found: true, running: true, words: report });
   expect(page.items.map((item) => item.type)).toEqual(['user_message', 'tool', 'agent_message', 'agent_message']);
+  expect(await readObservedItemFull('opencode', d.path, { itemId: page.items[1]!.itemId, nativeId: session })).toEqual({
+    found: true,
+    input: 'README.md',
+    result: 'found child',
+  });
   expect(page.items[3]!.continuationOf).toBe(page.items[2]!.itemId);
   expect(
     page.items
@@ -653,7 +701,7 @@ describe('OpenCode live controls', () => {
     }
   });
 
-  it('keeps the original tool id when a transient shell job disappears and only its synthetic receipt remains', () => {
+  it('keeps the original tool id when a transient shell job disappears and only its synthetic receipt remains', async () => {
     const home = temp(),
       d = database(home, home);
     d.msg(1, 'user', { text: 'launch' });
@@ -687,7 +735,136 @@ describe('OpenCode live controls', () => {
         body: { item: { execution: { jobId: 'sh_job1', run: 'completed', exitCode: 0 }, result: { preview: 'ok' } } },
       },
     ]);
+    const itemId = 'n:' + fileKeyOf(session, d.path) + ':' + digest(':tool1');
+    expect(await readObservedItemFull('opencode', d.path, { nativeId: session, itemId })).toEqual({ found: true, input: 'pwd', result: 'ok' });
+    expect(await readObservedItemFull('opencode', d.path, { nativeId: 'ses_other', itemId })).toEqual({ found: false });
     expect(result.find((e) => e.body.t === 'turn.started')?.body).toMatchObject({ initiator: 'harness' });
     expect(observe('opencode', d.path, current.position()).events).toHaveLength(0);
   });
+});
+
+it('follows the last OpenCode turn from a SQLite locator on the command line', async () => {
+  const home = temp(),
+    d = database(home, home);
+  d.msg(1, 'user', { text: 'first' });
+  d.msg(2, 'idle', {});
+  d.msg(3, 'user', { text: 'second' });
+  d.msg(4, 'assistant', {}, [{ type: 'text', text: 'received' }]);
+  d.msg(5, 'idle', { outcome: 'succeeded' });
+  const rows: HarnessEvent[] = [];
+  expect(
+    await observeCommand({
+      json: true,
+      follow: session,
+      alive: () => false,
+      out: (s) => rows.push(JSON.parse(s)),
+      discover: {
+        home,
+        herdr: 'off',
+        ps: () => psText([{ pid: 490120, ppid: 1, startSec: t, command: 'opencode --session ' + session }]),
+      },
+    }),
+  ).toBe(0);
+  expect(rows.filter((r) => r.body.t === 'turn.started')).toHaveLength(1);
+  expect(rows.find((r) => r.body.t === 'item.completed')?.body).toMatchObject({ item: { inputSummary: 'second' } });
+  expect(rows.find((r) => r.body.t === 'text.snapshot')?.body).toMatchObject({ text: 'received' });
+});
+
+it('matches byte-keyed JSONL across CRLF and separate tool results, and reconstructs only applied edits', async () => {
+  const cwd = temp(),
+    path = join(cwd, 'pi.jsonl'),
+    nativeId = 'id1';
+  const command = 'command ' + 'a'.repeat(8192) + '😃',
+    content = 'a'.repeat(8191) + '🟠' + '中'.repeat(100000);
+  const rows = [
+    { role: 'system', content: 'invisible 🪴' },
+    { role: 'user', content: '我的测试' },
+    {
+      role: 'assistant',
+      content: [
+        { type: 'toolCall', name: 'bash', arguments: { command, description: 'cmd', env: { skip: true } } },
+        {
+          type: 'toolCall',
+          name: 'edit',
+          id: 'ok',
+          arguments: {
+            path: 'a.ts',
+            edits: [
+              { oldText: 'abc', newText: 'efg' },
+              { oldText: 'remove', newText: '' },
+            ],
+          },
+        },
+        { type: 'toolCall', name: 'edit', id: 'failed', arguments: { path: 'a.ts', oldText: 'xx', newText: 'yy' } },
+        { type: 'toolCall', name: 'edit', id: 'pending', arguments: { path: 'a.ts', oldText: 'A', newText: 'B' } },
+      ],
+    },
+    { role: 'toolResult', toolCallId: 'ok', content: 'ok' },
+    { role: 'toolResult', toolCallId: 'failed', isError: true, content: 'rejected' },
+    { role: 'assistant', content: [{ type: 'toolCall', name: 'bash', id: 'x', arguments: { command } }] },
+    {
+      role: 'toolResult',
+      toolCallId: 'x',
+      content: [
+        { type: 'thought', text: 'private' },
+        { type: 'text', text: content },
+      ],
+    },
+    { role: 'assistant', content: '最后一行' },
+  ];
+  writeFileSync(path, rows.map((r) => JSON.stringify(r)).join('\r\n'));
+  const key = fileKeyOf(nativeId, path),
+    parser = new NativeParser(key),
+    tail = new NativeTail('pi', path);
+  tail.open(3, undefined, () => {});
+  const events = tail.poll().lines.flatMap((l) => parser.line(l.value));
+  const full = (itemId: string) => readObservedItemFull('pi', path, { itemId, nativeId });
+  const first = events.find((e) => e.body.t === 'item.started')!;
+  expect(first.body).toMatchObject({ item: { title: 'cmd', full: { input: Buffer.byteLength(command) } } });
+  expect(await full(first.itemId!)).toEqual({ found: true, input: command });
+  const itemId = 'n:' + key + ':' + digest(':x');
+  const result = events.find((e) => e.body.t === 'item.completed' && e.itemId === itemId)!;
+  expect(result.body).toMatchObject({ item: { result: { preview: 'a'.repeat(8191), truncated: true }, full: { result: Buffer.byteLength(content) } } });
+  expect(await full(itemId)).toEqual({ found: true, input: command, result: content });
+  expect(await full(events.find((e) => e.body.t === 'text.snapshot')!.itemId!)).toEqual({ found: true, result: '最后一行' });
+  const diff = await readObservedItemDiff('pi', path, { nativeId, path: join(cwd, 'a.ts'), cwd });
+  expect(diff.entries).toHaveLength(1);
+  expect(diff.entries![0]).toMatchObject({ turnId: first.turnId, itemId: 'n:' + key + ':' + digest(':ok'), patch: { added: 1, removed: 2 } });
+  expect((await readObservedItemDiff('pi', path, { nativeId, itemId: 'n:' + key + ':' + digest(':failed') })).found).toBe(false);
+  expect((await readObservedItemDiff('pi', path, { nativeId, path: 'b.ts', cwd })).found).toBe(false);
+});
+
+it('reads indexed Gemini documents without materializing hidden parts or arbitrary tool arguments', async () => {
+  const cwd = temp(),
+    path = join(cwd, 'session.json'),
+    nativeId = 'gem1';
+  const messages = [
+    { type: 'user', content: 'show me' },
+    {
+      type: 'gemini',
+      content: [
+        { type: 'text', text: 'visible' },
+        { hidden: true, text: 'hidden' },
+      ],
+      toolCalls: [
+        { name: 'run_shell_command', status: 'success', args: { command: 'echo hi', env: { extra: 'omitted' } }, result: 'hi' },
+        {
+          name: 'apply_patch',
+          status: 'success',
+          args: { patchText: '*** Begin Patch\n*** Add File: a.ts\n+one\n*** Update File: b.ts\n@@\n-before\n+after\n*** End Patch' },
+        },
+      ],
+    },
+  ];
+  writeFileSync(path, JSON.stringify({ messages }));
+  const key = 'n:' + fileKeyOf(nativeId, path) + ':';
+  const read = (k: string) => readObservedItemFull('gemini', path, { nativeId, itemId: key + digest(':' + k) });
+  expect(await read('i0:user')).toEqual({ found: true, input: 'show me' });
+  expect(await read('i1:text')).toEqual({ found: true, result: 'visible' });
+  expect(await read('i1:call:0')).toEqual({ found: true, result: 'hi', input: 'echo hi' });
+  const found = await readObservedItemDiff('gemini', path, { nativeId, itemId: key + digest(':i1:call:1') });
+  expect(found.files).toMatchObject([
+    { path: 'a.ts', op: 'create', added: 1 },
+    { path: 'b.ts', added: 1, removed: 1 },
+  ]);
 });

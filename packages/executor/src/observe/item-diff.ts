@@ -14,6 +14,8 @@ import {
   type NativeItemDiffResult,
 } from '@agents-io/protocol';
 import type { ObservedKind } from './bind.js';
+import { nativeKind } from './native-kind.js';
+import { readNativeDiff } from './native-details.js';
 import { fileKeyOf } from './discover.js';
 import { decodeAgyArg } from './parse-agy.js';
 
@@ -323,6 +325,7 @@ export async function readObservedItemDiff(
 ): Promise<NativeItemDiffResult> {
   if (kind === 'claude-code') return readClaudeItemDiffFile(filePath, q);
   if (kind === 'codex') return readCodexItemDiffFile(filePath, q);
+  if (nativeKind(kind)) return readNativeDiff(kind, filePath, q);
   if (kind === 'agy') return readAgyItemDiffFile(filePath, q);
   return { found: false, files: [], reason: 'unsupported' };
 }

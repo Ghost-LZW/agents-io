@@ -6,6 +6,9 @@ import { Discovery, fileKeyOf, type DiscoverOptions, type ObservedLocal } from '
 import { AGY_PLAN_HINT, AgyTranscriptParser, agyIsPlan, agyKey, agyOpensTurn } from './parse-agy.js';
 import { CLAUDE_PLAN_HINT, ClaudeTranscriptParser, claudeIsPlan, claudeOpensTurn, onceKey } from './parse-claude.js';
 import { CodexTranscriptParser, codexKey, codexOpensTurn } from './parse-codex.js';
+import { nativeKind } from './native-kind.js';
+import { NativeParser } from './parse-native.js';
+import { NativeTail } from './native-tail.js';
 import { whereLine } from './session.js';
 import { CLAUDE_SKIP_PREFIXES, claudeKey, findOpening, JsonlTail } from './tail.js';
 
@@ -138,7 +141,7 @@ async function follow(d: Discovery, target: ObservedLocal, o: ObserveCliOptions,
   let path = cur.path!;
   const kind = cur.entry.kind;
   const newParser = () =>
-    kind === 'codex'
+    nativeKind(kind) ? new NativeParser(fileKeyOf(nativeId, path)) : kind === 'codex'
       ? new CodexTranscriptParser({ fileKey: fileKeyOf(nativeId, path) })
       : kind === 'agy'
         ? new AgyTranscriptParser({ fileKey: fileKeyOf(nativeId, path), ...(cur.cwd ? { cwd: cur.cwd } : {}) })
@@ -150,22 +153,28 @@ async function follow(d: Discovery, target: ObservedLocal, o: ObserveCliOptions,
       : kind === 'agy'
         ? findOpening(path, { opensTurn: agyOpensTurn, ...(withPlan ? { isPlan: agyIsPlan, planHint: AGY_PLAN_HINT } : {}) })
         : findOpening(path, { opensTurn: claudeOpensTurn, skipPrefixes: CLAUDE_SKIP_PREFIXES, ...(withPlan ? { isPlan: claudeIsPlan, planHint: CLAUDE_PLAN_HINT } : {}) });
+  const nativeTail = () => {
+    if (!nativeKind(kind)) throw new Error('not a native transcript');
+    const tail = new NativeTail(kind, path);
+    tail.open(1, undefined, (row) => parser.prime(row));
+    return tail;
+  };
   const tailFrom = (start: number) =>
-    kind === 'codex'
+    nativeKind(kind) ? nativeTail() : kind === 'codex'
       ? new JsonlTail(path, { keyOf: codexKey }, start)
       : kind === 'agy'
         ? new JsonlTail(path, { keyOf: agyKey, verifyTail: true }, start)
         : new JsonlTail(path, { skipPrefixes: CLAUDE_SKIP_PREFIXES, keyOf: claudeKey }, start);
   // A first look imports the last turn and the latest plan (§4.2); a conversation that starts under us is read whole.
-  let first: ReturnType<typeof opening>;
+  let tail: ReturnType<typeof tailFrom>;
   try {
-    first = opening(true);
+    const first = nativeKind(kind) ? undefined : opening(true);
+    tail = tailFrom(first?.start ?? 0);
+    print(bound(nativeId));
+    if (first?.plan) emit(parser.plan(first.plan.value));
   } catch (e) {
     return (err(`aio exec observe: cannot read its transcript: ${(e as Error).message}\n`), 1);
   }
-  print(bound(nativeId));
-  if (first.plan) emit(parser.plan(first.plan.value));
-  let tail = tailFrom(first.start);
 
   let wake: (() => void) | undefined;
   let watcher: FSWatcher | undefined;
@@ -183,7 +192,7 @@ async function follow(d: Discovery, target: ObservedLocal, o: ObserveCliOptions,
   const drain = () => {
     for (;;) {
       const r = tail.poll();
-      if (r.rewritten === 'lost') {
+      if (r.rewritten === 'lost' && tail instanceof JsonlTail) {
         // Read the last turn again with a fresh parser: the same ids, so what was printed is not printed again.
         print(notice('the transcript was rewritten; reading from the start of its last turn'));
         let start = 0;

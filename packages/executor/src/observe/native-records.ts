@@ -21,12 +21,35 @@ export type NativeRecord = {
   stop?: string;
   source?: string;
   untilIdle?: true;
+  /** A provider-recorded change, never a path to read from the workspace. */
+  diff?: string;
 };
 
 export const digest = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 24);
 export const stringOf = (s: unknown) => (typeof s === 'string' ? s : '');
 export const objectOf = (v: unknown): Row => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Row) : {});
 export const listOf = (v: unknown): Row[] => (Array.isArray(v) ? v.filter((t) => t && typeof t === 'object') : []);
+export const nativeItemId = (fileKey: string, r: Pick<NativeRecord, 'source' | 'call' | 'key'>) =>
+  'n:' + fileKey + ':' + digest((r.source ?? '') + ':' + (r.call ?? r.key));
+export const fileTool = (name: string) =>
+  /^(?:edit|edit_file|write|write_file|apply_patch|str_replace|multiedit|replace|patch|create_file|delete_file)$/i.test(name);
+export function nativePath(v: Row) {
+  return stringOf(v.file_path) || stringOf(v.filePath) || stringOf(v.path) || stringOf(v.filename) || stringOf(v.file);
+}
+/** The preview and its on-demand version must describe exactly the same part of a call.
+ * Never serialize arbitrary provider options, env or an internal SDK envelope. */
+export function nativeInput(v: Row) {
+  return (
+    stringOf(v.command) ||
+    stringOf(v.cmd) ||
+    stringOf(v.commandLine) ||
+    stringOf(v.prompt) ||
+    nativePath(v) ||
+    stringOf(v.pattern) ||
+    stringOf(v.query) ||
+    stringOf(v.description)
+  );
+}
 const tokenFields: Record<string, string[]> = {
   input_tokens: ['input', 'inputTokens', 'prompt_tokens', 'input_tokens', 'promptTokenCount'],
   output_tokens: ['output', 'outputTokens', 'completion_tokens', 'output_tokens', 'candidatesTokenCount'],
@@ -124,7 +147,8 @@ export function toolOf(row: Row, key: string, ts: number, result = false): Nativ
   const agent = state.metadata?.sessionId ?? state.metadata?.sessionID ?? row.childSessionId ?? row.agentId;
   const job = state.metadata?.shellID ?? state.metadata?.jobID ?? (state.metadata?.status === 'running' ? agent : undefined);
   const code = state.metadata?.exit ?? row.exitCode ?? row.exit_code ?? row.result?.exitCode;
-  const text = (errorOf(err) || visible(output) || stringOf(output?.output) || stringOf(output?.text) || stringOf(output?.stdout)).slice(0, 32768);
+  const text = errorOf(err) || visible(output) || stringOf(output?.output) || stringOf(output?.stdout);
+  const diff = stringOf(state.metadata?.diff) || stringOf(row.metadata?.diff) || stringOf(row.result?.diff) || stringOf(row.resultDisplay?.fileDiff);
   return {
     k: validSession(job) ? 'job' : 'tool',
     key,
@@ -135,6 +159,7 @@ export function toolOf(row: Row, key: string, ts: number, result = false): Nativ
     name: (stringOf(row.tool) || stringOf(row.name) || stringOf(row.toolName) || stringOf(row.function?.name)).slice(0, 160),
     input: typeof input === 'string' ? (parsed(input) ?? {}) : objectOf(input),
     ...(text ? { text } : {}),
+    ...(diff ? { diff } : {}),
     ...(/user (?:declined|denied|rejected)/i.test(errorOf(err)) ? { declined: true as const } : {}),
     ...(validSession(agent) ? { agent } : {}),
     ...(Number.isSafeInteger(code) ? { exit: code } : {}),
@@ -169,7 +194,7 @@ export class RecordDecoder {
         job,
         status: statusOf(meta.state),
         name: meta.source,
-        text: body.slice(0, 32768),
+        text: body,
         input: { description: stringOf(v.description), agentType: stringOf(meta.agent) },
         ...(validSession(meta.childID) ? { agent: meta.childID } : {}),
         ...(Number.isSafeInteger(meta.exit) ? { exit: meta.exit } : {}),
