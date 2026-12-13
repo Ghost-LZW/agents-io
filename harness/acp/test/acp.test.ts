@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { fileURLToPath } from 'node:url';
@@ -273,6 +273,9 @@ describe('the ACP harness: a prompt that outlives its cancel timeout', () => {
   const said = (all: HarnessEvent[], turnId: string) => all.filter((e) => e.turnId === turnId && (e.body.t === 'text.delta' || e.body.t === 'text.snapshot')).map((e) => JSON.stringify(e.body));
   /** The fake agent's calls as `call:sessionId`. */
   const trail = (c: Record<string, any>[]) => c.filter((x) => x.call.startsWith('session/') || x.call === 'prompt-end').map((x) => `${x.call}:${x.sessionId ?? x.params?.sessionId ?? ''}`);
+  // The prompt must still be running when the cancel timer expires. Release it once the next
+  // operation is waiting, instead of racing two wall clocks under load on the build machine.
+  const releaseWhenWaiting = (log: string) => setImmediate(() => writeFileSync(log + '.release', 'done'));
   /** t1 runs `stubborn` (the agent ignores session/cancel and keeps streaming) and is interrupted; t2 starts as soon as t1 has ended. */
   const interruptedThenNext = async (env: Record<string, string>, cancelTimeoutMs: number, ctx: Record<string, unknown> = {}) => {
     const f = fake(env, { cancelTimeoutMs });
@@ -283,6 +286,7 @@ describe('the ACP harness: a prompt that outlives its cancel timeout', () => {
     await ev.until((e) => e.body.t === 'text.delta');
     await s.interrupt('t1');
     await ev.until(completed('t1'));
+    if (env.FAKE_ACP_STUBBORN_RELEASE) releaseWhenWaiting(f.log);
     // t2 takes a while (300 ms), as a real turn does: long enough to be written into.
     await s.startTurn('t2', [input('in-2', 'hello pause', { channelContext: ctx })], run);
     await ev.until(completed('t2'));
@@ -290,7 +294,7 @@ describe('the ACP harness: a prompt that outlives its cancel timeout', () => {
   };
 
   it('the next turn waits for the agent to answer the prompt it would not cancel; what that prompt streams meanwhile is native, never the next turn\'s answer #LN-2 #DL-3', async () => {
-    const { f, s, ev, first } = await interruptedThenNext({ FAKE_ACP_STUBBORN_MS: '1500' }, 1_000);
+    const { f, s, ev, first } = await interruptedThenNext({ FAKE_ACP_STUBBORN_RELEASE: '1' }, 1_000);
     expect(ev.of('turn.completed')[0]).toMatchObject({ turnId: 't1', status: 'interrupted', error: { code: 'cancel_timeout' } });
     // The agent ran one prompt at a time: the second after the first answered, on the same session.
     expect(trail(f.calls()).filter((c) => c.startsWith('session/prompt') || c.startsWith('prompt-end'))).toEqual([`session/prompt:${first}`, `prompt-end:${first}`, `session/prompt:${first}`, `prompt-end:${first}`]);
@@ -429,6 +433,7 @@ describe('the ACP harness: a prompt that outlives its cancel timeout', () => {
     }
     await s.close('topic parked');
     await ev.done;
+    if (env.FAKE_ACP_STUBBORN_RELEASE) releaseWhenWaiting(f.log);
     const s2 = await f.h.open(openArgs({ resume: first }));
     const ev2 = events(s2);
     await s2.startTurn('t2', [input('in-2', 'hello pause', { channelContext: ctx })], run);
@@ -468,7 +473,7 @@ describe('the ACP harness: a prompt that outlives its cancel timeout', () => {
   }, 15_000);
 
   it('a session closed after a turn whose prompt the agent would not cancel, opened again on the same agent process: the open waits for the agent to answer that prompt, then loads the same session; nothing the prompt said reaches the next turn #LN-2 #DL-3', async () => {
-    const { f, ev, s2, ev2, first } = await closedThenResumed({ FAKE_ACP_STUBBORN_MS: '1500' }, 1_000, 'stale');
+    const { f, ev, s2, ev2, first } = await closedThenResumed({ FAKE_ACP_STUBBORN_RELEASE: '1' }, 1_000, 'stale');
     expect(ev.of('turn.completed')[0]).toMatchObject({ turnId: 't1', status: 'interrupted', error: { code: 'cancel_timeout' } });
     const t = trail(f.calls());
     expect(t.filter((c) => c.startsWith('session/prompt') || c.startsWith('prompt-end'))).toEqual([`session/prompt:${first}`, `prompt-end:${first}`, `session/prompt:${first}`, `prompt-end:${first}`]);

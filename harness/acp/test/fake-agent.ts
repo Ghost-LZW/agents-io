@@ -242,9 +242,13 @@ async function prompt(params: PromptRequest, client: AgentContext): Promise<Prom
   }
   if (has('pause')) await sleep(300);
   if (has('stubborn')) {
-    const until = Date.now() + Number(env.FAKE_ACP_STUBBORN_MS ?? 1500);
+    const release = env.FAKE_ACP_STUBBORN_RELEASE && env.FAKE_ACP_LOG ? env.FAKE_ACP_LOG + '.release' : undefined;
+    const until = Date.now() + Number(env.FAKE_ACP_STUBBORN_MS ?? (release ? 60_000 : 1500));
     for (let i = 0; !s.closed && Date.now() < until; i++) {
+      // Still emit one stale chunk after the test asks to release the prompt.
+      const last = release && existsSync(release);
       await update(client, s.id, { sessionUpdate: 'agent_message_chunk', content: text(`stale ${i} `) });
+      if (last) break;
       await sleep(30);
     }
     return { stopReason: 'cancelled' };
