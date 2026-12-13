@@ -71,6 +71,25 @@ function turnEndOf(t: { stalled?: TurnError; ended?: TurnEnd }, status: Status, 
 /** One message written to the CLI: a turn's inputs go as one (`toTurnMessage`), so a uuid stands for one or more inputs. */
 type Written = { inputIds: string[]; message: SDKUserMessage };
 
+/** The SDK can move a live tool call to the background and later refer to it only by task_id. */
+interface TaskLink {
+  taskId?: string;
+  background?: boolean;
+  agentType?: string;
+  end?: 'completed' | 'failed' | 'stopped' | 'killed';
+  stats?: { durationMs?: number; tokens?: number; toolUses?: number };
+}
+
+function taskStats(usage: { duration_ms?: number; total_tokens?: number; tool_uses?: number } | undefined): TaskLink['stats'] {
+  if (!usage) return;
+  const ok = (n: number | undefined): n is number => n !== undefined && Number.isSafeInteger(n) && n >= 0;
+  return {
+    ...(ok(usage.duration_ms) ? { durationMs: usage.duration_ms } : {}),
+    ...(ok(usage.total_tokens) ? { tokens: usage.total_tokens } : {}),
+    ...(ok(usage.tool_uses) ? { toolUses: usage.tool_uses } : {}),
+  };
+}
+
 interface ActiveTurn {
   turnId: string;
   /** A refusal of this turn was told (`notice` `blocked`): Claude Code's retry of it, and its giving up, are the same. */
@@ -313,11 +332,11 @@ export class ClaudeCodeSession implements HarnessSession {
   /** What the model was already shown in input prefaces; reset when it may have lost it. */
   private memo = new PrefaceMemo();
   /** Tool calls started and not yet finished: their item, and the tool and input it was called with (for its result's preview). */
-  private items = new Map<string, { item: ItemSummary; name: string; input: unknown; parentItemId?: string; turnId?: string }>();
+  private items = new Map<string, TaskLink & { item: ItemSummary; name: string; input: unknown; parentItemId?: string; turnId?: string }>();
   /** Calls a running subagent made so far, by its call's id (`item.progress.steps`). */
   private readonly subagentSteps = new Map<string, number>();
   /** Background agents, workflows and shell jobs awaiting a native notification, by call id. */
-  private readonly backgroundRuns = new Map<string, { item: ItemSummary; turnId?: string }>();
+  private readonly backgroundRuns = new Map<string, TaskLink & { item: ItemSummary; turnId?: string; parentItemId?: string }>();
   private requests = new Map<string, OpenRequest>();
   private declined = new Set<string>();
   /** The main thread's text of its current message: what it said so far (HC-8's answer). */
@@ -1307,14 +1326,38 @@ export class ClaudeCodeSession implements HarnessSession {
           return this.emit({ t: 'notice', code: 'other', message: `compaction failed${m.compact_error ? `: ${m.compact_error}` : ''}` }, { native: m });
         }
         return this.native('system/status', m);
-      case 'task_started':
-        if (m.tool_use_id && this.items.has(m.tool_use_id))
-          return this.progress(m.tool_use_id, { text: oneLine(m.description, 200) }, m);
-        return this.native('system/task_started', m);
-      case 'task_progress':
-        if (m.tool_use_id && this.items.has(m.tool_use_id))
+      case 'task_started': {
+        const id = m.tool_use_id;
+        const call = id && this.items.get(id);
+        if (!id || !call) return this.native('system/task_started', m);
+        if (m.task_id && (!call.taskId || call.taskId === m.task_id)) {
+          call.taskId = m.task_id;
+          call.background = m.is_backgrounded;
+          call.agentType = m.subagent_type?.slice(0, 200);
+        }
+        return this.progress(id, { text: oneLine(m.description, 200) }, m);
+      }
+      case 'task_updated': {
+        const id = this.taskCall(m.task_id);
+        const call = id && this.items.get(id);
+        if (id && call && m.patch.is_backgrounded !== undefined) call.background = m.patch.is_backgrounded;
+        const status = m.patch.status;
+        if (id && (status === 'completed' || status === 'failed' || status === 'killed')) {
+          if (this.backgroundRuns.has(id)) return this.backgroundEnded(id, status, undefined, m);
+          if (call) call.end = status;
+        }
+        return this.native('system/task_updated', m);
+      }
+      case 'task_progress': {
+        const id = this.taskCall(m.task_id, m.tool_use_id);
+        const call = id && (this.items.get(id) ?? this.backgroundRuns.get(id));
+        if (id && call) {
+          if (!call.taskId) call.taskId = m.task_id;
+          call.stats = taskStats(m.usage);
+        }
+        if (id && this.items.has(id))
           return this.progress(
-            m.tool_use_id,
+            id,
             {
               text: oneLine(m.summary ?? (m.last_tool_name ? `${m.description} · ${m.last_tool_name}` : m.description), 200),
               elapsedMs: m.usage.duration_ms,
@@ -1323,11 +1366,18 @@ export class ClaudeCodeSession implements HarnessSession {
             m,
           );
         return this.native('system/task_progress', m);
-      case 'task_notification':
-        if (m.tool_use_id && this.backgroundRuns.has(m.tool_use_id)) return this.backgroundEnded(m.tool_use_id, m.status, m.summary, m);
-        if (m.tool_use_id && this.items.has(m.tool_use_id))
-          return this.progress(m.tool_use_id, { text: oneLine(`${m.status}: ${m.summary}`, 200) }, m);
+      }
+      case 'task_notification': {
+        const id = this.taskCall(m.task_id, m.tool_use_id);
+        if (id && this.backgroundRuns.has(id)) return this.backgroundEnded(id, m.status, m.summary, m, taskStats(m.usage));
+        const call = id && this.items.get(id);
+        if (id && call) {
+          call.end = m.status;
+          call.stats = taskStats(m.usage) ?? call.stats;
+          return this.progress(id, { text: oneLine(`${m.status}: ${m.summary}`, 200) }, m);
+        }
         return this.native('system/task_notification', m);
+      }
       case 'thinking_tokens':
         // One per streamed thinking chunk (as many as the reasoning deltas): a durable native event
         // each would fill the log (LN-1 keeps every native). Summed on the turn, reported with its
@@ -1552,8 +1602,28 @@ export class ClaudeCodeSession implements HarnessSession {
     const block = isError && !this.declined.has(id) ? claudeToolBlock({ text: raw, isError, denialKind: rec.toolDenialKind ?? rec.tool_denial_kind, decision: rec.permissionDecision ?? rec.permission_decision }) : undefined;
     const status: ItemSummary['status'] = isError ? (this.declined.has(id) || (block && block.by !== 'sandbox') ? 'declined' : 'failed') : 'completed';
     this.declined.delete(id);
-    const execution = claudeExecution(name, structured, isError);
-    const detail = itemDetail(name, known?.input, structured, cwd, !isError) ?? claudeSubagentDetail(name, known?.input, structured, text, isError);
+    let execution = claudeExecution(name, structured, isError);
+    let detail = itemDetail(name, known?.input, structured, cwd, !isError) ?? claudeSubagentDetail(name, known?.input, structured, text, isError);
+    const taskId = known?.taskId;
+    const taskRun = known?.end ? notificationRun(known.end) : 'running';
+    if (!isError && known?.item.type === 'command' && known.background && taskId && /^[A-Za-z0-9_-]{1,128}$/.test(taskId)
+        && !execution?.jobId && execution?.exitCode === undefined) {
+      execution = { ...execution, jobId: taskId, background: true, run: taskRun };
+    }
+    if (execution?.background && known?.end && (!taskId || taskId === execution.jobId)) {
+      execution = { ...execution, run: taskRun, ...(known.stats?.durationMs !== undefined ? { durationMs: known.stats.durationMs } : {}) };
+    }
+    if (detail?.kind === 'subagent' && !isError && known) {
+      detail = {
+        ...detail,
+        ...(known.agentType && !detail.agentType ? { agentType: known.agentType } : {}),
+        ...(known.stats ? { stats: { ...known.stats, ...detail.stats } } : {}),
+        ...(known.background || detail.background ? {
+          background: true, run: taskRun,
+          ...(taskId && !detail.agentId && taskId.length <= 256 ? { agentId: taskId } : {}),
+        } : {}),
+      };
+    }
     const full = claudeFullSizes(name, known?.input, known?.item.inputSummary, { text, cut: p.truncated });
     const item: ItemSummary = {
       ...(known?.item ?? { itemId: id, type: 'tool', title: 'tool' }),
@@ -1564,8 +1634,13 @@ export class ClaudeCodeSession implements HarnessSession {
       ...(full ? { full } : {}),
     };
     this.subagentSteps.delete(id);
-    if ((execution?.background || (detail?.kind === 'subagent' && detail.background)) && !isError) {
-      this.backgroundRuns.set(id, { item, ...(known?.turnId ? { turnId: known.turnId } : {}) });
+    const child = detail?.kind === 'subagent' ? detail : undefined;
+    if ((execution?.run === 'running' || child?.run === 'running') && !isError) {
+      this.backgroundRuns.set(id, {
+        item, taskId: execution?.jobId ?? taskId ?? child?.agentId, stats: known?.stats,
+        ...(known?.parentItemId ? { parentItemId: known.parentItemId } : {}),
+        ...(known?.turnId ? { turnId: known.turnId } : {}),
+      });
       while (this.backgroundRuns.size > 256) this.backgroundRuns.delete(this.backgroundRuns.keys().next().value!);
     }
     const turnId = known?.turnId;
@@ -1611,11 +1686,30 @@ export class ClaudeCodeSession implements HarnessSession {
     this.persistHoldSnapshot();
   }
 
-  /** A background subagent's or workflow's run ended (`task_notification`): its call's item again, `run` ended, with the summary. */
-  private backgroundEnded(id: string, status: string, summary: string | undefined, m: SDKMessage): void {
+  /** A task-only notification must match exactly one earlier association in this SDK session. */
+  private taskCall(taskId: string, toolId?: string): string | undefined {
+    if (toolId) {
+      const known = this.items.get(toolId) ?? this.backgroundRuns.get(toolId);
+      return known && (!known.taskId || !taskId || known.taskId === taskId) ? toolId : undefined;
+    }
+    if (!taskId) return;
+    let found: string | undefined;
+    for (const calls of [this.items, this.backgroundRuns]) {
+      for (const [id, call] of calls) {
+        if (call.taskId !== taskId) continue;
+        if (found) return;
+        found = id;
+      }
+    }
+    return found;
+  }
+
+  /** End the existing launch item, retaining its parent and original turn even after a handoff. */
+  private backgroundEnded(id: string, status: string, summary: string | undefined, m: SDKMessage, usage?: TaskLink['stats']): void {
     const known = this.backgroundRuns.get(id)!;
     this.backgroundRuns.delete(id);
     const run = notificationRun(status);
+    const stats = usage ?? known.stats;
     const report = (summary ?? '').trim();
     const p = report ? preview(report, this.init.options.previewChars ?? 400) : undefined;
     const item: ItemSummary = {
@@ -1623,10 +1717,10 @@ export class ClaudeCodeSession implements HarnessSession {
       status: run === 'completed' ? 'completed' : 'failed',
       ...(p ? { result: { preview: p.preview, truncated: p.truncated, isError: run !== 'completed' } } : {}),
       ...(known.item.execution?.background
-        ? { execution: { ...known.item.execution, run } }
-        : { detail: { ...known.item.detail, kind: 'subagent', background: true, run, ...(report ? { report: clipText(report, REPORT_CLIP) } : {}) } as ItemSummary['detail'] }),
+        ? { execution: { ...known.item.execution, run, ...(stats?.durationMs !== undefined ? { durationMs: stats.durationMs } : {}) } }
+        : { detail: { ...known.item.detail, kind: 'subagent', background: true, run, ...(stats ? { stats } : {}), ...(report ? { report: clipText(report, REPORT_CLIP) } : {}) } as ItemSummary['detail'] }),
     };
-    this.emit({ t: 'item.completed', item }, { itemId: id, ...(known.turnId && known.turnId !== this.turn?.turnId ? { turnId: known.turnId } : {}), native: m });
+    this.emit({ t: 'item.completed', item }, { itemId: id, ...(known.parentItemId ? { parentItemId: known.parentItemId } : {}), ...(known.turnId && known.turnId !== this.turn?.turnId ? { turnId: known.turnId } : {}), native: m });
   }
 
   private progress(itemId: string, p: { text?: string; elapsedMs?: number; steps?: number }, m: SDKMessage): void {

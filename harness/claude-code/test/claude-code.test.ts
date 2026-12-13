@@ -361,6 +361,40 @@ describe('input writing', () => {
 });
 
 describe('event mapping', () => {
+  it('follows a tool moved into the background and a detached command by SDK task id', async () => {
+    const { s, q, it, give } = await setup();
+    give('t1', 'i1');
+    await s.startTurn('t1', [input('i1', 'run two checks')]);
+    await q.waitWritten(1);
+    q.push(
+      sdk.init(),
+      sdk.toolUse('agent', 'Agent', { description: 'scan repo' }),
+      sdk.system('task_started', { task_id: 'a', tool_use_id: 'agent', subagent_type: 'Explore', description: 'scan repo', is_backgrounded: false }),
+      sdk.system('task_updated', { task_id: 'a', patch: { is_backgrounded: true } }),
+      sdk.toolResult('agent', 'launched'),
+      sdk.toolUse('shell', 'Bash', { command: 'make check' }),
+      { ...sdk.toolResult('shell', 'running'), tool_use_result: { backgroundTaskId: 'cmd' } },
+      sdk.result({ uuids: [uuidOf(q, 0)], result: 'Waiting.' }),
+    );
+    const launch = bodies(await collectUntil(it, isTurnCompleted), 'item.completed').map(b => b.item);
+    expect(launch).toMatchObject([
+      { itemId: 'agent', detail: { agentType: 'Explore', agentId: 'a', background: true, run: 'running' } },
+      { itemId: 'shell', execution: { jobId: 'cmd', background: true, run: 'running' } },
+    ]);
+    const usage = { duration_ms: 4200, total_tokens: 300, tool_uses: 2 };
+    q.push(
+      sdk.system('task_notification', { tool_use_id: 'agent', task_id: 'cmd', status: 'failed', summary: 'unrelated' }),
+      sdk.system('task_notification', { task_id: 'a', status: 'completed', summary: 'Done', usage }),
+      sdk.system('task_notification', { task_id: 'a', status: 'failed', summary: 'duplicate' }),
+      sdk.system('task_updated', { task_id: 'cmd', patch: { status: 'killed' } }),
+    );
+    const ends = (await collectUntil(it, e => e.body.t === 'item.completed' && e.itemId === 'shell')).filter(e => e.body.t === 'item.completed');
+    expect(ends).toMatchObject([
+      { itemId: 'agent', turnId: 't1', body: { item: { detail: { run: 'completed', stats: { tokens: 300, toolUses: 2, durationMs: 4200 } } } } },
+      { itemId: 'shell', turnId: 't1', body: { item: { execution: { run: 'killed' } } } },
+    ]);
+  });
+
   it('maps a full turn and conforms #HC-1', async () => {
     const { s, q, it, give, conform } = await setup();
     give('t1', 'i1');
