@@ -91,6 +91,22 @@ describe('the rules (retentionVerdict) #SR-1', () => {
 });
 
 describe('the host archives by itself #SR-1', () => {
+  it('manual owner sessions survive both clocks, while dispatched work still ages out', async () => {
+    const { w, clock } = await world({ sessionRetention: { manualOwnerSessions: true } });
+    await session(w, 'owner-failed', 'please fail');
+    await session(w, 'owner-ended', 'ok');
+    await session(w, 'worker', 'ok');
+    w.gw.dispatches.record({ kind: 'session', by: { sessionKey: 'owner-ended' }, target: { sessionKey: 'worker' }, waiter: { session: 'owner-ended' } });
+    clock.at = Date.now() + 4 * DAY;
+    expect(await w.gw.sessionRetention.sweep()).toEqual({ deadAtStart: 0, ended: 1 });
+    expect(info(w, 'owner-failed')?.archivedAt).toBeUndefined();
+    expect(info(w, 'owner-ended')?.archivedAt).toBeUndefined();
+    expect(info(w, 'worker')?.archivedAt).toEqual(expect.any(Number));
+    const status = w.gw.hostStatusValue();
+    expect(status.sessionRetention).toMatchObject({ manualOwnerSessions: true, enabled: true });
+    expect(hostStatusLines(status).join('\n')).toContain('manual');
+  });
+
   it('dead at start: archived after the grace with why, its upstream told once, in items and explain; a second sweep does nothing #SR-1', async () => {
     const { w, clock } = await world();
     await session(w, 'dead', 'please fail');

@@ -13,7 +13,7 @@ export const AIO_SKILL_DESC_MAX_CHARS = 200;
 
 export const AIO_SKILL_TEXT = `---
 name: aio
-description: The aio CLI: find, tell or ask other sessions, be told, set a timer, keep rules for your session, write the owner. Use when work involves another agent.
+description: Use aio to reach other agents or the owner, set timers and manage session rules.
 ---
 
 # Reach agents and the owner with \`aio\`
@@ -28,8 +28,9 @@ description: The aio CLI: find, tell or ask other sessions, be told, set a timer
 - \`aio session read <session>\`: \`--search <text>\`, then \`--turn <n>\`.
 - Tells and asks come to you as input; \`aio listen hold on\`: keep them for \`aio listen --once --wait\`.
 - \`aio timer set <delay> <note>\`: wake later.
+- Keep manual owner chats open. Both retire modes end the agent.
 - \`aio retire <line> --done\`: nothing left; \`--park <what>\`: wait for owner/event. Open handoffs park unless --to session/role accepts.
-- \`aio role handover <label> --to <session> --handoff <pointer>\`: hand on and retire.
+- \`aio role handover <label> --to <session> --handoff <pointer>\`: transfer a role.
 - \`aio rules\`: your session's rules (list, add, remove, test).
 - \`aio machine down <m> --why <text>\`, then \`aio machine up <m>\`: maintenance.
 

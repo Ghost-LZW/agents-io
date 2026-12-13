@@ -311,7 +311,7 @@ local ends (as the local principal)
                                                                        successor must take it (its listener) within --timeout (2m), else
                                                                        it goes to the owner's inbox and the session stays open; no upstream: pass
                                                                        --handoff <path or repo:path@commit> (read here to see whether it is open)
-                                                                       or --park; nothing is deleted. The answer says retired or parked.
+                                                                       or --park. Manual owner conversations cannot retire themselves.
                                                                        --session: the owner retires (--done marks a parked one done) or parks a
                                                                        session by key; exit 0 retired, parked or handing off, 65
                                                                        handoff_required/children_running/unknown_recipient, 77 forbidden)
@@ -340,7 +340,7 @@ local ends (as the local principal)
                                                                         recently active takes it; with none a tell is held until one is given it.
                                                                         handover: the role moves to --to; the old holder's waits, listeners and
                                                                         queued items, and the sessions it dispatched, follow; --to is sent the
-                                                                        card; the old holder retires (archived, its tab closed). --from: which
+                                                                        card; manual owner conversations stay open, others retire. --from: which
                                                                         holder when several hold it. Owner or host; a holder hands over its
                                                                         own role from inside its session;
                                                                         65 not_found, archived, ambiguous, not_holder, invalid_frame; 69 older
@@ -2454,7 +2454,7 @@ async function roleHandoverCmd(a: CliArgs, label: string): Promise<number> {
 /** One line saying what `aio role handover` did. */
 export function roleHandoverLine(r: SessionRoleHandoverAnswer): string {
   const moved = `${r.moved.waits} waits, ${r.moved.listeners} listeners, ${r.moved.items} queued items${r.moved.children.length ? `; ${r.moved.children.join(', ')} now answer to ${r.to}` : ''}`;
-  const retired = r.retired ? `; ${r.retired.sessionKey} retired${r.retired.close?.state === 'pending' ? ' (its tab closes when its turn ends)' : ''}` : '';
+  const retired = r.retired ? `; ${r.retired.sessionKey} retired${r.retired.close?.state === 'pending' ? ' (its tab closes when its turn ends)' : ''}` : r.from !== undefined ? `; ${r.from} stays open` : '';
   return `role "${r.role}" ${r.from !== undefined ? `handed from ${r.from} ` : 'given '}to ${r.to} (${moved}); card sent (${r.notice.delivery})${retired}`;
 }
 

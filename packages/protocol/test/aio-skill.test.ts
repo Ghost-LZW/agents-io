@@ -64,6 +64,7 @@ describe('aio skill specification #SK-1', () => {
     // A machine taken down is put into maintenance first, and taken out after.
     expect(AIO_SKILL_TEXT).toContain('`aio machine down <m> --why <text>`, then `aio machine up <m>`: maintenance.');
     // PL-14: done or parked, said plainly; writing a handoff is not handing the work to someone.
+    expect(AIO_SKILL_TEXT).toContain('Keep manual owner chats open. Both retire modes end the agent.');
     expect(AIO_SKILL_TEXT).toContain('- `aio retire <line> --done`: nothing left; `--park <what>`: wait for owner/event. Open handoffs park unless --to session/role accepts.');
   });
 

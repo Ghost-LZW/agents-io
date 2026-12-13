@@ -506,7 +506,8 @@ const KernelFile = Type.Object(
      * with nothing queued, asked or waited on, `endedAfterDays` after its last event (default 3; a
      * quiet record only). 0 turns that rule off; `enabled: false` both. Never a session with a role,
      * the owner's, the local default or a backend's session, one a binding names, one a channel conversation feeds,
-     * or one `keep` lists. Archiving deletes nothing; `aio unarchive` or a message puts it back.
+     * or one `keep` lists. `manualOwnerSessions` keeps direct owner conversations open across sweeps,
+     * self-retirement (including parking) and role transfers. Explicit owner actions still work.
      */
     sessionRetention: Type.Optional(
       Type.Object(
@@ -514,6 +515,7 @@ const KernelFile = Type.Object(
           enabled: Type.Optional(Type.Boolean()),
           deadAfterMinutes: Type.Optional(Type.Number({ minimum: 0 })),
           endedAfterDays: Type.Optional(Type.Number({ minimum: 0 })),
+          manualOwnerSessions: Type.Optional(Type.Boolean()),
           keep: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
         },
         Closed,
@@ -1069,7 +1071,7 @@ export interface Config {
   /** Blob store directory (0700), per-blob limit, and what of it stays (`keepDays`, `keepBytes`; defaults in blob-retention.ts). */
   blobs: { dir: string; maxBytes: number; keepDays?: number; keepBytes?: number };
   /** What the host archives by itself (`sessionRetention`; defaults below): each duration in ms, 0 off; absent: the defaults. */
-  sessionRetention?: { deadAfterMs: number; endedAfterMs: number; keep: string[] };
+  sessionRetention?: { deadAfterMs: number; endedAfterMs: number; keep: string[]; manualOwnerSessions?: boolean };
   cwd: string;
   /** Named harness instances. */
   harnesses: Record<string, HarnessInstance>;
@@ -2835,11 +2837,12 @@ function fail(msg: string): never {
 }
 
 /** `sessionRetention` as the host runs it: each duration in ms (0: that rule off; `enabled: false`: both). */
-export function resolveSessionRetention(r: { enabled?: boolean; deadAfterMinutes?: number; endedAfterDays?: number; keep?: string[] } | undefined): NonNullable<Config['sessionRetention']> {
+export function resolveSessionRetention(r: { enabled?: boolean; deadAfterMinutes?: number; endedAfterDays?: number; keep?: string[]; manualOwnerSessions?: boolean } | undefined): NonNullable<Config['sessionRetention']> {
   const on = r?.enabled !== false;
   return {
     deadAfterMs: on ? Math.round((r?.deadAfterMinutes ?? DEFAULT_SESSION_DEAD_AFTER_MINUTES) * 60_000) : 0,
     endedAfterMs: on ? Math.round((r?.endedAfterDays ?? DEFAULT_SESSION_ENDED_AFTER_DAYS) * 86_400_000) : 0,
+    ...(r?.manualOwnerSessions ? { manualOwnerSessions: true } : {}),
     keep: [...new Set(r?.keep ?? [])],
   };
 }

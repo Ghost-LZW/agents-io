@@ -157,7 +157,8 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   --from <session>  only your own session
   a refusal by a rate (rate_limited, or loop_guard for the per-pair cap) exits 75 and says when to retry`,
   retire: `usage: aio retire <line…> [--done | --park "<what it waits for>" [--waits-on owner|event]] [--to <session|owner>] [--handoff <pointer>] [--timeout <dur>] [--json]
-  end your session's work in one of two ways; nothing is deleted:
+  manual owner conversations stay open (exit 77): report your result in the conversation.
+  Other sessions can end their work in one of two ways:
     done    nothing is left (or someone took the work over): your session is archived, its agent ended, its tab closed
     parked  work is left that waits on the owner (a purchase, a sign-in, a decision) or on an event: your agent is
             ended to free the machine, but the session stays in the owner's view as parked, with your line and what
@@ -239,7 +240,8 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   Only the owner sets or clears a role (aio role set / clear on the host, or from xm): from a session they are refused (exit 77).
   handover: hand a role you hold to the session that takes over from you, in one step: the role moves; your waits,
   listeners and queued items, and the sessions you dispatched, follow it; it is sent the role's card and
-  --handoff (where you wrote the handoff, e.g. handoffs:xm.md@e594b28); then you retire. Write the handoff first.
+  --handoff (where you wrote the handoff, e.g. handoffs:xm.md@e594b28). Manual owner conversations stay open.
+  Other holders retire. Write the handoff first.
   role:<label> is an address (aio tell role:<label> …): it always reaches the role's current holder`,
   notify: `usage: aio notify
   the owner's notices: not available to a session (refused, exit 77)`,
@@ -1962,7 +1964,7 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
           if (jsonOut) print(r);
           else
             process.stdout.write(
-              `role "${r.role}" handed to ${r.to} (${r.moved.waits} waits, ${r.moved.listeners} listeners, ${r.moved.items} queued items${r.moved.children.length ? `; ${r.moved.children.join(', ')} now answer to ${r.to}` : ''}); card sent (${r.notice.delivery}); you retire${r.retired?.close?.state === 'pending' ? ' when this turn ends' : ''}\n`,
+              `role "${r.role}" handed to ${r.to} (${r.moved.waits} waits, ${r.moved.listeners} listeners, ${r.moved.items} queued items${r.moved.children.length ? `; ${r.moved.children.join(', ')} now answer to ${r.to}` : ''}); card sent (${r.notice.delivery}); ${r.retired ? (r.retired.close?.state === 'pending' ? 'you retire when this turn ends' : 'you retire') : 'your session stays open'}\n`,
             );
           return 0;
         }

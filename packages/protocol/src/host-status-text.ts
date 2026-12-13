@@ -10,6 +10,7 @@ export function hostStatusLines(s: HostStatusAnswer, now = Date.now()): string[]
   const span = (ms: number) => (ms % 86_400_000 === 0 ? `${ms / 86_400_000}d` : ms % 3_600_000 === 0 ? `${ms / 3_600_000}h` : ms % 60_000 === 0 ? `${ms / 60_000}m` : `${Math.round(ms / 1000)}s`);
   const lines = [
     `session retention: ${r.enabled ? 'on' : 'off'}`,
+    ...(r.manualOwnerSessions ? ['  direct owner conversations: manual close only (no self-retirement, parking, automatic role retirement or sweep)'] : []),
     `  dead at start: ${r.deadAfterMs !== undefined ? `archived ${span(r.deadAfterMs)} after its last event (its upstream is told)` : 'off'}`,
     `  ended: ${r.endedAfterMs !== undefined ? `archived ${span(r.endedAfterMs)} after its last event (a quiet record)` : 'off'}`,
     `  never: a role, a running harness, an open request, queued input, a waiter, the owner's or a configured session, a channel's${r.keep.length ? `, ${r.keep.join(', ')}` : ''}`,

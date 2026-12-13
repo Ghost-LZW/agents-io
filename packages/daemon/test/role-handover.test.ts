@@ -129,6 +129,19 @@ describe('a role is an address (session.role.address) #SI-12', () => {
 });
 
 describe('aio role handover (session.role.handover) #SI-12', () => {
+  it('manual owner sessions transfer the role but keep the original conversation', async () => {
+    const w = await daemon({ raw: { sessionRetention: { manualOwnerSessions: true } }, script });
+    const owner = await w.client();
+    for (const sessionKey of ['s:first', 's:next']) await owner.createSession({ sessionKey });
+    await owner.setSessionRole('s:first', 'project lead');
+    const old = await connectSession(w, 's:first');
+    const moved = await old.roleHandover({ role: 'project lead', to: 's:next' });
+    expect(moved.retired).toBeUndefined();
+    expect(w.gw.roleHolder('project lead')).toBe('s:next');
+    expect(w.gw.index.archivedAt('s:first')).toBeUndefined();
+    expect(items(w, 's:next').some((i) => i.body?.includes('(retired)'))).toBe(false);
+  });
+
   it('resolves a role on creation and reassignment, rejects cycles and follows handover #SI-12', async () => {
     const world = await daemon({ script });
     const owner = await world.client();

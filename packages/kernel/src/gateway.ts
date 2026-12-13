@@ -9489,8 +9489,15 @@ ${a.summary}` }],
   }
 
   /** SR-1: the limits in force now (the config's `sessionRetention`, else the defaults). */
-  private retentionConfig(): { deadAfterMs: number; endedAfterMs: number; keep: string[] } {
+  private retentionConfig(): NonNullable<Config['sessionRetention']> {
     return this.o.config.sessionRetention ?? resolveSessionRetention(undefined);
+  }
+
+  /** A waiter or a notice route can change without turning an owner's conversation into a worker. */
+  private manualOwnerSession(key: string): boolean {
+    if (!this.o.config.sessionRetention?.manualOwnerSessions) return false;
+    const up = this.resolveDirectUpstream(key, { ownership: true, ignoreCallerWaiting: true });
+    return up.kind === 'owner' && up.basis === 'starter';
   }
 
   private retentionLimits(): RetentionLimits {
@@ -9597,7 +9604,7 @@ ${a.summary}` }],
       } catch {
         running = undefined;
       }
-      if (running !== false) continue;
+      if (running !== false || this.manualOwnerSession(key)) continue;
       const log = this.retentionLog(key);
       if (log.completedOk > 0) this.retentionCompleted.add(key);
       const facts: RetentionFacts = {
@@ -9680,6 +9687,7 @@ ${a.summary}` }],
     return {
       sessionRetention: {
         enabled: c.deadAfterMs > 0 || c.endedAfterMs > 0,
+        ...(c.manualOwnerSessions ? { manualOwnerSessions: true } : {}),
         ...(c.deadAfterMs > 0 ? { deadAfterMs: c.deadAfterMs } : {}),
         ...(c.endedAfterMs > 0 ? { endedAfterMs: c.endedAfterMs } : {}),
         keep: [...c.keep],
@@ -10052,7 +10060,7 @@ ${a.summary}` }],
       `role: ${role}`,
       `scope: ${card.scope ?? '(none given: ask the owner what this role leads)'}`,
       `handoff: ${handoff ?? '(none given)'}`,
-      ...(o.from !== undefined ? [`handed over by: ${o.from} (retired)`] : []),
+      ...(o.from !== undefined ? [`handed over by: ${o.from}`] : []),
       ...(o.children?.length ? [`sessions now answering to you: ${o.children.join(', ')}`] : []),
       ...(o.changed ? [] : ['If a lead skill is installed where you run (a skill named lead), read it now: it says how a lead works, keeps its state in files and hands over.', `Messages to role:${role} reach you while you hold it; hand it on with: aio role handover "${role}" --to <session key> --handoff <pointer>`]),
     ].join('\n');
@@ -10321,10 +10329,10 @@ ${a.summary}` }],
     let retired = false;
     if (role !== undefined) {
       const latest = currentHandoff(this.roleCard(role)?.handoff);
-      const h = await this.handoverRole({ role, to, from: old, ...(latest ? { handoff: latest } : {}), line: `continued on a new session (${to})` } as SessionRoleHandoverRequest, { origin });
+      const h = await this.handoverRole({ role, to, from: old, ...(latest ? { handoff: latest } : {}), line: `continued on a new session (${to})` } as SessionRoleHandoverRequest, { origin, retirePrevious: args.retire === true });
       if (!h.ok) return h;
       handedOver = true;
-      retired = true;
+      retired = (h.value as SessionRoleHandoverAnswer).retired !== undefined;
     }
     this.records.setFlag(`${CONTINUES_FLAG}${to}`, old);
     if (!handedOver) {
@@ -10358,10 +10366,10 @@ ${a.summary}` }],
    * the role, for itself (`caller.self`); anyone else is refused `forbidden`. In order: the role moves (`session.role`
    * on both); the old holder's active waits (it the waiter) wait for `to`; its listeners and pending items, and what
    * was held for the role, go to `to`; the sessions it dispatched follow it (`resolveSessionUpstream` follows the
-   * handover); `to` is told once that it holds the role and where the handoff is; then the old holder retires (put
-   * away, its tab closed, as `aio retire`). With no live holder (owner or host only) the role is only given.
+   * handover); `to` is told once that it holds the role and where the handoff is. The old holder normally retires.
+   * A manual owner session stays open unless the owner explicitly requested retirement on continue.
    */
-  async handoverRole(args: SessionRoleHandoverRequest, caller: { origin: Origin; self?: string }): Promise<Outcome> {
+  async handoverRole(args: SessionRoleHandoverRequest, caller: { origin: Origin; self?: string; retirePrevious?: boolean }): Promise<Outcome> {
     if (this.stopped) return fail('stopped', 'daemon is stopping');
     const c = cleanRole(typeof args.role === 'string' ? args.role : '');
     if (!c.ok) return refusal('invalid_frame', c.message, c.detail);
@@ -10402,6 +10410,7 @@ ${a.summary}` }],
         return refusal('forbidden', `${to} is not a session of the owner's (a shared, guest or isolated conversation): only the owner gives it a role`, { reason: 'not_owner_session', sessionKey: to, role });
     }
     if (from !== undefined && this.retiring.has(from)) return refusal('already_retiring', `${from} is already handing off to ${this.retiring.get(from)!.to}`, { sessionKey: from });
+    const retirePrevious = from !== undefined && ((caller.self === undefined && caller.retirePrevious === true) || !this.manualOwnerSession(from));
     const pointer = args.handoff !== undefined ? cleanOneLine(args.handoff, 512) || undefined : undefined;
     const given = args.line !== undefined ? cleanOneLine(args.line, Number.MAX_SAFE_INTEGER) : '';
     if (given.length > LISTEN_LIMITS.letterLineMaxChars)
@@ -10462,9 +10471,9 @@ ${a.summary}` }],
     }
     const notice: SessionRoleHandoverAnswer['notice'] = sent ?? { delivery: 'unknown_recipient' };
 
-    // 6. The old holder retires.
+    // 6. A role can move without ending the conversation that held it.
     let retired: SessionRoleHandoverAnswer['retired'];
-    if (from !== undefined) {
+    if (from !== undefined && retirePrevious) {
       const r = await this.retireNow(from, caller.self !== undefined ? { origin: caller.origin, self: from } : { origin: caller.origin });
       retired = { sessionKey: from, ...r };
     }
@@ -10998,6 +11007,8 @@ ${a.summary}` }],
       return refusal('forbidden', `session ${caller.self} may retire only itself, not ${args.sessionKey}`, { sessionKey: args.sessionKey });
     if (key.startsWith('run:')) return refusal('unsupported', `${key} is a task run's session; a run ends by itself`, { sessionKey: key });
     if (!this.isOurSession(key) || !this.sessionExists(key)) return refusal('not_found', `no session ${key}`, { sessionKey: key });
+    if (caller.self !== undefined && this.manualOwnerSession(key))
+      return refusal('forbidden', 'This conversation stays open until the owner closes it. Report the result here. No handoff was sent and nothing was parked or archived.', { reason: 'manual_owner_session', sessionKey: key });
     if (caller.self === undefined) {
       const owners = this.ownerPrincipals();
       const principal = caller.origin.principal?.id;
@@ -12048,11 +12059,11 @@ ${a.summary}` }],
   }
 
   /** `resolveSessionUpstream` before a handover is followed: who waits on it, its parent, who dispatched it, who started it. */
-  private resolveDirectUpstream(sessionKey: string, opts?: { ignoreCallerWaiting?: boolean; liveOnly?: boolean; listing?: { observedChildIds: ReadonlySet<string> } }): IoNoticeUpstream {
+  private resolveDirectUpstream(sessionKey: string, opts?: { ignoreCallerWaiting?: boolean; liveOnly?: boolean; ownership?: boolean; listing?: { observedChildIds: ReadonlySet<string> } }): IoNoticeUpstream {
     const owners = new Set(this.ownerPrincipals());
 
     // 1. Active waits
-    const activeWaits = this.waits.dispatcher.registry.list({ child: sessionKey, state: 'active' });
+    const activeWaits = opts?.ownership ? [] : this.waits.dispatcher.registry.list({ child: sessionKey, state: 'active' });
     for (const w of activeWaits) {
       if ('session' in w.waiter && w.waiter.session !== sessionKey) {
         return { kind: 'agent', sessionKey: w.waiter.session, basis: 'wait' };
@@ -12079,7 +12090,7 @@ ${a.summary}` }],
       return { kind: 'none', reason: 'untracked_parent' };
     }
 
-    const assigned = this.records.flag(`${UPSTREAM_FLAG}${sessionKey}`);
+    const assigned = opts?.ownership ? undefined : this.records.flag(`${UPSTREAM_FLAG}${sessionKey}`);
     if (assigned === 'owner') return { kind: 'owner', basis: 'starter' };
     if (assigned?.startsWith('session:')) return { kind: 'agent', sessionKey: assigned.slice(8), basis: 'dispatch' };
 

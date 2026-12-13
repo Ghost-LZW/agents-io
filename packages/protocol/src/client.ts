@@ -695,7 +695,7 @@ export const ClientFrame = Type.Union([
    * Hand the owner's role `role` from the session holding it to `to` in one step (feature `session.role.handover`,
    * docs/HOSTS.md §4.32b; INVARIANTS SI-12): the role moves to `to`; the old holder's live waits, listeners, queued
    * items and the upstream of the sessions it dispatched follow to `to`; `to` gets one notice saying it holds the role
-   * and where the handoff is (`handoff`); then the old holder retires (put away, its tab closed). Who may: the owner, a
+   * and where the handoff is (`handoff`). Manual owner sessions stay open, other holders retire. Who may: the owner, a
    * host, or the session holding the role, for its own role. Value: `SessionRoleHandoverAnswer`.
    */
   Type.Object({ v: V, type: Type.Literal('session.role.handover'), id: Type.String(), ...SessionRoleHandoverFields, opId: Type.Optional(OpId) }),
@@ -1669,6 +1669,8 @@ export type MachinesAnswer = Static<typeof MachinesAnswer>;
 export const SessionRetentionStatus = Type.Object(
   {
     enabled: Type.Boolean(),
+    /** Direct owner conversations stay open until an explicit owner or host action. */
+    manualOwnerSessions: Type.Optional(Type.Boolean()),
     deadAfterMs: Type.Optional(Type.Number()),
     endedAfterMs: Type.Optional(Type.Number()),
     keep: Type.Array(Type.String()),

@@ -4,6 +4,17 @@ Status: built (INVARIANTS PL-13, PL-14). Owner's rule, 2026-12-11: a session ret
 done, wrapped up or handed off; never for being quiet (PL-9: `pane.closeIdleMs` and
 `pane.maxOpenTabs` are off by default).
 
+## Manual owner conversations
+
+Set `sessionRetention.manualOwnerSessions` to `true` on the host to leave direct owner conversations open until
+the owner or host explicitly acts. Check the setting with `aio status`. By default existing behavior is unchanged.
+Both automatic archive windows skip those conversations. A session's own `retire` (including `--park` or
+`--to`) returns `forbidden` with reason `manual_owner_session` before any letter, queue entry or close.
+Writing a handoff is sufficient. A role transfer moves the work and leaves the old conversation open.
+An explicit owner retirement, archive, close or continuation with `retire: true` still works.
+Dispatches and harness children retain their own lifecycle. A temporary waiter or notice route does not
+change who started the conversation.
+
 ## What it is
 
 One command an agent runs when it is finished, from inside its own session (the host's socket or an

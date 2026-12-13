@@ -27,6 +27,32 @@ async function archived(owner: LocalClient): Promise<string[]> {
 }
 
 describe('aio retire: a session retires only when its work is done or handed off (decision 2026-12-11)', () => {
+  it('manual owner sessions stay open before any letter, transfer, park or deferred close, even with a waiter', async () => {
+    const w = await daemon({ raw: { ...inboxRules, sessionRetention: { manualOwnerSessions: true } } });
+    const owner = await w.client();
+    for (const sessionKey of ['s:chat', 's:listener']) await owner.createSession({ sessionKey });
+    const chat = await connectSession(w, 's:chat');
+    const listener = await connectSession(w, 's:listener');
+    const before = await owner.noticesRead({});
+    const manual = { code: 'forbidden', detail: { reason: 'manual_owner_session' } };
+    await expect(chat.retire({ line: 'complete', handoff: 'repo:done.md@abcdef', handoffState: { state: 'closed' } })).rejects.toMatchObject(manual);
+    await expect(chat.retire({ line: 'pending', handoff: 'repo:open.md', handoffState: { state: 'open' } })).rejects.toMatchObject(manual);
+    await expect(chat.retire({ line: 'wait', park: 'later', waitsOn: 'event' })).rejects.toMatchObject(manual);
+    const wait = await listener.waitAdd({ child: { sessionKey: 's:chat' }, waiter: { session: 's:listener' }, events: ['finished'], until: 'end' });
+    await expect(chat.retire({ line: 'complete', to: 's:listener', done: true })).rejects.toMatchObject(manual);
+    await listener.waitRemove(wait.id);
+    expect((await owner.noticesRead({})).notices).toEqual(before.notices);
+    expect(w.gw.listen.manager.pendingCount('s:listener')).toBe(0);
+    expect((await listed(owner, 's:chat'))?.parked).toBeUndefined();
+    expect(await archived(owner)).toEqual([]);
+    await owner.createSession({ sessionKey: 's:worker' });
+    w.gw.dispatches.record({ kind: 'session', by: { sessionKey: 's:listener' }, target: { sessionKey: 's:worker' }, waiter: { session: 's:listener' } });
+    const worker = await connectSession(w, 's:worker');
+    expect((await worker.retire({ line: 'worker complete', done: true, to: 'owner' })).state).toBe('retired');
+    expect((await owner.retire({ sessionKey: 's:chat', line: 'close by key', done: true })).state).toBe('retired');
+    expect((await archived(owner)).sort()).toEqual(['s:chat', 's:worker']);
+  });
+
   it('hands off to the upstream owner as an inbox letter, then archives; refuses what it must and says why #PL-13', async () => {
     const w = await daemon({ raw: inboxRules });
     const owner = await w.client();

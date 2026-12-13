@@ -363,6 +363,18 @@ describe('executor reach-cli help (an agent finds every option)', () => {
   });
 });
 
+it('reports that a manual owner session stays open after transferring its role', async () => {
+  const sock = reachSocketPathFor(makeTmpDir());
+  await startReachStub(sock, (type) => {
+    if (type === 'session.role.handover') return { ok: true, value: { role: 'lead', from: 's:a', to: 's:b', moved: { waits: 0, listeners: 0, items: 0, children: [] }, notice: { delivery: 'delivered' } } };
+    return { ok: true, value: { session: 's:a', scope: 'session', isolated: false } };
+  });
+  const res = await runReach(['role', 'handover', 'lead', '--to', 's:b'], { AIO_SOCKET: sock, AIO_SESSION_PASS: 'aios_h_tok' });
+  expect(res.code, res.err).toBe(0);
+  expect(res.out).toContain('your session stays open');
+  expect(res.out).not.toContain('you retire');
+});
+
 it('retire reads the handoff on the executor and reports the parked outcome #PL-14', async () => {
   const dir = makeTmpDir();
   const file = join(dir, 'release.md');

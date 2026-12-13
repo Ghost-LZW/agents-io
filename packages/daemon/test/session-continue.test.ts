@@ -33,6 +33,16 @@ afterEach(async () => {
 });
 
 describe('session.continue', () => {
+  it.each([false, true])('manual owner sessions keep the old role holder unless explicitly retired (%s)', async (retire) => {
+    const w = await daemon({ raw: { ...raw(), sessionRetention: { manualOwnerSessions: true } }, script });
+    const owner = await w.client();
+    await owner.createSession({ sessionKey: 's:old' });
+    await owner.setSessionRole('s:old', 'project lead');
+    const r = await w.gw.continueSession({ sessionKey: 's:old', opId: 'handoff', ...(retire ? { retire: true } : {}) }, ownerOf(w));
+    expect(r).toMatchObject({ ok: true, value: { handedOver: true, retired: retire } });
+    expect(w.gw.index.archivedAt('s:old') !== undefined).toBe(retire);
+  });
+
   it.each(['failed', 'timeout'])('leaves the source, role card and children alone when starting the brief: %s #SI-12', async (failure) => {
     const entered = Promise.withResolvers<void>();
     const w = await daemon({ raw: raw(), script: async (turn) => {
