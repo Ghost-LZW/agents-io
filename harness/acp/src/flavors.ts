@@ -1,3 +1,4 @@
+import { extraFlavors } from './dialects.js';
 import type { RequestQuestion } from '@agents-io/protocol';
 import { elicitationDefaultAnswer } from './map.js';
 
@@ -154,7 +155,7 @@ export const agyFlavor: AcpFlavor = {
 };
 
 /** The flavors this package knows, by name (an instance's `flavor`). */
-export const ACP_FLAVORS: Readonly<Record<string, AcpFlavor>> = { generic: genericFlavor, claude: claudeFlavor, agy: agyFlavor };
+export const ACP_FLAVORS: Readonly<Record<string, AcpFlavor>> = { generic: genericFlavor, claude: claudeFlavor, agy: agyFlavor, ...extraFlavors };
 
 /** `f`'s hooks over `generic`'s. */
 export function withDefaults(f: AcpFlavor): Required<Omit<AcpFlavor, 'matches' | 'displayName'>> & Pick<AcpFlavor, 'matches' | 'displayName'> {

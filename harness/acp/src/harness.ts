@@ -14,6 +14,8 @@ import {
   type SessionNotification,
 } from '@agentclientprotocol/sdk';
 import { ACP_FLAVORS, flavorFor, withDefaults, type AcpCommand, type AcpFlavor } from './flavors.js';
+import { extensionCapabilities, obj, str } from './dialects.js';
+import { cancelled } from './questions.js';
 import { recordStream, type AcpTranscriptTap } from './record.js';
 import { AcpSession, type AcpLink, type AcpPrompt } from './session.js';
 
@@ -228,7 +230,7 @@ export class AcpHarness implements HarnessAdapter {
   private readonly log: AcpLog;
   private readonly requestTimeoutMs: number;
   /** What sessions showed: the session modes the agent offers, the commands it advertises. */
-  private seen: { modes?: readonly string[]; commands?: readonly AcpCommand[] } = {};
+  private seen: { effort?: boolean; modes?: readonly string[]; commands?: readonly AcpCommand[] } = {};
   private flavorPicked: AcpFlavor | undefined;
   private agentInfo: InitializeResponse['agentInfo'];
 
@@ -344,6 +346,36 @@ export class AcpHarness implements HarnessAdapter {
         return s ? s.elicitation(params, signal) : { action: 'decline' };
       })
       .onNotification('elicitation/complete', identity, () => undefined);
+    for (const method of ['opencode/session/child_update', 'antigravity/session/child_update',
+      'x.ai/session_notification', 'x.ai/session/update', 'x.ai/task_backgrounded', 'x.ai/task_completed']) {
+      for (const name of [method, '_' + method]) {
+        if (name === 'antigravity/session/child_update') continue; // registered above
+        app.onNotification(name, identity, ({ params }: { params: unknown }) => {
+          const data = obj(params);
+          if (!data) return;
+          if (method.endsWith('/child_update')) {
+            if (typeof data.rootSessionId === 'string') sessions.get(data.rootSessionId)?.childUpdate(data);
+          } else if (this.flavor.name === 'grok' && typeof data.sessionId === 'string') {
+            sessions.get(data.sessionId)?.update(data as unknown as SessionNotification);
+          }
+        });
+      }
+    }
+    for (const method of ['cursor/ask_question', 'cursor/create_plan', 'cursor/update_todos', 'cursor/task', 'cursor/generate_image',
+      'x.ai/ask_user_question', 'x.ai/mcp/elicit', 'x.ai/exit_plan_mode']) {
+      for (const name of [method, '_' + method]) {
+        app.onRequest(name, identity, ({ params, signal }: { params: unknown; signal: AbortSignal }) => {
+          const provider = method.startsWith('cursor/') ? 'cursor' : 'grok';
+          const data = obj(params);
+          if (this.flavor.name !== provider || !data) return cancelled(provider);
+          const sid = str(data.sessionId);
+          // Cursor versions that omit sessionId can be routed only when exactly one prompt is live.
+          const candidates = sid || provider !== 'cursor' ? [] : [...sessions.values()].filter(s => s.prompting);
+          const s = sid ? sessions.get(sid) : candidates.length === 1 ? candidates[0] : undefined;
+          return s ? s.extension(method, data, signal) : cancelled(provider);
+        });
+      }
+    }
     const conn = app.connect(stream);
     const proc: Proc = { child, conn, init: undefined as unknown as InitializeResponse, sessions, early, running, gone: false, closed, stderr };
     void closed.then((why) => {
@@ -365,8 +397,12 @@ export class AcpHarness implements HarnessAdapter {
     };
     try {
       const elicitation = this.o.elicitation !== false;
+      const expected = this.o.flavor === undefined
+        ? [this.o.command, this.o.id, ...(this.o.args ?? []).filter(x => !x.startsWith('-'))].map(name =>
+          flavorFor({ name: name?.replace(/@[0-9][^/]*$/, '') }).name).find(name => name !== 'generic')
+        : this.flavor.name;
       const init = await within(
-        conn.agent.request<InitializeResponse>('initialize', { protocolVersion: PROTOCOL_VERSION, clientCapabilities: elicitation ? { elicitation: { form: {}, url: {} } } : {}, clientInfo: CLIENT_INFO }),
+        conn.agent.request<InitializeResponse>('initialize', { protocolVersion: PROTOCOL_VERSION, clientCapabilities: { ...extensionCapabilities(expected ?? 'generic'), ...(elicitation ? { elicitation: { form: {}, url: {} } } : {}) }, clientInfo: CLIENT_INFO }),
         this.requestTimeoutMs,
         'initialize',
       );
@@ -407,8 +443,7 @@ export class AcpHarness implements HarnessAdapter {
         // Each turn's `run.model` goes to the agent's model config option (`session/set_config_option`, `applyModel`).
         switchModelMidSession: true,
         switchProfileMidSession: true,
-        // An ACP agent has no effort setting this adapter passes on.
-        switchEffortMidSession: false,
+        switchEffortMidSession: this.seen.effort === true,
       },
     };
   }

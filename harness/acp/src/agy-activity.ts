@@ -7,14 +7,14 @@ type Run = 'running' | 'completed' | 'killed' | 'failed';
 type Detail = Extract<NonNullable<ItemSummary['detail']>, { kind: 'subagent' }>;
 type Child = {
   itemId: string; turnId?: string; label: string; run: Run; at: number; tokens?: number;
-  tools: Map<string, string>; uses: number; error?: string;
+  tools: Map<string, string>; uses: number; error?: string; output?: string; parentId?: string;
 };
-type Sink = (body: Body, itemId: string, turnId?: string) => void;
+type Sink = (body: Body, itemId: string, turnId?: string, parentItemId?: string) => void;
 
 /** agy sends a separate, root-addressed stream for local agents and swarm members.
  * It also mirrors child tool calls under the root using childId:callId. Neither a child
  * message nor its usage belongs to the parent's answer. */
-export class AgyActivity {
+export class ChildActivity {
   private readonly children = new Map<string, Child>();
   private readonly launches = new Map<string, { itemId: string; turnId: string; detail: Detail }>();
   constructor(private readonly sink: Sink) {}
@@ -24,7 +24,7 @@ export class AgyActivity {
     this.launches.clear();
   }
 
-  report(root: string, raw: unknown, turnId?: string): void {
+  report(root: string, raw: unknown, turnId?: string, provider = 'agy'): void {
     const data = record(raw);
     if (!data || data.rootSessionId !== root || record(data._meta)?.isReplay === true) return;
     const agent = id(data.childSessionId);
@@ -33,20 +33,28 @@ export class AgyActivity {
     const launch = this.launches.get(agent);
     if (data.type === 'update') {
       const u = record(data.update);
-      if (prev && u) this.tool(prev, u);
+      if (prev?.run === 'running' && u) {
+        const content = record(u.content);
+        if (u.sessionUpdate === 'agent_message_chunk' && content?.type === 'text' && typeof content.text === 'string') {
+          prev.output = ((prev.output ?? '') + content.text).slice(-32_000);
+        } else this.tool(prev, u);
+      }
       return;
     }
     if (data.type !== 'status') return;
-    const run = state(data.state);
+    const run = state(data.state ?? data.status);
     if (!run || (!prev && !launch && run !== 'running')) return;
     const resumed = !prev || (prev.run !== 'running' && run === 'running');
     const child: Child = resumed
-      ? { itemId: launch?.itemId ?? prev?.itemId ?? 'agy-child-' + agent, turnId: turnId ?? launch?.turnId,
+      ? { itemId: launch?.itemId ?? prev?.itemId ?? provider + '-child-' + agent, turnId: turnId ?? launch?.turnId,
           label: prev?.label ?? launch?.detail.description ?? '', run, at: Date.now(), tools: new Map(), uses: 0 }
       : prev;
-    const label = word(data.label) || child.label;
+    const label = word(data.label ?? data.title) || child.label;
+    if (typeof data.output === 'string') child.output = data.output.slice(-32_000);
+    const parent = id(data.parentSessionId);
+    if (parent && parent !== root && parent !== agent) child.parentId = parent;
     const tokens = typeof data.tokens === 'number' && Number.isSafeInteger(data.tokens) && data.tokens >= 0 ? data.tokens : child.tokens;
-    const error = run === 'failed' ? word(data.error) : undefined;
+    const error = run === 'failed' ? word(record(data.error)?.message ?? data.error) : undefined;
     if (!resumed && run === child.run && label === child.label && tokens === child.tokens && error === child.error) return;
     if (!resumed && child.run !== 'running' && child.run !== run) return;
     Object.assign(child, { label, run, tokens, error });
@@ -72,7 +80,7 @@ export class AgyActivity {
   /** Bind a launch result to its reported child by identity, never by order or title. */
   attach(detail: Detail, output: unknown, itemId: string, turnId: string): Detail {
     const obj = record(output);
-    const agent = id(obj?.childSessionId ?? obj?.conversationId ?? obj?.conversation_id ?? obj?.agentId);
+    const agent = id(obj?.childSessionId ?? obj?.conversationId ?? obj?.conversation_id ?? obj?.agentId ?? obj?.subagent_id ?? record(obj?.metadata)?.sessionId ?? record(obj?.metadata)?.sessionID);
     if (!agent) return detail;
     const child = this.children.get(agent);
     if (child) child.itemId = itemId;
@@ -104,6 +112,10 @@ export class AgyActivity {
       if (!old) child.uses++;
       child.tools.set(key, text);
     }
+    const itemId = (child.itemId + ':' + key).slice(0, 512);
+    const item: ItemSummary = { itemId, type: u.kind === 'execute' ? 'command' : 'tool', title: text,
+      status: ended ? (u.status === 'failed' ? 'failed' : 'completed') : 'running' };
+    if (!old || ended) this.sink({ t: ended ? 'item.completed' : 'item.started', item }, itemId, child.turnId, child.itemId);
     this.sink({
       t: 'item.progress', itemId: child.itemId, text, elapsedMs: Math.max(0, Date.now() - child.at), steps: child.uses,
     }, child.itemId, child.turnId);
@@ -113,7 +125,7 @@ export class AgyActivity {
     const stats = { toolUses: child.uses, ...(child.tokens !== undefined ? { tokens: child.tokens } : {}),
       ...(child.run === 'running' ? {} : { durationMs: Math.max(0, Date.now() - child.at) }) };
     return { ...this.launches.get(agentId)?.detail, kind: 'subagent', agentId, background: true, run: child.run, stats,
-      ...(child.label ? { description: child.label } : {}), ...(child.error ? { report: { text: child.error } } : {}) };
+      ...(child.label ? { description: child.label } : {}), ...(child.error || child.output ? { report: { text: child.error || child.output! } } : {}) };
   }
 
   private publish(agent: string, child: Child): void {
@@ -122,16 +134,16 @@ export class AgyActivity {
       status: child.run === 'failed' || child.run === 'killed' ? 'failed' : 'completed',
       detail: this.detail(agent, child),
     };
-    this.sink({ t: 'item.completed', item }, item.itemId, child.turnId);
+    this.sink({ t: 'item.completed', item }, item.itemId, child.turnId, child.parentId ? this.children.get(child.parentId)?.itemId : undefined);
   }
 }
 
 function state(v: unknown): Run | undefined {
   switch (v) {
-    case 'working': return 'running';
-    case 'idle': case 'completed': return 'completed';
-    case 'stopped': return 'killed';
-    case 'failed': return 'failed';
+    case 'created': case 'pending': case 'running': case 'working': return 'running';
+    case 'idle': case 'success': case 'completed': return 'completed';
+    case 'cancelled': case 'killed': case 'interrupted': case 'stopped': return 'killed';
+    case 'error': case 'failed': return 'failed';
     default: return;
   }
 }

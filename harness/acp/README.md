@@ -24,7 +24,7 @@ It only starts the command you configure; it never installs an agent from the AC
 | `env`, `cwd` | The agent process's environment (over the daemon's) and working directory (also its sessions' unless an agent or launch gives another). |
 | `profiles` | Profile name → `{ "mode": "<session mode id>" }`: the session mode (`session/set_mode`) a turn of that profile runs in, set before its prompt whenever it differs. Without `mode`, `bypass` runs in the mode the session opened in, and every other profile (the built-in `restricted`: guests, admitted strangers, peers, tasks) in the agent's mode that asks before it acts, as Claude Code's `default` and Codex's `on-request` do: the flavor's `restrictedMode`, generic `default` when the agent offers it (Claude Code's ACP agent opens in `auto`, where it decides by itself; its `default` asks). An agent offering modes none of which the flavor knows to ask does not start such a turn, saying so, until the profile's `mode` is configured; an agent with no session modes runs as it is. Nothing else is allowed in an acp profile (a config error). A mode the agent does not offer fails the turn's start. |
 | `mcp` | How the host's MCP endpoint (agents-io's tools) reaches the agent: `http` (an `http` MCP server, the bearer token in its `Authorization` header; the agent must advertise `mcpCapabilities.http`) or `stdio-bridge` (a stdio MCP server, `bin/mcp-stdio-bridge.mjs` of this package run with node, which forwards each message to the endpoint; the URL and token go in its environment, never on a command line; every ACP agent takes stdio). Default: `http` when the agent advertises it, else `stdio-bridge`. |
-| `flavor` | The agent's quirks by name (`generic`, `claude`); default: picked by the agent's `initialize` answer (`agentInfo.name`), else `generic`. |
+| `flavor` | The agent's dialect by name (see Flavors below); default: picked by the agent's `initialize` answer (`agentInfo.name`), else `generic`. |
 | `planMode` | The session mode Plan mode selects. Declares Plan mode at once (otherwise only once a session showed the flavor's plan mode, `plan`, among its modes). |
 | `compact` | The command that compacts a session's context (default: `/compact` once the agent advertises a `compact` command). |
 | `displayName` | The name in chat replies (default: the flavor's, else the instance's). |
@@ -34,13 +34,13 @@ It only starts the command you configure; it never installs an agent from the AC
 ## What comes from the agent
 
 `probe` starts the agent and sends `initialize` (protocol version 1, client info `agents-io`). The
-client capabilities offered are **form elicitation only**: no `fs`, no `terminal`. The agent reads,
+client offers form and URL elicitation, and provider extensions for supported launches. It advertises no `fs` or `terminal`. The agent reads,
 writes and runs things itself, under its own permissions, and asks (`session/request_permission`)
 when it decides to. An agent answering another protocol version is refused, clearly (HC-1).
 
 | `HarnessCaps` / declaration | From |
 |---|---|
-| `steer: 'none'` | ACP has no prompt while a prompt runs: an input during a turn waits in the lane's queue for the next one. |
+| `steer` | Antigravity accepts another prompt during the turn. Other dialects queue inputs until their current prompt ends. |
 | `interrupt` | `session/cancel` (every request the agent waits on is answered cancelled first, as the protocol asks; the turn ends when the prompt answers `cancelled`, or after 15 s anyway, as interrupted, `cancel_timeout`). A prompt the agent goes on with after that keeps the session: ACP updates carry no turn id, so what it streams is `native` (in no turn) and the next turn's `session/prompt` waits for it to answer, at most another 15 s (`cancelTimeoutMs`); still no answer, the session is closed and opened again and a `continuity` notice says which: the same session is loaded again only with `session/close` answered, `loadSession`, and then the prompt answered too, within another 15 s (an agent may take close as the `session/cancel` it ignored, and a prompt still running would stream into the session loaded under the same id); otherwise a new one is started and bound, its context given in full in the next preface, and nothing the old one goes on with reaches it (INVARIANTS LN-2, DL-3). A session closed while the agent has not answered its prompt (it would not stop, or the session closed mid-turn) leaves that prompt with the agent process: until it answers, what it streams reaches no session, and that session id is not loaded again (see `resume`). |
 | `approvals` | `session/request_permission` → `request.opened` (kind `file_change` for edit/delete/move tools, else `tool_approval`); `allow_once` picks the agent's one-time allow option and never a wider one, `allow_session` its "always" option (else the one-time one), `deny` its reject option (else the `cancelled` outcome), `native` an option by `{ optionId }`; the "always" options are the request's `suggestions`. A decision that picks nothing offered is answered as a deny and `respond` says so. |
 | `questions` | `elicitation/create` in form mode → `request.opened` kind `question` (the agent asks its user, as Codex's `requestUserInput`: the host asks the turn's person, a question card in the chat, and never approves it for them, on an owner's bypass turn either), one question per field (choices by their titles); an `answer` goes back typed (numbers, booleans, a choice's `const`), a `deny` as `decline`. Only with `elicitation` on. URL elicitations are declined. |
@@ -75,26 +75,28 @@ the agent's updates (`compaction`). A prompt answered with an error fails the tu
 consumed unless the agent said something first); an agent that exits mid-turn ends it ambiguous
 (`agent_exited`), and the next open starts the agent again.
 
-## What ACP loses against a native adapter
-
-Native steer, native turn and item ids, truncation and rollback, context without a turn, adoption
-across a daemon restart, approvals that survive the agent process, subagent visibility (beyond a
-flavor's guess), stable usage figures, the agent's own compactions (ACP v1 has no such update: only
-a flavor that recognises one sees it, so the sender preface gives its context in full again only
-then and after the compaction command). Mid-session model switches only through the agent's
-(unstable) config options.
-
 ## Flavors
 
-`src/flavors.ts`: named hooks for an agent's quirks, never in the kernel (the boundary guard keeps
-vendor names out of core files). `generic` is the protocol as written; `claude` (Claude Code's ACP
-agent, `@agentclientprotocol/claude-agent-acp`) adds its display name, its `Agent` / `Task`
-subagent tool and its compaction report (a tool call "Compact conversation" whose
-`_meta.claudeCode.toolName` is `compact`, sent for its own compactions and `/compact`'s). A hook not
-given is `generic`'s: `matches`, `displayName`, `planMode`, `restrictedMode` (the asking mode a
-profile without `mode` runs in), `compactCommand`, `mcpTool`, `subagent`, `compaction`,
-`elicitationQuestions`. Embedders may pass a flavor object
-of their own (`AcpHarnessOptions.flavor`).
+The explicit `flavor` selects a dialect. Otherwise `initialize.agentInfo` selects it.
+`generic` follows standard ACP. `claude` also recognizes Claude's agent tools and compaction.
+`agy` supports concurrent prompt steering, interaction questions, child sessions and swarm activity.
+`opencode`, `kilo` and `mimo` recognize background shells and child-session updates.
+`grok` understands x.ai background and child notifications and question requests.
+`cursor` maps grouped questions to the native option IDs and reports plans.
+`qwen-code` decodes its question form in a permission frame. These go to the human,
+including on a turn where tool approval is automatic.
+
+`gemini`, `copilot`, `kimi`, `kiro`, `droid`, `goose`, `devin`, `cline`, `codebuddy`,
+`hermes`, `auggie`, `dsh`, `omp`, `pi` and `qoder-cn` provide identity and tool mappings.
+See `src/dialects.ts` for the recognized provider metadata, modes, command receipts and
+subagent calls. The command may be relaunched to load a session when it declares `loadSession`.
+Stable native turn IDs, complete usage, background progress, rollback and pending approvals
+that survive a restart depend on the agent. A tool returning does not complete a reported job.
+
+Session choices use the agent's select options (including groups) and fall back to the older
+`models.availableModels` and `modes.availableModes`. Model and effort writes use native values.
+Choose a profile's `mode` explicitly when the agent gives no known asking mode. Embedders can
+supply an `AcpFlavor` object to customize the defaults.
 
 ## Tests and transcripts
 

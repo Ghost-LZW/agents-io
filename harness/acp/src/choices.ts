@@ -1,0 +1,53 @@
+import { obj, str, type Fields } from './dialects.js';
+
+export interface AcpChoice {
+  kind: 'mode' | 'model' | 'effort';
+  id: string;
+  current?: string;
+  options: { value: string; label: string }[];
+  legacy?: boolean;
+}
+
+function rows(raw: unknown): Fields[] {
+  return Array.isArray(raw) ? raw.flatMap(x => obj(x) ? [obj(x)!] : []) : [];
+}
+
+/** v1 agents use models/modes; newer agents publish select controls, sometimes grouped
+ * by model vendor. Persist the native value, not the possibly localized label. */
+export function acpChoices(value: unknown): AcpChoice[] {
+  const info = obj(value);
+  if (!info) return [];
+  const found: AcpChoice[] = [];
+  for (const option of rows(info.configOptions)) {
+    const id = str(option.id);
+    if (option.type !== 'select' || !id) continue;
+    const key = String(option.category ?? id).replace(/[-_]/g, '').toLowerCase();
+    const kind = key === 'model' || key === 'mode' ? key :
+      ['effort', 'reasoning', 'reasoningeffort', 'thoughtlevel', 'thinkinglevel', 'thinking'].includes(key) ? 'effort' : undefined;
+    if (!kind) continue;
+    const values = rows(option.options).flatMap(x => Array.isArray(x.options) ? rows(x.options) : [x]);
+    const options = values.flatMap(x => str(x.value) ? [{ value: str(x.value)!, label: str(x.name) ?? str(x.value)! }] : []);
+    if (options.length) found.push({ kind, id, current: str(option.currentValue), options });
+  }
+  for (const kind of ['model', 'mode'] as const) {
+    if (found.some(x => x.kind === kind)) continue;
+    const list = obj(info[kind + 's']);
+    if (!list) continue;
+    const noun = kind === 'model' ? 'Model' : 'Mode';
+    const options = rows(list['available' + noun + 's']).flatMap(r => {
+      const key = str(r.modelId ?? r.id);
+      return key ? [{ value: key, label: str(r.name) ?? key }] : [];
+    });
+    if (options.length) found.push({ kind, id: kind, current: str(list['current' + noun + 'Id']), options, legacy: true });
+  }
+  return found;
+}
+
+export function acpChoiceValue(provider: string, opt: AcpChoice, wanted: string): string | undefined {
+  const direct = opt.options.find(x => x.value === wanted);
+  if (direct) return direct.value;
+  if (opt.kind === 'model' && provider === 'cursor' && wanted === 'auto')
+    return opt.options.find(o => o.value === 'default')?.value;
+  const labels = opt.options.filter(x => x.label.toLowerCase() === wanted.toLowerCase());
+  return labels.length === 1 ? labels[0]!.value : undefined;
+}

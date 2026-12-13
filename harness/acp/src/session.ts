@@ -31,7 +31,11 @@ import {
   type PromptSupport,
 } from './map.js';
 import { AsyncQueue } from './queue.js';
-import { AgyActivity, agyFields, agyOutput } from './agy-activity.js';
+import { cancelled, readQuestion, type AgentQuestion } from './questions.js';
+import { acpChoices, acpChoiceValue, type AcpChoice } from './choices.js';
+import { BackgroundJobs } from './background.js';
+import { isOpenCode, natural, normalizeCall, normalizeOutput, obj, promptFailure, str, type Fields } from './dialects.js';
+import { ChildActivity, agyFields, agyOutput } from './agy-activity.js';
 
 /*
  * One ACP session (`session/new` or `session/load`) as a `HarnessSession`. A turn starts with a
@@ -90,7 +94,7 @@ export interface AcpLink {
   /** The session mode Plan mode selects, as configured (over the flavor's). */
   readonly planMode: string | undefined;
   /** What a session learned that the adapter declares (`modes`, `compact`). */
-  learned(o: { modes?: readonly string[]; commands?: readonly AcpCommand[] }): void;
+  learned(o: { effort?: boolean; modes?: readonly string[]; commands?: readonly AcpCommand[] }): void;
   /**
    * `s` no longer takes the updates of its id. `running`: a prompt of that id the agent has not
    * answered; until it does, what it streams is no session's and the id is not loaded again.
@@ -102,7 +106,8 @@ export interface AcpLink {
 interface OpenRequest {
   requestId: string;
   turnId: string;
-  kind: 'permission' | 'elicitation';
+  kind: 'permission' | 'elicitation' | 'provider';
+  provider?: { ask: AgentQuestion; resolve(value: unknown): void };
   elicitationMode?: 'form' | 'url';
   options?: PermissionOption[];
   properties?: Record<string, Record<string, unknown>>;
@@ -203,13 +208,16 @@ export class AcpSession implements HarnessSession {
   private nextRequest = 0;
   private closed = false;
   private readonly memo = new PrefaceMemo();
-  private readonly children = new AgyActivity((body, itemId, turnId) => {
-    this.emit(body, { itemId, ...(turnId ? { turnId } : {}) });
+  private readonly jobs = new BackgroundJobs((item, turnId) => {
+    this.emit({ t: 'item.completed', item }, { itemId: item.itemId, turnId });
+  });
+  private readonly children = new ChildActivity((body, itemId, turnId, parentItemId) => {
+    this.emit(body, { itemId, ...(turnId ? { turnId } : {}), ...(parentItemId ? { parentItemId } : {}) });
   });
   /** Session modes: the one the agent is in, the one it opened in (`bypass` without a mode goes back to it), and what it offers (ids, and as offered). */
   private mode: { current?: string; base?: string; available: string[]; offered: AcpMode[] } = { available: [], offered: [] };
-  private configOptions: SessionConfigOption[] = [];
-  private modelNoticed = false;
+  private choices: AcpChoice[] = [];
+  private missing = new Set<string>();
   started?: HarnessSessionStarted;
 
   constructor(
@@ -227,7 +235,7 @@ export class AcpSession implements HarnessSession {
 
   /** The adapter opened this session again as a new ACP session: its id from now on. */
   rebind(sessionId: string): void {
-    if (this.id !== sessionId) this.children.reset();
+    if (this.id !== sessionId) { this.children.reset(); this.jobs.reset(); }
     this.id = sessionId;
   }
 
@@ -244,15 +252,16 @@ export class AcpSession implements HarnessSession {
         available: o.modes.availableModes.map((m) => m.id),
         offered: o.modes.availableModes.map((m) => ({ id: m.id, name: m.name, ...(m.description !== undefined ? { description: m.description } : {}) })),
       };
-    if (o.configOptions) this.configOptions = o.configOptions;
-    if (this.mode.available.length) this.link.learned({ modes: this.mode.available });
-    const modelOpt = this.configOptions.find((x) => x.category === 'model' && x.type === 'select') as (SessionConfigOption & { currentValue?: unknown }) | undefined;
-    const model = typeof modelOpt?.currentValue === 'string' && modelOpt.currentValue ? modelOpt.currentValue : undefined;
+    this.choices = acpChoices(o);
+    this.learnChoices();
+    const model = this.choices.find(c => c.kind === 'model')?.current;
+    const effort = this.choices.find(c => c.kind === 'effort')?.current;
     const version = this.link.agentVersion;
     if (version || model || this.mode.current) {
       this.started = {
         ...(version ? { version } : {}),
         ...(model ? { model } : {}),
+        ...(effort ? { effort } : {}),
         ...(this.mode.current ? { permissionMode: this.mode.current } : {}),
         client: 'acp',
       };
@@ -320,7 +329,8 @@ export class AcpSession implements HarnessSession {
         // Not checked by the SDK: an agent may answer anything, `null` among it (no stop reason: ambiguous).
         const res = (r && typeof r === 'object' ? r : {}) as Partial<PromptResponse> & { usage?: unknown };
         // The prompt's own usage when the agent reports it, else its last usage update.
-        if (res.usage !== undefined && res.usage !== null) t.usage = res.usage;
+        if (res.usage !== undefined && res.usage !== null)
+          t.usage = obj(t.usage) && obj(res.usage) ? { ...obj(t.usage), ...obj(res.usage) } : res.usage;
         const o = turnOutcome(res.stopReason);
         // A usage or text update can still belong to the previous prompt. Only this RPC's
         // own answer acknowledges the steer. A cancel or a malformed answer proves nothing.
@@ -336,7 +346,7 @@ export class AcpSession implements HarnessSession {
         const err = result.error;
         if (this.link.gone) return this.finish(t, 'ambiguous', { code: 'agent_exited', retryable: false, message: 'the ACP agent process exited during the turn' });
         // The agent answered the prompt with an error: it did not run it (its inputs were not consumed) unless it said something first.
-        this.finish(t, t.interrupted ? 'interrupted' : 'failed', { code: 'prompt_failed', retryable: false, message: err instanceof Error ? err.message : String(err) });
+        this.finish(t, t.interrupted ? 'interrupted' : 'failed', promptFailure(err));
       }
     }).catch((err: unknown) => {
       const message = err instanceof Error ? err.message : String(err);
@@ -496,24 +506,48 @@ export class AcpSession implements HarnessSession {
     if (want !== undefined && want !== this.mode.current) {
       if (!this.mode.available.includes(want))
         throw new Error(`profile ${run.profile}: the agent has no session mode ${JSON.stringify(want)} (it has ${this.mode.available.map((m) => JSON.stringify(m)).join(', ') || 'none'})`);
-      await this.link.request('session/set_mode', { sessionId: this.sessionId, modeId: want });
+      const option = this.choices.find(c => c.kind === 'mode' && !c.legacy);
+      if (option) await this.select(option, want);
+      else await this.link.request('session/set_mode', { sessionId: this.sessionId, modeId: want });
       this.mode.current = want;
     }
-    if (run.model) await this.applyModel(run.model);
+    for (const kind of ['model', 'effort'] as const) {
+      const requested = run[kind];
+      if (!requested) continue;
+      const option = this.choices.find(c => c.kind === kind);
+      const value = option && acpChoiceValue(this.link.flavor.name, option, requested);
+      if (value && option) await this.select(option, value);
+      else if (!this.missing.has(kind + ':' + requested)) {
+        this.notice('other', kind + ' ' + requested + ': the agent offers no such ' + kind + ' choice; it runs its own');
+        this.missing.add(kind + ':' + requested);
+      }
+    }
   }
 
-  private async applyModel(model: string): Promise<void> {
-    const opt = this.configOptions.find((o) => o.category === 'model' && o.type === 'select') as (SessionConfigOption & { type: 'select'; currentValue: string; options: unknown[] }) | undefined;
-    const values = opt ? (opt.options as { value?: string; options?: { value: string }[] }[]).flatMap((o) => (o.options ? o.options.map((x) => x.value) : o.value !== undefined ? [o.value] : [])) : [];
-    if (!opt || !values.includes(model)) {
-      if (!this.modelNoticed) this.notice('other', `model ${model}: the agent offers no such model choice; it runs its own`);
-      this.modelNoticed = true;
-      return;
-    }
-    if (opt.currentValue === model) return;
-    const r = await this.link.request<{ configOptions?: SessionConfigOption[] }>('session/set_config_option', { sessionId: this.sessionId, configId: opt.id, value: model });
-    if (r?.configOptions) this.configOptions = r.configOptions;
-    else opt.currentValue = model;
+  private learnChoices(): void {
+    const mode = this.choices.find(c => c.kind === 'mode' && !c.legacy);
+    if (mode) this.mode = {
+      current: mode.current, base: this.mode.base ?? mode.current,
+      available: mode.options.map(o => o.value), offered: mode.options.map(o => ({ id: o.value, name: o.label })),
+    };
+    this.link.learned({ ...(this.mode.available.length ? { modes: this.mode.available } : {}),
+      effort: this.choices.some(c => c.kind === 'effort') });
+  }
+
+  private configure(options: unknown): void {
+    if (!Array.isArray(options)) return;
+    const current = acpChoices({ configOptions: options });
+    this.choices = [...current, ...this.choices.filter(c => c.legacy && !current.some(n => n.kind === c.kind))];
+    this.learnChoices();
+  }
+
+  private async select(opt: AcpChoice, value: string): Promise<void> {
+    if (opt.current === value) return;
+    const answer = opt.legacy
+      ? await this.link.request<Fields>('session/set_model', { sessionId: this.sessionId, modelId: value })
+      : await this.link.request<Fields>('session/set_config_option', { sessionId: this.sessionId, configId: opt.id, value });
+    if (answer?.configOptions) this.configure(answer.configOptions);
+    else opt.current = value;
   }
 
   async steer(inputs: InputRecord[], expectedTurnId: string): Promise<SteerResult> {
@@ -565,9 +599,13 @@ export class AcpSession implements HarnessSession {
   async respond(requestId: string, decision: Decision): Promise<void> {
     const r = this.requests.get(requestId);
     if (!r) throw new Error(`no open request ${requestId}`);
+    const providerAnswer = r.provider?.ask.reply(decision);
     this.requests.delete(requestId);
     const resolved = (d: Decision | null) => this.emit({ t: 'request.resolved', requestId, decision: d, by: { kind: 'host' } }, { turnId: r.turnId });
-    if (r.kind === 'permission') {
+    if (r.provider) {
+      r.provider.resolve(providerAnswer);
+      resolved(decision);
+    } else if (r.kind === 'permission') {
       let outcome: RequestPermissionOutcome;
       try {
         outcome = permissionOutcome(r.options ?? [], decision);
@@ -680,8 +718,21 @@ export class AcpSession implements HarnessSession {
   // ---- what the agent sends -----------------------------------------------------
 
   childUpdate(params: unknown): void {
-    if (this.closed || this.stale || this.link.flavor.name !== 'agy') return;
-    this.children.report(this.id, params, this.turn?.turnId);
+    const provider = this.link.flavor.name;
+    if (this.closed || this.stale || (provider !== 'agy' && !isOpenCode(provider))) return;
+    this.children.report(this.id, params, this.turn?.turnId, provider);
+  }
+
+  /** Extensions can arrive between two prompts. Never append a replayed child to the live turn. */
+  private activity(u: Fields, turnId?: string): boolean {
+    if (this.link.flavor.name !== 'grok') return false;
+    if (this.jobs.notification(u, turnId)) return true;
+    const event = u.sessionUpdate;
+    if (event !== 'subagent_spawned' && event !== 'subagent_progress' && event !== 'subagent_finished') return false;
+    this.children.report(this.id, { type: 'status', rootSessionId: this.id, childSessionId: u.subagent_id,
+      label: u.description ?? u.subagent_type, tokens: u.tokens_used,
+      state: event === 'subagent_finished' ? u.status : 'running', output: u.output, error: u.error }, turnId, 'grok');
+    return true;
   }
 
   /**
@@ -690,7 +741,10 @@ export class AcpSession implements HarnessSession {
    */
   update(n: SessionNotification): void {
     const u = n?.update as (SessionNotification['update'] & Record<string, unknown>) | undefined;
-    if (!u || typeof u !== 'object') return;
+    if (!u || typeof u !== 'object' || this.closed || obj(n._meta)?.isReplay === true || obj(u._meta)?.isReplay === true) return;
+    if (!this.stale && this.activity(u, this.turn?.turnId)) return;
+    const total = natural(obj(n._meta)?.totalTokens);
+    if (this.turn && this.link.flavor.name === 'grok' && total) this.turn.usage = { ...obj(this.turn.usage), used: total };
     switch (u.sessionUpdate) {
       case 'available_commands_update':
         this.link.learned({ commands: (u.availableCommands as AcpCommand[]) ?? [] });
@@ -699,14 +753,18 @@ export class AcpSession implements HarnessSession {
         this.mode.current = u.currentModeId as string;
         return;
       case 'config_option_update':
-        this.configOptions = (u.configOptions as SessionConfigOption[]) ?? this.configOptions;
+        this.configure(u.configOptions);
         return;
-      case 'session_info_update':
+      case 'session_info_update': {
+        const kiro = obj(obj(u._meta)?.kiro);
+        const percent = kiro?.usagePercentage ?? obj(kiro?.contextUsage)?.usagePercentage;
+        if (this.turn && this.link.flavor.name === 'kiro' && typeof percent === 'number' && percent >= 0 && percent <= 100)
+          this.turn.usage = { ...obj(this.turn.usage), usagePercentage: percent };
         return;
+      }
     }
     if (this.stale) return this.native(u);
     if (this.link.flavor.name === 'agy') {
-      if ((n as { _meta?: { isReplay?: unknown } })._meta?.isReplay === true) return;
       if ((u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update') && this.children.routeTool(u)) return;
     }
     const t = this.turn;
@@ -784,6 +842,7 @@ export class AcpSession implements HarnessSession {
     if (agy && v.name === 'run_command') v.kind = 'execute';
     if (u.rawInput !== undefined) v.rawInput = agy ? agyFields(u.rawInput) : u.rawInput;
     if (u._meta && typeof u._meta === 'object') v.meta = u._meta as Record<string, unknown>;
+    if (!agy && this.link.flavor.name !== 'generic') normalizeCall(this.link.flavor.name, v);
     // The agent compacting its context (on its own too) may drop what the model was shown (ID-2).
     if (this.link.flavor.compaction(v)) this.memo.reset();
     const tool = this.link.flavor.mcpTool(v);
@@ -818,16 +877,20 @@ export class AcpSession implements HarnessSession {
       if (!first && r) this.emit({ t: 'item.progress', itemId: id, text: r.preview.split('\n').at(-1) ?? '' }, at);
       return;
     }
-    const result = resultOf(u.content, agy ? agyOutput(u.rawOutput) : u.rawOutput, status === 'failed');
+    const content = resultOf(u.content, undefined, status === 'failed');
+    const raw = agy ? agyOutput(u.rawOutput) : normalizeOutput(this.link.flavor.name, v, u.rawOutput, content?.preview);
+    const result = content ?? resultOf(undefined, str(obj(raw)?.stdout) ?? raw, status === 'failed');
     const diffContent = files.length ? u.content : s.pendingContent;
-    const completeDetail = agy && sub && !workflow && s.item.detail?.kind === 'subagent'
+    const completeDetail = sub && !workflow && s.item.detail?.kind === 'subagent'
       ? this.children.attach(s.item.detail, u.rawOutput, id, t.turnId)
       : sub ? s.item.detail : detailOf(v, u.locations ?? null, diffContent, undefined, status !== 'failed') ?? s.item.detail;
-    const execution = s.item.type === 'command' ? commandExecution(u.rawOutput) : undefined;
+    const execution = s.item.type === 'command' ? commandExecution(agy ? u.rawOutput : raw) : undefined;
     if (execution) s.item.execution = execution;
     const doneFiles = status === 'completed' ? (files.length ? files : (s.pendingDiff ?? [])) : [];
     t.items.delete(id);
-    this.emit({ t: 'item.completed', item: { ...s.item, status, ...(result ? { result } : {}), ...(completeDetail ? { detail: completeDetail } : {}) } }, at);
+    const completed = this.jobs.tool(this.link.flavor.name, { ...s.item, status,
+      ...(result ? { result } : {}), ...(completeDetail ? { detail: completeDetail } : {}) }, u.rawOutput, t.turnId);
+    this.emit({ t: 'item.completed', item: completed }, at);
     if (status === 'completed' && s.item.type === 'file_change' && this.itemDiffListeners.size > 0) {
       const patches = extractAcpFilePatches(v.kind, diffContent);
       const captured: CapturedItemDiff = {
@@ -870,11 +933,56 @@ export class AcpSession implements HarnessSession {
   }
 
   /** `session/request_permission`: a request of the running turn; outside one it is answered cancelled. */
+  get prompting(): boolean { return !!this.turn && !this.turn.done && !this.closed; }
+
+  private ask(ask: AgentQuestion, signal: AbortSignal, itemId?: string): Promise<unknown> {
+    const t = this.turn;
+    if (!t || !this.prompting || signal.aborted) return Promise.resolve(ask.reply());
+    this.consume(t);
+    const requestId = 'acp-question-' + ++this.nextRequest;
+    return new Promise(resolve => {
+      this.requests.set(requestId, { requestId, turnId: t.turnId, kind: 'provider',
+        provider: { ask, resolve }, answer: () => resolve(ask.reply()) });
+      this.emit({ t: 'request.opened', requestId, kind: 'question', title: ask.caption,
+        questions: ask.questions, risk: {}, allowedDecisions: ['answer', 'deny'], allowAlways: false, defaultDeny: false },
+      { turnId: t.turnId, ...(itemId ? { itemId } : {}) });
+      signal.addEventListener('abort', () => this.dropRequest(requestId), { once: true });
+    });
+  }
+
+  extension(method: string, p: Fields, signal: AbortSignal): unknown {
+    const provider = this.link.flavor.name;
+    if (!this.prompting || signal.aborted) return cancelled(provider);
+    if (method === 'cursor/ask_question' || method === 'x.ai/ask_user_question') {
+      const ask = readQuestion(provider, p, false);
+      return ask ? this.ask(ask, signal, str(p.toolCallId)) : cancelled(provider);
+    }
+    if (method === 'x.ai/mcp/elicit') return this.elicitation({ ...p, mode: p.mode ?? 'form' } as Parameters<AcpSession['elicitation']>[0], signal);
+    if (method === 'cursor/create_plan' || method === 'x.ai/exit_plan_mode') {
+      const plan = str(p.plan) ?? str(p.overview) ?? str(p.planContent);
+      if (plan) this.emit({ t: 'plan.updated', steps: [{ text: plan, status: 'pending' }] }, { turnId: this.turn!.turnId });
+      return method === 'cursor/create_plan' ? { outcome: { outcome: 'accepted' } } :
+        { outcome: 'abandoned', feedback: 'Plan displayed. Wait for the user to confirm the next step.' };
+    }
+    if (method === 'cursor/update_todos' && Array.isArray(p.todos)) {
+      const steps = p.todos.flatMap(v => {
+        const row = obj(v);
+        const text = str(row?.content ?? row?.text);
+        return text ? [{ text, status: row?.status === 'completed' ? 'completed' as const :
+          row?.status === 'in_progress' ? 'in_progress' as const : 'pending' as const }] : [];
+      });
+      if (steps.length) this.emit({ t: 'plan.updated', steps }, { turnId: this.turn!.turnId });
+    }
+    return {};
+  }
+
   permission(p: { toolCall: ToolUpdate; options: PermissionOption[] }, signal: AbortSignal): Promise<{ outcome: RequestPermissionOutcome }> {
     const t = this.turn;
     if (!t || t.done || this.closed || signal.aborted) return Promise.resolve({ outcome: { outcome: 'cancelled' } });
     this.consume(t);
     // The tool call it is about, if the agent did not announce it before asking.
+    const ask = readQuestion(this.link.flavor.name, p, true);
+    if (ask) return this.ask(ask, signal, p.toolCall?.toolCallId) as Promise<{ outcome: RequestPermissionOutcome }>;
     if (p.toolCall?.toolCallId && !t.items.has(p.toolCall.toolCallId)) this.toolCall(t, { ...p.toolCall, status: p.toolCall.status ?? 'pending' });
     const requestId = `acp-permission-${++this.nextRequest}`;
     const kind = p.toolCall?.kind ?? t.items.get(p.toolCall?.toolCallId)?.view.kind;
