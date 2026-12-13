@@ -1390,10 +1390,13 @@ export class SessionIndex {
    */
   private foldListing(e: SessionEvent): void {
     const key = e.sessionKey;
-    // Putting a session away/back, renaming it, or recording a start is not activity: its times stay (it keeps its place in the listing; a rebuild gives the same, the rule is the event's type).
-    const ts = e.body.t !== 'session.archived' && e.body.t !== 'session.titled' && e.body.t !== 'session.role' && e.body.t !== 'session.started' && typeof e.ts === 'number' && Number.isFinite(e.ts) ? Math.floor(e.ts) : null;
-    this.q.times.run(ts, key, e.seq);
     const b = e.body;
+    // An idle binding released by end-and-archive emits its own durable notice before the
+    // archive event. Neither changes the conversation's position, including on log replay.
+    const archiveRelease = b.t === 'notice' && b.code === 'runtime_restart' && b.message === 'harness binding released: end and archive';
+    const bookkeeping = b.t === 'session.archived' || b.t === 'session.titled' || b.t === 'session.role' || b.t === 'session.started' || archiveRelease;
+    const ts = !bookkeeping && typeof e.ts === 'number' && Number.isFinite(e.ts) ? Math.floor(e.ts) : null;
+    this.q.times.run(ts, key, e.seq);
     if (b.t === 'session.placed') {
       const sets: Record<string, string> = { machine: b.machine };
       if (b.agent !== undefined) sets.agent = b.agent;

@@ -369,18 +369,19 @@ describe('session.continue with a role', () => {
     await until(() => w.gw.hub.log.read(next, 0).some((event) => event.body.t === 'turn.started'));
     expect(w.gw.roleHolder('lead')).toBe(sessionKey);
     gate.resolve();
-    expect(await pending).toMatchObject({ ok: true, value: { sessionKey: next, handedOver: true, retired: true } });
+    expect(await pending).toMatchObject({ ok: true, value: { sessionKey: next, handedOver: true, retired: false } });
     finish.resolve();
     expect(!!box.opened[0]!.pane).toBe(pane);
     expect(!!box.opened[1]!.pane).toBe(pane || defaultPane);
     expect(w.gw.sessions().find((session) => session.sessionKey === next)?.placement).toMatchObject({ harness: { kind }, model: 'new-model' });
     expect(w.gw.roleHolder('lead')).toBe(next);
-    expect(w.gw.index.archivedAt(sessionKey)).toEqual(expect.any(Number));
+    expect(w.gw.index.archivedAt(sessionKey)).toBeUndefined();
     expect(w.gw.roleCard('lead')?.handoff).toBe('notes:lead.md@HEAD');
     const events = w.gw.hub.log.read(next, 0).map((event) => event.body);
     expect(JSON.stringify(events)).not.toContain('@abcdef0');
     expect(events.findIndex((body) => body.t === 'session.role')).toBeGreaterThan(events.findIndex((body) => body.t === 'input.consumed'));
-    expect(await w.gw.continueSession(args, OWNER)).toMatchObject({ ok: true, replayed: true, value: { sessionKey: next, handedOver: true } });
+    expect(await w.gw.continueSession(args, OWNER)).toMatchObject({ ok: true, replayed: true, value: { sessionKey: next, handedOver: true, retired: false } });
+    expect(w.gw.index.archivedAt(sessionKey)).toBeUndefined();
   });
 });
 
