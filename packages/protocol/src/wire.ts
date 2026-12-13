@@ -175,7 +175,7 @@ export const HarnessHostFrame = Type.Union([
     inputs: Type.Array(InputRecord),
     run: Type.Optional(RunSpec),
   }),
-  Type.Object({ ...Req('steer'), sessionKey: Type.String(), inputs: Type.Array(InputRecord), expectedTurnId: Type.String() }),
+  Type.Object({ ...Req('steer'), sessionKey: Type.String(), inputs: Type.Array(InputRecord), expectedTurnId: Type.String(), queued: Type.Optional(Type.Boolean()) }),
   Type.Object({ ...Req('cancelQueued'), sessionKey: Type.String(), inputIds: Type.Array(Type.String()) }),
   /** Newer: add context without starting a turn (`HarnessSession.inject`; only when `caps.injectWithoutTurn`). */
   Type.Object({ ...Req('inject'), sessionKey: Type.String(), inputs: Type.Array(InputRecord) }),

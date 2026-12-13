@@ -1,4 +1,4 @@
-import { blockedNotice, PrefaceMemo, type BlobAccess, type Body, type BodyOf, type CapturedItemDiff, type Decision, type HarnessEvent, type HarnessSession, type HarnessSessionStarted, type InputRecord, type ItemSummary, type RunSpec, type SteerResult, type TurnEnd } from '@agents-io/protocol';
+import { blockedNotice, commandExecution, inlineAgentDetail, PrefaceMemo, type BlobAccess, type Body, type BodyOf, type CapturedItemDiff, type Decision, type HarnessEvent, type HarnessSession, type HarnessSessionStarted, type InputRecord, type ItemSummary, type RunSpec, type SteerResult, type TurnEnd } from '@agents-io/protocol';
 import type {
   CreateElicitationResponse,
   LoadSessionResponse,
@@ -737,7 +737,9 @@ export class AcpSession implements HarnessSession {
     const label = tool ? `${tool.server}.${tool.name}` : undefined;
     const title = label ? (v.title && v.title !== v.name && !v.title.startsWith('mcp__') ? `${label}: ${v.title}` : label) : (v.title ?? id);
     const summary = inputSummary(v.rawInput, u.locations ?? null);
-    const startDetail = detailOf(v, u.locations ?? null, undefined, undefined, false);
+    const toolName = (v.meta?.claudeCode as { toolName?: string } | undefined)?.toolName ?? v.name;
+    const workflow = v.kind === 'workflow' || ['Workflow', 'swarm', 'run_workflow'].includes(toolName ?? '') || (!toolName && /^Workflow\b/.test(v.title ?? ''));
+    const startDetail = sub ? inlineAgentDetail(v.rawInput, workflow) : detailOf(v, u.locations ?? null, undefined, undefined, false);
     s.item = {
       ...s.item,
       type: itemTypeOf(v, tool, sub),
@@ -764,7 +766,9 @@ export class AcpSession implements HarnessSession {
     }
     const result = resultOf(u.content, u.rawOutput, status === 'failed');
     const diffContent = files.length ? u.content : s.pendingContent;
-    const completeDetail = detailOf(v, u.locations ?? null, diffContent, undefined, status !== 'failed') ?? s.item.detail;
+    const completeDetail = sub ? s.item.detail : detailOf(v, u.locations ?? null, diffContent, undefined, status !== 'failed') ?? s.item.detail;
+    const execution = s.item.type === 'command' ? commandExecution(u.rawOutput) : undefined;
+    if (execution) s.item.execution = execution;
     const doneFiles = status === 'completed' ? (files.length ? files : (s.pendingDiff ?? [])) : [];
     t.items.delete(id);
     this.emit({ t: 'item.completed', item: { ...s.item, status, ...(result ? { result } : {}), ...(completeDetail ? { detail: completeDetail } : {}) } }, at);

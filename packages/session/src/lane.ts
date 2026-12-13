@@ -630,7 +630,8 @@ interface ActiveTurn {
   stopBy?: TurnEnd['by'] | null;
   deliveries: ReplyRoute[];
   consumed: Set<string>;
-  promotions?: Map<string, 'pending' | 'confirmed'>;
+  /** An uncertain direct dispatch was admitted already. A pending promotion still needs its admission on receipt. */
+  promotions?: Map<string, 'pending' | 'confirmed' | 'unconfirmed'>;
   /** The harness reported consuming inputs this turn was not given. */
   foreignConsumed: boolean;
   /** Input ids of a turn adopted from a previous host; their records are not in memory. */
@@ -2230,6 +2231,9 @@ export class Lane {
       const r = await this.trySteer(input, expectedTurnId, decided);
       if (typeof r === 'object') return r;
       why = r;
+    } else if (mode === 'interrupt' && this.turn && expectedTurnId && expectedTurnId !== this.turn.turnId) {
+      // A Stop & send composed for the previous turn must never interrupt its successor.
+      why = 'turn_changed';
     } else if (mode === 'interrupt' && this.turn && !this.stoppable()) {
       // CL-1: a harness that cannot be stopped from here: the input waits its turn, as a steer that cannot be is queued.
       this.emit({ turnId: this.turn.turnId, level: 'detail', body: { t: 'notice', code: 'other', message: 'interrupt degraded to queue: unsupported' } });
@@ -2387,7 +2391,7 @@ export class Lane {
       // A terminal typed into while it works (IN-11): what `canTypeAhead` found, in its order.
       if (this.aheadHeld || this.blockedHold) return 'blocked';
       if (this.queue.length || this.ahead) return 'behind';
-      if (isNativeCommand(input)) return 'command';
+      if (paneCommand(input)) return 'command';
       const av = this.availabilityOf(this.adapter);
       if (!this.session || this.detached || (av && av.state() === 'away')) return 'away';
       if (t.starting || t.interruptRequested) return 'starting';
@@ -2416,7 +2420,7 @@ export class Lane {
     const t = this.turn;
     if (!t || t.starting || t.interruptRequested || t.parkReason || !this.session || this.closed || this.detached) return false;
     if (this.ahead || this.aheadHeld || this.blockedHold || !this.typesAhead()) return false;
-    if (inputs.some((record) => (record.waitForTurn && record !== selected?.input) || isNativeCommand(record))) return false;
+    if (inputs.some((record) => (record.waitForTurn && record !== selected?.input) || paneCommand(record))) return false;
     const av = this.availabilityOf(this.adapter);
     return !(av && av.state() === 'away');
   }
@@ -2610,7 +2614,51 @@ export class Lane {
       return this.hookFailed(input, err, decided);
     }
     if (replan.profile !== t.run.profile) return degrade('profile_change');
-    let res: Awaited<ReturnType<HarnessSession['steer']>> | 'unconfirmed';
+    if (this.session.prepareSteer && this.adapter.dispatch === 'durable') {
+      // The executor may receive the message even if the host dies before a reply arrives. Persist its
+      // input id with the command, just as for startTurn. The executor never starts another turn for it.
+      if (isNativeCommand(input)) return 'command';
+      if (this.availabilityOf(this.adapter)?.state() === 'away') return 'away';
+      const session = this.session;
+      if (selected && (this.turn !== t || !this.canPromote(t, input, selected))) return 'other';
+      // Promotion moves the queued input to this turn in the very same transaction as the outbox.
+      // A rollback leaves the existing admission untouched. Recovery only has one owner to settle.
+      const prepare = () => this.o.hub.batch(() => {
+        const dispatch = session.prepareSteer!([input], t.turnId);
+        if (dispatch) this.decide({ turnId: t.turnId, body: {
+          t: 'input.admitted', inputId: input.inputId, disposition: 'steer', ...(selected ? { promoted: true } : {}), ...pid(input), input,
+        } }, { ok: true, disposition: 'steer' }, decided);
+        return dispatch;
+      });
+      const send = selected ? prepare() : this.admitting(input, prepare);
+      if (!send) return 'harness';
+      let result: Awaited<ReturnType<typeof send>>;
+      try {
+        result = await send();
+      } catch {
+        result = 'unconfirmed';
+      }
+      if (result === 'steered' || result === 'unconfirmed') {
+        // A reply and a consumption receipt are different. Without a receipt the sender must
+        // see the uncertainty. Never start a second turn with a possibly delivered message.
+        (t.promotions ??= new Map()).set(input.inputId, result === 'steered' ? 'confirmed' : 'unconfirmed');
+        t.inputs.push(input);
+        this.track(t.turnId, t.inputs, t.context);
+        t.attempts.set(input.inputId, selected?.attempts ?? 0);
+        if (selected) this.queue = this.queue.filter(entry => entry !== selected);
+        this.addSteerRoute(t, input);
+        if (selected && result === 'unconfirmed') return 'other';
+      } else if (selected) {
+        // The queue in memory still holds its original position. Restore it in the snapshot too.
+        this.emit({ body: { t: 'input.admitted', inputId: input.inputId, disposition: 'queued', ...pid(input), input, queuedWhy: 'harness' } });
+        return 'harness';
+      } else {
+        // A positive refusal is safe to deliver once behind this turn. The receipt above is final.
+        await this.enqueue(input, undefined, 'harness');
+      }
+      return { ok: true, disposition: 'steer' };
+    }
+    let res: Awaited<ReturnType<HarnessSession['steer']>>;
     if (selected) {
       if (this.turn !== t || !this.canPromote(t, input, selected)) return 'other';
       const mark = (pending: boolean) => this.emit({ turnId: t.turnId, visibility: 'internal', level: 'detail', body: {
@@ -2635,12 +2683,13 @@ export class Lane {
       } catch {
         res = 'unsupported';
       }
-      if (res !== 'steered') return degrade(res);
+      if (res === 'unconfirmed') (t.promotions ??= new Map()).set(input.inputId, 'unconfirmed');
+      else if (res !== 'steered') return degrade(res);
     }
     t.inputs.push(input);
     this.track(t.turnId, t.inputs, t.context);
     t.attempts.set(input.inputId, selected?.attempts ?? 0);
-    if (res === 'unconfirmed') return 'other';
+    if (selected && res === 'unconfirmed') return 'other';
     const admitted: Partial<EventDraft> & Pick<EventDraft, 'body'> = { turnId: t.turnId, body: { t: 'input.admitted', inputId: input.inputId, disposition: 'steer', ...(selected ? { promoted: true } : {}), ...pid(input), input } };
     let unkept: { err: unknown } | undefined;
     try {
@@ -2998,10 +3047,12 @@ export class Lane {
     const head = this.queue.shift();
     if (!head) return [];
     const batch = [head];
-    const key = isNativeCommand(head.input) ? null : batchKey(head.input);
+    // A terminal parses a slash command as a single prompt, also when it came from plain text.
+    const command = this.typesAhead() ? paneCommand : isNativeCommand;
+    const key = command(head.input) ? null : batchKey(head.input);
     if (key !== null) {
       // Consecutive only: never let a later input jump ahead of someone else's.
-      while (this.queue[0] && !(typing && this.queue[0].input.waitForTurn) && !isNativeCommand(this.queue[0].input) && batchKey(this.queue[0].input) === key) batch.push(this.queue.shift()!);
+      while (this.queue[0] && !(typing && this.queue[0].input.waitForTurn) && !command(this.queue[0].input) && batchKey(this.queue[0].input) === key) batch.push(this.queue.shift()!);
     }
     return batch;
   }
@@ -4236,7 +4287,12 @@ export class Lane {
     const now = Date.now();
     for (const i of unconsumed) {
       const attempts = t.attempts.get(i.inputId) ?? 0;
-      if (t.promotions?.has(i.inputId)) rejected.push(i.inputId);
+      const promotion = t.promotions?.get(i.inputId);
+      // HC-8: the boundary adapter has withdrawn these before use, or will adopt them without
+      // writing again. A transport timeout alone never grants a second attempt.
+      const withdrawn = promotion === 'confirmed' && this.caps?.steer === 'tool_boundary' && status === 'failed'
+        && (b.error?.code === STALL_REQUEUE_CODE || b.error?.code === 'first_byte_timeout');
+      if (promotion && !withdrawn) rejected.push(i.inputId);
       else if (notStarted) requeue.push({ input: i, attempts, at: now });
       else if (status === 'failed' && b.error?.code === AGENT_BLOCKED) blockedOut.push(i);
       else if (retry && attempts < limit) requeue.push({ input: i, attempts: attempts + 1, at: now });
@@ -4249,7 +4305,7 @@ export class Lane {
     if (t.adopted?.size) {
       const open = [...t.adopted].filter((id) => !t.consumed.has(id));
       const mine = new Set(t.inputs.map((i) => i.inputId)); // steered in by this process: settled above
-      if (open.length) rejected.push(...this.unsettledInputs(t.turnId, open).filter((id) => !mine.has(id)));
+      rejected.push(...this.unsettledInputs(t.turnId, open).filter((id) => !mine.has(id)));
     }
     if (rejected.length) {
       const reason = status === 'completed' || status === 'failed' ? 'not_consumed' : status;
@@ -5905,6 +5961,22 @@ function sameContent(a: InputRecord, b: InputRecord): boolean {
 /** Live delegations kept waiting for the turn the harness starts for them. */
 const MAX_HANDOFFS = 32;
 
+/** A definitive steer refusal can restore the same id to the queue. Only the last disposition
+ *  after a steer owns it. An earlier queued admission of a turn's starting input is unrelated. */
+function addOpenSteers(ids: Set<string>, events: SessionEvent[], turnId: string): void {
+  const steers = new Set<string>();
+  for (const e of events) {
+    const b = e.body;
+    if (b.t !== 'input.admitted') continue;
+    if (b.disposition === 'steer' && e.turnId === turnId) {
+      steers.add(b.inputId);
+      ids.add(b.inputId);
+    } else if ((b.disposition === 'queued' || b.disposition === 'new_turn') && steers.delete(b.inputId)) {
+      ids.delete(b.inputId);
+    }
+  }
+}
+
 /** Inputs of `turnId` (started with `inputIds`, plus any steered into it) with no consumed / rejected / cancelled record. Excludes handed context-only inputs and synthetic omission markers. */
 function unsettledInputsOf(events: SessionEvent[], turnId: string, inputIds: string[]): string[] {
   const ids = new Set(inputIds.filter((id) => !id.startsWith('ctxo_')));
@@ -5915,9 +5987,9 @@ function unsettledInputsOf(events: SessionEvent[], turnId: string, inputIds: str
     if (b.t === 'input.admitted') {
       if (b.disposition === 'observe_only') observeOnly.add(b.inputId);
       else dispatched.add(b.inputId);
-      if (b.disposition === 'steer' && e.turnId === turnId) ids.add(b.inputId);
     }
   }
+  addOpenSteers(ids, events, turnId);
   for (const id of [...ids]) {
     if (dispatched.has(id)) continue;
     const base = id.replace(/@\d+$/, '');
@@ -5939,12 +6011,7 @@ function unsettledInputsOfFast(
   inputIds: string[],
 ): string[] {
   const ids = new Set(inputIds.filter((id) => !id.startsWith('ctxo_')));
-  for (const e of tailEvents) {
-    const b = e.body;
-    if (b.t === 'input.admitted' && b.disposition === 'steer' && e.turnId === turnId) {
-      ids.add(b.inputId);
-    }
-  }
+  addOpenSteers(ids, tailEvents, turnId);
   if (ids.size > 0) {
     const candidates = new Set<string>();
     for (const id of ids) {

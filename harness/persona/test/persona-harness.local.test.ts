@@ -11,6 +11,14 @@ import {
   type PersonaHubItem,
   type PersonaWsFrame,
 } from '../src/index.js';
+import { mapHubItemToSummary } from '../src/map.js';
+
+it('maps Persona workflow and subagent kinds and carries only numeric command metadata', () => {
+  const item = { id: 'i', seq: 3, status: 'running', input: { description: 'Review', role: 'worker' } };
+  expect(mapHubItemToSummary({ ...item, kind: 'workflow' })).toMatchObject({ type: 'subagent', detail: { kind: 'subagent', agentType: 'workflow', description: 'Review' } });
+  expect(mapHubItemToSummary({ ...item, kind: 'subagent' })).toMatchObject({ type: 'subagent', detail: { kind: 'subagent', agentType: 'worker' } });
+  expect(mapHubItemToSummary({ ...item, kind: 'shell', output: { exitCode: 7, durationMs: 26.5, raw: 'extra' } }).execution).toEqual({ exitCode: 7, durationMs: 27 });
+});
 
 const TEST_TOKEN = 'persona_test_scoped_token_xyz';
 
@@ -61,6 +69,7 @@ class MockPersonaHub {
   >();
 
   readonly messages: RecordedMessage[] = [];
+  deferMessage = false;
   readonly interrupts: Array<{ machineId: string; sessionId: string }> = [];
   readonly interactions: RecordedInteractionResolve[] = [];
   readonly starts: RecordedSessionStart[] = [];
@@ -245,7 +254,8 @@ class MockPersonaHub {
         const rec: RecordedMessage = { machineId, sessionId, body };
         this.messages.push(rec);
         sess.status = 'working';
-        reply(200, { ok: true, delivered: 'yes' });
+        if (this.deferMessage) reply(202, { ok: true, delivered: 'later' });
+        else reply(200, { ok: true, delivered: 'yes' });
         this.onMessage?.(rec, this);
         return;
       }
@@ -706,6 +716,21 @@ describe('PersonaHarness', () => {
     expect(hub.messages[1]!.body.client_msg_id).toBe('aio-steer:turn-ctrl:in-b');
     expect(hub.messages[1]!.body.text).toContain('Focus on tests only.');
 
+    // An already accepted message waits for its own echo. Activity from another message is
+    // insufficient and a duplicate echo must not consume the same input twice.
+    hub.deferMessage = true;
+    expect(await session.steerQueued!([makeInput({ inputId: 'later' })], 'turn-ctrl')).toBe('unconfirmed');
+    const emitUser = (seq: number, client_msg_id: string) => hub.broadcast({
+      type: 'item', machine_id: 'mac-1', session_id: 'sess-42',
+      item: { id: 'msg-' + seq, seq, role: 'user', client_msg_id, text: 'test' },
+    });
+    const consumed = (evs: HarnessEvent[]) => evs.flatMap(e => e.body.t === 'input.consumed' ? e.body.inputIds : []);
+    emitUser(1, 'aio:turn-ctrl:in-a');
+    const initial = await collector.waitFor(evs => consumed(evs).includes('in-a'));
+    expect(consumed(initial)).toEqual(['in-b', 'in-a']);
+    emitUser(2, 'aio-steer:turn-ctrl:later');
+    emitUser(3, 'aio-steer:turn-ctrl:later');
+
     // Interaction resolved elsewhere -> request.resolved with human resolver.
     hub.broadcast({
       type: 'agent.needs_you',
@@ -714,7 +739,8 @@ describe('PersonaHarness', () => {
       interaction_id: 'int-ext-1',
       interaction: { id: 'int-ext-1', kind: 'tool_approval', title: 'External approval' },
     });
-    await collector.waitFor((evs) => evs.some((e) => e.body.t === 'request.opened'));
+    const withRequest = await collector.waitFor((evs) => evs.some((e) => e.body.t === 'request.opened'));
+    expect(consumed(withRequest)).toEqual(['in-b', 'in-a', 'later']);
 
     hub.broadcast({
       type: 'interaction.resolved',

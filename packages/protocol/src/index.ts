@@ -10,6 +10,7 @@ export * from './providers.js';
 export * from './requests.js';
 export * from './rules.js';
 export * from './events.js';
+export * from './task-runs.js';
 export * from './attention.js';
 export * from './blocked.js';
 export * from './reply-model.js';

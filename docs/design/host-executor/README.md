@@ -379,7 +379,7 @@ Other link frames: `{"t":"ping","ts":…}` / `{"t":"pong","ts":…}`; `{"t":"bye
 |---|---|---|---|
 | `open` | `o:<bid>:<he>:<gen>` | `harness` (executor-local name), `cwd?` (absent: `defaultCwd`), `resume?` (native id without machine prefix), `run`, `instructions?`, `disallowedTools?`, `isolatedPosture?`, `options?` (per-kind allowlist, §4.7), `mcp?:{relay:true,tools[]}`, `esid?` (rebind) | `{esid, mode:"rebound"\|"opened"\|"rebuilt", nativeId?, adopted?, openRequests?, followed?}` (no absolute path is returned; `rebound` also answers a terminal followed again, a pane or one a person opened, with `followed: true` and `openRequests` listing only the `requireHuman` requests the executor holds: the requests on that terminal's screen stay its session's own) |
 | `startTurn` | `t:<turnId>` | `turnId`, `inputs`, `run?` | `{state:"accepted"}`; errors per §5.3.1 |
-| `steer` | `s:<turnId>:<firstInputId>` | `inputs`, `expectedTurnId` | `SteerResult` (`harness.ts:116`) or `{state:"unknown"}` |
+| `steer` | `s:<uuid>` | `gen`, `esid`, `turnId`, `inputs` | `{state: SteerResult}` or an error |
 | `cancelQueued` | `c:<turnId>:<sha256(inputIds)>` | `inputIds` | as the adapter answers |
 | `inject` | `j:<firstInputId>` | `inputs` | |
 | `interrupt` | `i:<turnId>` | `turnId` (required: never a later turn, PR-3 `INVARIANTS.md:1036`) | `{state:"interrupting"\|"not_running"}` |
@@ -418,7 +418,7 @@ With `dispatch:"durable"` the lane's `turn.started` is in the log before the exe
 | `open` | `resume_missing` | — | nothing: the proxy opens again without `resume` and writes one `continuity` notice (§4.6) | none; the session continues on a new native session |
 | `open` | `cwd_refused`, `cwd_missing`, `harness_unknown`, `profile_refused`, `field_refused`, `limit_reached` | `limit_reached` only | the open throws `{code, retryable}` with the executor's message | as today: `start_failed` before `turn.started`, or `failed` turn if the open happened inside a durable dispatch |
 | `steer` | `not_steerable`, `stale` | — | nothing; the proxy un-steers the inputs (§9.3) | inputs go back to the queue as never dispatched |
-| `steer` | `{state:"unknown"}` | no | the proxy marks the turn so its end is forced to `ambiguous steer_unknown` (§9.3) | §8 |
+| `steer` | `unknown` | no | reconcile the input by receipt on the same turn (§9.3) | §8 |
 | `respond` | `unknown_request`, `already_resolved` | — | one `notice` (detail) | none; RQ-1 unchanged |
 | `interrupt` | `not_running` | — | nothing | the turn ends by its own events |
 | any | `stale_host_epoch` | no | the link is superseded (§4.4) | none |
@@ -644,7 +644,6 @@ A turn has an unknown outcome when the harness may have started it (its intent r
 | `adapter_timeout` | the harness call of a journaled intent did not return within the executor's deadline (§5.3) | executor |
 | `executor_revoked` / `machine_forgotten` | the owner revoked or forgot the machine with the turn sent or later | host |
 | `executor_unreachable` | a **person** interrupted or closed the session while the machine stayed unreachable past `interruptGraceMs` (default 10 s) | host |
-| `steer_unknown` | a steer's intent is journaled but its result was lost; the turn ends `ambiguous` instead of `completed` | host: the proxy marks the turn through a lane seam that forces its final status to `ambiguous` (§9.3, §12.2). The foreign-consumption path (`lane.ts:1805-1806`) cannot do it: it fires only for input ids *not* in `t.inputs` |
 | `harness_closed` | unchanged: the harness died on the executor (`closed`, `lane.ts:1641-1648`) | lane |
 
 Not unknown:
@@ -656,7 +655,7 @@ Not unknown:
 
 ### 8.2 Never rerun
 
-- No code path resends a `startTurn` or `steer` whose intent may exist. The executor refuses a second execution of a `cid` it has journaled, and answers `unknown` for anything below its floor.
+- A command resent during SYNC keeps its original `cid`. A recorded steer intent with no final outcome cannot cause a second harness call. The host follows the receipt for that input (§9.3).
 - Inputs of an ambiguous turn that the harness did not report consumed are rejected with the turn's code, never requeued: `ambiguous` is not a requeue status (`lane.ts:1858-1877`).
 - `CLAUDE_CODE_RESUME_INTERRUPTED_TURN` stays unset (the reasoning of `docs/RECOMMENDATION.md`).
 - A person's interrupt while the machine is away settles the turn after the grace period, and the `interrupt` command stays in the outbox, so the executor still stops the turn when it returns. If the executor later reports a real end, or any other event, for a turn the host already settled, the proxy's turn fence (§6.7; the lane itself has none, `lane.ts:1822-1825`) drops it and writes one `notice{code:"continuity", message:"turn_7a finished on box-a after it was settled: completed"}` without a `turnId`, and a late `request.opened` of that turn is answered `deny`, so HC-1 (`INVARIANTS.md:1066`) holds: the turn ends once.
@@ -725,9 +724,9 @@ All through `KernelContext.db` (`module.ts:786`), in the log's database (the pla
 
 - `HarnessAdapter.availability?: { state(): "ready" | "away"; since(): number | undefined; on(cb): () => void }` (new, optional). The proxy reports `away` unless its machine is `LIVE`.
 - In `pump` (`lane.ts:1552`), before planning a batch, an adapter that reports `away` keeps the batch queued: no `ensureSession`, no `startTurn`, no `start_failed` (FC-2, `INVARIANTS.md:785`, amended for this case). The lane records `notice{code:"executor_away"}` once per away period and drains when `on` fires `ready`.
-- `steer` while away answers `not_steerable`, so the lane queues the input as the next turn (`lane.ts:1188`). While `LIVE`, the proxy answers `steered` at once and the executor's real answer arrives later. Two seams make that safe:
-  - **`prepareSteer(turnId, inputs)`** (synchronous) writes the `s:` outbox row inside the same `Hub.batch` as the lane's `input.admitted{disposition:"steer"}`. Today `session.steer` (`lane.ts:1188`) runs before the admission is decided (`:1199`), so a crash in between leaves a sent steer with no admission, the channel redelivers (IN-7), and the harness gets the input twice. With the seam, the row and the admission commit together, and at start the proxy drops any steer row whose input has no admission in the log. The row is sent only after the batch commits.
-  - **Un-steer.** `not_steerable`/`stale` from the executor means the input never reached the harness. The proxy calls a lane seam `unsteer(turnId, inputIds)` that removes the inputs from the turn (`t.inputs`, `lane.ts:1192`) and puts them back at the head of the queue as never dispatched (attempt count unchanged), so a turn that ends `interrupted` or `ambiguous` does not reject them (`lane.ts:1855-1866`). `unknown` calls the seam `forceAmbiguous(turnId, "steer_unknown")`, which makes that turn's end `ambiguous` whatever status arrives (§8.1).
+- The executor advertises `steer.driven` when it understands the command. A live driven session can send a single input to the exact open binding, generation, compute session and turn. A pane uses its own input path. A missing capability, an offline executor or a definite refusal leaves the input in the queue.
+  - `prepareSteer(inputs, expectedTurnId)` writes the outbox command in the same host transaction as `input.admitted` (including a queued promotion). The returned function dispatches after commit. The executor journals intent before the adapter call. Replaying the same command id returns its recorded outcome or uncertainty. A settled turn cannot receive a first dispatch on reconnect.
+  - A refusal restores a promoted message in place. A later queued admission supersedes its earlier steer on recovery. A positive reply and a delivery receipt are distinct. A lost reply or `unconfirmed` waits for `input.consumed`. Missing confirmation at turn end leaves the input visibly unconfirmed without resubmitting it. The boundary watchdog's explicit withdrawal still follows HC-8.
 - `respond`: **`prepareRespond(requestId, decision)`** (synchronous) writes the `r:` outbox row in the same transaction as the lane's `request.resolved` (`settle` appends it at `lane.ts:2014` and calls `respond` at `:2019`; a crash in between today leaves a logged decision the harness never got, and a re-offer would then be asked again with a possibly different answer). After a restart the proxy re-sends logged decisions that have no `applied` result. While away the row waits in the outbox and is delivered on reconnect; the lane's timeouts and RQ-1 are unchanged.
 - `interrupt` while away: §8.2.
 - `cancelQueued` answers that nothing is queued harness-side; `inject` throws `executor_away`.
@@ -821,8 +820,7 @@ are unchanged; each observe event's transcript cursor rides in its own journal r
 |---|---|---|
 | `HarnessAdapter.dispatch?: "durable"` and `HarnessSession.prepareTurn?(turnId, inputs, run): void` (synchronous) | `harness.ts:125`, `:305`; lane start path `lane.ts:1586-1593` | `turn.started` and the outbox row commit in one `Hub.batch`; the lane's written `turn.started` sets owner, `checked`, headline and state as `lane.ts:1757-1768` does (§6.2) |
 | Durable-dispatch catch path | `pump` catch `lane.ts:1596-1602` | once `turn.started` committed, write `turn.completed failed{start_failed, retryable}` instead of only `input.rejected` (§6.2) |
-| `HarnessSession.prepareSteer?(turnId, inputs)`, `prepareRespond?(requestId, decision)` (synchronous) | steer `lane.ts:1188-1199`; settle `:2014-2019` | outbox row and admission/resolution in one transaction (§9.3) |
-| `Lane.unsteer(turnId, inputIds)`, `Lane.forceAmbiguous(turnId, code)` (called by the session through a callback in `HarnessOpenArgs`) | `lane.ts:1192`, `:1846`, `:1855-1866` | late `not_steerable` puts inputs back as never dispatched; `steer_unknown` (§9.3, §8.1) |
+| `HarnessSession.prepareSteer?(inputs, expectedTurnId)`, `prepareRespond?(requestId, decision)` (synchronous) | steer `lane.ts:1188-1199`; settle `:2014-2019` | outbox row and admission/resolution in one transaction (§9.3) |
 | One `Hub.batch` per handled event that carries `src` | `consume`/`onHarnessEvent` `lane.ts:1614-1625`, `finishTurn` `:1838-1880` | all rows of one event or none (§6.3) |
 | `HarnessEvent.src?: string`; `item.completed.truncated?: true` | `events.ts:330` | cursor in the log row (§6.3); `emitHarness` already carries it (`lane.ts:1031-1039`); closing items a gap cut (§6.5) |
 | `HarnessAdapter.availability?` | `harness.ts:125`; `pump` `lane.ts:1552` | the away gate (§9.3) |

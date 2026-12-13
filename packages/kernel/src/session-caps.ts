@@ -83,7 +83,7 @@ export function deriveSessionCaps(s: SessionCapsSources): SessionCaps {
     ...(input !== undefined ? { input } : {}),
     ...(readOnly !== undefined ? { readOnly } : {}),
     // The lane steers only on a harness that says it can (it queues instead); nothing on a read-only one.
-    steer: readOnly === true ? 'none' : p.steer,
+    steer: readOnly === true || o?.input === 'pane' ? 'none' : p.steer,
     // A terminal typed into: whether it takes a message while the agent works (IN-11), as its executor declares it.
     ...(o?.input === 'pane' ? { typeAhead: o.typeAhead === true } : {}),
     interrupt: p.interrupt && (!o || o.interrupt !== 'none'),
@@ -152,7 +152,7 @@ function runConfigCaps(s: SessionCapsSources, frozen: boolean): Pick<SessionCaps
 export function capsColumn(c: SessionCaps): string {
   if (c.readOnly) return 'read only';
   const can = [
-    c.steer !== undefined && c.steer !== 'none' ? 'steer' : undefined,
+    c.typeAhead === true ? 'type ahead' : c.steer !== undefined && c.steer !== 'none' ? 'steer' : undefined,
     c.interrupt ? 'stop' : undefined,
     c.input === 'full' ? 'queue' : c.input === 'limited' ? 'typed input' : undefined,
   ].filter((x): x is string => x !== undefined);

@@ -11,6 +11,7 @@ import {
   type RunSpec,
   type SessionEvent,
 } from '@agents-io/protocol';
+import { foldTaskRuns, type TaskRuns } from './task-runs.js';
 import { attentionFromSnapshot, emptyAttention, foldAttention } from './attention.js';
 
 /** Bounds of the context handed to one turn. */
@@ -243,6 +244,7 @@ export interface SessionSnapshot {
   /** Cumulative answer text of the current turn. */
   partialText: string;
   activeItems: ItemSummary[];
+  taskRuns?: TaskRuns;
   pendingRequests: BodyOf<'request.opened'>[];
   /** Per-pending-request metadata (`openedAt` epoch ms, `turnId`, `itemId`, and optional `escalatedAt`), maintained alongside `pendingRequests`. */
   pendingMeta?: Record<string, { openedAt: number; turnId?: string; itemId?: string; escalatedAt?: number }>;
@@ -297,7 +299,16 @@ export function foldSnapshot(s: SessionSnapshot, e: SessionEvent): void {
   if (!isEphemeral(e)) s.seq = e.seq;
   if (e.harness) s.harness = e.harness;
   if (e.generation) s.generation = e.generation;
-  if (historical) return;
+  if (historical) {
+    // A detached job can report its terminal state while a later turn owns the screen.
+    // Never let a historical launch replace the foreground turn or start new work.
+    if (b.t === 'item.completed' && s.taskRuns?.items.some(task => task.itemId === b.item.itemId && task.background && task.state === 'running')) {
+      const detail = b.item.detail?.kind === 'subagent' ? b.item.detail : b.item.execution;
+      if (detail?.background && detail.run && detail.run !== 'running') foldTaskRuns(s, e);
+    }
+    return;
+  }
+  foldTaskRuns(s, e);
   if (SHOWN.has(b.t) && e.visibility !== 'participants' && !(b.t === 'request.opened' && e.visibility !== 'internal')) return;
   const release = (ids: string[]) => {
     if (!s.steering) return;

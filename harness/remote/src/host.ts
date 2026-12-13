@@ -949,7 +949,7 @@ export class ExecutorHost {
    * The same `cid` again is the same command: nothing new is recorded. Sent by `pump`.
    */
   enqueue(bid: string, op: string, cid: string, body: Record<string, unknown>, turnId?: string): void {
-    if (op === 'startTurn') {
+    if (op === 'startTurn' || op === 'steer') {
       const machineId = this.routes.get(bid)?.machineId ?? this.sessionByBid(bid)?.machine_id;
       if (machineId) this.grantBlobsFromBody(machineId, body);
     }
@@ -1097,17 +1097,17 @@ export class ExecutorHost {
   }
 
   /**
-   * A `startTurn` the executor never received whose turn the log has already settled (the host
+   * A start or steer whose turn the log has already settled (the host
    * restarted while the machine was away, or the start failed after `turn.started` committed): it
-   * is never sent, so a turn the person was told ended cannot run afterwards. Only for rows the
-   * executor provably never got (`queued`, or `sent` and not listed at SYNC).
+   * is never sent, so a turn the person was told ended cannot run afterwards. Only abandon a start the executor provably never got. A steer
+   * never needs a replay after settlement, even if its response was lost.
    */
   private abandon(row: OutboxRow): boolean {
     if (this.isSupersededOpen(row)) {
       this.abandonOpen(row);
       return true;
     }
-    if (row.op !== 'startTurn' || !row.turn_id || (!this.turnView && !this.events)) return false;
+    if ((row.op !== 'startTurn' && row.op !== 'steer') || !row.turn_id || (!this.turnView && !this.events)) return false;
     const r = this.routes.get(row.bid) ?? this.route(row.bid);
     if (!r) return false;
     let settled: string | undefined;
@@ -1655,11 +1655,8 @@ export class ExecutorHost {
         for (const row of this.rows(r.bid, ['sent', 'accepted'])) {
           if (row.op !== 'startTurn') {
             if (row.state === 'sent') {
-              if (row.op === 'open' && this.isSupersededOpen(row)) {
-                this.abandonOpen(row);
-              } else {
-                resend.push(row);
-              }
+              // A lost response cannot justify sending a steer to a turn the host has ended.
+              if (!this.abandon(row)) resend.push(row);
             }
             continue;
           }

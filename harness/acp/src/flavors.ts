@@ -62,7 +62,7 @@ export interface AcpFlavor {
   compactCommand?(advertised: readonly AcpCommand[]): string | undefined;
   /** The MCP server and tool a tool call is (an `mcp_tool` item, INVARIANTS HC-7's shape), when it is one. Default: a name or title `mcp__<server>__<tool>`. */
   mcpTool?(call: AcpToolCallView): { server: string; name: string } | undefined;
-  /** A tool call that runs a subagent (a `subagent` item). Default: none. */
+  /** A tool call that runs a subagent. The default uses explicit kinds and launch names. */
   subagent?(call: AcpToolCallView): boolean;
   /** A tool call that reports the agent compacting the session's context (on its own or for the compaction command): the next input's preface gives its context in full again (INVARIANTS ID-2). Default: none. */
   compaction?(call: AcpToolCallView): boolean;
@@ -85,7 +85,8 @@ export const genericFlavor: AcpFlavor = {
   restrictedMode: (modes) => modes.find((m) => m.id === 'default')?.id,
   compactCommand: (advertised) => (advertised.some((c) => c.name === 'compact') ? '/compact' : undefined),
   mcpTool: (call) => mcpToolOfName(call.name) ?? mcpToolOfName(call.title),
-  subagent: () => false,
+  subagent: (call) => call.kind === 'subagent' || call.kind === 'workflow' ||
+    ['invoke_subagent', 'spawn_agent', 'run_workflow', 'swarm'].includes(call.name ?? ''),
   compaction: () => false,
   elicitationQuestions: (form) =>
     Object.entries(form.requestedSchema.properties ?? {}).map(([id, p]) => {
@@ -130,7 +131,10 @@ export const claudeFlavor: AcpFlavor = {
   name: 'claude',
   matches: (info) => /claude/i.test(info?.name ?? ''),
   displayName: 'Claude Code (ACP)',
-  subagent: (call) => call.name === 'Agent' || call.name === 'Task' || /^(Agent|Task)\b/.test(call.title ?? ''),
+  subagent: (call) => {
+    const toolName = (call.meta?.claudeCode as { toolName?: string } | undefined)?.toolName ?? call.name;
+    return ['Agent', 'Task', 'Workflow'].includes(toolName ?? '') || /^(Agent|Task|Workflow)\b/.test(call.title ?? '');
+  },
   compaction: (call) => (call.meta?.claudeCode as { toolName?: unknown } | undefined)?.toolName === 'compact',
 };
 

@@ -34,6 +34,18 @@ describe('Antigravity CLI (agy) passive transcript parser (observe-only §15)', 
     expect(decodeAgyArg('"line one\\n<truncated 120 bytes>\nstill cut')).toBe('line one\n');
   });
 
+  it.each(['run_workflow', 'swarm'])('carries %s as a workflow from launch through completion', name => {
+    const events = parseLines([
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>review</USER_REQUEST>' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name, args: { Description: '"Review a patch"' } }] },
+      { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'done' },
+    ]);
+    const calls = events.filter(e => (e.body.t === 'item.started' || e.body.t === 'item.completed') && e.body.item.type === 'subagent');
+    expect(calls).toHaveLength(2);
+    expect(calls[0]?.itemId).toBe(calls[1]?.itemId);
+    for (const event of calls) expect(event.body).toMatchObject({ item: { type: 'subagent', detail: { kind: 'subagent', agentType: 'workflow', description: 'Review a patch' } } });
+  });
+
   it('projects a full turn: user prompt + media refs, reasoning, tool kinds, out-of-order results, plan, model, usage, and final reply', () => {
     const longPrompt = 'Please fix the parser bug.\nLine two of the prompt.\nLine three of the prompt.';
     const fakeBase64 = Buffer.from('synthetic-image-bytes').toString('base64');

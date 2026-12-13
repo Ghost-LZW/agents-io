@@ -1,4 +1,5 @@
 import {
+  commandExecution,
   PrefaceMemo,
   type Body,
   type BodyOf,
@@ -112,6 +113,7 @@ interface ActiveTurn {
   turnId: string;
   inputIds: string[];
   clientMsgIds: Set<string>;
+  pendingSteers: Map<string, string[]>;
   starting: boolean;
   pendingFrames: PersonaWsFrame[];
   consumed: boolean;
@@ -154,6 +156,7 @@ const TOOL_KINDS = new Set([
   'mcp_tool',
   'tool',
   'subagent',
+  'workflow',
   'web_search',
   'hook',
   'compaction',
@@ -281,6 +284,7 @@ export class PersonaSession implements HarnessSession {
       turnId,
       inputIds: inputs.map((i) => i.inputId),
       clientMsgIds: new Set([clientMsgId]),
+      pendingSteers: new Map(),
       starting: true,
       pendingFrames: [],
       consumed: false,
@@ -323,6 +327,12 @@ export class PersonaSession implements HarnessSession {
     }
   }
 
+  // The lane already checks ownership and persists a pending marker before promoting a queued input.
+  // Keep the original input id and turn fence. An ambiguous write must propagate to that marker.
+  steerQueued(inputs: InputRecord[], expectedTurnId: string): Promise<SteerResult> {
+    return this.steer(inputs, expectedTurnId);
+  }
+
   async steer(inputs: InputRecord[], expectedTurnId: string): Promise<SteerResult> {
     if (this.closed) return 'not_steerable';
     const turn = this.turn;
@@ -332,30 +342,37 @@ export class PersonaSession implements HarnessSession {
     const text = renderInputsText(inputs, { includePreface: this.includePreface, memo: this.memo });
     const clientMsgId = deriveClientMsgId(expectedTurnId, inputs, 'aio-steer');
     const provenance = extractProvenance(inputs);
-
+    // A matching echo can arrive before the HTTP response. Never fold a deferred message into
+    // the initial input batch: unrelated assistant activity only acknowledges that first batch.
+    turn.clientMsgIds.add(clientMsgId);
+    turn.pendingSteers.set(clientMsgId, inputs.map(i => i.inputId));
     try {
-      await this.client.sendMessage(this.machineId, this.sessionId, {
+      const receipt = await this.client.sendMessage(this.machineId, this.sessionId, {
         text,
         client_msg_id: clientMsgId,
         ...(provenance ? { provenance } : {}),
       });
+      if (!turn.pendingSteers.has(clientMsgId)) return 'steered';
+      if (this.turn !== turn || turn.done || receipt.kept || receipt.delivered !== 'yes') return 'unconfirmed';
+      this.consumeSteer(turn, clientMsgId);
+      return 'steered';
     } catch (err) {
-      if (
-        err instanceof PersonaHubError &&
-        (err.status === 409 || err.status === 423 || err.code === 'agent_stopped')
-      ) {
+      if (!turn.pendingSteers.has(clientMsgId)) return 'steered';
+      if (err instanceof PersonaHubError &&
+          (err.delivered === 'none' || err.status === 409 || err.status === 423 || err.code === 'agent_stopped')) {
+        turn.clientMsgIds.delete(clientMsgId);
+        turn.pendingSteers.delete(clientMsgId);
         return 'not_steerable';
       }
-      throw err;
+      return 'unconfirmed';
     }
+  }
 
-    turn.clientMsgIds.add(clientMsgId);
-    const ids = inputs.map((i) => i.inputId);
-    turn.inputIds.push(...ids);
-    if (ids.length) {
-      this.emit({ t: 'input.consumed', inputIds: ids, turnId: turn.turnId }, { turnId: turn.turnId });
-    }
-    return 'steered';
+  private consumeSteer(turn: ActiveTurn, clientMsgId: string): void {
+    const ids = turn.pendingSteers.get(clientMsgId);
+    if (!ids || this.turn !== turn || turn.done) return;
+    turn.pendingSteers.delete(clientMsgId);
+    if (ids.length) this.emit({ t: 'input.consumed', inputIds: ids, turnId: turn.turnId }, { turnId: turn.turnId });
   }
 
   async interrupt(turnId: string): Promise<void> {
@@ -602,7 +619,8 @@ export class PersonaSession implements HarnessSession {
     if (item.role === 'user') {
       if (turn && item.client_msg_id && turn.clientMsgIds.has(item.client_msg_id)) {
         turn.sawActivity = true;
-        this.consume(turn);
+        if (item.client_msg_id.startsWith('aio-steer:')) this.consumeSteer(turn, item.client_msg_id);
+        else this.consume(turn);
       }
       return;
     }
@@ -675,6 +693,10 @@ export class PersonaSession implements HarnessSession {
               tool: summary.tool ?? prev.tool,
             }
           : summary;
+        if (item.kind === 'tool_result' && merged.type === 'command') {
+          const execution = commandExecution(item.output);
+          if (execution) merged.execution = execution;
+        }
         turn?.items.delete(summary.itemId);
         this.emit({ t: 'item.completed', item: merged }, { ...at, itemId: merged.itemId });
       }

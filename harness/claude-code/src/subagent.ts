@@ -89,8 +89,9 @@ export function claudeTaskNotification(text: string): { toolUseId: string; taskI
   return { toolUseId, ...(taskId ? { taskId } : {}), ...(status ? { status } : {}), ...(summary ? { summary } : {}), ...(result ? { result } : {}) };
 }
 
-/** A notification's status as a run's: `completed`, or `failed` for one that did not complete. */
-export const notificationRun = (status: string | undefined): 'completed' | 'failed' => (status === 'completed' || status === undefined ? 'completed' : 'failed');
+/** Preserve explicit cancellation separately from a tool failure. */
+export const notificationRun = (status: string | undefined): 'completed' | 'failed' | 'killed' =>
+  status === 'stopped' || status === 'killed' ? 'killed' : status === 'completed' || status === undefined ? 'completed' : 'failed';
 
 /**
  * `ItemSummary.full` of a call: the parts its event shows cut, with each whole's size (feature

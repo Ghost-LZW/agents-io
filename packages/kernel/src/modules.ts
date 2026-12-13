@@ -1227,6 +1227,7 @@ export interface KernelBackend {
   /** `KernelContext.dispatches.list` (feature `dispatches`, EX-9): list durable dispatch records visible to `origin`. */
   dispatchedList(q: DispatchedQuery, origin: Origin): DispatchedAnswer;
   sessions(includeChildren?: boolean): AdminSession[];
+  sessionTasks?: NonNullable<KernelContext['sessions']['tasks']>;
   knownSession(sessionKey: string): boolean;
   agentOf(sessionKey: string): string | undefined;
   roleHolder(label: string): string | undefined;
@@ -1399,7 +1400,7 @@ export interface KernelBackend {
   setSessionInstructions?(sessionKey: string, instructions: string | null): Promise<void>;
   command(cmd: ClientCommand, origin: Origin): Promise<KernelOutcome>;
   /** The lane's answer to the input (the lane opened when it is not). */
-  laneInput(sessionKey: string, input: InputRecord, mode: 'queue' | 'steer' | 'interrupt'): Promise<KernelInputResult>;
+  laneInput(sessionKey: string, input: InputRecord, mode: 'queue' | 'steer' | 'interrupt', expectedTurnId?: string): Promise<KernelInputResult>;
   /** Take a caller's queued inputs out of the queue (`KernelContext.lanes.withdraw`): those of `inputIds` whose origin matches `kind` and `principal`; the ids taken. */
   laneWithdraw(sessionKey: string, inputIds: string[], principal: string, kind?: 'peer' | 'human'): Promise<string[]>;
   laneSteerQueued?(sessionKey: string, inputId: string, origin: Origin, authorize: (record: InputRecord) => Promise<boolean>): Promise<'steered' | 'queued' | 'not_queued'>;
@@ -1597,6 +1598,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         live()
           .sessions(opts?.includeChildren === true)
           .filter((s) => !isInternalStreamKey(s.sessionKey)),
+      tasks: (sessionKey) => !isInternalStreamKey(sessionKey) && live().knownSession(text(sessionKey)) ? live().sessionTasks?.(sessionKey) : undefined,
       known: (sessionKey) => !isInternalStreamKey(sessionKey) && live().knownSession(text(sessionKey)),
       agentOf: (sessionKey) => live().agentOf(text(sessionKey)),
       roleHolder: (label) => live().roleHolder(label),
@@ -2382,7 +2384,8 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         if (refused) throw new Error(`module ${id}: lanes.command takes a peer's origin (${refused})`);
         return live().command(cmd, origin);
       },
-      input: async (sessionKey, input, mode) => {
+      inputTurn: true,
+      input: async (sessionKey, input, mode, expectedTurnId) => {
         // ID-10: a module stamps peers, or the owner only for a request whose `origin.by` matches its configured `ownerBy`.
         const refused = moduleOriginRefusal(input?.origin, live().owner().principals, ownerBy, live().allOwners?.());
         if (refused) throw new Error(`module ${id}: lanes.input takes a peer's input (${refused})`);
@@ -2396,7 +2399,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         } else {
           source = asOwner ? { kind: 'owner_device' } : { kind: 'a2a' };
         }
-        return live().laneInput(writeKey(sessionKey, 'lanes.input: sessionKey'), { ...input, source, channelContext }, mode ?? 'queue');
+        return live().laneInput(writeKey(sessionKey, 'lanes.input: sessionKey'), { ...input, source, channelContext }, mode ?? 'queue', expectedTurnId);
       },
       withdraw: async (sessionKey, inputIds, origin) => {
         // As lanes.input: a module takes back only its own queued inputs (CT-1), as a peer or owner matching `ownerBy` (ID-10).

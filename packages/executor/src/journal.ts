@@ -135,6 +135,8 @@ export type JournalRecord =
    * driven headless harness, so a crash before `res` never dispatches the same decision twice.
    */
   | { k: 'respond.intent'; bid: string; cid: string; n: number; requestId: string; inst: string }
+  /** Shares the one-shot dispatch index and its compaction floor; no message content in the journal. */
+  | { k: 'steer.intent'; bid: string; cid: string; n: number; turnId: string; inst: string }
   /** Checkpoint framing & snapshot records written by crash-safe compaction. */
   | { k: 'checkpoint.begin'; v: 1; seg: number }
   | { k: 'checkpoint.end'; v: 1; seg: number }
@@ -1790,9 +1792,10 @@ export class Journal {
         idx.openTurns.add(rec.turnId);
         return;
       }
+      case 'steer.intent':
       case 'respond.intent':
         b.maxN = Math.max(b.maxN, rec.n);
-        b.respondIntents.set(rec.cid, { cid: rec.cid, n: rec.n, requestId: rec.requestId, inst: rec.inst });
+        b.respondIntents.set(rec.cid, { cid: rec.cid, n: rec.n, requestId: rec.k === 'steer.intent' ? rec.turnId : rec.requestId, inst: rec.inst });
         return;
       case 'res': {
         b.maxN = Math.max(b.maxN, rec.n);

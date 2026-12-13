@@ -108,7 +108,12 @@ export const ItemDetail = Type.Union(
         report: Type.Optional(ItemClip),
         model: Type.Optional(Type.String({ maxLength: 200 })),
         background: Type.Optional(Type.Literal(true)),
-        run: Type.Optional(Type.Union([Type.Literal('running'), Type.Literal('completed'), Type.Literal('failed')])),
+        run: Type.Optional(Type.Union([Type.Literal('running'), Type.Literal('completed'), Type.Literal('failed'), Type.Literal('killed')])),
+        /** Status observations from a native wait, follow-up or activity feed. Not new launches. */
+        updates: Type.Optional(Type.Array(Type.Object({
+          agentId: Type.String({ minLength: 1, maxLength: 256 }),
+          state: Type.Union([Type.Literal('running'), Type.Literal('exited'), Type.Literal('failed'), Type.Literal('killed')]),
+        }), { maxItems: 64 })),
         stats: Type.Optional(
           Type.Object(
             {
@@ -197,6 +202,14 @@ export const ItemSummary = Type.Object({
    * only kinds, operations, and numeric counts.
    */
   detail: Type.Optional(ItemDetail),
+  /** Command metadata alongside file reads. No process arguments or environment. */
+  execution: Type.Optional(Type.Object({
+    jobId: Type.Optional(Type.String({ maxLength: 128 })),
+    exitCode: Type.Optional(Type.Integer()),
+    durationMs: Type.Optional(Type.Integer({ minimum: 0 })),
+    background: Type.Optional(Type.Literal(true)),
+    run: Type.Optional(Type.Union([Type.Literal('running'), Type.Literal('completed'), Type.Literal('failed'), Type.Literal('killed')])),
+  })),
   /**
    * The parts whose preview here was cut, with the UTF-8 size of each whole (feature
    * `session.item.full`, `ItemFullSizes`): `result` (`result.preview`), `input` (`inputSummary`, or a

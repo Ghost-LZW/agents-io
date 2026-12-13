@@ -27,8 +27,8 @@ import { SKILL_SET_LIMITS, SkillSetSkill } from './skill-set.js';
  *
  * This file holds what the first increment (§12.3) speaks: enrollment (the invite link, the join
  * request and its answers, the machine token), `welcome`/`hello`/`resume`, acks, events, results,
- * `ping`/`pong`/`bye`, and the commands `open`, `startTurn`, `interrupt`, `close`. `steer`,
- * `respond`, blobs, MCP and gaps are added with the steps that implement them.
+ * `ping`/`pong`/`bye`, and the commands `open`, `startTurn`, `interrupt`, `close`. Optional
+ * `steer` and `respond` commands require their corresponding features in `hello`.
  *
  * Observe-only (docs/design/observe-only §2.5, increments 1b and 1c), additive: inventory `mode:
  * "observe"`, `hello.observed` and the `observed` frame (terminal agents, metadata only), `open` with
@@ -1146,6 +1146,14 @@ export const ExecStartTurnCmd = cmd('startTurn', {
 });
 export type ExecStartTurnCmd = Static<typeof ExecStartTurnCmd>;
 
+/** Feature `steer.driven`: one message into this compute session and turn, with no run change. */
+export const ExecSteerCmd = cmd('steer', {
+  esid: ExecEsid,
+  turnId: Type.String({ minLength: 1 }),
+  inputs: Type.Array(InputRecord, { minItems: 1, maxItems: 1 }),
+});
+export type ExecSteerCmd = Static<typeof ExecSteerCmd>;
+
 /** Interrupt one named turn, never a later one. */
 export const ExecInterruptCmd = cmd('interrupt', { turnId: Type.String({ minLength: 1 }) });
 export type ExecInterruptCmd = Static<typeof ExecInterruptCmd>;
@@ -1214,7 +1222,7 @@ export const ExecApplyRunCmd = cmd('applyRun', {
 });
 export type ExecApplyRunCmd = Static<typeof ExecApplyRunCmd>;
 
-export const ExecCmd = Type.Union([ExecOpenCmd, ExecStartTurnCmd, ExecInterruptCmd, ExecCloseCmd, ExecRespondCmd, ExecPaneCloseCmd, ExecApplyRunCmd]);
+export const ExecCmd = Type.Union([ExecOpenCmd, ExecStartTurnCmd, ExecSteerCmd, ExecInterruptCmd, ExecCloseCmd, ExecRespondCmd, ExecPaneCloseCmd, ExecApplyRunCmd]);
 export type ExecCmd = Static<typeof ExecCmd>;
 export type ExecOp = ExecCmd['op'];
 
@@ -1227,6 +1235,7 @@ export const execCid = {
   open: (bid: string, he: number, gen: number) => `o:${bid}:${he}:${gen}`,
   startTurn: (turnId: string) => `t:${turnId}`,
   interrupt: (turnId: string) => `i:${turnId}`,
+  steer: (id: string) => `s:${id}`,
   close: (bid: string, he: number, gen: number) => `x:${bid}:${he}:${gen}`,
   respond: (requestId: string, scope?: string) => (scope ? `r:${scope}:${requestId}` : `r:${requestId}`),
   /** One close request (its `opId`, or a fresh id): a copy of it gets the stored answer. */
@@ -1399,7 +1408,7 @@ export type ExecRes = Static<typeof ExecRes>;
  * host tells whether any terminal UI there runs from that list alone; an older executor's list has
  * only the ones it did not start.
  */
-export const EXEC_FEATURES = { query: 'query', pane: 'pane', paneStartupPolicy: 'pane.startupPolicy', models: 'models', respond: 'respond', respondDriven: 'respond.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', itemFull: 'item.full', workspace: 'workspace', agentRpc: 'agent.rpc', update: 'update', updatePrestage: 'update.prestage', observeReliable: 'observe.reliable', observeChoose: 'observe.choose', observePanes: 'observe.panes', aliases: 'run.aliases', settings: 'run.settings', providers: 'providers', providerCandidates: 'providers.candidates', provider: 'run.provider', skills: 'skills', applyRun: 'run.apply', resumeCarry: 'resume.carry' } as const;
+export const EXEC_FEATURES = { query: 'query', pane: 'pane', paneStartupPolicy: 'pane.startupPolicy', models: 'models', respond: 'respond', respondDriven: 'respond.driven', steerDriven: 'steer.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', itemFull: 'item.full', workspace: 'workspace', agentRpc: 'agent.rpc', update: 'update', updatePrestage: 'update.prestage', observeReliable: 'observe.reliable', observeChoose: 'observe.choose', observePanes: 'observe.panes', aliases: 'run.aliases', settings: 'run.settings', providers: 'providers', providerCandidates: 'providers.candidates', provider: 'run.provider', skills: 'skills', applyRun: 'run.apply', resumeCarry: 'resume.carry' } as const;
 
 /**
  * Host features (`welcome.features`) an executor checks before it declares what needs them.
@@ -1532,7 +1541,7 @@ export const EXEC_REFUSED_FIELDS = ['env', 'mcp', 'mcp.url', 'mcp.token', 'optio
  */
 export function execRefusedField(cmd: Readonly<Record<string, unknown>>, allowedOptions: readonly string[] = []): string | undefined {
   const own: readonly string[] | undefined =
-    cmd.op === 'open' ? EXEC_OPEN_FIELDS : cmd.op === 'startTurn' ? EXEC_START_TURN_FIELDS : undefined;
+    cmd.op === 'open' ? EXEC_OPEN_FIELDS : cmd.op === 'startTurn' ? EXEC_START_TURN_FIELDS : cmd.op === 'steer' ? ['turnId', 'inputs'] : undefined;
   if (!own) return undefined;
   for (const k of Object.keys(cmd)) {
     if (!(EXEC_CMD_FIELDS as readonly string[]).includes(k) && !own.includes(k)) return k;

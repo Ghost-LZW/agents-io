@@ -586,8 +586,11 @@ function classifyTool(name: string, args: Record<string, unknown>, rawArgs?: unk
     case 'run_workflow': {
       const detail = strArg(args, 'Description', 'action', 'Action', 'Recipient', 'brief', 'Message');
       return {
-        type: 'subagent',
+        type: name === 'run_workflow' || name === 'swarm' ? 'subagent' : 'tool',
         title: detail ? `${name}: ${oneLine(detail, 80)}` : name,
+        ...(name === 'run_workflow' || name === 'swarm' ? {
+          startDetail: { kind: 'subagent' as const, agentType: 'workflow', ...(detail ? { description: oneLine(detail, 200) } : {}) },
+        } : {}),
         ...(detail ? { inputSummary: oneLine(detail, 120) } : {}),
       };
     }

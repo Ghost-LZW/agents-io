@@ -328,6 +328,8 @@ import {
 } from '@agents-io/protocol';
 import {
   Compositor,
+  taskCounts,
+  taskSnapshot,
   DEFAULT_MAX_DELEGATION_DEPTH,
   DEFAULT_REQUEST_WAIT_POLICY,
   FsBlobStore,
@@ -2753,6 +2755,7 @@ export class Gateway {
         return r.value as DispatchedAnswer;
       },
       sessions: (includeChildren?: boolean) => gw().adminSessions(includeChildren).sessions,
+      sessionTasks: (key) => taskSnapshot(gw().hub.snapshot(key)),
       knownSession: (key) => gw().isOurSession(key),
       agentOf: (key) => gw().agentOfSession(key),
       roleHolder: (label) => gw().roleHolder(label),
@@ -3038,9 +3041,9 @@ export class Gateway {
       },
       setSessionInstructions: async (key, instructions) => gw().setSessionInstructions(key, instructions),
       command: (cmd, origin) => gw().command(cmd, origin),
-      laneInput: async (key, input, mode) => {
+      laneInput: async (key, input, mode, expectedTurnId) => {
         const lane = gw().lanes.get(key) ?? (await gw().laneAfterClose(key));
-        return lane.command({ type: 'input', sessionKey: key, input, mode });
+        return lane.command({ type: 'input', sessionKey: key, input, mode, ...(expectedTurnId ? { expectedTurnId } : {}) });
       },
       laneWithdraw: async (key, inputIds, principal, kind = 'peer') => {
         // No lane open: nothing is queued.
@@ -16848,6 +16851,7 @@ ${a.summary}` }],
       resolvedState,
       ...(parent !== undefined ? { parent, sessionKind: 'subagent' as const } : {}),
       ...(runningChildren > 0 ? { runningChildren } : {}),
+      ...(s.taskRuns ? { tasks: taskCounts(s.taskRuns) } : {}),
       // Feature `session.role` (SI-11): the owner's label on it.
       ...(row?.role !== undefined ? ((card) => ({ role: row.role!, ...(card ? { roleCard: card } : {}) }))(this.roleCard(row.role)) : {}),
       // Feature `session.upstream`: who it reports to (a subagent row says it by `parent`).

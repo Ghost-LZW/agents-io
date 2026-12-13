@@ -1799,6 +1799,7 @@ export function wrapSessionWithCredProxy(
       }
     },
     ...(inner.prepareTurn ? { prepareTurn: (turnId: string, inputs: InputRecord[], run?: RunSpec) => inner.prepareTurn!(turnId, inputs, run) } : {}),
+    ...(inner.prepareSteer ? { prepareSteer: (inputs: InputRecord[], expectedTurnId: string) => inner.prepareSteer!(inputs, expectedTurnId) } : {}),
     steer: (inputs: InputRecord[], expectedTurnId: string) => inner.steer(inputs, expectedTurnId),
     ...(inner.steerQueued ? { steerQueued: (inputs: InputRecord[], expectedTurnId: string) => inner.steerQueued!(inputs, expectedTurnId) } : {}),
     ...(inner.cancelQueued ? { cancelQueued: (inputIds: string[]) => inner.cancelQueued!(inputIds) } : {}),

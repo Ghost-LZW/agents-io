@@ -1,4 +1,5 @@
 import { parseApplyPatch, prefaceContext, safeAttachmentLabel, safeAttachmentMime, type Audience, type BlobAccess, type BodyOf, type ContentBlock, type DiffFilePatch, type DiffPatchOp, type InputRecord, type ItemFileChange, type ItemFileRead, type ItemSummary, type Level, type PrefaceMemo, type TurnEnd } from '@agents-io/protocol';
+import { codexAgentUpdates, codexExecution } from './activity.js';
 import type { FileUpdateChange } from './generated/v2/FileUpdateChange.js';
 import type { ThreadItem } from './generated/v2/ThreadItem.js';
 import type { UserInput } from './generated/v2/UserInput.js';
@@ -263,6 +264,8 @@ function summarizeItemOnly(item: ThreadItem, cwd?: string): MappedItem | undefin
       const status = itemStatus(item.status);
       const s = base('command', clip(displayCommand(item.command)), status);
       s.inputSummary = item.cwd;
+      const execution = codexExecution(item);
+      if (execution) s.execution = execution;
       const failed = status === 'failed' || (item.exitCode != null && item.exitCode !== 0);
       const r = preview(item.aggregatedOutput ?? (item.exitCode != null ? `exit ${item.exitCode}` : null), failed);
       if (r && status !== 'running') s.result = r;
@@ -332,10 +335,18 @@ function summarizeItemOnly(item: ThreadItem, cwd?: string): MappedItem | undefin
     }
     case 'collabAgentToolCall': {
       const s = base('subagent', clip(`${item.tool}${item.prompt ? `: ${item.prompt}` : ''}`), itemStatus(item.status));
+      const updates = codexAgentUpdates(item);
+      if (updates) s.detail = updates;
       return { summary: s, audience: 'status', level: 'primary' };
     }
-    case 'subAgentActivity':
-      return { summary: base('subagent', clip(`${item.kind} ${item.agentPath}`), 'completed'), audience: 'status', level: 'detail' };
+    case 'subAgentActivity': {
+      const s = base('subagent', clip(`${item.kind} ${item.agentPath}`), 'completed');
+      s.detail = codexAgentUpdates(item) ?? {
+        kind: 'subagent', agentId: item.agentThreadId, agentType: clip(item.agentPath.split('/').pop() || 'spawned agent', 80),
+        background: true, run: 'running', ...(item.model ? { model: item.model } : {}),
+      };
+      return { summary: s, audience: 'status', level: 'detail' };
+    }
     case 'webSearch':
       return { summary: base('web_search', clip(item.query || 'Web search'), 'completed'), audience: 'status', level: 'primary' };
     case 'imageView':

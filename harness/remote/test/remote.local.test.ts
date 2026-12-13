@@ -73,7 +73,7 @@ describe('remote harness over a real link (host-executor §4, §5, §6)', () => 
     mkdirSync(work);
     const record = join(base, 'record.jsonl');
     const configPath = join(base, 'config.json');
-    writeFileSync(configPath, JSON.stringify({ hosts: {}, harnesses: { fake: { use: 'bridge', command: process.execPath, args: [...loader, fakeHarness], env: { RECORD: record } } }, cwdRoots: [work], defaultCwd: work }));
+    writeFileSync(configPath, JSON.stringify({ hosts: {}, harnesses: { fake: { use: 'bridge', command: process.execPath, args: [...loader, fakeHarness], env: { RECORD: record, CAPS: JSON.stringify({ steer: 'native' }) } } }, cwdRoots: [work], defaultCwd: work }));
     const logs: string[] = [];
     const log = (level: string, msg: string) => void logs.push(`${level}: ${msg}`);
 
@@ -95,7 +95,7 @@ describe('remote harness over a real link (host-executor §4, §5, §6)', () => 
     expect(h.audits.some((x) => x.what === 'connected')).toBe(true);
 
     const harness = new RemoteHarness({ name: 'claude-a', launch: { machine: 'box-a', target: 'fake' }, kernel: { db: h.db, events: (k, from) => h.log.events(k, from ?? 0) }, log });
-    expect((await harness.probe()).caps.steer).toBe('none');
+    expect((await harness.probe()).caps.steer).toBe('native');
     // A target the machine never reported: the fallback caps are a stand-in, said so (`assumed`), never told as the session's (CL-1).
     const unreported = new RemoteHarness({ name: 'claude-b', launch: { machine: 'box-a', target: 'never-reported' }, kernel: { db: h.db, events: (k, from) => h.log.events(k, from ?? 0) }, log });
     expect(await unreported.probe()).toMatchObject({ version: 'unknown', assumed: true });
@@ -139,6 +139,24 @@ describe('remote harness over a real link (host-executor §4, §5, §6)', () => 
     expect(JSON.parse(answered.result_json)).toMatchObject({ error: { code: 'unknown_request' } });
     expect(JSON.parse(answered.body_json)).toMatchObject({ requestId: 'req_1' });
     expect(JSON.parse(answered.body_json)).not.toHaveProperty('decision');
+
+    // The same bridge, executor and real host link carry both direct and queued steering.
+    expect(h.host.execInfo(joined.machineId)?.features).toContain('steer.driven');
+    await session.startTurn('t2', [input('in_2', 'long')]);
+    await waitFor(() => rows.find(e => e.turnId === 't2' && e.body.t === 'turn.started'));
+    expect(await session.steer([input('in_stale', 'old')], 'missing')).toBe('no_active_turn');
+    expect(await session.steer([input('in_3', 'follow-up')], 't2')).toBe('steered');
+    expect(await session.steerQueued!([input('in_4', 'was queued')], 't2')).toBe('steered');
+    await waitFor(() => rows.find(e => e.body.t === 'input.consumed' && e.body.inputIds.includes('in_4')));
+    const last = h.db.prepare("SELECT cid FROM module_executors_outbox WHERE op = 'steer' ORDER BY n DESC LIMIT 1").get() as { cid: string };
+    h.db.prepare("UPDATE module_executors_outbox SET state = 'queued' WHERE cid = ?").run(last.cid);
+    const replayed = h.host.result(last.cid, 2_000);
+    h.host.pump();
+    expect(await replayed).toMatchObject({ ok: true, replayed: true });
+    const sent = (await import('node:fs')).readFileSync(record, 'utf8').trim().split('\n').map(l => JSON.parse(l)).filter(r => r.call === 'steer');
+    expect(sent.map(r => r.inputIds)).toEqual([['in_3'], ['in_4']]);
+    await session.interrupt('t2');
+    await waitFor(() => rows.find(e => e.turnId === 't2' && e.body.t === 'turn.completed'));
     await session.close('test');
     await consuming;
   }, 30_000);

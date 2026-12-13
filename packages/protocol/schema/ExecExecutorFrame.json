@@ -3262,8 +3262,50 @@
                                     {
                                       "const": "failed",
                                       "type": "string"
+                                    },
+                                    {
+                                      "const": "killed",
+                                      "type": "string"
                                     }
                                   ]
+                                },
+                                "updates": {
+                                  "maxItems": 64,
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "required": [
+                                      "agentId",
+                                      "state"
+                                    ],
+                                    "properties": {
+                                      "agentId": {
+                                        "minLength": 1,
+                                        "maxLength": 256,
+                                        "type": "string"
+                                      },
+                                      "state": {
+                                        "anyOf": [
+                                          {
+                                            "const": "running",
+                                            "type": "string"
+                                          },
+                                          {
+                                            "const": "exited",
+                                            "type": "string"
+                                          },
+                                          {
+                                            "const": "failed",
+                                            "type": "string"
+                                          },
+                                          {
+                                            "const": "killed",
+                                            "type": "string"
+                                          }
+                                        ]
+                                      }
+                                    }
+                                  }
                                 },
                                 "stats": {
                                   "additionalProperties": true,
@@ -3286,6 +3328,46 @@
                               }
                             }
                           ]
+                        },
+                        "execution": {
+                          "type": "object",
+                          "properties": {
+                            "jobId": {
+                              "maxLength": 128,
+                              "type": "string"
+                            },
+                            "exitCode": {
+                              "type": "integer"
+                            },
+                            "durationMs": {
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "background": {
+                              "const": true,
+                              "type": "boolean"
+                            },
+                            "run": {
+                              "anyOf": [
+                                {
+                                  "const": "running",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "completed",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "failed",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "killed",
+                                  "type": "string"
+                                }
+                              ]
+                            }
+                          }
                         },
                         "full": {
                           "additionalProperties": true,
@@ -3881,8 +3963,50 @@
                                     {
                                       "const": "failed",
                                       "type": "string"
+                                    },
+                                    {
+                                      "const": "killed",
+                                      "type": "string"
                                     }
                                   ]
+                                },
+                                "updates": {
+                                  "maxItems": 64,
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "required": [
+                                      "agentId",
+                                      "state"
+                                    ],
+                                    "properties": {
+                                      "agentId": {
+                                        "minLength": 1,
+                                        "maxLength": 256,
+                                        "type": "string"
+                                      },
+                                      "state": {
+                                        "anyOf": [
+                                          {
+                                            "const": "running",
+                                            "type": "string"
+                                          },
+                                          {
+                                            "const": "exited",
+                                            "type": "string"
+                                          },
+                                          {
+                                            "const": "failed",
+                                            "type": "string"
+                                          },
+                                          {
+                                            "const": "killed",
+                                            "type": "string"
+                                          }
+                                        ]
+                                      }
+                                    }
+                                  }
                                 },
                                 "stats": {
                                   "additionalProperties": true,
@@ -3905,6 +4029,46 @@
                               }
                             }
                           ]
+                        },
+                        "execution": {
+                          "type": "object",
+                          "properties": {
+                            "jobId": {
+                              "maxLength": 128,
+                              "type": "string"
+                            },
+                            "exitCode": {
+                              "type": "integer"
+                            },
+                            "durationMs": {
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "background": {
+                              "const": true,
+                              "type": "boolean"
+                            },
+                            "run": {
+                              "anyOf": [
+                                {
+                                  "const": "running",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "completed",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "failed",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "killed",
+                                  "type": "string"
+                                }
+                              ]
+                            }
+                          }
                         },
                         "full": {
                           "additionalProperties": true,
@@ -8550,8 +8714,50 @@
                                     {
                                       "const": "failed",
                                       "type": "string"
+                                    },
+                                    {
+                                      "const": "killed",
+                                      "type": "string"
                                     }
                                   ]
+                                },
+                                "updates": {
+                                  "maxItems": 64,
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "required": [
+                                      "agentId",
+                                      "state"
+                                    ],
+                                    "properties": {
+                                      "agentId": {
+                                        "minLength": 1,
+                                        "maxLength": 256,
+                                        "type": "string"
+                                      },
+                                      "state": {
+                                        "anyOf": [
+                                          {
+                                            "const": "running",
+                                            "type": "string"
+                                          },
+                                          {
+                                            "const": "exited",
+                                            "type": "string"
+                                          },
+                                          {
+                                            "const": "failed",
+                                            "type": "string"
+                                          },
+                                          {
+                                            "const": "killed",
+                                            "type": "string"
+                                          }
+                                        ]
+                                      }
+                                    }
+                                  }
                                 },
                                 "stats": {
                                   "additionalProperties": true,
@@ -8574,6 +8780,46 @@
                               }
                             }
                           ]
+                        },
+                        "execution": {
+                          "type": "object",
+                          "properties": {
+                            "jobId": {
+                              "maxLength": 128,
+                              "type": "string"
+                            },
+                            "exitCode": {
+                              "type": "integer"
+                            },
+                            "durationMs": {
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "background": {
+                              "const": true,
+                              "type": "boolean"
+                            },
+                            "run": {
+                              "anyOf": [
+                                {
+                                  "const": "running",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "completed",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "failed",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "killed",
+                                  "type": "string"
+                                }
+                              ]
+                            }
+                          }
                         },
                         "full": {
                           "additionalProperties": true,
@@ -9169,8 +9415,50 @@
                                     {
                                       "const": "failed",
                                       "type": "string"
+                                    },
+                                    {
+                                      "const": "killed",
+                                      "type": "string"
                                     }
                                   ]
+                                },
+                                "updates": {
+                                  "maxItems": 64,
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "required": [
+                                      "agentId",
+                                      "state"
+                                    ],
+                                    "properties": {
+                                      "agentId": {
+                                        "minLength": 1,
+                                        "maxLength": 256,
+                                        "type": "string"
+                                      },
+                                      "state": {
+                                        "anyOf": [
+                                          {
+                                            "const": "running",
+                                            "type": "string"
+                                          },
+                                          {
+                                            "const": "exited",
+                                            "type": "string"
+                                          },
+                                          {
+                                            "const": "failed",
+                                            "type": "string"
+                                          },
+                                          {
+                                            "const": "killed",
+                                            "type": "string"
+                                          }
+                                        ]
+                                      }
+                                    }
+                                  }
                                 },
                                 "stats": {
                                   "additionalProperties": true,
@@ -9193,6 +9481,46 @@
                               }
                             }
                           ]
+                        },
+                        "execution": {
+                          "type": "object",
+                          "properties": {
+                            "jobId": {
+                              "maxLength": 128,
+                              "type": "string"
+                            },
+                            "exitCode": {
+                              "type": "integer"
+                            },
+                            "durationMs": {
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "background": {
+                              "const": true,
+                              "type": "boolean"
+                            },
+                            "run": {
+                              "anyOf": [
+                                {
+                                  "const": "running",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "completed",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "failed",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "killed",
+                                  "type": "string"
+                                }
+                              ]
+                            }
+                          }
                         },
                         "full": {
                           "additionalProperties": true,

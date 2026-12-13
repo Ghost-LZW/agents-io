@@ -51,6 +51,9 @@ import {
   type ExecRespondCmd,
   type ExecResume,
   type ExecStartTurnCmd,
+  type ExecSteerCmd,
+  STEER_RESULTS,
+  type SteerResult,
   type ExecUpdateReport,
   type ExecAgentTools,
   type ExecSkillSetReport,
@@ -2997,6 +3000,7 @@ export class HostRuntime {
           EXEC_FEATURES.models,
           EXEC_FEATURES.respond,
           EXEC_FEATURES.respondDriven,
+          EXEC_FEATURES.steerDriven,
           EXEC_FEATURES.past,
           ...(this.paneDeps ? [EXEC_FEATURES.paneClose] : []),
           EXEC_FEATURES.origin,
@@ -3120,7 +3124,7 @@ export class HostRuntime {
       // It may have run; never again.
       const orphan = this.journal.turnByCid(b.bid, c.cid);
       if (orphan) return this.result(b, c, c.op === 'startTurn' ? { ok: true, value: { state: 'unknown' } } : { ok: false, error: execError('unknown', 'this command was started before and its result is not known; it is not run again') });
-      if (b.respondIntents.has(c.cid)) return this.result(b, c, { ok: false, error: execError('unknown', 'this respond was started before and its result is not known; it is not sent again') });
+      if (b.respondIntents.has(c.cid)) return this.result(b, c, { ok: false, error: execError('unknown', 'this dispatch was started before and its result is not known; it is not sent again') });
       if (c.n <= b.floorN) return this.result(b, c, { ok: false, error: execError('unknown', `command ${c.n} is below this journal's floor ${b.floorN}`) });
     }
     switch (c.op) {
@@ -3128,6 +3132,8 @@ export class HostRuntime {
         return this.open(c, b);
       case 'startTurn':
         return this.startTurn(c, b);
+      case 'steer':
+        return this.steer(c, b);
       case 'interrupt': {
         if (!b) return { t: 'res', cid: c.cid, ok: true, value: { state: 'not_running' } };
         // Escape was journaled for it before a restart (OV-5): never pressed again.
@@ -3675,6 +3681,32 @@ export class HostRuntime {
       }
       return { ok: false, error: adapterError(err, 'start_failed') };
     }
+  }
+
+  /** A steer can only address the existing driven turn. It never starts a process, types into
+   *  a pane, changes the run or replays a dispatch that may have reached the adapter. */
+  private async steer(c: ExecSteerCmd, b: BindingState | undefined): Promise<ExecRes> {
+    if (!b) return { t: 'res', cid: c.cid, ok: false, error: execError('stale_binding', 'no such compute binding') };
+    const refused = refusedField(c, undefined);
+    if (refused) return this.result(b, c, { ok: false, error: refused });
+    const answer = (state: SteerResult) => this.result(b, c, { ok: true, value: { state } });
+    if (c.gen !== b.gen || c.esid !== b.esid) return answer('stale');
+    const live = this.live.get(b.bid);
+    const turn = b.turns.get(c.turnId);
+    if (!live || b.ended || !turn || !isOpen(turn)) return answer('no_active_turn');
+    if (this.isObserve(b.harness) || this.paneInstances.has(live.instance) || b.open.pane ||
+        live.interrupting.has(c.turnId) || c.inputs.length !== 1 || c.inputs[0]?.channelContext.nativeCommand) return answer('not_steerable');
+    this.journal.append({ k: 'steer.intent', bid: b.bid, cid: c.cid, n: c.n, turnId: c.turnId, inst: this.instanceId }, true);
+    let result: unknown;
+    try {
+      result = await bounded(this.dispatch(live.instance, {
+        type: 'steer', sessionKey: b.bid, inputs: c.inputs, expectedTurnId: c.turnId, queued: true,
+      }), this.deadlines.other);
+    } catch {
+      // Beyond the intent an error cannot prove that the harness did not take the message.
+    }
+    if (STEER_RESULTS.includes(result as SteerResult)) return answer(result as SteerResult);
+    return this.result(b, c, { ok: false, error: execError('unknown', 'steer delivery was not confirmed') });
   }
 
   /** `startTurn` in the order of §5.3: stored answer, checks, busy, intent (fsync), the harness call, the result. */

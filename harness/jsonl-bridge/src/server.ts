@@ -163,8 +163,11 @@ export class HarnessServer {
       }
       case 'startTurn':
         return this.served(f.sessionKey).session.startTurn(f.turnId, f.inputs, f.run);
-      case 'steer':
-        return this.served(f.sessionKey).session.steer(f.inputs, f.expectedTurnId);
+      case 'steer': {
+        const s = this.served(f.sessionKey).session;
+        if (f.queued && s.steerQueued) return s.steerQueued(f.inputs, f.expectedTurnId);
+        return s.steer(f.inputs, f.expectedTurnId);
+      }
       case 'cancelQueued': {
         const s = this.served(f.sessionKey).session;
         if (!s.cancelQueued) throw Object.assign(new Error('the session has no cancelQueued'), { code: 'unsupported' });

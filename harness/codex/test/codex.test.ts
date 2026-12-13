@@ -9,6 +9,21 @@ import { CodexHarness, CodexSession, RpcClient, SUPPORTED_CODEX_LINES, Unsupport
 import { FakeAppServer, FakeRpcError, turn } from './fake-app-server.js';
 import { collector, input, isCompleted, open, run, setup, tick } from './codex-helpers.js';
 
+import { summarizeItem } from '../src/map.js';
+import { codexExecution } from '../src/activity.js';
+
+it('projects Codex spawn, status and thread activity without inferring work from text', () => {
+  const common = { type: 'collabAgentToolCall' as const, id: 'i', senderThreadId: 'parent', receiverThreadIds: ['child'], prompt: null, model: null, reasoningEffort: null, status: 'completed' as const };
+  const agentsStates = { child: { status: 'completed' as const, message: null } };
+  const launch = summarizeItem({ ...common, agentsStates: {}, tool: 'spawnAgent' });
+  expect(launch?.summary.detail).toMatchObject({ agentId: 'child', run: 'running' });
+  const wait = summarizeItem({ ...common, agentsStates, tool: 'wait' });
+  expect(wait?.summary.detail).toEqual({ kind: 'subagent', updates: [{ agentId: 'child', state: 'exited' }] });
+  const activity = summarizeItem({ type: 'subAgentActivity', id: 'i2', kind: 'interrupted', agentThreadId: 'child', agentPath: '/worker', reasoningEffort: null, model: null });
+  expect(activity?.summary.detail).toEqual({ kind: 'subagent', updates: [{ agentId: 'child', state: 'killed' }] });
+  expect(codexExecution({ exit_code: 2, duration: { secs: 1, nanos: 8000000 } })).toEqual({ exitCode: 2, durationMs: 1008 });
+});
+
 describe('handshake and probe', () => {
   it('initializes with clientInfo, sends initialized, reports version and caps #HC-1', async () => {
     const { fake, harness } = setup();
@@ -572,8 +587,8 @@ describe('steer', () => {
     };
     await s.startTurn('T1', [input('i1', 'a')]);
     await c.until((e) => e.body.t === 'input.consumed');
-    // Not a failure: the lane must not requeue an input Codex may already have (it reconciles at turn end).
-    expect(await s.steer([input('i2', 'b')], 'T1')).toBe('steered');
+    // The lane must not requeue an input Codex may already have (it reconciles at turn end).
+    expect(await s.steer([input('i2', 'b')], 'T1')).toBe('unconfirmed');
     expect(c.of('notice').some((n) => n.code === 'continuity' && /i2/.test(n.message))).toBe(true);
     await c.until((e) => e.body.t === 'input.consumed' && (e.body as any).inputIds.includes('i2'));
     expect(c.of('input.consumed').map((b) => b.inputIds)).toEqual([['i1'], ['i2']]);

@@ -269,6 +269,23 @@ describe('executor host (host-executor §4.4, §5.1, §6.3, §7.1)', () => {
     expect(a.link.frames('cmd').map((c) => c.cid)).toEqual(['t:t2']);
   });
 
+  it('abandons a sent steer on SYNC if its turn has already settled #HX-5', async () => {
+    const a = await machine();
+    const at = { ts: 1, turnId: 't1', level: 'primary' as const, audience: 'status' as const, durability: 'durable' as const };
+    a.log.append(KEY, { ...at, body: { t: 'turn.started', turnId: 't1', inputIds: ['first'], replyRoute: null } });
+    a.host.enqueue(a.bid, 'steer', 's:followup', { gen: 1, turnId: 't1', inputs: [] }, 't1');
+    a.link.connect(hello({ features: [EXEC_FEATURES.steerDriven] }));
+    a.host.pump();
+    await Promise.resolve();
+    expect(rows(a.db, a.bid)[0]?.state).toBe('sent');
+    a.link.close(1006, 'dropped');
+    a.log.append(KEY, { ...at, body: { t: 'turn.completed', turnId: 't1', status: 'completed' } });
+    const again = new FakeLink(a.host, a.machineId);
+    again.connect(hello({ syncN: 1, features: [EXEC_FEATURES.steerDriven] }));
+    expect(again.frames('cmd')).toEqual([]);
+    expect(rows(a.db, a.bid)[0]?.state).toBe('abandoned');
+  });
+
   it('supersedes an older link of the same machine (4409)', async () => {
     const a = await machine();
     a.link.connect(hello());

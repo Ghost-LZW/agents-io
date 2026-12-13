@@ -533,8 +533,12 @@ class BridgedSession implements HarnessSession {
     await this.request('startTurn', { turnId, inputs, ...(run ? { run } : {}) });
   }
 
-  async steer(inputs: InputRecord[], expectedTurnId: string): Promise<SteerResult> {
-    const v = await this.request('steer', { inputs, expectedTurnId });
+  steerQueued(inputs: InputRecord[], expectedTurnId: string): Promise<SteerResult> {
+    return this.steer(inputs, expectedTurnId, true);
+  }
+
+  async steer(inputs: InputRecord[], expectedTurnId: string, queued = false): Promise<SteerResult> {
+    const v = await this.request('steer', { inputs, expectedTurnId, ...(queued ? { queued: true } : {}) });
     if (typeof v !== 'string' || !STEERED.has(v)) throw new HarnessBridgeError('bad_result', `steer answered ${preview(v)}`, false);
     return v as SteerResult;
   }

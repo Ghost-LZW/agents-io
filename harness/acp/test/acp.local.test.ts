@@ -285,6 +285,39 @@ describe('the acp harness kind', () => {
     await ev.done;
   });
 
+  it('projects ACP workflows, subagents and command exit facts through partial tool updates', async () => {
+    let session!: AcpSession;
+    const link: AcpLink = {
+      request: async () => ({}) as never,
+      prompt: async () => {
+        for (const [id, name, kind] of [['w', 'run_workflow', 'other'], ['s', 'invoke_subagent', 'other'], ['c', 'run_command', 'execute']] as const) {
+          const call = { sessionUpdate: 'tool_call' as const, toolCallId: id, name, title: 'Tool', kind, status: 'in_progress' as const, rawInput: { role: 'reviewer', model: 'agent1' } };
+          session.update({ sessionId: 'tasks', update: call });
+          session.update({ sessionId: 'tasks', update: { sessionUpdate: 'tool_call_update', toolCallId: id, status: 'completed', rawOutput: { exit_code: 0, duration_ms: 573 } } });
+        }
+        return { stopReason: 'end_turn' } as never;
+      },
+      notify: async () => undefined, gone: false, flavor: withDefaults(genericFlavor), support: {}, closes: false,
+      loads: false, cancelTimeoutMs: 1_000, profiles: {}, planMode: undefined, learned: () => {}, forget: () => {}, log: () => {},
+    };
+    session = new AcpSession(link, 'tasks');
+    const ev = events(session);
+    await session.startTurn('t1', [input('in-1', 'work')]);
+    await ev.until(completed('t1'));
+    for (const channel of ['item.started', 'item.completed'] as const) {
+      const items = ev.of(channel).map(x => x.item);
+      expect(items).toMatchObject([
+        { itemId: 'w', type: 'subagent', detail: { agentType: 'workflow' } },
+        { itemId: 's', type: 'subagent', detail: { agentType: 'reviewer', model: 'agent1' } },
+        { itemId: 'c', type: 'command' },
+      ]);
+    }
+    expect(ev.of('item.completed')[2]?.item.execution).toEqual({ exitCode: 0, durationMs: 573 });
+    expect(withDefaults(claudeFlavor).subagent({ toolCallId: 'w', meta: { claudeCode: { toolName: 'Workflow' } } })).toBe(true);
+    await session.close('done');
+    await ev.done;
+  });
+
   it('emits cumulative per-turn diff.updated only on completed tool calls (never running or failed) #SI-4', async () => {
     let sessionRef!: AcpSession;
     const link: AcpLink = {

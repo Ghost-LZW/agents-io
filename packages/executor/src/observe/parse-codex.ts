@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { isAbsolute, relative } from 'node:path';
-import { asyncQuestions, CODEX_POLICY_ERRORS, codexOutputBlock, codexSandboxed } from '@agents-io/harness-codex';
+import { asyncQuestions, codexAgentUpdates, codexExecution, CODEX_POLICY_ERRORS, codexOutputBlock, codexSandboxed } from '@agents-io/harness-codex';
 import type { PaneQuestion } from './codex-questions.js';
 import {
   blockedNotice,
@@ -956,7 +956,8 @@ export class CodexTranscriptParser {
         this.results += 1;
         const rawCmd = typeof item.command === 'string' ? item.command : Array.isArray(item.command) ? item.command.join(' ') : '';
         const cmd = stripShellWrapper(rawCmd);
-        const exitCode = typeof item.exit_code === 'number' ? item.exit_code : undefined;
+        const execution = codexExecution(item);
+        const exitCode = execution?.exitCode;
         const isDeclined = item.status === 'declined';
         const isError = !isDeclined && (item.status === 'failed' || (exitCode !== undefined && exitCode !== 0));
         const out = typeof item.aggregated_output === 'string' ? item.aggregated_output : typeof item.formatted_output === 'string' ? item.formatted_output : '';
@@ -965,6 +966,7 @@ export class CodexTranscriptParser {
         const summary: ItemSummary = {
           itemId,
           type: 'command',
+          ...(execution ? { execution } : {}),
           title: cmd ? `Bash: ${oneLine(cmd, 80)}` : 'Bash',
           status: isDeclined ? 'declined' : isError ? 'failed' : 'completed',
           ...(cmd ? { inputSummary: oneLine(cmd, 120) } : {}),
@@ -1133,19 +1135,21 @@ export class CodexTranscriptParser {
         this.ensureTurn(ord, 'harness', rawTurnId).interim = undefined;
         this.results += 1;
         const isError = item.status === 'failed';
-        const agentPath = typeof item.agent_path === 'string' ? item.agent_path : '';
+        const path = item.agent_path ?? item.agentPath;
+        const agentPath = typeof path === 'string' ? path : '';
         const tool = typeof item.tool === 'string' ? item.tool : '';
         const prompt = typeof item.prompt === 'string' ? item.prompt : '';
         const shortName = agentPath ? agentPath.split('/').pop()! : tool || 'subagent';
-        const ev = typeof item.event === 'string' ? item.event : prompt || tool || 'activity';
+        const ev = typeof item.event === 'string' ? item.event : typeof item.kind === 'string' ? item.kind : prompt || tool || 'activity';
         const title = tool && prompt && !agentPath ? `${oneLine(tool, 40)}: ${oneLine(prompt, 80)}` : `subagent(${oneLine(shortName, 40)}): ${oneLine(ev, 80)}`;
         const resultText = typeof item.result === 'string' ? item.result : typeof item.error === 'string' ? item.error : '';
         const p = resultText ? clipPreview(resultText, maxPreview) : undefined;
         // The thread it spawned or acts on: a spawned agent's own rollout is read for its steps (observe/subagents.ts).
-        const receivers = Array.isArray(item.receiver_thread_ids) ? (item.receiver_thread_ids as unknown[]).filter((x): x is string => typeof x === 'string') : [];
-        const agentId = typeof item.agent_thread_id === 'string' ? item.agent_thread_id : typeof item.new_thread_id === 'string' ? item.new_thread_id : receivers[0];
-        const spawn = /spawn/i.test(tool) || item.type === 'SubAgentActivity';
-        const states = item.agents_states && typeof item.agents_states === 'object' ? (item.agents_states as Record<string, Line>) : undefined;
+        const receivers = item.receiver_thread_ids ?? item.receiverThreadIds;
+        const id = item.agent_thread_id ?? item.agentThreadId ?? item.new_thread_id ?? (Array.isArray(receivers) ? receivers[0] : undefined);
+        const agentId = typeof id === 'string' && id.length <= 256 ? id : undefined;
+        const updates = codexAgentUpdates(item);
+        const states = item.agents_states ?? item.agentsStates;
         const st = agentId ? states?.[agentId]?.status : undefined;
         const run = isError || st === 'errored' || st === 'not_found' ? 'failed' : st === 'completed' || st === 'shutdown' ? 'completed' : 'running';
         const summary: ItemSummary = {
@@ -1155,7 +1159,7 @@ export class CodexTranscriptParser {
           status: isError ? 'failed' : 'completed',
           ...(typeof item.agent_thread_id === 'string' ? { inputSummary: item.agent_thread_id } : prompt ? { inputSummary: oneLine(prompt, 120) } : {}),
           ...(p ? { result: { preview: p.preview, truncated: p.truncated, isError } } : {}),
-          ...(spawn
+          ...(!updates
             ? {
                 detail: {
                   kind: 'subagent',
@@ -1167,7 +1171,7 @@ export class CodexTranscriptParser {
                   run,
                 } as ItemDetail,
               }
-            : {}),
+            : { detail: updates }),
           ...(p?.truncated ? { full: { result: Buffer.byteLength(resultText, 'utf8') } } : {}),
         };
         this.emit({ t: 'item.completed', item: summary }, itemId);

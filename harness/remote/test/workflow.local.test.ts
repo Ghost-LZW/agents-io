@@ -98,6 +98,44 @@ describe('remote background Workflow #HX-4', () => {
     expect(result[1]).toMatchObject(next);
   });
 
+  it.each(['Agent', 'Bash'] as const)('delivers one late %s end and strips the tool result, even across reconnect', async name => {
+    const parser = new ClaudeTranscriptParser({ fileKey: 'fixture', cwd: '/repo', now: () => 1700000000000 });
+    const user = (uuid: string, content: unknown, extra = {}) => ({ type: 'user', uuid, message: { role: 'user', content }, ...extra });
+    const command = name === 'Bash';
+    const toolUseResult = command ? { backgroundTaskId: 'job1' } : { status: 'async_launched', agentId: 'job1' };
+    const input = command ? { command: 'sleep 3', run_in_background: true } : { prompt: 'review', subagent_type: 'worker', run_in_background: true };
+    const parsed = [
+      user('first', 'Survey', { promptId: 'first' }),
+      { type: 'assistant', uuid: 'call', message: { id: 'msg', role: 'assistant', content: [{ type: 'tool_use', id: itemId, name, input }] } },
+      user('result', [{ type: 'tool_result', tool_use_id: itemId, content: 'launched' }], { toolUseResult }),
+      { type: 'system', subtype: 'turn_duration', durationMs: 1000 },
+      user('notification', `<task-notification><tool-use-id>${itemId}</tool-use-id><task-id>job1</task-id><status>stopped</status><result>private result</result></task-notification>`, { origin: { kind: 'task-notification' }, promptId: 'next' }),
+    ].flatMap(line => parser.line(line));
+    const completed = parsed.filter(e => e.itemId === itemId && e.body.t === 'item.completed');
+    expect(completed).toHaveLength(2);
+    const [launch, end] = completed;
+    const key = command ? 'execution' : 'detail';
+    const identity = command ? { jobId: 'job1' } : { agentId: 'job1' };
+    expect(launch).toMatchObject({ body: { item: { [key]: { ...identity, run: 'running' } } } });
+    expect(end).toMatchObject({ body: { item: { [key]: { ...identity, run: 'killed' } } } });
+    if (end?.body.t !== 'item.completed') throw new Error('missing end');
+    const { send, drain, reconnect } = await proxy();
+    send(parsed.find(e => e.body.t === 'turn.started')!);
+    send(launch!);
+    send(parsed.find(e => e.body.t === 'turn.completed')!);
+    const before = await drain();
+    expect(before[1]).toMatchObject({ body: { item: { [key]: { ...identity, run: 'running' } } } });
+    reconnect();
+    const item = end.body.item;
+    const forged = command ? { execution: { ...item.execution, jobId: 'other' } } : { detail: { ...item.detail, agentId: 'other' } };
+    send({ ...end, body: { t: 'item.completed', item: { ...item, ...forged } } } as HarnessEvent);
+    const src = send(end);
+    send(end);
+    const after = await drain();
+    expect(after).toMatchObject([{ src, body: { t: 'item.completed', item: { itemId, [key]: { ...identity, run: 'killed' } } } }]);
+    expect(JSON.stringify(after)).not.toMatch(/private result|sleep 3|review/);
+  });
+
   it('rejects mismatched identities and stale text, and reconstructs only the matching transition', async () => {
     const { opened, launch, ended, terminal } = transcript();
     const { send, drain } = await proxy();

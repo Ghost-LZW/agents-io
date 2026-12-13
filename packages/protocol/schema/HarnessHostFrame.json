@@ -1559,6 +1559,9 @@
         },
         "expectedTurnId": {
           "type": "string"
+        },
+        "queued": {
+          "type": "boolean"
         }
       }
     },

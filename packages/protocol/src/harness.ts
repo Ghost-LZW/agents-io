@@ -257,10 +257,11 @@ export interface TranscriptRead {
   title?: string;
 }
 
-export type SteerResult = 'steered' | 'stale' | 'not_steerable' | 'no_active_turn' | 'unsupported';
+/** 'unconfirmed' means the harness may have accepted the input. Wait for its receipt, never resubmit. */
+export type SteerResult = 'steered' | 'unconfirmed' | 'stale' | 'not_steerable' | 'no_active_turn' | 'unsupported';
 
 /** Every `SteerResult` (what a bridged harness's `steer` may answer). */
-export const STEER_RESULTS: readonly SteerResult[] = ['steered', 'stale', 'not_steerable', 'no_active_turn', 'unsupported'];
+export const STEER_RESULTS: readonly SteerResult[] = ['steered', 'unconfirmed', 'stale', 'not_steerable', 'no_active_turn', 'unsupported'];
 
 /**
  * Wraps a harness (Claude Code, Codex, …) itself. Adapters translate, they never
@@ -631,6 +632,9 @@ export interface HarnessSession {
    * turn's `startTurn` follows once it committed.
    */
   prepareTurn?(turnId: string, inputs: InputRecord[], run?: RunSpec): void;
+  /** Durable steer: record an outbox entry with the admission. The returned function sends after
+   * commit. Absent when the current binding cannot take a steer. */
+  prepareSteer?(inputs: InputRecord[], expectedTurnId: string): (() => Promise<SteerResult>) | undefined;
   steer(inputs: InputRecord[], expectedTurnId: string): Promise<SteerResult>;
   steerQueued?(inputs: InputRecord[], expectedTurnId: string): Promise<SteerResult>;
   cancelQueued?(inputIds: string[]): Promise<void>;

@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
 import {
+  commandExecution,
+  inlineAgentDetail,
   prefaceContext,
   safeAttachmentLabel,
   safeAttachmentMime,
@@ -193,6 +195,7 @@ export function mapItemType(item: PersonaHubItem): ItemSummary['type'] {
       return 'file_change';
     case 'mcp_tool':
       return 'mcp_tool';
+    case 'workflow':
     case 'subagent':
       return 'subagent';
     case 'web_search':
@@ -220,6 +223,7 @@ function previewString(v: unknown, maxLen = 400): string | undefined {
 export function mapHubItemToSummary(item: PersonaHubItem): ItemSummary {
   const itemId = item.tool_use_id || item.id;
   const type = mapItemType(item);
+  const execution = type === 'command' ? commandExecution(item.output) : undefined;
   const tool =
     item.tool_server && item.tool_name
       ? { server: item.tool_server, name: item.tool_name }
@@ -246,6 +250,8 @@ export function mapHubItemToSummary(item: PersonaHubItem): ItemSummary {
     title,
     status,
     ...(inputSummary ? { inputSummary } : {}),
+    ...(type === 'subagent' ? { detail: inlineAgentDetail(item.input, item.kind?.toLowerCase() === 'workflow') } : {}),
+    ...(execution ? { execution } : {}),
     ...(outputPreview !== undefined
       ? {
           result: {

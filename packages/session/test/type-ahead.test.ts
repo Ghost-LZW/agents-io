@@ -52,6 +52,21 @@ async function busy(typeAhead: boolean) {
 }
 
 describe('a terminal that takes input while it works gets a message at once (IN-11)', () => {
+  it.each(['queue', 'steer'] as const)('a slash command in plain text waits as its own prompt in %s mode #IN-11', async (mode) => {
+    const { lane, s, events, running } = await busy(true);
+    const i = input('  /compact');
+    const j = input('and the changelog');
+    for (const record of [i, j]) {
+      expect(await lane.command({ type: 'input', sessionKey: 's1', input: record, mode })).toEqual({ ok: true, disposition: 'queued' });
+    }
+    expect(bodies(events(), 'input.admitted').find(b => b.inputId === i.inputId)).toMatchObject({ queuedWhy: 'command' });
+    expect(s.starts).toHaveLength(1);
+    s.push({ t: 'turn.completed', turnId: running, status: 'completed' }, { turnId: running });
+    await until(() => s.starts.length === 2);
+    expect(s.starts[1]!.inputs.map(x => x.inputId)).toEqual([i.inputId]);
+    expect(lane.queued()).toEqual([j.inputId]);
+  });
+
   it('a busy Claude Code pane: the message is typed at once into the running turn, and delivered there; that turn goes on #IN-11', async () => {
     const { lane, s, events, running } = await busy(true);
     const i = input('also check the docs');

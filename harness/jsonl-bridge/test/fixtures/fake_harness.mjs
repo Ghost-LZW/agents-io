@@ -29,6 +29,7 @@ await serveHarness((init) => {
   const running = new Map();
   const fake = new FakeHarness(async (t) => {
     const key = [...running].find(([, r]) => r.turnId === t.turnId)?.[0];
+    if (key && running.has(key)) running.get(key).emit = t.emit.bind(t);
     t.emit({ t: 'session.bound', nativeId: `native-${key}` });
     const text = textOf(t.inputs);
     const media = t.inputs.flatMap((i) => i.content).filter((c) => 'ref' in c);
@@ -125,6 +126,14 @@ await serveHarness((init) => {
         record({ call: 'startTurn', sessionKey: args.sessionKey, turnId, inputs: inputs.map((i) => ({ text: textOf([i]), native: i.channelContext.nativeCommand === true })), run });
         running.set(args.sessionKey, { turnId, inputIds: inputs.map((i) => i.inputId) });
         return start(turnId, inputs, run);
+      };
+      if (caps.steer === 'native') s.steer = async (inputs, turnId) => {
+        const active = running.get(args.sessionKey);
+        if (active?.turnId !== turnId || !active.emit) return 'stale';
+        const inputIds = inputs.map((i) => i.inputId);
+        record({ call: 'steer', turnId, inputIds });
+        active.emit({ t: 'input.consumed', turnId, inputIds });
+        return 'steered';
       };
       const interrupt = s.interrupt.bind(s);
       s.interrupt = async (turnId) => (record({ call: 'interrupt', sessionKey: args.sessionKey, turnId }), interrupt(turnId));

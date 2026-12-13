@@ -29,6 +29,7 @@ import {
   fileChange,
   inputSummary,
   itemDetail,
+  claudeExecution,
   itemTitle,
   mcpTool,
   itemType,
@@ -315,8 +316,8 @@ export class ClaudeCodeSession implements HarnessSession {
   private items = new Map<string, { item: ItemSummary; name: string; input: unknown; parentItemId?: string; turnId?: string }>();
   /** Calls a running subagent made so far, by its call's id (`item.progress.steps`). */
   private readonly subagentSteps = new Map<string, number>();
-  /** Background subagents and workflows whose run goes on after their call returned, by call id. */
-  private readonly backgroundSubagents = new Map<string, { item: ItemSummary; turnId?: string }>();
+  /** Background agents, workflows and shell jobs awaiting a native notification, by call id. */
+  private readonly backgroundRuns = new Map<string, { item: ItemSummary; turnId?: string }>();
   private requests = new Map<string, OpenRequest>();
   private declined = new Set<string>();
   /** The main thread's text of its current message: what it said so far (HC-8's answer). */
@@ -686,6 +687,12 @@ export class ClaudeCodeSession implements HarnessSession {
       this.memo.reset();
       throw err;
     }
+  }
+
+  // The lane already checks ownership and persists a pending marker before promoting a queued input.
+  // Keep the original input id and turn fence. An ambiguous write must propagate to that marker.
+  steerQueued(inputs: InputRecord[], expectedTurnId: string): Promise<SteerResult> {
+    return this.steer(inputs, expectedTurnId);
   }
 
   async steer(inputs: InputRecord[], expectedTurnId: string): Promise<SteerResult> {
@@ -1317,7 +1324,7 @@ export class ClaudeCodeSession implements HarnessSession {
           );
         return this.native('system/task_progress', m);
       case 'task_notification':
-        if (m.tool_use_id && this.backgroundSubagents.has(m.tool_use_id)) return this.backgroundEnded(m.tool_use_id, m.status, m.summary, m);
+        if (m.tool_use_id && this.backgroundRuns.has(m.tool_use_id)) return this.backgroundEnded(m.tool_use_id, m.status, m.summary, m);
         if (m.tool_use_id && this.items.has(m.tool_use_id))
           return this.progress(m.tool_use_id, { text: oneLine(`${m.status}: ${m.summary}`, 200) }, m);
         return this.native('system/task_notification', m);
@@ -1545,19 +1552,21 @@ export class ClaudeCodeSession implements HarnessSession {
     const block = isError && !this.declined.has(id) ? claudeToolBlock({ text: raw, isError, denialKind: rec.toolDenialKind ?? rec.tool_denial_kind, decision: rec.permissionDecision ?? rec.permission_decision }) : undefined;
     const status: ItemSummary['status'] = isError ? (this.declined.has(id) || (block && block.by !== 'sandbox') ? 'declined' : 'failed') : 'completed';
     this.declined.delete(id);
+    const execution = claudeExecution(name, structured, isError);
     const detail = itemDetail(name, known?.input, structured, cwd, !isError) ?? claudeSubagentDetail(name, known?.input, structured, text, isError);
     const full = claudeFullSizes(name, known?.input, known?.item.inputSummary, { text, cut: p.truncated });
     const item: ItemSummary = {
       ...(known?.item ?? { itemId: id, type: 'tool', title: 'tool' }),
       status,
+      ...(execution ? { execution } : {}),
       result: { preview: p.preview, truncated: p.truncated, isError },
       ...(detail ? { detail } : {}),
       ...(full ? { full } : {}),
     };
     this.subagentSteps.delete(id);
-    if (detail?.kind === 'subagent' && (detail as { background?: true }).background && !isError) {
-      this.backgroundSubagents.set(id, { item, ...(known?.turnId ? { turnId: known.turnId } : {}) });
-      while (this.backgroundSubagents.size > 256) this.backgroundSubagents.delete(this.backgroundSubagents.keys().next().value!);
+    if ((execution?.background || (detail?.kind === 'subagent' && detail.background)) && !isError) {
+      this.backgroundRuns.set(id, { item, ...(known?.turnId ? { turnId: known.turnId } : {}) });
+      while (this.backgroundRuns.size > 256) this.backgroundRuns.delete(this.backgroundRuns.keys().next().value!);
     }
     const turnId = known?.turnId;
     const sameTurn = turnId !== undefined && this.turn?.turnId === turnId;
@@ -1604,16 +1613,18 @@ export class ClaudeCodeSession implements HarnessSession {
 
   /** A background subagent's or workflow's run ended (`task_notification`): its call's item again, `run` ended, with the summary. */
   private backgroundEnded(id: string, status: string, summary: string | undefined, m: SDKMessage): void {
-    const known = this.backgroundSubagents.get(id)!;
-    this.backgroundSubagents.delete(id);
+    const known = this.backgroundRuns.get(id)!;
+    this.backgroundRuns.delete(id);
     const run = notificationRun(status);
     const report = (summary ?? '').trim();
     const p = report ? preview(report, this.init.options.previewChars ?? 400) : undefined;
     const item: ItemSummary = {
       ...known.item,
-      status: run === 'failed' ? 'failed' : 'completed',
-      ...(p ? { result: { preview: p.preview, truncated: p.truncated, isError: run === 'failed' } } : {}),
-      detail: { ...((known.item.detail ?? {}) as Record<string, unknown>), kind: 'subagent', background: true, run, ...(report ? { report: clipText(report, REPORT_CLIP) } : {}) } as ItemSummary['detail'],
+      status: run === 'completed' ? 'completed' : 'failed',
+      ...(p ? { result: { preview: p.preview, truncated: p.truncated, isError: run !== 'completed' } } : {}),
+      ...(known.item.execution?.background
+        ? { execution: { ...known.item.execution, run } }
+        : { detail: { ...known.item.detail, kind: 'subagent', background: true, run, ...(report ? { report: clipText(report, REPORT_CLIP) } : {}) } as ItemSummary['detail'] }),
     };
     this.emit({ t: 'item.completed', item }, { itemId: id, ...(known.turnId && known.turnId !== this.turn?.turnId ? { turnId: known.turnId } : {}), native: m });
   }

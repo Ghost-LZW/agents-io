@@ -165,9 +165,50 @@ function nonNegInt(v: unknown): number | undefined {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.min(MAX_LINE_DELTA, Math.floor(v)) : undefined;
 }
 
-function sanitizeItemDetail(raw: unknown): Record<string, unknown> | undefined {
+const activityId = (id: unknown): id is string => typeof id === 'string' && /^[a-zA-Z0-9_.:-]{1,256}$/.test(id);
+const figure = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
+
+/** Only typed run metadata crosses here. No prompt, report, command, environment or nested payload. */
+function activityDetail(d: Record<string, unknown>): Record<string, unknown> | undefined {
+  if (d.agentType === 'workflow' && d.background === true) return undefined; // dedicated settlement path
+  const out: Record<string, unknown> = { kind: 'subagent' };
+  if (activityId(d.agentId)) out.agentId = d.agentId;
+  for (const key of ['agentType', 'model']) {
+    const value = d[key];
+    if (typeof value === 'string' && value.trim()) out[key] = value.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 200);
+  }
+  if (d.background === true) out.background = true;
+  if (d.run === 'running' || d.run === 'completed' || d.run === 'failed' || d.run === 'killed') out.run = d.run;
+  if (Array.isArray(d.updates)) {
+    out.updates = d.updates.slice(0, 64).flatMap(u => {
+      if (!u || !activityId(u.agentId) || !['running', 'failed', 'killed', 'exited'].includes(u.state)) return [];
+      return [{ agentId: u.agentId, state: u.state }];
+    });
+  }
+  if (d.stats && typeof d.stats === 'object') {
+    const stats = d.stats as Record<string, unknown>;
+    out.stats = Object.fromEntries(['durationMs', 'tokens', 'toolUses'].filter(k => figure(stats[k])).map(k => [k, stats[k]]));
+  }
+  return out;
+}
+
+function sanitizeExecution(raw: unknown): Record<string, unknown> | undefined {
+  if (!raw || typeof raw !== 'object') return;
+  const x = raw as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  if (Number.isSafeInteger(x.exitCode)) out.exitCode = x.exitCode;
+  if (figure(x.durationMs)) out.durationMs = x.durationMs;
+  if (x.background === true && activityId(x.jobId) && x.jobId.length <= 128 &&
+      (x.run === 'running' || x.run === 'completed' || x.run === 'failed' || x.run === 'killed')) {
+    Object.assign(out, { jobId: x.jobId, background: true, run: x.run });
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+function sanitizeItemDetail(raw: unknown, type: unknown): Record<string, unknown> | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const d = raw as Record<string, unknown>;
+  if (d.kind === 'subagent' && type === 'subagent') return activityDetail(d);
   if (d.kind === 'file' && Array.isArray(d.files)) {
     const files: Record<string, unknown>[] = [];
     for (const entry of d.files) {
@@ -235,6 +276,14 @@ export function filterExecutorEvent(ev: ExecEv, jid: string, ctx: FilterContext)
       const event = ctx.workflows?.admit(ev, jid, ctx.turns);
       return event ? { event, effects } : { effects };
     }
+  }
+  // Record ordinary launches on the open turn. A delayed end can only carry the
+  // metadata reconstructed from the exact journal, process, generation and run.
+  if (body.t === 'item.completed' && ev.e.turnId && ev.e.parentItemId === undefined &&
+      ((body.item?.type === 'subagent' && body.item.detail?.kind === 'subagent' && body.item.detail.background) ||
+       (body.item?.type === 'command' && body.item.execution?.background))) {
+    const event = ctx.workflows?.admit(ev, jid, ctx.turns);
+    if (ctx.turns.settled(ev.e.turnId) !== undefined) return event ? { event, effects } : { effects };
   }
   // The cursor is the frame's, whatever `e` carried; `native` is not taken (the `native` feature is not offered).
   const { native: _native, src: _src, ...rest } = ev.e;
@@ -342,9 +391,14 @@ export function filterExecutorEvent(ev: ExecEv, jid: string, ctx: FilterContext)
       if (b.item && typeof b.item === 'object' && !Array.isArray(b.item)) {
         const item = b.item as Record<string, unknown>;
         if ('detail' in item) {
-          const clean = sanitizeItemDetail(item.detail);
+          const clean = sanitizeItemDetail(item.detail, item.type);
           if (clean) item.detail = clean;
           else delete item.detail;
+        }
+        if ('execution' in item) {
+          const execution = item.type === 'command' ? sanitizeExecution(item.execution) : undefined;
+          if (execution) item.execution = execution;
+          else delete item.execution;
         }
         // A prompt's images (HX-13): only `image` blocks naming a stored blob by its sha256, at most 16.
         if ('content' in item) {

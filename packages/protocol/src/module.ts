@@ -1191,6 +1191,8 @@ export interface KernelContext {
      * Never returns internal daemon streams (`run:`, `host:`, `external:`, `executors:`; feature `sessions.filtered`).
      */
     list(opts?: { includeChildren?: boolean }): AdminSession[];
+    /** Bounded participant task metadata from the same fold as the listing. */
+    tasks?(sessionKey: string): import('./task-runs.js').SessionTaskSnapshot | undefined;
     /** One interactive session this daemon has run or registered (excludes internal streams `run:`, `host:`, `external:`, `executors:`). */
     known(sessionKey: string): boolean;
     /** The agent a session runs: its lane's, else the one recorded for it. */
@@ -1687,7 +1689,9 @@ export interface KernelContext {
      * lane decides as for any input (its loop guard may keep it as context: `observe_only`).
      * Throws an error with a `code` when the session cannot open (its agent is gone).
      */
-    input(sessionKey: string, input: InputRecord, mode?: 'queue' | 'steer' | 'interrupt'): Promise<KernelInputResult>;
+    input(sessionKey: string, input: InputRecord, mode?: 'queue' | 'steer' | 'interrupt', expectedTurnId?: string): Promise<KernelInputResult>;
+    /** The fourth argument of input is enforced inside the lane, including interrupt-and-send. */
+    readonly inputTurn?: true;
     /**
      * Take inputs a peer queued in a session back out of its queue before a turn takes them (a
      * prompt its client cancelled): recorded as `input.cancelled` with reason `withdrawn`, never

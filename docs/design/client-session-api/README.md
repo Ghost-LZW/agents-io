@@ -87,8 +87,8 @@ changelog (§4.5).
 - Static declarations sit beside them on the adapter: `attach` (`harness.ts:143`), `adopts` (`:180`),
   `compact` (`:192`), `modes` (`:198`), `ownerProfileSwitch` (`:204`), `keepsQueue` (`:261`).
 - A probe can depend on the session, not only on the instance: a remote session's probe reads the
-  inventory of the session's launch machine and forces `steer: none`, `cancelQueued: false`,
-  `injectWithoutTurn: false`; an observed terminal agent has `interrupt`, `approvals`, `questions`,
+  inventory of the session's launch machine. Driven steer requires `steer.driven`. Without it,
+  steer waits for the next turn. An observed terminal agent has `interrupt`, `approvals`, `questions`,
   `resume` false (`harness/remote/src/session.ts:170-181`) and says what it takes in its
   `ObserveDeclaration` (`input` `none | pane | native`, `answers`, `interrupt`; `packages/protocol/src/events.ts:70-88`).
 - The gateway probes at start only instances whose kind sets `probeAtStart` (`packages/kernel/src/gateway.ts:1847-1857`).
@@ -168,6 +168,27 @@ Rules:
   written to the log), sent by the lane when the derived object differs from the last one it sent. An
   executor that flaps writes nothing into any session's log; a client that missed one re-reads
   `sessions`.
+
+#### Tracking work across turns
+
+`KernelContext.sessions.tasks(sessionKey)`, when present, returns the current head and a bounded snapshot
+of reported subagents, workflows and background commands. Sessions with known work expose `tasks` counts
+in the list, including per-kind counts, `awaited` and a `revision`. Refresh when the revision changes.
+The snapshot keeps up to 256 live tasks and 24 recently ended tasks. With `partial:true`, live counts
+are lower bounds. An absent count means unknown. A command can carry `execution` with an exit code,
+duration in milliseconds and a separate background run state. A completed launch can still be running.
+
+Use `placement.running` for the process when offered. A process waiting for input, a live turn and
+background work are independent. Native child updates refer to the original launch by agent id. Control
+calls such as sending a message to a child do not count as additional children.
+
+#### Sending into a turn
+
+When `lanes.inputTurn` is true, modules can pass the displayed turn id as the fourth argument of
+`lanes.input`. A changed turn queues the input instead of interrupting or steering the successor.
+An adapter can return `unconfirmed` if a write may have reached it. The lane keeps the original input id
+until its own receipt arrives or the turn ends. A refusal before dispatch can still queue the message.
+See [the executor protocol](../host-executor/README.md#93-the-away-gate) for remote steering.
 
 ### 1.3 CLI and chat
 

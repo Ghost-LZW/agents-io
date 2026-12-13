@@ -374,7 +374,8 @@ export class CodexSession implements HarnessSession {
         if (!t.done) this.saveTurn(t);
         throw e;
       }
-      if (!(e instanceof RpcError) && !t.done) {
+      if (!(e instanceof RpcError)) {
+        if (t.done) return 'unconfirmed';
         // Outcome unknown (timed out, connection lost): Codex may have taken it. Keep the
         // inputs on the turn so a later userMessage echo of the clientId still counts them as
         // consumed; whatever is never echoed is unconsumed at turn end and reconciled there.
@@ -384,7 +385,7 @@ export class CodexSession implements HarnessSession {
           { t: 'notice', code: 'continuity', message: `codex steer of ${ids.join(', ')} unconfirmed (${(e as Error).message})` },
           { turnId: t.turnId, level: 'detail' },
         );
-        return 'steered';
+        return 'unconfirmed';
       }
       const r = classifySteerError(e);
       rollback();

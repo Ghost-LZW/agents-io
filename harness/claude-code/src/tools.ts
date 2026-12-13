@@ -1,5 +1,6 @@
 import { isAbsolute, relative } from 'node:path';
 import {
+  commandExecution,
   contentToCreateHunks,
   diffLinesToHunks,
   structuredPatchToHunks,
@@ -22,6 +23,20 @@ const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
 const PLAN_TOOLS = new Set(['EnterPlanMode', 'ExitPlanMode']);
 /** Tools that ask the human something instead of doing something. */
 export const QUESTION_TOOLS = new Set(['AskUserQuestion']);
+
+/** Only an actual background job id proves the shell call left work behind. */
+export function claudeExecution(tool: string, result: unknown, isError: boolean): ItemSummary['execution'] {
+  if (!SHELL_TOOLS.has(tool) || !result || typeof result !== 'object') return undefined;
+  const r = result as Record<string, unknown>;
+  const job = r.backgroundTaskId ?? r.background_task_id;
+  const value: NonNullable<ItemSummary['execution']> = commandExecution(r) ?? {};
+  if (typeof job === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(job) && !isError && value.exitCode === undefined) {
+    value.background = true;
+    value.jobId = job;
+    value.run = 'running';
+  }
+  return Object.keys(value).length ? value : undefined;
+}
 
 export function itemType(tool: string): ItemType {
   if (SHELL_TOOLS.has(tool)) return 'command';

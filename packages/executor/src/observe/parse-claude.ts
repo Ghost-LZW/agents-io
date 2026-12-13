@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { extname } from 'node:path';
-import { claudeFullSizes, claudeRefusalDetails, claudeRefusalSystem, claudeToolBlock, claudeSubagentDetail, claudeTaskNotification, clipText, displayPath, fileChangeCounts, inputSummary, itemDetail, itemTitle, itemType, mcpTool, notificationRun, oneLine, planSteps, preview, REPORT_CLIP, resultPreviewText } from '@agents-io/harness-claude-code';
+import { claudeExecution, claudeFullSizes, claudeRefusalDetails, claudeRefusalSystem, claudeToolBlock, claudeSubagentDetail, claudeTaskNotification, clipText, displayPath, fileChangeCounts, inputSummary, itemDetail, itemTitle, itemType, mcpTool, notificationRun, oneLine, planSteps, preview, REPORT_CLIP, resultPreviewText } from '@agents-io/harness-claude-code';
 import { blockedNotice, clipCompactionSummary, withReplyModel, parseModelContextWindow, peerBodyOf, peerMessageOf, type Body, type ContentBlock, type ContextUsage, type HarnessEvent, type ItemMedia, type ItemSender, type ItemSummary, type PeerMessage, type RequestQuestion } from '@agents-io/protocol';
 import { observedEnd } from './end.js';
 import { promptImages, type PromptImage, type PutBlob } from './prompt-images.js';
@@ -390,7 +390,7 @@ export class ClaudeTranscriptParser {
     const n = claudeTaskNotification(text);
     if (!n) return;
     const known = this.subagents.get(n.toolUseId);
-    if (!known) return;
+    if (!known || (known.item.execution?.jobId && n.taskId && known.item.execution.jobId !== n.taskId)) return;
     this.subagents.delete(n.toolUseId);
     const run = notificationRun(n.status);
     const report = (n.result ?? n.summary ?? '').trim();
@@ -398,9 +398,11 @@ export class ClaudeTranscriptParser {
     const p = report ? preview(report, this.o.previewChars ?? 400) : undefined;
     const item: ItemSummary = {
       ...known.item,
-      status: run === 'failed' ? 'failed' : 'completed',
-      ...(p ? { result: { preview: p.preview, truncated: p.truncated, isError: run === 'failed' } } : {}),
-      detail: { ...(d ?? {}), kind: 'subagent', background: true, run, ...(report ? { report: clipText(report, REPORT_CLIP) } : {}) } as ItemSummary['detail'],
+      status: run === 'completed' ? 'completed' : 'failed',
+      ...(p ? { result: { preview: p.preview, truncated: p.truncated, isError: run !== 'completed' } } : {}),
+      ...(known.item.execution?.background
+        ? { execution: { ...known.item.execution, run } }
+        : { detail: { ...(d ?? {}), kind: 'subagent', background: true, run, ...(report ? { report: clipText(report, REPORT_CLIP) } : {}) } as ItemSummary['detail'] }),
       ...(p?.truncated ? { full: { ...(known.item.full ?? {}), result: Buffer.byteLength(report, 'utf8') } } : {}),
     };
     this.out.push({
@@ -867,6 +869,7 @@ export class ClaudeTranscriptParser {
       }
     }
     const p = preview(text, this.o.previewChars ?? 400);
+    const execution = claudeExecution(known?.name ?? '', v.toolUseResult, isError);
     const detail =
       itemDetail(known?.name ?? '', known?.input, v.toolUseResult, this.o.cwd, !isError) ??
       claudeSubagentDetail(known?.name ?? '', known?.input, v.toolUseResult, text, isError);
@@ -878,13 +881,14 @@ export class ClaudeTranscriptParser {
       ...(known?.item ?? { itemId: id, type: 'tool', title: 'tool' }),
       status: isError ? (block && block.by !== 'sandbox' ? 'declined' : 'failed') : 'completed',
       result: { preview: p.preview, truncated: p.truncated, isError },
+      ...(execution ? { execution } : {}),
       ...(resultMedia.length ? { media: resultMedia } : {}),
       ...(detail ? { detail } : {}),
       ...(full ? { full } : {}),
     };
     this.emit({ t: 'item.completed', item }, id);
     if (block) this.emit(blockedNotice({ ...block, what: 'tool', itemId: id, title: item.title }), id);
-    if (detail?.kind === 'subagent' && (detail as { background?: true }).background && !isError) this.rememberSubagent(id, item);
+    if ((execution?.background || (detail?.kind === 'subagent' && detail.background)) && !isError) this.rememberSubagent(id, item);
     if (!isError && known?.name === 'AskUserQuestion') {
       this.emitClaudeQuestionAnswer(id, known.input, b.content, v.toolUseResult);
     }

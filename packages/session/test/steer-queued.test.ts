@@ -28,8 +28,140 @@ async function running() {
   await send(input('after', { id: 'after' }));
   const promote = () => env.lane.steerQueued('selected', allow);
   const withdraw = () => env.lane.take((record) => record.inputId === 'selected', 'withdrawn');
-  return { ...env, send, session, turnId, steer, selected, promote, withdraw, plan };
+  return { ...env, harness, send, session, turnId, steer, selected, promote, withdraw, plan };
 }
+
+describe('durable same-turn dispatch', () => {
+  it.each(['accepted', 'no receipt', 'declined', 'uncertain'] as const)('records the input before sending a %s steer and never duplicates a possible delivery', async result => {
+    const harness = new ManualHarness({ ...fakeHarnessCaps, steer: 'native', interrupt: true });
+    const { lane, hub, events } = setup({ harness });
+    const send = (id: string, mode: 'queue' | 'steer' | 'interrupt', expectedTurnId?: string) =>
+      lane.command({ sessionKey: 's1', type: 'input', input: input(id, { id }), mode, expectedTurnId });
+    await send('first', 'queue');
+    await until(() => !!hub.snapshot('s1').turn);
+    const session = harness.session!;
+    const turnId = session.starts[0]!.turnId;
+    let inLog = false;
+    const dispatch = vi.fn(async () => {
+      inLog = bodies(events(), 'input.admitted').some(b => b.inputId === 'more' && b.disposition === 'steer');
+      if (result === 'uncertain') throw new Error('reply lost');
+      return result === 'declined' ? 'not_steerable' : 'steered';
+    });
+    const prepare = vi.fn(() => dispatch);
+    Object.assign(session, { prepareSteer: prepare });
+    Object.assign(harness, { dispatch: 'durable' });
+    await send('more', 'steer', turnId);
+    expect(prepare).toHaveBeenCalledWith([expect.objectContaining({ inputId: 'more' })], turnId);
+    expect(inLog).toBe(true);
+    expect(await send('more', 'steer', turnId)).toMatchObject({ disposition: 'duplicate' });
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(lane.queued()).toEqual(result === 'declined' ? ['more'] : []);
+    expect(hub.snapshot('s1').queued).toEqual(lane.queued());
+    if (result === 'declined') {
+      expect(bodies(events(), 'input.admitted').at(-1)).toMatchObject({ inputId: 'more', disposition: 'queued', queuedWhy: 'harness' });
+    }
+    Reflect.deleteProperty(harness, 'dispatch');
+    session.complete(turnId, result === 'accepted' ? ['first', 'more'] : ['first']);
+    await until(() => bodies(events(), 'turn.completed').length === 1);
+    if (result === 'declined') {
+      await until(() => session.starts.length === 2);
+      expect(session.starts[1]!.inputs.map(i => i.inputId)).toEqual(['more']);
+    } else {
+      expect(session.starts).toHaveLength(1);
+      expect(bodies(events(), 'input.rejected').flatMap(b => b.inputIds)).toEqual(result === 'accepted' ? [] : ['more']);
+    }
+  });
+
+  it('allows a same-id retry when prepareSteer rolled back before writing the outbox', async () => {
+    const harness = new ManualHarness({ ...fakeHarnessCaps, steer: 'native', interrupt: true });
+    const { lane, hub, events } = setup({ harness });
+    await lane.command({ type: 'input', sessionKey: 's1', input: input('first'), mode: 'queue' });
+    await until(() => !!hub.snapshot('s1').turn);
+    const session = harness.session!;
+    const send = () => lane.command({ type: 'input', sessionKey: 's1', input: input('more', { id: 'more' }), mode: 'steer' });
+    const dispatch = vi.fn(async () => 'steered');
+    const prepareSteer = vi.fn(() => dispatch).mockImplementationOnce(() => { throw new Error('rolled back'); });
+    Object.assign(session, { prepareSteer });
+    Object.assign(harness, { dispatch: 'durable' });
+    await expect(send()).rejects.toThrow('rolled back');
+    expect(bodies(events(), 'input.admitted').filter(b => b.inputId === 'more')).toHaveLength(0);
+    expect(await send()).toMatchObject({ disposition: 'steer' });
+    expect(dispatch).toHaveBeenCalledOnce();
+  });
+
+  it.each(['steered', 'not_steerable', 'unconfirmed'] as const)('owns a durable promotion exactly once across recovery: %s', async state => {
+    const { harness, session, turnId, events, promote, lane, hub, steer } = await running();
+    Object.assign(harness, { dispatch: 'durable' });
+    let committed = false;
+    const send = vi.fn(async () => {
+      const snap = hub.snapshot('s1');
+      committed = !snap.queued.includes('selected') && !snap.steering?.length &&
+        bodies(events(), 'input.admitted').at(-1)?.disposition === 'steer';
+      return state;
+    });
+    const prepareSteer = vi.fn(() => send).mockImplementationOnce(() => { throw new Error('rollback'); });
+    Object.assign(session, { prepareSteer });
+    await expect(promote()).rejects.toThrow('rollback');
+    expect(hub.snapshot('s1').queued).toEqual(['before', 'selected', 'after']);
+    expect(send).not.toHaveBeenCalled();
+    const refused = state === 'not_steerable';
+    expect(await promote()).toBe(refused ? 'queued' : state === 'steered' ? 'steered' : 'not_queued');
+    expect(steer).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledOnce();
+    expect(committed).toBe(true);
+    const waiting = refused ? ['before', 'selected', 'after'] : ['before', 'after'];
+    expect(lane.queued()).toEqual(waiting);
+    expect(hub.snapshot('s1').queued).toEqual(waiting);
+    for (const log of [new MemorySessionLog(), new SqliteSessionLog({ path: ':memory:' })]) {
+      try {
+        for (const e of events()) log.append('s1', e);
+        const restored = new Hub(log);
+        const next = new ManualHarness();
+        const rebooted = new Lane({ sessionKey: 's1', harness: next, hub: restored, policy: policy() });
+        expect(await rebooted.restoreQueued()).toEqual(waiting);
+        await rebooted.settleLeftover();
+        await until(() => !!next.session?.starts.length);
+        const all = log.read('s1', 0);
+        const rejected = bodies(all, 'input.rejected').flatMap(b => b.inputIds);
+        expect(rejected.includes('selected')).toBe(!refused);
+        expect(bodies(all, 'turn.completed').find(b => b.turnId === turnId)?.status).toBe('ambiguous');
+        expect(next.session!.starts[0]!.inputs.map(i => i.inputId)).toEqual(refused ? ['before', 'selected', 'after'] : ['before', 'after']);
+      } finally {
+        if (log instanceof SqliteSessionLog) log.close();
+      }
+    }
+  });
+
+  it('keeps a tool-boundary input withdrawn by the idle watchdog #HC-8', async () => {
+    const harness = new ManualHarness({ ...fakeHarnessCaps, steer: 'tool_boundary' });
+    const { lane, hub } = setup({ harness });
+    const submit = (id: string, mode: 'queue' | 'steer') => lane.command({ type: 'input', sessionKey: 's1', input: input(id, { id }), mode });
+    await submit('first', 'queue');
+    await until(() => !!hub.snapshot('s1').turn);
+    const session = harness.session!;
+    const { turnId } = session.starts[0]!;
+    Object.assign(harness, { dispatch: 'durable' });
+    Object.assign(session, { prepareSteer: () => async () => 'steered' });
+    await submit('withdrawn', 'steer');
+    Reflect.deleteProperty(harness, 'dispatch');
+    session.push({ t: 'input.consumed', inputIds: ['first'], turnId }, { turnId });
+    session.push({ t: 'turn.completed', turnId, status: 'failed', error: { code: 'idle_timeout', retryable: false } }, { turnId });
+    await until(() => session.starts.length === 2);
+    expect(session.starts[1]!.inputs.map(i => i.inputId)).toEqual(['withdrawn']);
+  });
+
+  it('queues Stop & send for a changed turn without interrupting the successor', async () => {
+    const harness = new ManualHarness({ ...fakeHarnessCaps, steer: 'native', interrupt: true });
+    const { lane, hub, events } = setup({ harness });
+    await lane.command({ type: 'input', sessionKey: 's1', input: input('first'), mode: 'queue' });
+    await until(() => !!hub.snapshot('s1').turn);
+    const session = harness.session!;
+    const result = await lane.command({ type: 'input', sessionKey: 's1', input: input('change', { id: 'change' }), mode: 'interrupt', expectedTurnId: 'earlier' });
+    expect(result).toMatchObject({ disposition: 'queued' });
+    expect(session.interrupts).toEqual([]);
+    expect(bodies(events(), 'input.admitted').at(-1)).toMatchObject({ inputId: 'change', queuedWhy: 'turn_changed' });
+  });
+});
 
 describe('promote one admission #IN-1 #IN-2 #IN-5', () => {
   it('reopens SQLite before and after acknowledgment without restoring the reserved input #RS-6', async () => {

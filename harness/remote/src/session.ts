@@ -1,4 +1,6 @@
+import { randomUUID } from 'node:crypto';
 import {
+  STEER_RESULTS,
   canonicalHarnessKind,
   EXEC_FEATURES,
   EXEC_LIMITS,
@@ -42,8 +44,8 @@ import { WorkflowFence } from './workflow.js';
  * a turn that was running on the machine is adopted by the restarted host (`adopts`, §7.3).
  *
  * Phase-2 limits on a remote instance: no session env (`sessionEnv: refused`), no host MCP (the
- * relay is §12.3 (4)), no `options`; `steer` answers `not_steerable` (the input waits as the next
- * turn). `respond` goes as the `respond` command (cid `r:<requestId>`): to an executor listing
+ * relay is §12.3 (4)), no `options`. A driven executor advertising `steer.driven` can take a
+ * same-turn input on the durable command stream. `respond` goes as the `respond` command (cid `r:<requestId>`): to an executor listing
  * `respond` for pane/observe cards, and to an executor listing `respond.driven` for driven headless
  * bindings (`prepareRespond` writes the outbox row in the same log transaction as `request.resolved`,
  * fenced by `esid`, re-sent on reconnect / host restart, HX-11); to an older executor it is refused.
@@ -270,8 +272,8 @@ export class RemoteHarness implements HarnessAdapter {
     const m = this.host.machine(this.o.launch.machine);
     const inv = m ? this.host.inventory(m.machine_id, this.o.launch.target) : undefined;
     const caps = inv ? { ...inv.caps } : { ...FALLBACK_CAPS };
-    // Commands this increment does not carry yet.
-    caps.steer = 'none';
+    // Only driven headless bindings use the steer command. A pane declares typeAhead separately.
+    if (!m || inv?.mode === 'observe' || !this.host.execInfo(m.machine_id)?.features?.includes(EXEC_FEATURES.steerDriven)) caps.steer = 'none';
     caps.cancelQueued = false;
     caps.injectWithoutTurn = false;
     // Without its machine's word the fallback is a stand-in (`assumed`): not told to clients as what the session can do.
@@ -534,9 +536,32 @@ export class RemoteSession implements HarnessSession, BindingSession {
     this.host.pump();
   }
 
-  /** Not carried yet: the input waits in the host's queue as the next turn. */
-  async steer(_inputs: InputRecord[], _expectedTurnId: string): Promise<SteerResult> {
-    return 'not_steerable';
+  /** Record a single dispatch in the host's current transaction. Only a definitive refusal permits
+   *  fallback to the queue. Lost replies leave delivery to input.consumed and the turn's settlement. */
+  prepareSteer(inputs: InputRecord[], expectedTurnId: string): (() => Promise<SteerResult>) | undefined {
+    const machine = this.machine.machine_id;
+    const esid = this.boundEsid ?? this.route.esid;
+    if (this.ended || this.ending || this.pane || this.adopted || !esid || inputs.length !== 1 ||
+        !this.host.isLive(machine) || !this.host.execInfo(machine)?.features?.includes(EXEC_FEATURES.steerDriven)) return undefined;
+    const cid = execCid.steer(randomUUID());
+    this.host.enqueue(this.bid, 'steer', cid, { gen: this.gen, esid, turnId: expectedTurnId, inputs }, expectedTurnId);
+    return async () => {
+      const answer = this.host.result(cid, EXEC_LIMITS.resDeadlineMs.other);
+      this.host.pump();
+      const res = await answer;
+      const state = (res?.value as { state?: SteerResult } | undefined)?.state;
+      if (res?.ok && state && STEER_RESULTS.includes(state)) return state;
+      if (res && !res.ok && ['stale_binding', 'stale_gen', 'field_refused'].includes(res.error?.code ?? '')) return 'not_steerable';
+      throw new RemoteError('unknown', 'steer delivery was not confirmed');
+    };
+  }
+
+  async steer(inputs: InputRecord[], expectedTurnId: string): Promise<SteerResult> {
+    return this.prepareSteer(inputs, expectedTurnId)?.() ?? 'not_steerable';
+  }
+
+  steerQueued(inputs: InputRecord[], expectedTurnId: string): Promise<SteerResult> {
+    return this.steer(inputs, expectedTurnId);
   }
 
   async interrupt(turnId: string): Promise<void> {

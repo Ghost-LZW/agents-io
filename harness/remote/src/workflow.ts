@@ -3,26 +3,30 @@ import type { TurnView } from './filter.js';
 
 const MAX_WORKFLOWS = 256;
 
-function workflow(event: HarnessEvent) {
+function backgroundRun(event: HarnessEvent) {
   const { body, itemId, turnId } = event;
   if (body.t !== 'item.completed' || event.parentItemId !== undefined || 'parentItemId' in body || 'turnId' in body) return;
   if (event.durability !== 'durable' || event.level !== 'detail' || event.audience !== 'commentary') return;
   if (typeof turnId !== 'string' || !turnId || turnId.length > 512 || typeof itemId !== 'string' || !/^[A-Za-z0-9_-]{1,256}$/.test(itemId)) return;
   const item = body.item;
-  if (item?.type !== 'subagent' || item.itemId !== itemId || 'parentItemId' in item || 'turnId' in item) return;
-  const detail = item.detail;
-  if (detail?.kind !== 'subagent' || detail.agentType !== 'workflow' || detail.background !== true) return;
-  const { agentId, run } = detail;
+  if (!item || item.itemId !== itemId || 'parentItemId' in item || 'turnId' in item) return;
+  const d = item.type === 'subagent' && item.detail?.kind === 'subagent' ? item.detail : undefined;
+  const command = item.type === 'command' ? item.execution : undefined;
+  if ((!d?.background && !command?.background) || d?.updates) return;
+  const kind = command ? 'command' : d?.agentType === 'workflow' ? 'workflow' : 'subagent';
+  const agentId = d?.agentId ?? command?.jobId;
+  const run = d?.run ?? command?.run;
   if (typeof agentId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(agentId)) return;
-  if (run !== 'running' && run !== 'completed' && run !== 'failed') return;
-  if (item.status !== (run === 'failed' ? 'failed' : 'completed')) return;
-  return { itemId, turnId, agentId, run };
+  if (run !== 'running' && run !== 'completed' && run !== 'failed' && run !== 'killed') return;
+  if (item.status !== (run === 'failed' || run === 'killed' ? 'failed' : 'completed')) return;
+  return { itemId, turnId, agentId, run, kind };
 }
 
 interface Launch {
   src: string;
   esid: string;
   agentId: string;
+  kind: string;
   committed: boolean;
 }
 
@@ -66,14 +70,14 @@ export class WorkflowFence {
         const key = body.item.itemId;
         const launch = this.launches.get(key);
         if (launch) {
-          const prior = workflow(row);
+          const prior = backgroundRun(row);
           if (
             !launch.committed && !this.settled && row.src === launch.src && row.generation === this.generation &&
-            row.visibility === 'participants' && prior?.run === 'running' && prior.turnId === this.turnId && prior.agentId === launch.agentId
+            row.visibility === 'participants' && prior?.run === 'running' && prior.turnId === this.turnId && prior.agentId === launch.agentId && prior.kind === launch.kind
           ) {
             launch.committed = true;
           } else this.launches.set(key, null);
-        } else if (row.turnId === this.turnId && workflow(row) && this.launches.size < MAX_WORKFLOWS) {
+        } else if (row.turnId === this.turnId && backgroundRun(row) && this.launches.size < MAX_WORKFLOWS) {
           this.launches.set(key, null);
         }
       }
@@ -91,9 +95,9 @@ export class WorkflowFence {
   }
 
   admit(frame: ExecEv, journal: string, turns: TurnView): HarnessEvent | undefined {
-    const candidate = workflow(frame.e);
+    const candidate = backgroundRun(frame.e);
     if (!candidate) return;
-    const { itemId, turnId, agentId, run } = candidate;
+    const { itemId, turnId, agentId, run, kind } = candidate;
     const src = execSrc(journal, frame.bid, frame.x);
     if (!parseExecSrc(src) || frame.gen !== this.generation || !turns.opened(turnId)) return;
     this.refresh();
@@ -103,10 +107,10 @@ export class WorkflowFence {
     if (status !== (this.settled ? 'completed' : undefined)) return;
     if (run === 'running') {
       if (this.settled || this.launches.has(itemId) || this.launches.size >= MAX_WORKFLOWS) return;
-      this.launches.set(itemId, { src, esid: frame.esid, agentId, committed: false });
+      this.launches.set(itemId, { src, esid: frame.esid, agentId, kind, committed: false });
     } else {
       const launch = this.launches.get(itemId);
-      if (!launch?.committed || launch.agentId !== agentId || launch.esid !== frame.esid) return;
+      if (!launch?.committed || launch.agentId !== agentId || launch.kind !== kind || launch.esid !== frame.esid) return;
       const prior = parseExecSrc(launch.src);
       if (!prior || prior.jid !== journal || prior.bid !== frame.bid || prior.x >= frame.x) return;
       if (this.settled) {
@@ -118,9 +122,12 @@ export class WorkflowFence {
     return {
       ts: this.settled ? Date.now() : frame.e.ts, src, itemId, ...(this.settled ? {} : { turnId }),
       level: 'detail', audience: 'commentary', durability: 'durable',
-      body: { t: 'item.completed', item: {
-        itemId, type: 'subagent', title: 'Workflow', status: run === 'failed' ? 'failed' : 'completed',
-        detail: { kind: 'subagent', agentType: 'workflow', agentId, background: true, run },
+      body: { t: 'item.completed', item: kind === 'command' ? {
+        itemId, type: 'command', title: 'Command', status: run === 'failed' || run === 'killed' ? 'failed' : 'completed',
+        execution: { jobId: agentId, background: true, run },
+      } : {
+        itemId, type: 'subagent', title: kind === 'workflow' ? 'Workflow' : 'Subagent', status: run === 'completed' ? 'completed' : 'failed',
+        detail: { kind: 'subagent', ...(kind === 'workflow' ? { agentType: 'workflow' } : {}), agentId, background: true, run },
       } },
     };
   }

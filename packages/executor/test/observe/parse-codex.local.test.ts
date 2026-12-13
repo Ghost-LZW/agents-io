@@ -6,6 +6,26 @@ import type { HarnessEvent, ItemSummary } from '@agents-io/protocol';
 import { CodexTranscriptParser, codexInputLine, codexOpensTurn } from '../../src/observe/parse-codex.js';
 import { codexRolloutMeta } from '../../src/observe/discover.js';
 
+it('tracks a Codex thread across native activity, multi-thread waits and interruptions without extra launches', () => {
+  const items = [
+    { type: 'SubAgentActivity', kind: 'started', agent_path: '/workers/a', agent_thread_id: 'thread-a', model: 'code' },
+    { type: 'SubAgentActivity', kind: 'interacted', agent_path: '/workers/a', agent_thread_id: 'thread-a' },
+    { type: 'CollabAgentToolCall', tool: 'wait', receiver_thread_ids: ['thread-a', 'thread-b'], agents_states: { 'thread-a': { status: 'interrupted' }, 'thread-b': { status: 'completed' } } },
+    { type: 'SubAgentActivity', kind: 'completed', agent_path: '/workers/a', agent_thread_id: 'thread-a' },
+  ];
+  const events = parseLines([
+    { type: 'event_msg', payload: { type: 'task_started', turn_id: 't' } },
+    ...items.map((item, i) => ({ type: 'event_msg', payload: { type: 'item_completed', turn_id: 't', item: { ...item, id: 'item-' + i } } })),
+  ]);
+  const details = events.flatMap(e => e.body.t === 'item.completed' ? [e.body.item.detail] : []);
+  expect(details).toMatchObject([
+    { agentId: 'thread-a', agentType: 'a', background: true, run: 'running', model: 'code' },
+    { updates: [] },
+    { updates: [{ agentId: 'thread-a', state: 'killed' }, { agentId: 'thread-b', state: 'exited' }] },
+    { updates: [{ agentId: 'thread-a', state: 'exited' }] },
+  ]);
+});
+
 function parseLines(lines: unknown[], after?: (p: CodexTranscriptParser) => HarnessEvent[]): HarnessEvent[] {
   const p = new CodexTranscriptParser({ fileKey: 'cx123456', cwd: '/home/dev/src/app', now: () => 0 });
   const out = lines.flatMap((v) => p.line(v));

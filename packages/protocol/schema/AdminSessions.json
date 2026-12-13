@@ -884,6 +884,47 @@
             "minimum": 0,
             "type": "integer"
           },
+          "tasks": {
+            "type": "object",
+            "required": [
+              "running",
+              "awaited",
+              "revision",
+              "subagent",
+              "workflow",
+              "command"
+            ],
+            "properties": {
+              "running": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "awaited": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "revision": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "subagent": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "workflow": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "command": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "partial": {
+                "const": true,
+                "type": "boolean"
+              }
+            }
+          },
           "role": {
             "type": "string"
           },
