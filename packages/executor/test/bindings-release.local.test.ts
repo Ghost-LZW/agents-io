@@ -20,6 +20,7 @@ import { HostRuntime, type LinkPort } from '../src/bindings.js';
 import type { ExecutorConfig, Instance } from '../src/config.js';
 import { type RunningExecutor } from '../src/executor.js';
 import { Journal } from '../src/journal.js';
+import { conversationEndNotice } from '../src/observe/conversation.js';
 import { Observer } from '../src/observe/observer.js';
 import { claudeDir, psText } from './observe/helpers.js';
 import { FakeHost, startExecutor, HOST_ID, bid, quietLog, run, setup, tmp } from './helpers.js';
@@ -227,13 +228,15 @@ function makeRuntime(opts: { journalDir?: string; maxBindings?: number; maxConcu
 
 describe('exited bindings release and live-only maxBindings limit', () => {
   it('releases ended observe bindings on exit after ack across claude-code, codex, and agy while preserving obsCursors #OV-6', async () => {
-    const { rt, obsClaude, obsCodex, obsAgy } = makeRuntime({ maxBindings: 3 });
+    const empty = tmp('aio-bind-empty-');
+    const observer = new Observer({ claudeConfigDirs: [empty], codexHomes: [empty], agyHomes: [empty], ps: () => psText([]), herdr: 'off' });
+    const { rt, obsClaude, obsCodex, obsAgy } = makeRuntime({ maxBindings: 3, observer });
     const link = await connect(rt);
 
     const cases = [
       { b: bid('a'), harness: 'observe-claude', adapter: obsClaude, nativeId: 'nat-claude-1' },
-      { b: bid('b'), harness: 'observe-codex', adapter: obsCodex, nativeId: 'nat-codex-1' },
-      { b: bid('c'), harness: 'observe-agy', adapter: obsAgy, nativeId: 'nat-agy-1' },
+      { b: bid('b'), harness: 'observe-codex', adapter: obsCodex, nativeId: '5b1e0c2a-1111-4c2d-9e3f-0a1b2c3d4e5f' },
+      { b: bid('c'), harness: 'observe-agy', adapter: obsAgy, nativeId: '5b1e0c2a-2222-4c2d-9e3f-0a1b2c3d4e5f' },
     ];
 
     for (const c of cases) {
@@ -253,10 +256,16 @@ describe('exited bindings release and live-only maxBindings limit', () => {
         body: { t: 'session.bound', nativeId: c.nativeId },
         native: { obs: { nativeId: c.nativeId, fileKey: 'fk1', turnStart: 128, n: 1 } },
       });
-      s.exit();
+      const left = c.adapter === obsClaude ? conversationEndNotice({ kind: 'unbound', note: 'no active conversation proved' }) : undefined;
+      const reason = left ?? 'the terminal agent exited and its conversation is gone from this machine';
+      const exit = (session: ControllableSession) => {
+        if (left) session.push({ ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: left } });
+        session.exit();
+      };
+      exit(s);
 
       const closedEv = await waitFor(() => link.evs(c.b).find((e) => e.closed));
-      expect(closedEv.closed?.reason).toContain('exited');
+      expect(closedEv.closed?.reason).toBe(reason);
       // Still retained until host acks the closed event so nothing is lost.
       expect(rt.journal.bindings.has(c.b)).toBe(true);
       expect(rt.journal.bindings.get(c.b)!.ended).toBe(true);
@@ -274,8 +283,9 @@ describe('exited bindings release and live-only maxBindings limit', () => {
       s2.push({ ts: Date.now(), level: 'debug', audience: 'internal', durability: 'durable', body: { t: 'session.bound', nativeId: c.nativeId } });
       const nextEv = await waitFor(() => link.evs(c.b).find((e) => e.gen === 2));
       expect(nextEv.x).toBe(closedEv.x + 1);
-      s2.exit();
+      exit(s2);
       const closedEv2 = await waitFor(() => link.evs(c.b).find((e) => e.gen === 2 && e.closed));
+      expect(closedEv2.closed?.reason).toBe(reason);
       rt.rack({ t: 'rack', r: { [c.b]: 2 } });
       rt.ack({ t: 'ack', a: { [c.b]: closedEv2.x } });
       expect(rt.journal.bindings.has(c.b)).toBe(false);

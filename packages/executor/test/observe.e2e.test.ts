@@ -243,7 +243,7 @@ describe('a terminal agent followed by the host (observe-only 1b, decision 68)',
     checkLog(key);
   }, 120_000);
 
-  it('the terminal agent exits: its last lines are drained, the open turn ends ambiguous, and the session stays, startable again (its conversation is kept)', async () => {
+  it('the terminal agent exits: its last lines are drained, the open turn ends ambiguous, and the session stays for manual resume without a verified launcher', async () => {
     const next = JSON.parse(lines.find((l) => l.includes('"promptId":"p-0001"') && l.includes('"type":"user"'))!);
     const typed = { ...next, uuid: 'u-0101', promptId: 'p-0002', turnPromptId: 'p-0002', message: { role: 'user', content: 'and now the other test' } };
     appendFileSync(transcript, JSON.stringify(typed) + '\n');
@@ -253,11 +253,9 @@ describe('a terminal agent followed by the host (observe-only 1b, decision 68)',
     writeFileSync(psFile, psText([{ pid: 90001, ppid: 1, startSec: T - 100, command: '/Applications/iTerm.app/Contents/MacOS/iTerm2' }]));
     const end = await waitFor('the second turn to end', () => bodiesOf(key, 'turn.completed').find((b) => b.turnId === 'o:p-0002'), 30_000, logs);
     expect(end).toMatchObject({ status: 'ambiguous', error: { code: 'process_exited' } });
-    // Its conversation is still there, so it is not ended (#277, decision 68): it stays startable again as a pane session
-    // whose terminal UI exited, and this executor, with no claude-code harness that runs in a tab, says why it cannot start
-    // it again yet and what to do.
+    expect(readFileSync(transcript, 'utf8')).toContain(JSON.stringify(typed));
     const said = await waitFor('the exit said', () => bodiesOf(key, 'notice').find((b) => b.code === 'other' && /^the terminal agent exited; /.test(b.message)), 30_000, logs);
-    expect(said.message).toMatch(/it cannot start again here yet: no claude-code harness in .* runs in a herdr tab .*: add one, then send again$/);
+    expect(said.message).toBe(`the terminal agent exited; it cannot start again here yet: cannot verify its original Claude launcher, home and profile: run claude --resume ${SESSION} manually from the original directory with that profile`);
     expect(bodiesOf(key, 'notice').filter((b) => b.code === 'session_ended')).toEqual([]);
     expect(bodiesOf(key, 'notice').filter((b) => b.code === 'other' && b.message === 'the terminal agent exited')).toHaveLength(0);
     checkLog(key);
