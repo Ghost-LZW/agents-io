@@ -431,7 +431,7 @@ export class KernelListen {
   async tell(origin: Origin, f: SessionTellRequest): Promise<Outcome> {
     // Pulls and pane pointers have no answerable turn. An exact item address uses the existing
     // tell surface, never the displayed sender (which need not even be the waiter).
-    const reply = /^reply:(li_[0-9a-f]{32})$/.exec(f.target);
+    const reply = /^reply:(li_(?:[0-9a-f]{12}|[0-9a-f]{32}))$/.exec(f.target);
     if (reply) return this.answerAsk(origin, f, reply[1]!);
     // `<target>@<link>` (RF-25): a session or role of a deployment a module links this one to.
     const far = this.farOf(f.target);
@@ -672,7 +672,7 @@ export class KernelListen {
     const body = f.body?.slice(0, this.manager.limits.bodyMaxChars);
     const text = body ? `${line}\n${body}` : line;
     const eventId = `reply:${itemId}:${askKey(f.clientId === undefined ? 'text' : 'client', f.clientId ?? text)}`;
-    if (!this.d.waits.dispatcher.answerAsk(askWaitId(itemId), item.target, line, eventId, body)) {
+    if (!this.d.waits.dispatcher.answerAsk(this.manager.legacyAskWait(itemId) ?? askWaitId(itemId), item.target, line, eventId, body)) {
       return fail('bad_state', 'this question is no longer waiting for an answer');
     }
     return ok({ delivery: 'delivered', itemId } satisfies SessionTellResult);
@@ -786,7 +786,7 @@ export class KernelListen {
   /** Only an unclaimed item moves. Reset the cursor to the new child's log, never to a turn in progress. */
   private moveAsk(itemId: string, from: string, to: string | undefined): boolean {
     const dispatcher = this.d.waits.dispatcher;
-    const w = dispatcher.registry.get(askWaitId(itemId));
+    const w = dispatcher.registry.get(this.manager.legacyAskWait(itemId) ?? askWaitId(itemId));
     if (!w?.ask || w.state === 'done' || w.child.sessionKey !== from) return true;
     if (!to || (!w.ask.far && 'session' in w.waiter && w.waiter.session === to)) {
       dispatcher.stopWait(w.id);

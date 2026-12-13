@@ -881,6 +881,17 @@ export class WaitDispatcher {
     this.deadlines.set(w.id, timer);
   }
 
+  /** No old item can safely be tied to this waiter. Settle via the durable delivery path.
+   * Session notifications wait for start(), which replays committed claims exactly once. */
+  failUnboundAsk(w: Wait, far: boolean): void {
+    const token = `unbound:${w.id}`;
+    this.deliver({ ...w, ask: { itemId: token, requestId: token, ...(far ? { far: true } : {}) } }, {
+      event: 'turn', final: true, eventId: token,
+      block: { event: 'turn.completed', wait: w.id, child: w.child, status: 'failed',
+        error: { code: 'ask_unbound', message: 'No matching question receipt after upgrade. Ask again if still needed.' } },
+    }, this.o.log.head(w.child.sessionKey), true);
+  }
+
   /** A pulled question can be answered by its recipient without assigning any of its turns to the asker. */
   answerAsk(id: string, child: string, line: string, eventId: string, body?: string): boolean {
     this.pumpChild(child);
@@ -903,7 +914,7 @@ export class WaitDispatcher {
   }
 
   /** All paths, including an explicit answer, use the same durable claim and notification. */
-  private deliver(w: Wait, d: Omit<WaitDelivery, 'tell'>, cursor: number): Wait {
+  private deliver(w: Wait, d: Omit<WaitDelivery, 'tell'>, cursor: number, deferSession = false): Wait {
     const delivery: WaitDelivery = { ...d, tell: d.final || w.events.includes(d.event) };
     if (w.ask) delivery.block.requestId = w.ask.requestId;
     if (d.final) this.clearDeadline(w.id);
@@ -919,7 +930,7 @@ export class WaitDispatcher {
     } else {
       const told = this.registry.deliverSession(w, delivery, cursor);
       w = this.registry.get(w.id)!;
-      if (told) {
+      if (told && !deferSession) {
         try {
           this.o.onSessionWait?.(w, delivery);
         } catch (err) {

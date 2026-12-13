@@ -311,7 +311,78 @@ it('keeps the actual recipient after a pull while the asking role hands off the 
   expect(await answers(owner, next)).toMatchObject([{ requestId: ask.requestId, child: recipient, summary: expect.stringContaining('original answer') }]);
 });
 
-it('closes pre-binding request waits on upgrade without changing ordinary turn waits', async () => {
+it('recovers a unique pending legacy question in place and keeps finished ones quiet through two restarts', async () => {
+  const first = await daemon();
+  const owner = await first.client();
+  const from = 's:caller';
+  const target = 's:child';
+  const closed = 's:already-settled';
+  for (const sessionKey of [from, target, closed]) {
+    await owner.createSession({ sessionKey });
+    await owner.listenHold({ target: sessionKey, hold: true });
+  }
+  const addLegacy = (child: string, requestId: string, id: string) => {
+    const wait = { child: { sessionKey: child }, waiter: { session: from }, madeBy: `session:${from}`,
+      events: ['turn' as const], until: 'turn' as const, answerBy: 'person' as const };
+    first.gw.waits.dispatcher.register({ ...wait, id });
+    const enq = first.gw.listen.manager.enqueue({ kind: 'ask', target: child, expect: 'reply',
+      summary: 'original question', body: 'kept', from, requestId });
+    if (!enq.ok) throw new Error(enq.code);
+    first.gw.dispatches.record({ kind: 'request', by: { sessionKey: from }, target: { sessionKey: child, label: 'original question' },
+      waiter: wait.waiter, waitId: id });
+    return enq.item.id;
+  };
+  const queued = (source: string) => {
+    const r = first.gw.listen.manager.enqueue({ kind: 'tell', target, expect: 'none', summary: 'prior note', from: source });
+    if (!r.ok) throw new Error(r.code);
+    return r.item.id;
+  };
+  const report = queued(from);
+  const card = queued('role:lead');
+  const human = queued('owner');
+  const askId = 'ask_001122334455';
+  const itemId = addLegacy(target, askId, 'wt_in_flight');
+  const historical = addLegacy(closed, 'ask_abcdef123456', 'wt_closed');
+  const registry = first.gw.waits.dispatcher.registry;
+  registry.update({ ...registry.get('wt_closed')!, state: 'done', endedAt: Date.now() });
+  first.gw.dispatches.settleWaitRequest('wt_closed', 'completed', { status: 'completed' });
+  await first.stop();
+
+  const second = await daemon({ dir: first.dir });
+  const upgraded = await second.client();
+  expect(second.gw.waits.dispatcher.registry.get('wt_in_flight')).toMatchObject({
+    state: 'active', ask: { requestId: askId, itemId }, until: { inputId: 'wake:' + itemId },
+  });
+  expect(second.gw.listen.manager.delivery(report)).toMatchObject({ state: 'pending', mode: 'quiet' });
+  for (const id of [card, human]) expect(second.gw.listen.manager.delivery(id)?.mode).not.toBe('quiet');
+  expect(second.gw.listen.manager.delivery(historical)).toMatchObject({ state: 'pending', mode: 'quiet' });
+  await upgraded.listenHold({ target: closed, hold: false });
+  await second.gw.listen.manager.idleTarget(closed);
+  expect(inputs(second, closed)).toHaveLength(0);
+  await upgraded.input(target, 'different work');
+  await until(() => done(second, target) === 1);
+  await second.gw.waits.dispatcher.idle();
+  expect(await answers(upgraded, from)).toEqual([]);
+  await second.stop();
+
+  const third = await daemon({ dir: first.dir });
+  const admin = await third.client();
+  const recipient = await asSession(third, target);
+  const reader = await asSession(third, closed);
+  const [archived] = (await reader.listenNext({ kinds: ['ask'], once: true })).items;
+  expect(archived).toMatchObject({ id: historical, expect: 'none', body: 'kept' });
+  expect(archived).not.toHaveProperty('replyTo');
+  expect((await reader.itemsList({ askId: 'ask_abcdef123456' })).items).toMatchObject([{ code: 'ask_closed', hasBody: true }]);
+  const [q] = (await recipient.listenNext({ kinds: ['ask'], once: true })).items;
+  expect(q).toMatchObject({ id: itemId, replyTo: 'reply:' + itemId, body: 'kept' });
+  await recipient.tell({ target: q!.replyTo!, line: 'actual answer' });
+  expect(await answers(admin, from)).toMatchObject([{ requestId: askId, summary: 'actual answer' }]);
+  expect((await admin.itemsList({ askId })).items).toHaveLength(2);
+  expect(third.gw.waits.dispatcher.registry.get('wt_in_flight')?.state).toBe('done');
+  expect(third.gw.waits.dispatcher.registry.get('wt_closed')?.state).toBe('done');
+});
+
+it('reports unbound legacy requests to their original waiters without changing ordinary turn waits', async () => {
   const first = await daemon();
   const owner = await first.client();
   const from = 's:caller';
@@ -336,6 +407,14 @@ it('closes pre-binding request waits on upgrade without changing ordinary turn w
   expect(restored.get('wt_far')?.state).toBe('done');
   expect(restored.get('wt_normal')?.state).toBe('active');
   const admin = await next.client();
+  expect(await answers(admin, from)).toMatchObject([{ event: 'failed', summary: expect.stringContaining('ask_unbound') }]);
+  const sent: { link: string; call: FarCall }[] = [];
+  next.gw.listen.setFarRelay({ send: async (link, call) => {
+    sent.push({ link, call });
+    return { ok: true, value: { delivery: 'queued' } };
+  } });
+  await until(() => sent.length > 0, 4500);
+  expect(sent).toMatchObject([{ link: 'peer', call: { kind: 'answer', target: 's:remote', event: 'failed', line: expect.stringContaining('ask_unbound') } }]);
   await admin.input(target, 'normal turn');
   await until(() => restored.get('wt_normal')?.state === 'done');
   expect(await answers(admin, from)).toHaveLength(1);

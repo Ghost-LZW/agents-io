@@ -1974,7 +1974,9 @@ export class Gateway {
           const expired = wait.ask && !delivery.block.turnId && delivery.block.error?.code === 'ask_timeout';
           const status = expired ? 'timeout' : delivery.block.status ?? 'completed';
           const state = status === 'failed' ? 'failed' : status === 'cancelled' || status === 'interrupted' ? 'cancelled' : status === 'timeout' ? 'timeout' : 'completed';
-          this.dispatches.settleWaitRequest(wait.id, state, { status });
+          this.dispatches.settleWaitRequest(wait.id, state, {
+            status: wait.ask && delivery.block.error?.code === 'ask_unbound' ? 'ask_unbound' : status,
+          });
         } catch (err) {
           this.log('warn', `dispatches: settleWaitRequest(${wait.id}) failed: ${(err as Error).message}`);
         }
@@ -3303,7 +3305,7 @@ export class Gateway {
       }
       // After the dangling runs are settled: every active wait is told what its child did meanwhile (WN-2).
       if (!o.restoreOnly) {
-        gw.closeUnboundAsks();
+        gw.restoreLegacyReach();
         gw.listen.manager.sweepExpired();
         gw.waits.start();
       }
@@ -12025,17 +12027,61 @@ ${a.summary}` }],
     return map !== undefined && map.size > 0;
   }
 
-  /** Pre-binding asks stored no item id on the wait. Never infer one from timing, text or sender.
-   * Only a request dispatch or the reserved inbound link actor distinguishes these from wait.add. */
-  private closeUnboundAsks(): void {
-    const registry = this.waits.dispatcher.registry;
-    const request = this.dispatches.db.prepare("SELECT 1 FROM dispatches WHERE kind = 'request' AND wait_id = ? LIMIT 1");
+  /** Upgrade a pre-binding question only when the original dispatch, waiter and still unread
+   * receipt agree one-to-one. Never associate by timing, read an old turn or re-open finished work. */
+  private restoreLegacyReach(): void {
+    const { dispatcher } = this.waits;
+    const { registry } = dispatcher;
+    const db = this.listen.manager.db;
+    // Old pending session reports must not all wake the new holder on its first start. Only change
+    // delivery scheduling, never standing, sender rights, human messages, role cards or read state.
+    if (db === this.records.db) db.prepare(`UPDATE listen_items SET delivery_mode = 'quiet'
+      WHERE kind = 'tell' AND state = 'pending' AND expect = 'none' AND delivery_mode IS NULL
+      AND urgent IS NULL AND meta_json IS NULL AND from_id LIKE 's:%'
+      AND EXISTS (SELECT 1 FROM session_index WHERE session_key = listen_items.from_id)`).run();
+    const requests = this.dispatches.db.prepare(`SELECT by_session, target_session, label, waiter_json, state
+      FROM dispatches WHERE kind = 'request' AND wait_id = ? LIMIT 2`);
+    const count = this.dispatches.db.prepare(`SELECT count(*) AS n FROM dispatches
+      WHERE kind = 'request' AND by_session = ? AND target_session = ?`);
+    const receipts = db.prepare(`SELECT id, request_id, summary, state, expect, meta_json FROM listen_items
+      WHERE kind = 'ask' AND target = ? AND from_id = ? LIMIT 2`);
     for (const w of registry.list()) {
       if (w.ask || w.state === 'done' || w.until !== 'turn') continue;
-      if (!('session' in w.waiter && w.madeBy === `far:${w.waiter.session}`) && !request.get(w.id)) continue;
-      registry.update({ ...w, state: 'done', endedAt: Date.now() });
-      this.dispatches.settleWaitRequest(w.id, 'failed', { status: 'ask_unbound' });
+      const caller = 'session' in w.waiter ? w.waiter.session : undefined;
+      const far = caller !== undefined && w.madeBy === `far:${caller}`;
+      const dispatches = requests.all(w.id);
+      if (!far && !dispatches.length) continue; // an ordinary wait.add
+      const target = w.child.sessionKey;
+      const d = dispatches[0];
+      if (caller && !caller.includes('@') && !far && w.madeBy === `session:${caller}` &&
+          dispatches.length === 1 && d?.by_session === caller && d.target_session === target &&
+          d.state === 'active' && d.waiter_json === JSON.stringify(w.waiter) &&
+          count.get(caller, target)?.n === 1 && db === registry.db) {
+        const rows = receipts.all(target, caller);
+        const item = rows[0];
+        if (rows.length === 1 && item?.state === 'pending' && item.expect === 'reply' &&
+            !item.meta_json && item.summary === d.label && typeof item.id === 'string' &&
+            /^li_[0-9a-f]{12}$/.test(item.id) && typeof item.request_id === 'string' && /^ask_[0-9a-f]{12}$/.test(item.request_id)) {
+          db.exec('SAVEPOINT bind_legacy_question');
+          try {
+            db.prepare('UPDATE listen_items SET meta_json = ? WHERE id = ?')
+              .run(JSON.stringify({ legacyWaitId: w.id, localSender: true }), item.id);
+            registry.update({ ...w, until: { inputId: `wake:${item.id}` }, cursor: this.hub.log.head(target),
+              ask: { itemId: item.id, requestId: item.request_id } });
+            db.exec('RELEASE bind_legacy_question');
+          } catch (err) {
+            db.exec('ROLLBACK TO bind_legacy_question; RELEASE bind_legacy_question');
+            throw err;
+          }
+          continue;
+        }
+      }
+      dispatcher.failUnboundAsk(w, far);
     }
+    // A completed or ambiguous question remains retrievable, but can no longer wake a recipient
+    // to answer into a dead wait. No delivery acknowledgement or read is manufactured.
+    db.prepare(`UPDATE listen_items SET delivery_mode = 'quiet', meta_json = '{"historical":true}'
+      WHERE kind = 'ask' AND state = 'pending' AND length(id) = 15 AND meta_json IS NULL`).run();
   }
 
   /** The return path of a question never makes its asker the session's general upstream. */

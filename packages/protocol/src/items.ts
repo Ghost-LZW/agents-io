@@ -175,7 +175,7 @@ export const ItemsListQueryFields = {
   /** Non-consuming lookup of a tell, question or answer by its li: ledger id. */
   originalId: Type.Optional(Type.String({ minLength: 4, maxLength: 128 })),
   /** One agent question and its answer receipts in the caller's scope, across pages and dates. */
-  askId: Type.Optional(Type.String({ pattern: '^ask_[0-9a-f]{32}$' })),
+  askId: Type.Optional(Type.String({ pattern: '^ask_(?:[0-9a-f]{12}|[0-9a-f]{32})$' })),
   since: Type.Optional(Type.Integer({ minimum: 0 })),
   until: Type.Optional(Type.Integer({ minimum: 0 })),
   kind: Type.Optional(IoItemKind),

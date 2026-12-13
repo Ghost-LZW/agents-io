@@ -936,7 +936,7 @@ export class IoItemStore {
     const askId = query.askId;
     const wantReceipt = letterKind === undefined && (wantKind('tell') || wantKind('ask') || wantKind('notice'));
     if (askId !== undefined) {
-      if (typeof askId !== 'string' || !/^ask_[0-9a-f]{32}$/.test(askId) || original !== undefined) {
+      if (typeof askId !== 'string' || !/^ask_(?:[0-9a-f]{12}|[0-9a-f]{32})$/.test(askId) || original !== undefined) {
         return { ok: false, code: 'bad_request', message: 'askId takes one ask_ id, separately from originalId' };
       }
       if (wantReceipt) streams.push(this.createListenItemsStream(since, until, effectiveCursor, chunkSize, undefined, askId));
@@ -1129,7 +1129,8 @@ export class IoItemStore {
           const wentToNobody = r.state === 'dropped';
           // A local session may literally be named like a linked peer. A displayed address conveys no
           // access to that peer's originals. On old rows only an unqualified local session is identifiable.
-          const localSender = r.meta_json ? safeJson<{ localSender?: boolean }>(r.meta_json, {}).localSender : undefined;
+          const { localSender, historical } = r.meta_json
+            ? safeJson<{ localSender?: boolean; historical?: boolean }>(r.meta_json, {}) : {};
           const fromSession = localSender === true || (localSender === undefined && !r.from_id.includes('@') && r.from_id.startsWith('s:'))
             ? r.from_id : undefined;
           stream.buffer.push({
@@ -1139,7 +1140,7 @@ export class IoItemStore {
             ...(r.topic !== null ? { topic: r.topic } : {}),
             ...(r.urgent !== null ? { urgent: r.urgent === 1 } : {}),
             at: r.created_at,
-            code: r.kind === 'session' ? 'answer' : r.kind,
+            code: r.kind === 'session' ? 'answer' : historical && r.kind === 'ask' ? 'ask_closed' : r.kind,
             sessionKey: r.target,
             ...(r.summary ? { summary: cleanSummary(r.summary) } : {}),
             ...(r.has_body ? { hasBody: true } : {}),

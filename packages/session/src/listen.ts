@@ -454,14 +454,15 @@ function toListener(r: RawListener): Listener {
 function toItem(r: RawItem): ListenItem {
   // Questions and their answers deduplicate by their original address, including across a move
   // to another holder. Their public clientId need not be unique among the successor's items.
-  const clientId = (r.kind === 'ask' || r.kind === 'session') && r.meta_json
-    ? (JSON.parse(r.meta_json) as { clientId?: string }).clientId : r.client_id;
+  const reach = (r.kind === 'ask' || r.kind === 'session') && r.meta_json
+    ? JSON.parse(r.meta_json) as { clientId?: string; legacyWaitId?: string; historical?: boolean } : undefined;
+  const clientId = reach?.clientId ?? r.client_id;
   return {
     id: r.id,
     seq: Number(r.seq),
     target: r.target,
     kind: r.kind,
-    expect: r.expect,
+    expect: reach?.historical ? 'none' : r.expect,
     from: r.from_id,
     summary: r.summary,
     ...(r.topic !== null ? { topic: r.topic } : {}),
@@ -470,7 +471,7 @@ function toItem(r: RawItem): ListenItem {
     ...(r.child !== null ? { child: r.child } : {}),
     ...(r.event !== null ? { event: r.event } : {}),
     ...(r.request_id !== null ? { requestId: r.request_id } : {}),
-    ...(r.kind === 'ask' && /^li_[0-9a-f]{32}$/.test(r.id) ? { replyTo: `reply:${r.id}` } : {}),
+    ...(r.kind === 'ask' && (reach?.legacyWaitId || /^li_[0-9a-f]{32}$/.test(r.id)) ? { replyTo: `reply:${r.id}` } : {}),
     ...(r.timer_id !== null ? { timerId: r.timer_id } : {}),
     ...(clientId != null ? { clientId } : {}),
     hop: Number(r.hop),
@@ -917,6 +918,14 @@ export class ListenManager {
     return prior ? toItem(prior) : undefined;
   }
 
+  /** Older questions used random wait ids. Only a verified migration records the association here. */
+  legacyAskWait(id: string): string | undefined {
+    if (!/^li_[0-9a-f]{12}$/.test(id)) return;
+    const raw = this.q.iById!.get(id) as RawItem | undefined;
+    if (raw?.kind === 'ask' && raw.meta_json) return (JSON.parse(raw.meta_json) as { legacyWaitId?: string }).legacyWaitId;
+    return;
+  }
+
   /** Only a delivered body is a receipt. A pane line alone just names an unread item. */
   receivedAsk(id: string): ListenItem | undefined {
     const r = this.q.iById!.get(id) as RawItem | undefined;
@@ -1227,7 +1236,7 @@ export class ListenManager {
   /** Filter before LIMIT. Never scan a prefix of quiet tells looking for a different kind. */
   private candidates(target: string, source: 'typed' | 'pending' | 'interactive' | 'unreadTell', f: ListenFilter = {}): Generator<RawItem> {
     const kinds = f.kinds?.length ? dedupeKinds(f.kinds) : LISTEN_KINDS;
-    const interactive = source === 'interactive' || (source === 'pending' && !kinds.includes('tell'));
+    const interactive = source === 'interactive' || (source === 'pending' && !kinds.includes('tell') && !kinds.includes('ask'));
     const where = source === 'typed' ? TYPED_UNREAD : source === 'unreadTell' ? UNREAD_TELLS
       : interactive ? INTERACTIVE : "state = 'pending'";
     const args = [target];
