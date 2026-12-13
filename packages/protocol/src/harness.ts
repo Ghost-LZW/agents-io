@@ -13,6 +13,8 @@ export interface HarnessOpenArgs {
   cwd: string;
   /** Native session/thread id to resume. */
   resume?: string;
+  /** First explicit import only. Reconnects keep their own durable history. */
+  importHistory?: boolean;
   run: RunSpec;
   /** Host MCP endpoint the harness should mount (outbound tools etc.). */
   mcp?: { url: string; token: string; transport?: 'http' | 'sse' };

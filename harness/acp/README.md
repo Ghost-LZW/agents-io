@@ -51,11 +51,20 @@ when it decides to. An agent answering another protocol version is refused, clea
 | `sessionEnv: 'own-process'` | One process serves every session of the instance; a launched session with its own env, and each task run, gets a process of its own (`ownProcess`). |
 
 Instructions (`HarnessOpenArgs.instructions`) go as `systemPrompt` (`append`) when the agent
-advertises `sessionCapabilities.systemPrompt`; otherwise the open fails, saying so. A run's `model`
+advertises `sessionCapabilities.systemPrompt`. Antigravity's advertised append extension is also
+supported. A managed installation sets `instructionFallback: "prompt"` for agents without either
+capability. Its first regular prompt on a new binding includes a separate instructions block.
+This is user-level context and cannot provide system-level priority. Explicitly configured
+instances keep the original strict behavior unless configured to use that fallback. A run's `model`
 is selected when the session offers a model config option (`category: "model"`) with that value;
 otherwise a notice says the agent runs its own. Images and audio go inline (base64) when the agent's
 `promptCapabilities` take them (up to 10 MiB), else as a `resource_link` to the stored file, as do
 files.
+
+Opening an existing session from the ACP catalog imports the agent's initial
+[`session/load` replay](https://agentclientprotocol.com/protocol/session-setup).
+Up to 60 recent turns within 2 MiB are kept, with text, media markers and tool summaries.
+Loading the session on reconnect does not re-import messages. The import sends no prompt.
 
 Turn mapping: `agent_message_chunk` → `text.delta` (answer), each message's text as a
 `text.snapshot`, and what the agent wrote after its last tool call as the final answer;

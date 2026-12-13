@@ -5089,6 +5089,7 @@ export class Gateway {
       },
       // An explicit `lanes.open(..., { resume })` (a module following a terminal's conversation) is authoritative
       // over any stale `session.bound` recorded during a prior ended life of that session; it follows later binds.
+      importHistoryFor: (id) => !!this.continuedNativeOf(sessionKey, id, true) && !this.nativeIdOf(sessionKey, id),
       resumeFor: (id) => this.moduleResume.get(sessionKey) ?? this.nativeIdOf(sessionKey, id) ?? this.continuedNativeOf(sessionKey, id),
       // Feature `session.caps`: kept per session, so a session whose lane closed still says what it can do.
       onCaps: (caps, harnessId, assumed, version) => this.keepCaps(sessionKey, caps, harnessId, assumed, version),
@@ -10262,11 +10263,12 @@ ${a.summary}` }],
   }
 
   /** The native conversation a session created by `continueSession` resumes on `harnessId` until it has bound one of its own. */
-  private continuedNativeOf(sessionKey: string, harnessId: string): string | undefined {
+  private continuedNativeOf(sessionKey: string, harnessId: string, onlyImport = false): string | undefined {
     const v = this.records.flag(`${RESUMES_FLAG}${sessionKey}`);
     if (v === undefined) return undefined;
     try {
-      const r = JSON.parse(v) as { instance?: unknown; nativeId?: unknown };
+      const r = JSON.parse(v) as { instance?: unknown; nativeId?: unknown; importHistory?: boolean };
+      if (onlyImport && !r.importHistory) return undefined;
       if (typeof r.nativeId !== 'string' || !r.nativeId) return undefined;
       return typeof r.instance === 'string' && r.instance !== harnessId ? undefined : r.nativeId;
     } catch {
@@ -13405,11 +13407,19 @@ ${a.summary}` }],
         return refusal('invalid', 'The machine did not return a matching native session.');
       const native = m.machineId + '/' + nativeId;
       const opId = 'native:' + createHash('sha256').update(JSON.stringify([machine, name, native])).digest('hex');
+      const history = this.execFeaturesOf(machine)?.includes(EXEC_FEATURES.acpHistory) === true;
       const result = await this.createSession({ opId, machine, harness: name, cwd, pane: false,
         ...(typeof title === 'string' && title.trim() ? { title: title.slice(0, 200) } : {}) }, origin,
-        { onSessionReady: key => this.records.setFlag(RESUMES_FLAG + key, JSON.stringify({ instance: this.placeRecord(key)?.instance, nativeId: native })) });
+        { onSessionReady: key => this.records.setFlag(RESUMES_FLAG + key, JSON.stringify({ instance: this.placeRecord(key)?.instance, nativeId: native, importHistory: history })) });
       if (!result.ok) return result;
-      return { ok: true, value: { machine, sessionKey: (result.value as SessionCreateAnswer).sessionKey } };
+      const sessionKey = (result.value as SessionCreateAnswer).sessionKey;
+      if (history) {
+        void this.laneAfterClose(sessionKey).then(lane => lane.prewarm()).catch(() => {
+          if (!this.stopped) this.hub.append(sessionKey, { ts: Date.now(), level: 'detail', audience: 'status', durability: 'durable',
+            body: { t: 'notice', code: 'continuity', message: 'The native session could not be loaded. Check sign-in and try opening it again.' } });
+        });
+      }
+      return { ok: true, value: { machine, sessionKey } };
     }
     return { ok: true, value: { ...r.value, machine } };
   }

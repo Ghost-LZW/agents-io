@@ -20,6 +20,7 @@ const source = [
   "if(id===999){if(result.action==='accept')fs.writeFileSync(flag,'OK');return send({id:call,result:{}})}",
   "if(method==='session/new'&&!fs.existsSync(flag))return send({id,error:{code:-32000,message:'Authentication required'}});",
   "if(method==='session/new')return send({id,result:{sessionId:'s',models:{currentModelId:'m',availableModels:[{modelId:'m',name:'Model'}]}}});",
+  "if(method==='session/load'){ for(const [type,text] of [['user','previous question'],['agent','previous answer']])send({method:'session/update',params:{sessionId:params.sessionId,update:{sessionUpdate:type+'_message_chunk',content:{type:'text',text}}}});return send({id,result:{}}); }",
   "if(method==='session/list')return send({id,result:{sessions:[{sessionId:'saved',cwd:params.cwd,title:'Earlier work'}]}});",
   "if(method==='session/prompt'){fs.appendFileSync(flag,version);return send({id,result:{stopReason:'end_turn'}})}",
   "send({id,result:{}}); });",
@@ -77,6 +78,13 @@ describe('ACP registry on an executor', () => {
       const login = await complete('login', { methodId: 'web' });
       expect(login.info).toMatchObject({ state: 'ready', flavor: 'opencode', choices: [{ kind: 'model', current: 'm' }] });
       expect((await complete('sessions')).sessions).toMatchObject([{ id: 'saved' }]);
+      const past = bid('p');
+      const imported = await host.cmd({ cid: execCid.open(past, 1, 1), n: 1, op: 'open', bid: past, gen: 1, he: 1,
+        harness: name, resume: 'saved', importHistory: true, instructions: 'Use the supplied context.', run: { harness: name, model: 'm', profile: 'default' } });
+      expect(imported.ok, JSON.stringify(imported.error)).toBe(true);
+      await host.waitFor(() => host.evs(past).find(f => f.e.body.t === 'turn.completed'));
+      expect(host.evs(past).filter(f => f.e.body.t === 'text.snapshot').map(f => f.e.body)).toMatchObject([{ text: 'previous answer' }]);
+      expect(readFileSync(flag, 'utf8')).toBe('OK');
       const one = await openThread(bid('a'));
       await local('b');
       await host.waitFor(() => host.link.frames.find(f => f.t === 'inventory' && f.inventory[0]?.version === 'opencode b'));

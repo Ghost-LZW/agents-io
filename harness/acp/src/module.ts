@@ -29,6 +29,7 @@ const Instance = Type.Object({
   elicitation: Type.Optional(Type.Boolean()),
   /** Authenticate with this method (one of the agent's `authMethods`) after `initialize`. */
   authMethod: Type.Optional(Type.String({ minLength: 1 })),
+  instructionFallback: Type.Optional(Type.Literal('prompt')),
 });
 
 /** What an acp instance's entry resolves to (`HarnessInstance.launch`). */
@@ -44,6 +45,7 @@ export interface AcpHarnessLaunch {
   compact?: string;
   elicitation?: boolean;
   authMethod?: string;
+  instructionFallback?: 'prompt';
 }
 
 const pathish = (p: string) => p.startsWith('~') || p.startsWith('.') || p.includes('/');
@@ -76,6 +78,7 @@ export const acpHarnessModule: HarnessModule<AcpHarnessLaunch> = {
       ...(x.compact ? { compact: x.compact } : {}),
       ...(x.elicitation !== undefined ? { elicitation: x.elicitation } : {}),
       ...(x.authMethod ? { authMethod: x.authMethod } : {}),
+      ...(x.instructionFallback ? { instructionFallback: x.instructionFallback } : {}),
     };
     return { launch };
   },
@@ -96,6 +99,7 @@ export const acpHarnessModule: HarnessModule<AcpHarnessLaunch> = {
       ...(x.compact ? { compact: x.compact } : {}),
       ...(x.elicitation !== undefined ? { elicitation: x.elicitation } : {}),
       ...(x.authMethod ? { authMethod: x.authMethod } : {}),
+      ...(x.instructionFallback ? { instructionFallback: x.instructionFallback } : {}),
       ...(init.blobs ? { blobs: init.blobs } : {}),
       log: init.log,
     });

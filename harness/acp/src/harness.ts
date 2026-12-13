@@ -77,6 +77,8 @@ export interface AcpHarnessOptions {
   elicitation?: boolean;
   /** Authenticate with this method (`authenticate`, one of the agent's `authMethods`) after `initialize`. */
   authMethod?: string;
+  /** Managed tools can receive session instructions in the first regular prompt when unsupported by the server. */
+  instructionFallback?: 'prompt';
   /** Only attached to an isolated management process. Never log the account interaction. */
   login?: AcpAuthHooks;
   /** The host's blob store, read-only: images and files of inputs. */
@@ -539,6 +541,7 @@ export class AcpHarness implements HarnessAdapter {
     const mcpServers = this.mcpServers(args, caps.mcpCapabilities ?? {});
     let systemPrompt: { mode: 'append'; content: { type: 'text'; text: string }[] } | undefined;
     let systemPromptMeta: { antigravity: { systemPrompt: { append: string } } } | undefined;
+    let promptInstructions: string | undefined;
     if (args.instructions) {
       const agyAppend =
         (caps as { _meta?: { antigravity?: { systemPrompt?: { append?: unknown } } } })._meta?.antigravity?.systemPrompt?.append === true;
@@ -546,6 +549,8 @@ export class AcpHarness implements HarnessAdapter {
         systemPrompt = { mode: 'append', content: [{ type: 'text', text: args.instructions }] };
       } else if (agyAppend) {
         systemPromptMeta = { antigravity: { systemPrompt: { append: args.instructions } } };
+      } else if (this.o.instructionFallback === 'prompt' && !args.isolatedPosture) {
+        promptInstructions = args.instructions;
       } else {
         throw new Error("the ACP agent does not take instructions (it advertises no sessionCapabilities.systemPrompt); remove the agent's instructions or use another harness");
       }
@@ -557,11 +562,15 @@ export class AcpHarness implements HarnessAdapter {
       ...(systemPromptMeta ? { _meta: systemPromptMeta } : {}),
     };
     const link = this.link(p, common);
+    if (promptInstructions) link.promptInstructions = promptInstructions;
 
     if (args.resume) {
       // The agent still runs a prompt of that session (it would not stop it): loading it now would give
       // the next turn what that prompt streams, beside a second prompt. Loaded once it answers, else a new one.
       const busy = caps.loadSession ? await this.stillRunning(p, args.resume, link.cancelTimeoutMs) : undefined;
+      if (args.importHistory && (busy || !caps.loadSession || p.sessions.has(args.resume))) {
+        throw new Error('This native conversation is unavailable for import or already open.');
+      }
       if (busy) {
         const s = await this.newSession(p, link, common, args.run);
         s.notice('continuity', `could not resume ACP session ${args.resume} (the agent goes on with the prompt of turn ${busy.turnId} after session/cancel: no answer to it within ${link.cancelTimeoutMs}ms); started a new one`);
@@ -569,12 +578,13 @@ export class AcpHarness implements HarnessAdapter {
       }
       if (caps.loadSession) {
         const s = new AcpSession(link, args.resume, args.run);
+        if (args.importHistory) s.beginImport();
         try {
           s.setup(await this.load(p, s, common));
           s.bound();
           return s;
         } catch (e) {
-          if (e instanceof Timeout || p.gone) throw e;
+          if (args.importHistory || e instanceof Timeout || p.gone) throw e;
           const s2 = await this.newSession(p, link, common, args.run);
           s2.notice('continuity', `could not resume ACP session ${args.resume} (${errMsg(e)}); started a new one`);
           return s2;
@@ -620,7 +630,7 @@ export class AcpHarness implements HarnessAdapter {
     return (await within(p.conn.agent.request('session/new', common as never), this.requestTimeoutMs, 'session/new')) as NewSessionResponse;
   }
 
-  /** `session/load` of `s`'s id; `s` is registered before the request (the replay comes before the answer, and is not the session's events), and not after a failure. */
+  /** `session/load` of `s`'s id; `s` is registered before the request (the replay arrives before the answer and is collected only on first import), and not after a failure. */
   private async load(p: Proc, s: AcpSession, common: Record<string, unknown>): Promise<LoadSessionResponse> {
     const id = s.sessionId;
     this.register(p, s);

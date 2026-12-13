@@ -3085,6 +3085,7 @@ export class HostRuntime {
           EXEC_FEATURES.itemDiffOutside,
           EXEC_FEATURES.itemFull,
           EXEC_FEATURES.workspace,
+          EXEC_FEATURES.acpHistory,
           ...(this.checkpoints ? [EXEC_FEATURES.checkpoint] : []),
           EXEC_FEATURES.agentRpc,
           EXEC_FEATURES.update,

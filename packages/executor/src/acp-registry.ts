@@ -107,7 +107,7 @@ export class AcpRegistry {
     const { command, args, env } = e.tool;
     const flavor = e.flavor ?? e.info?.flavor ?? flavorFor({ name: e.id ?? command }).name;
     const modes = e.info?.choices.find(x => x.kind === 'mode')?.options ?? [];
-    return this.make(e.name, { use: 'acp', command, args, env: { ...env, ...e.env },
+    return this.make(e.name, { use: 'acp', command, args, instructionFallback: 'prompt', env: { ...env, ...e.env },
       ...(flavor !== 'generic' ? { flavor } : {}), displayName: e.displayName,
       profiles: Object.fromEntries(modes.map(m => [m.value, { mode: m.value }])),
       ...(e.authMethod ? { authMethod: e.authMethod } : {}) });

@@ -1121,6 +1121,7 @@ export const ExecOpenCmd = cmd('open', {
    * agent to adopt (its `observed` entry's `nativeId`); `run` is then a placeholder the instance ignores.
    */
   resume: Type.Optional(Type.String({ minLength: 1 })),
+  importHistory: Type.Optional(Type.Literal(true)),
   /** `profile` is a name looked up in the instance's own profiles; `harness` is the host's instance name and is not used. */
   run: RunSpec,
   instructions: Type.Optional(Type.String()),
@@ -1425,7 +1426,7 @@ export type ExecRes = Static<typeof ExecRes>;
  * host tells whether any terminal UI there runs from that list alone; an older executor's list has
  * only the ones it did not start.
  */
-export const EXEC_FEATURES = { query: 'query', pane: 'pane', paneStartupPolicy: 'pane.startupPolicy', models: 'models', respond: 'respond', respondDriven: 'respond.driven', steerDriven: 'steer.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', itemFull: 'item.full', workspace: 'workspace', checkpoint: 'workspace.checkpoint', agentRpc: 'agent.rpc', update: 'update', updatePrestage: 'update.prestage', observeReliable: 'observe.reliable', observeChoose: 'observe.choose', observePanes: 'observe.panes', aliases: 'run.aliases', settings: 'run.settings', providers: 'providers', harnessManage: 'harness.manage', providerCandidates: 'providers.candidates', provider: 'run.provider', skills: 'skills', applyRun: 'run.apply', resumeCarry: 'resume.carry' } as const;
+export const EXEC_FEATURES = { query: 'query', pane: 'pane', paneStartupPolicy: 'pane.startupPolicy', models: 'models', respond: 'respond', respondDriven: 'respond.driven', steerDriven: 'steer.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', itemFull: 'item.full', workspace: 'workspace', checkpoint: 'workspace.checkpoint', agentRpc: 'agent.rpc', update: 'update', updatePrestage: 'update.prestage', observeReliable: 'observe.reliable', observeChoose: 'observe.choose', observePanes: 'observe.panes', aliases: 'run.aliases', settings: 'run.settings', providers: 'providers', harnessManage: 'harness.manage', acpHistory: 'acp.history', providerCandidates: 'providers.candidates', provider: 'run.provider', skills: 'skills', applyRun: 'run.apply', resumeCarry: 'resume.carry' } as const;
 
 /**
  * Host features (`welcome.features`) an executor checks before it declares what needs them.
@@ -1535,7 +1536,7 @@ export type ExecQueryResult = Static<typeof ExecQueryResult>;
 /** The fields of a command envelope. */
 export const EXEC_CMD_FIELDS = ['t', 'cid', 'n', 'op', 'bid', 'gen', 'esid', 'he'] as const;
 /** The only host fields an `open` may carry besides the envelope. */
-export const EXEC_OPEN_FIELDS = ['harness', 'cwd', 'resume', 'run', 'instructions', 'disallowedTools', 'isolatedPosture', 'options', 'pane', 'namedModel', 'reachToken'] as const;
+export const EXEC_OPEN_FIELDS = ['harness', 'cwd', 'resume', 'importHistory', 'run', 'instructions', 'disallowedTools', 'isolatedPosture', 'options', 'pane', 'namedModel', 'reachToken'] as const;
 /** The only host fields a `startTurn` may carry besides the envelope. */
 export const EXEC_START_TURN_FIELDS = ['turnId', 'inputs', 'run', 'namedModel'] as const;
 /** The `open.pane` fields a host may send. */

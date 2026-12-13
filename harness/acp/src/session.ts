@@ -31,6 +31,7 @@ import {
   type PromptSupport,
 } from './map.js';
 import { AsyncQueue } from './queue.js';
+import { AcpHistory } from './history.js';
 import { cancelled, readQuestion, type AgentQuestion } from './questions.js';
 import { acpChoices, acpChoiceValue, type AcpChoice } from './choices.js';
 import { BackgroundJobs } from './background.js';
@@ -41,8 +42,8 @@ import { ChildActivity, agyFields, agyOutput } from './agy-activity.js';
  * One ACP session (`session/new` or `session/load`) as a `HarnessSession`. A turn starts with a
  * `session/prompt`: its `session/update` notifications map to events until the prompt answers with
  * a stop reason. Updates outside a turn (the replay of `session/load`, commands and modes the agent
- * advertises between turns) change what the session knows and are never events: replayed history
- * does not reach the session log. Antigravity accepts an additional prompt mid-turn. Other agents queue.
+ * advertises between turns) update capabilities. Only an explicit first import brings earlier
+ * messages to the session log. Antigravity accepts an additional prompt mid-turn. Other agents queue.
  * ACP interrupts with `session/cancel` and asks permission (`session/request_permission`)
  * and questions (`elicitation/create`) as requests that live only while the agent process does.
  * Updates carry no turn id, so a prompt the agent goes on with after its turn ended (the cancel timed
@@ -61,6 +62,7 @@ export interface AcpPrompt {
 
 /** What a session uses of its adapter's connection. */
 export interface AcpLink {
+  promptInstructions?: string;
   request<T>(method: string, params: unknown, timeoutMs?: number): Promise<T>;
   /** `session/prompt`: no timeout (a turn takes as long as it takes). */
   prompt(params: unknown): Promise<PromptResponse>;
@@ -219,6 +221,10 @@ export class AcpSession implements HarnessSession {
   private choices: AcpChoice[] = [];
   private missing = new Set<string>();
   started?: HarnessSessionStarted;
+  private history?: AcpHistory;
+  private instructionsSent = false;
+
+  beginImport(): void { this.history = new AcpHistory(); }
 
   constructor(
     private readonly link: AcpLink,
@@ -271,6 +277,12 @@ export class AcpSession implements HarnessSession {
   /** Emit `session.bound` (the host persists the native id for `resume`). */
   bound(): void {
     this.emit({ t: 'session.bound', nativeId: this.sessionId });
+    if (this.history) {
+      const history = this.history;
+      this.history = undefined;
+      if (history.truncated) this.notice('continuity', 'Some older messages did not fit in the imported history.');
+      for (const event of history.events(this.sessionId, this.link.flavor)) this.queue.push(event);
+    }
   }
 
   /** A notice outside any turn (e.g. why a resume started a new session). */
@@ -303,6 +315,10 @@ export class AcpSession implements HarnessSession {
     // model was shown: the next input's preface gives its context in full again (ID-2).
     if (inputs.length === 1 && isNativeCommand(inputs[0]!)) this.memo.reset();
     const prompt = await renderPrompt(inputs, { ...(this.link.blobs ? { blobs: this.link.blobs } : {}), support: this.link.support, memo: this.memo });
+    if (!this.instructionsSent && this.link.promptInstructions && !inputs.some(isNativeCommand)) {
+      prompt.unshift({ type: 'text', text: 'Session instructions:\n' + this.link.promptInstructions + '\n\n', _meta: { agentsIoInstructions: true } });
+      this.instructionsSent = true;
+    }
     const t: Turn = { turnId, inputIds: inputs.map((i) => i.inputId), consumed: false, done: false, lastWords: '', items: new Map(), interrupted: false, answered: Promise.resolve(), isAnswered: false };
     this.turn = t;
     this.emit({ t: 'turn.started', turnId, inputIds: t.inputIds, replyRoute: inputs[0]?.replyRoute ?? null, ...(run ? { run } : {}) }, { turnId });
@@ -741,6 +757,10 @@ export class AcpSession implements HarnessSession {
    */
   update(n: SessionNotification): void {
     const u = n?.update as (SessionNotification['update'] & Record<string, unknown>) | undefined;
+    if (u && typeof u === 'object' && !this.closed && this.history) {
+      this.history.append(n);
+      if (!['available_commands_update', 'current_mode_update', 'config_option_update'].includes(u.sessionUpdate)) return;
+    }
     if (!u || typeof u !== 'object' || this.closed || obj(n._meta)?.isReplay === true || obj(u._meta)?.isReplay === true) return;
     if (!this.stale && this.activity(u, this.turn?.turnId)) return;
     const total = natural(obj(n._meta)?.totalTokens);

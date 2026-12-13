@@ -452,7 +452,8 @@ harness 也可以是另一个进程里、任何语言写的程序：守护进程
 - 操作返回 `pending` 时用 `status {operation}` 读取进度。发起端用 `reply` 回应浏览器登录或终端提示，用 `cancel` 中止登录。
   同一个执行器连接的其他 host 不能接手登录。登录交互只留在发起 host 的操作内存里。
 - `sessions {name, cwd, cursor?}` 列出支持历史查询的工具在该目录中的原生会话。用 `import {name, operation, nativeId}`
-  选择返回页中的一项。新聊天第一次收到输入时才恢复原生会话。
+  选择返回页中的一项。支持 `acp.history` 的执行器在导入时就加载原生会话，最多保留最近 60 轮、2 MiB 的回放。
+  普通重连不再复制回放。旧执行器保留收到第一次输入时才恢复原生会话的方式。
 - `update` 安装新版本。`remove` 移除实例配置。已经打开的会话继续由原进程处理。
   执行器通过 `inventory` 帧同步列表，旧 host 在下次握手时读取。创建时可选 `model: "instance:<name>"`，
   也可指定 `harness: "<name>"` 和 `model: "id:<model>"`。

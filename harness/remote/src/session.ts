@@ -335,6 +335,7 @@ export class RemoteHarness implements HarnessAdapter {
       harness: target,
       ...(remoteCwd !== undefined ? { cwd: remoteCwd } : {}),
       ...(resume !== undefined ? { resume } : {}),
+      ...(resume && args.importHistory && host.execInfo(m.machine_id)?.features?.includes(EXEC_FEATURES.acpHistory) ? { importHistory: true as const } : {}),
       run: runOf(args.run, host.execInfo(m.machine_id)?.features),
       ...(args.instructions !== undefined ? { instructions: args.instructions } : {}),
       ...(args.disallowedTools?.length ? { disallowedTools: [...args.disallowedTools] } : {}),

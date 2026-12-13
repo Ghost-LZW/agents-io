@@ -393,6 +393,7 @@ export interface LaneOptions {
   beforeReplace?: (instance: string) => Promise<void>;
   /** Native id to resume when opening this adapter id (with `harnessFor`; wins over `resume`). */
   resumeFor?: (harnessId: string) => string | undefined;
+  importHistoryFor?: (harnessId: string) => boolean;
   /**
    * The caps the lane probed and goes by from now on (`HarnessAdapter.probe`, before each open on a
    * new adapter), with that adapter's id: what a client is told the session can do (feature
@@ -3144,6 +3145,7 @@ export class Lane {
     this.o.onCaps?.(this.caps, adapter.id, this.capsAssumed, p.version);
   }
 
+  private importGeneration?: number;
   private async ensureSession(run: RunSpec, opts?: { eager?: boolean }): Promise<HarnessSession> {
     const adapter = this.o.harnessFor ? this.o.harnessFor(run.harness, run) : this.o.harness;
     if (this.session && adapter !== this.adapter) {
@@ -3180,12 +3182,14 @@ export class Lane {
     const mcp = typeof this.o.mcp === 'function' ? this.o.mcp({ sessionKey: this.sessionKey, generation: gen, harnessId: activeAdapter.id }) : this.o.mcp;
     let s: HarnessSession;
     try {
+      if (resume && this.o.importHistoryFor?.(adapter.id)) this.importGeneration = gen;
       s = await activeAdapter.open({
         sessionKey: this.sessionKey,
         generation: gen,
         cwd: this.o.cwd ?? process.cwd(),
         run: activeRun,
         ...(resume !== undefined ? { resume } : {}),
+        ...(gen === this.importGeneration ? { importHistory: true } : {}),
         ...(mcp ? { mcp } : {}),
         ...(this.o.harnessOptions ? { options: this.o.harnessOptions } : {}),
       });
@@ -3874,6 +3878,14 @@ export class Lane {
     const b = e.body;
     const t = this.turn;
     // A binding without a declaration before anything was read: the log, read when first needed, has it.
+    // A single, explicit native import is history. Keep it out of live control, delivery and
+    // completion hooks, including when an owner sends a first prompt while the process is loading.
+    if (gen === this.importGeneration && e.turnId?.startsWith('o:acp:')) {
+      if (b.t === 'turn.started') this.noteInputless(b);
+      if (b.t === 'item.completed' && b.item.type === 'user_message') this.typedInput(e, b.item);
+      if (b.t === 'turn.started' || b.t === 'turn.completed' || b.t === 'item.completed' || b.t === 'text.snapshot' || b.t === 'plan.updated') this.emitHarness(e, gen);
+      return;
+    }
     if (b.t === 'session.bound' && (b.observe !== undefined || this.observeDecl !== undefined)) {
       this.foldBound(gen, b.observe);
       // Bound again (its executor restarted or reconnected, or the host did) while a turn runs: what waited

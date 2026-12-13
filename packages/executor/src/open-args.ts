@@ -19,7 +19,7 @@ import { expandHome } from './paths.js';
 export const HOST_OPTIONS_ALLOWED: Readonly<Record<string, readonly string[]>> = {};
 
 /** What a host's `open` asked for that a rebuild needs again: the body without the envelope, as sent. */
-export type OpenBody = Pick<ExecOpenCmd, 'harness' | 'cwd' | 'resume' | 'run' | 'instructions' | 'disallowedTools' | 'isolatedPosture' | 'options' | 'pane' | 'namedModel'>;
+export type OpenBody = Pick<ExecOpenCmd, 'harness' | 'cwd' | 'resume' | 'importHistory' | 'run' | 'instructions' | 'disallowedTools' | 'isolatedPosture' | 'options' | 'pane' | 'namedModel'>;
 
 export type Planned<T> = { ok: true; value: T } | { ok: false; error: ExecError; reason?: CwdRefusal };
 const refuse = (error: ExecError, reason?: CwdRefusal): { ok: false; error: ExecError; reason?: CwdRefusal } => ({ ok: false, error, ...(reason ? { reason } : {}) });
@@ -140,6 +140,7 @@ export function planOpen(cmd: Readonly<Record<string, unknown>> & OpenBody, cfg:
         cwd: cwd.value,
         run: runFor(cmd.run, instance),
         ...(cmd.resume !== undefined ? { resume: cmd.resume } : {}),
+        ...(cmd.resume && cmd.importHistory && instance.kind === 'acp' ? { importHistory: true } : {}),
         ...(cmd.instructions !== undefined ? { instructions: cmd.instructions } : {}),
         ...(cmd.disallowedTools !== undefined ? { disallowedTools: cmd.disallowedTools } : {}),
         ...(cmd.isolatedPosture !== undefined ? { isolatedPosture: cmd.isolatedPosture } : {}),
