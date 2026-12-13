@@ -21,7 +21,13 @@ func sendRig(t *testing.T, opts ...func(*rigCfg)) (*rig, *fakeRouter, *fakeHub, 
 	opts = append([]func(*rigCfg){withConfig("destinations", []string{"beta = demo-chat:second:oc_named"})}, opts...)
 	r := startRig(t, fr, fh, opts...)
 	id := fr.add(itemOpt{msg: "om_1", text: "hello " + secretWords, tag: "inbox"})
-	return r, fr, fh, r.waitItem(id, stateInbox)
+	rec := r.waitItem(id, stateInbox)
+	// Intake journals the item before registering its conversation. Send tests need both.
+	eventually(t, "inbox conversation registered", func() bool {
+		_, ok := r.x.store().place(placeKeyOf(rec))
+		return ok
+	})
+	return r, fr, fh, rec
 }
 
 // sendRec is the store's record of the send a request id names.
