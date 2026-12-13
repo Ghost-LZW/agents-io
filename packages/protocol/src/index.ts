@@ -31,6 +31,7 @@ export * from './workspace-files.js';
 export * from './item-full.js';
 export * from './item-children.js';
 export * from './workspace-fs.js';
+export * from './workspace-checkpoint.js';
 export * from './refs.js';
 export * from './reach.js';
 export * from './client.js';

@@ -1571,6 +1571,28 @@ Any session can preview unread notices (`listen.summary`), pull them (`listen.ne
 - **Module API**: `KernelContext.sessions.itemDiff(q, origin)`, `KernelContext.sessions.diffFile(q, origin)`.
 - **CLI**: `aio diff <sessionKey> --item <itemId> [--path <p>] [--cursor <c>] [--max-lines <n>] [--max-bytes <n>] [--json]` and `aio diff <sessionKey> <path> [--turn <turnId>] […] [--json]` (exit codes 0, 2 usage, 65 `not_found`/`outside_scope`, 69 older daemon, 75 away, 77 forbidden).
 
+#### Working tree checkpoints in the session module API
+
+The owner or host can call `KernelContext.sessions.checkpoint({ sessionKey, turnId, action }, origin)`.
+The host selects completed turns from the session log. An executor advertises `workspace.checkpoint`
+separately from read access. It checks the configured roots and keeps the file images in its own
+private state under `turn-checkpoints`, separated by host and workspace. Capture is best effort
+around dispatch. A manually entered terminal turn or a turn before this feature can have no snapshot.
+
+- `preview` reports changed paths with added, deleted or modified kinds, conflicts, an opaque preview,
+  skipped files and missing turns. This covers worktree edits during the selected turn and later
+  captured turns. Inputs steered into one turn share its checkpoint. Simultaneous manual edits
+  within a turn can appear in this list. The owner selects individual paths.
+- `restore` takes that `preview`, `files` and an `opId`. The executor compares current images, detects
+  gaps between successive edits to a file and avoids crossing a running turn. An operation record
+  precedes the first write. Retrying with the same ID recovers an interrupted operation.
+- `undo` takes the returned `undoId` with the original session and turn. A fresh preview can recover
+  the last undo handle. Subsequent edits stay in place. Operations leave Git's index and history alone.
+
+Regular files up to 2 MiB are eligible. Ignored, secret-shaped, transformed or linked files can be
+skipped. Per-turn capture is bounded to 256 paths and 12 MiB of encoded images. Cleanup on subsequent
+captures expires snapshots after 14 days and prunes older snapshots above 256 MiB per host.
+
 ### 4.39 On-demand working tree git status/diff and read-only workspace browse (features `session.git`, `session.fs`; INVARIANTS SI-10)
 
 `docs/design/session-files-content/` §2, §3, §5. Live disk reads on the session's machine (executor feature `workspace`, ops `workspace.git.status`, `workspace.git.diff`, `workspace.fs.list`, `workspace.fs.read`, `workspace.fs.find`), strictly read-only.

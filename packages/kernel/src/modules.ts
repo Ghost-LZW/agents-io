@@ -130,6 +130,8 @@ import type {
   SessionRoleAnswer,
   SessionCloseAnswer,
   SessionAdoptArgs,
+  SessionCheckpointArgs,
+  SessionCheckpointAnswer,
   SessionForkArgs,
   SessionForkAnswer,
   SessionContinueAnswer,
@@ -1271,6 +1273,7 @@ export interface KernelBackend {
   closeSession(sessionKey: string, opts: { force?: boolean }, origin: Origin): Promise<{ ok: true; value: SessionCloseAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.sessions.adopt`: the `session.adopt` frame, as `origin`. */
   adoptSession(args: SessionAdoptArgs, origin: Origin): Promise<{ ok: true; value: SessionAdoptAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  sessionCheckpoint?(args: SessionCheckpointArgs, origin: Origin): Promise<{ ok: true; value: SessionCheckpointAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   forkSession(args: SessionForkArgs, origin: Origin): Promise<{ ok: true; value: SessionForkAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** Feature `session.continue`: continue a session on a new one (another harness, provider or model), same machine and directory. */
   continueSession(args: SessionContinueArgs, origin: Origin): Promise<{ ok: true; value: SessionContinueAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
@@ -1753,6 +1756,14 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
         if (refused) throw new Error(`module ${id}: sessions.adopt refused origin (${refused})`);
         return live().adoptSession(args as SessionAdoptArgs, origin);
+      },
+      checkpoint: async (args, origin) => {
+        if (!isObject(args) || !isObject(origin)) throw new Error('sessions.checkpoint takes (args, origin)');
+        const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
+        if (refused) throw new Error('sessions.checkpoint refused origin');
+        const backend = live();
+        if (!backend.sessionCheckpoint) return { ok: false, code: 'unsupported', message: 'No checkpoint support' };
+        return backend.sessionCheckpoint(args, origin);
       },
       fork: async (args, origin) => {
         if (!isObject(args) || !isObject(origin)) throw new Error(`module ${id}: sessions.fork takes (args, origin)`);

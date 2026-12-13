@@ -8,6 +8,8 @@ import {
   EXEC_EPH_LIMITS,
   EXEC_ERRORS,
   EXEC_FEATURES,
+  WorkspaceCheckpoints,
+  type CheckpointAction,
   EXEC_HOST_FEATURES,
   EXEC_LIMITS,
   EXEC_OBSERVED_LEGACY_MAX_ENTRIES,
@@ -90,7 +92,7 @@ import type { ExecutorBlobClient } from './blobs.js';
 import type { ExecutorConfig, Instance } from './config.js';
 import { randomId } from './ids.js';
 import { eventBytes, isOpen, Journal, tabKey, type BindingState, type CloseRecord, type EvRecord, type EventClass, type HandPaneRecord, type JournalRecord, type ObsRecordCursor, type PaneRecord, type TabRecord } from './journal.js';
-import { instanceOf, openBodyOf, planOpen, refusedField, runFor, withProvider, type OpenBody } from './open-args.js';
+import { instanceOf, resolveCwd, openBodyOf, planOpen, refusedField, runFor, withProvider, type OpenBody } from './open-args.js';
 import { readExecutorVersion, sessionTokenPath, sessionTokensDir } from './paths.js';
 import { answerQuery, paneInfo, shortenHome, type QueryModels } from './query.js';
 import { conformExecEv } from './wire-conform.js';
@@ -387,6 +389,7 @@ export class HostRuntime {
   /** A binding's harness on a process of its own for its resolved model (`modelLaunch: 'own-process'`), by its served name. */
   private readonly modelInstances = new Map<string, Instance>();
   private readonly stateDir: string | undefined;
+  private readonly checkpoints?: WorkspaceCheckpoints;
   private readonly env: NodeJS.ProcessEnv | undefined;
   private readonly reachSocket: string | undefined;
   /** In-memory cache of session tokens per binding (`session-tokens/<bid>`). */
@@ -451,6 +454,7 @@ export class HostRuntime {
     const lm = o.config.launchMaterial;
     this.launchSource = o.launchMaterial ?? (lm ? new LaunchMaterialSource(() => lm) : undefined);
     this.stateDir = o.stateDir;
+    if (this.stateDir) this.checkpoints = new WorkspaceCheckpoints(this.stateDir, this.hostId);
     this.env = o.env;
     this.reachSocket = o.reachSocket;
     this.getUpdateReport = o.getUpdateReport;
@@ -2773,6 +2777,19 @@ export class HostRuntime {
 
   /** A host's query (`q`, feature `query`): answered at once on the link it came on, never journaled. */
   query(q: ExecQuery, port: LinkPort): void {
+    if (q.op === 'workspace.checkpoint') {
+      const send = (answer: ExecQueryResult) => { try { port.send(answer); } catch {} };
+      const cwd = typeof q.args.cwd === 'string' ? resolveCwd(q.args.cwd, this.cfg) : undefined;
+      if (!this.checkpoints || !cwd?.ok) {
+        send({ t: 'qr', qid: q.qid, ok: false, error: { code: 'cwd_refused', message: 'Unavailable checkpoint scope', retryable: false } });
+        return;
+      }
+      void this.checkpoints.query(cwd.value, q.args as unknown as CheckpointAction).then(
+        value => send({ t: 'qr', qid: q.qid, ok: true, value }),
+        () => send({ t: 'qr', qid: q.qid, ok: false, error: { code: 'invalid', message: 'Checkpoint unavailable', retryable: false } }),
+      );
+      return;
+    }
     if (q.op === 'harness.manage') {
       let answer: ExecQueryResult;
       try {
@@ -3068,6 +3085,7 @@ export class HostRuntime {
           EXEC_FEATURES.itemDiffOutside,
           EXEC_FEATURES.itemFull,
           EXEC_FEATURES.workspace,
+          ...(this.checkpoints ? [EXEC_FEATURES.checkpoint] : []),
           EXEC_FEATURES.agentRpc,
           EXEC_FEATURES.update,
           // `update.prestage`: it stages the release its host is updating to before the host switches (EU-7).
@@ -3859,6 +3877,10 @@ export class HostRuntime {
     }
 
     // (4) The intent is on disk before the harness hears of the turn: a crash after this point can never lead to a second run.
+    if (this.checkpoints) {
+      const cwd = resolveCwd(b.obs?.cwd ?? b.open.cwd, this.cfg);
+      if (cwd.ok) await this.checkpoints.begin(cwd.value, c.turnId);
+    }
     this.journal.append({ k: 'intent', bid: b.bid, cid: c.cid, n: c.n, turnId: c.turnId, inst: this.instanceId }, true);
     live.credProxy?.setTurn(c.turnId, run?.profile ?? b.open.run.profile);
     // (5) The harness call, bounded.
@@ -3885,6 +3907,7 @@ export class HostRuntime {
         });
         return this.result(b, c, { ok: true, value: { state: 'unknown' } });
       }
+      void this.checkpoints?.finish(c.turnId, true);
       const failed = this.result(b, c, { ok: false, error: adapterError(err, 'start_failed') });
       // A start again that did not launch holds no harness slot: closed (its next try opens it again, PL-9 permitting).
       if (this.paneAgainOf.has(b.bid)) await this.closeLive(b.bid, 'start again failed');
@@ -4268,6 +4291,7 @@ export class HostRuntime {
 
   /** Number, journal and queue one durable event of a binding (sent after the next fsync). */
   private emit(b: BindingState, e: HarnessEvent, closed?: { reason: string }, obs?: ObsRecordCursor): void {
+    if (e.body.t === 'turn.completed') void this.checkpoints?.finish(e.body.turnId, e.body.status === 'not_started');
     this.journal.append({ k: 'ev', bid: b.bid, esid: b.esid, gen: b.gen, x: b.lastX + 1, cls: classOf(e), e, ...(closed ? { closed } : {}), ...(obs ? { obs } : {}) });
     this.scheduleFlush();
   }

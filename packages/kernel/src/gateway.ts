@@ -94,6 +94,10 @@ import {
   sanitizeGitDiffAnswer,
   sanitizeGitStatusAnswer,
   sanitizeItemDiffAnswer,
+  WorkspaceCheckpoints,
+  type SessionCheckpointArgs,
+  type SessionCheckpointAnswer,
+  type CheckpointAction,
   workspaceFsFind,
   workspaceFsList,
   workspaceFsRead,
@@ -1087,6 +1091,7 @@ export class Gateway {
   readonly harnessBlobs: BlobAccess;
   /** The session files root (`<dataDir>/session-files`, with a persistent log only) and this process's directory in it, which adapters get (`HarnessFactoryInit.sessionFiles`). */
   private readonly sessionFilesRoot: string | undefined;
+  private readonly checkpoints: WorkspaceCheckpoints;
   private readonly sessionFiles: string | undefined;
   /** The harness kinds (`GatewayOptions.harnessRegistry`): how instances are built, and what each kind declares. */
   readonly harnessRegistry: HarnessRegistry;
@@ -1389,6 +1394,7 @@ export class Gateway {
     this.modelSource = new CommandModelSource(() => c.models ?? machineModels?.(), (level, msg) => this.log(level, msg), process.env, { configure: 'the models section of the config, or aio exec models set' });
     // Session files (a resolved model's settings overlays, PL-2) only where this daemon owns its data directory (a persistent log): emptied below.
     // Under this process's pid: a daemon has no lock of its data directory, so it never sweeps a live one's (`sweepSessionFiles`).
+    this.checkpoints = new WorkspaceCheckpoints(c.dataDir, 'in-process');
     this.sessionFilesRoot = !o.log && c.logPath !== ':memory:' ? sessionFilesDir(c.dataDir) : undefined;
     this.sessionFiles = this.sessionFilesRoot !== undefined ? processSessionFilesDir(this.sessionFilesRoot) : undefined;
     // The default instance must be usable (e.g. its env refs set); others fail when a turn names them.
@@ -2844,6 +2850,7 @@ export class Gateway {
       sessionFsFind: (q, origin) => gw().sessionFsFindQuery(q, origin) as ReturnType<KernelBackend['sessionFsFind']>,
       closeSession: (key, opts, origin) => gw().closeSession(key, opts, origin) as ReturnType<KernelBackend['closeSession']>,
       adoptSession: (args, origin) => gw().adoptSession(args, origin) as ReturnType<KernelBackend['adoptSession']>,
+      sessionCheckpoint: (args, origin) => gw().sessionCheckpoint(args, origin) as Promise<{ ok: true; value: SessionCheckpointAnswer } | { ok: false; code: string; message: string }>,
       forkSession: (args, origin) => gw().forkSession(args, origin) as ReturnType<KernelBackend['forkSession']>,
       continueSession: (args, origin) => gw().continueSession(args, origin) as ReturnType<KernelBackend['continueSession']>,
       requestsList: async (origin, opts) => gw().requestsList(origin, opts) as Awaited<ReturnType<KernelBackend['requestsList']>>,
@@ -5118,6 +5125,14 @@ export class Gateway {
       },
       // The modules' hook (topic titles); a checked turn's once its checked answers settled (U20: what a
       // module reads of it then is past the host's exit check, or held).
+      checkpoint: {
+        begin: (turnId, harness) => {
+          const place = this.placeRecord(sessionKey);
+          if (provided || (place && !inProcess(place)) || parsePlacedInstance(harness)) return;
+          if (cwd) return this.checkpoints.begin(cwd, turnId);
+        },
+        finish: (turnId, discard) => { void this.checkpoints.finish(turnId, discard); },
+      },
       onTurnCompleted: (turnId, status, checked) => this.turnCompleted(sessionKey, turnId, status, checked),
       ...(isolatedPosture ? { requireEagerOpen: true } : {}),
       // A session whose binding declared a terminal (a module's agent's, a tab's, one a person resumed by hand): its declaration is read from the log again after a restart.
@@ -14196,9 +14211,44 @@ ${a.summary}` }],
     return out;
   }
 
+  async sessionCheckpoint(q: SessionCheckpointArgs, origin: Origin): Promise<Outcome> {
+    const denied = this.requireOwnerOrHost(origin, 'session.checkpoint');
+    if (denied) return denied;
+    if (!q || typeof q.sessionKey !== 'string' || !q.turnId || typeof q.turnId !== 'string' ||
+        !['preview', 'restore', 'undo'].includes(q.action)) return refusal('bad_request', 'A session, turn and checkpoint action are required');
+    const auth = this.authorizeFullSession(q.sessionKey, origin, 'session.checkpoint');
+    if (!auth.ok) return auth.outcome;
+    if (!auth.cwd) return refusal('not_found', 'Working directory unknown');
+    // The caller cannot supply a machine, directory, range or an arbitrary snapshot id.
+    const turns: string[] = [];
+    for (let from = 0;;) {
+      const events = this.hub.log.read(q.sessionKey, from, 400);
+      if (!events.length || events.at(-1)!.seq <= from) break;
+      from = events.at(-1)!.seq;
+      for (const { body } of events) {
+        if (body.t !== 'turn.completed' || body.status === 'not_started') continue;
+        if (!turns.length && body.turnId !== q.turnId) continue;
+        turns.push(body.turnId);
+        if (q.action === 'undo') break;
+        if (turns.length > 256) return refusal('unsupported', 'This checkpoint is too old');
+      }
+      if (q.action === 'undo' && turns.length) break;
+    }
+    if (!turns.length) return refusal('not_found', 'No completed turn here');
+    const args: CheckpointAction = { turns, action: q.action, files: q.files, preview: q.preview, opId: q.opId, undoId: q.undoId };
+    const place = this.placeRecord(q.sessionKey);
+    if (auth.machine === LOCAL_MACHINE && (!place || inProcess(place))) {
+      try { return { ok: true, value: await this.checkpoints.query(auth.cwd, args) }; }
+      catch { return refusal('unavailable', 'Checkpoint unavailable'); }
+    }
+    const rem = await this.queryRemoteWorkspace(auth.machine, 'workspace.checkpoint', { ...args, cwd: auth.cwd });
+    if (!rem.ok) return rem.outcome;
+    return { ok: true, value: rem.raw };
+  }
+
   private async queryRemoteWorkspace(
     machine: string,
-    op: 'workspace.git.status' | 'workspace.git.diff' | 'workspace.fs.list' | 'workspace.fs.read' | 'workspace.fs.find',
+    op: 'workspace.checkpoint' | 'workspace.git.status' | 'workspace.git.diff' | 'workspace.fs.list' | 'workspace.fs.read' | 'workspace.fs.find',
     args: Record<string, unknown>,
   ): Promise<{ ok: true; raw: Record<string, unknown> } | { ok: false; outcome: Outcome }> {
     const provider = this.modules.placementProvider();

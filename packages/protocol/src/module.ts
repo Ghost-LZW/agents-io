@@ -5,6 +5,7 @@ import type { AdminSession, AdminStatus } from './admin.js';
 import type { AdminContribution } from './admin-module.js';
 import type { Attention } from './attention.js';
 import type { ChannelAdapter, RenderedMessage } from './channel.js';
+import type { SessionCheckpointArgs, SessionCheckpointAnswer } from './workspace-checkpoint.js';
 import type { ClientCommand, ModelsAnswer, ModelsQuery, Placement, PlacementMachine, RunConfigApplies, SessionAdoptAnswer, SessionAdoptArgs, SessionConfig, SessionContinueAnswer, SessionContinueArgs, SessionForkArgs, SessionForkAnswer, SessionConfigSet, SessionCreateAnswer, SessionCreateArgs, SessionArchiveAnswer, SessionCloseAnswer, SessionFilesAnswer, SessionHistoryPage, SessionInfoAnswer, SessionInfoQuery, SessionRenameAnswer, SessionRoleAnswer, SessionsPastAnswer, SessionsPastQuery, WatchDraft } from './client.js';
 import type { ReplyRoute } from './common.js';
 import type { DispatchedAnswer, DispatchedQuery } from './dispatch.js';
@@ -649,7 +650,7 @@ export interface ModulePlacement {
    * sessions, titles included (`{ sessions, next?, failed? }`, `exec-wire.ts` `ExecQueryResult`);
    * asked only for a reader allowed them (an owner or a host, OV-8), never stored.
    */
-  query?(machine: string, op: 'place.check' | 'models.list' | 'past.list' | 'past.info.get' | 'pane.tabs' | 'pane.screen.check' | 'session.item.diff' | 'session.diff.file' | 'session.item.full' | 'session.item.children' | 'workspace.git.status' | 'workspace.git.diff' | 'workspace.fs.list' | 'workspace.fs.read' | 'workspace.fs.find' | 'providers.list' | 'providers.add' | 'providers.remove' | 'providers.candidates' | 'harness.manage', args: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>>;
+  query?(machine: string, op: 'place.check' | 'models.list' | 'past.list' | 'past.info.get' | 'pane.tabs' | 'pane.screen.check' | 'session.item.diff' | 'session.diff.file' | 'session.item.full' | 'session.item.children' | 'workspace.checkpoint' | 'workspace.git.status' | 'workspace.git.diff' | 'workspace.fs.list' | 'workspace.fs.read' | 'workspace.fs.find' | 'providers.list' | 'providers.add' | 'providers.remove' | 'providers.candidates' | 'harness.manage', args: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>>;
   /**
    * Feature `session.close` (docs/HOSTS.md §4.26, docs/design/session-placement §5.7; only to a
    * machine whose executor lists `pane.close`): ask the machine running `sessionKey` on `instance`
@@ -1313,6 +1314,7 @@ export interface KernelContext {
      */
     adopt?(args: SessionAdoptArgs, origin: Origin): Promise<{ ok: true; value: SessionAdoptAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
     /** Branch from a durable prompt or reply without moving roles, descendants, or the native session. */
+    checkpoint?(args: SessionCheckpointArgs, origin: Origin): Promise<{ ok: true; value: SessionCheckpointAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
     fork?(args: SessionForkArgs, origin: Origin): Promise<{ ok: true; value: SessionForkAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
     /**
      * `session.continue` (feature `session.continue`): the owner's or a host's. Continue `sessionKey`'s work on a new

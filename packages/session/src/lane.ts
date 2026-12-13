@@ -354,6 +354,8 @@ export function validateDeclaredDefaults(req: BodyOf<'request.opened'>): Record<
 }
 
 export interface LaneOptions {
+  /** Optional local file snapshots bracket actual dispatch, never admission or queue edits. */
+  checkpoint?: { begin(turnId: string, harness: string): Promise<void> | undefined; finish(turnId: string, discard: boolean): void };
   sessionKey: string;
   harness: HarnessAdapter;
   hub: Hub;
@@ -3454,7 +3456,10 @@ export class Lane {
         const effectiveRun = this.lastRun ?? run;
         t.run = effectiveRun;
         t.harnessProfile = effectiveRun.profile;
+        const checkpoint = this.o.checkpoint?.begin(t.turnId, effectiveRun.harness);
+        if (checkpoint) await checkpoint.catch(() => {});
         if (this.closed) {
+          this.o.checkpoint?.finish(t.turnId, true);
           this.turn = undefined;
           if (!this.preserveQueue) {
             this.queue.unshift(...batch);
@@ -3467,6 +3472,7 @@ export class Lane {
         // other inputs together, preserving their order and pending context.
         const remaining = this.withdrawRevokedReviews(batch);
         if (remaining.length !== batch.length) {
+          this.o.checkpoint?.finish(t.turnId, true);
           this.turn = undefined;
           this.queue.unshift(...remaining);
           continue;
@@ -3508,6 +3514,7 @@ export class Lane {
         }
         this.turn = undefined;
         // Closed/detached with preserveQueue before turn.started committed (e.g. policy.plan or ensureSession rejected during stop): keep batch in snapshot.queued.
+        this.o.checkpoint?.finish(t.turnId, true);
         if (this.closed && this.preserveQueue) break;
         // No turn.started, so no card: the reply route lets renderers tell the sender (one batch, one route).
         this.emit({
@@ -4368,6 +4375,7 @@ export class Lane {
     if (e) this.emitHarness(e, gen, { body });
     else this.emit({ turnId: t.turnId, body });
     // A turn that never began is no turn of the session's to report (its inputs run in a later one).
+    this.o.checkpoint?.finish(t.turnId, status === 'not_started');
     if (status !== 'not_started') this.o.onTurnCompleted?.(t.turnId, status, t.checked === true);
 
     const unconsumed = t.inputs.filter((i) => !t.consumed.has(i.inputId));

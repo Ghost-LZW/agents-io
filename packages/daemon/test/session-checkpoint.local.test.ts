@@ -1,0 +1,36 @@
+import { execFileSync } from 'node:child_process';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { expect, it } from 'vitest';
+import type { Origin, SessionCheckpointAnswer } from '@agents-io/protocol';
+import { daemon, until, tmp } from './helpers.js';
+
+it('takes a checkpoint at dispatch and permits only the owner to restore a turn from this session', async () => {
+  const dir = tmp();
+  const cwd = join(dir, 'work');
+  const path = join(cwd, 'note');
+  const w = await daemon({ dir, script: async () => { writeFileSync(path, 'new'); } });
+  execFileSync('git', ['init', '-q'], { cwd });
+  writeFileSync(path, 'old');
+  const client = await w.client();
+  const sessionKey = 's:test';
+  await client.createSession({ sessionKey });
+  await client.createSession({ sessionKey: 's:other' });
+  await client.input(sessionKey, 'edit note');
+  const event = () => w.gw.hub.log.read(sessionKey, 0).find(e => e.body.t === 'turn.completed');
+  await until(() => !!event());
+  const turnId = event()!.turnId!;
+  const owner: Origin = { kind: 'human', principal: { id: 'me', labels: ['owner'] }, evidence: 'daemon', via: 'local' };
+  const peer: Origin = { kind: 'peer', principal: { id: 'elsewhere', labels: ['external'] }, evidence: 'shared_secret' };
+  const args = { sessionKey, action: 'preview' as const, turnId };
+  expect(await w.gw.sessionCheckpoint(args, peer)).toMatchObject({ ok: false, code: 'forbidden' });
+  expect(await w.gw.sessionCheckpoint({ ...args, sessionKey: 's:other' }, owner)).toMatchObject({ ok: false, code: 'not_found' });
+  const preview = await w.gw.sessionCheckpoint(args, owner);
+  expect(preview).toMatchObject({ ok: true, value: { captured: 1, files: [{ path: 'note', kind: 'modified' }] } });
+  const token = (preview as { value: SessionCheckpointAnswer }).value.preview;
+  const restore = { ...args, action: 'restore' as const, preview: token, files: ['note'], opId: 'op' };
+  expect(await w.gw.sessionCheckpoint(restore, peer)).toMatchObject({ ok: false, code: 'forbidden' });
+  expect(readFileSync(path, 'utf8')).toBe('new');
+  expect(await w.gw.sessionCheckpoint(restore, owner)).toMatchObject({ ok: true, value: { applied: ['note'] } });
+  expect(readFileSync(path, 'utf8')).toBe('old');
+});
