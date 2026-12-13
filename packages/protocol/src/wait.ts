@@ -48,6 +48,15 @@ export const Wait = Type.Object({
   events: Type.Array(WaitEvent),
   /** Default: `end` for a `run:` child, `turn` for any other. */
   until: WaitUntil,
+  /** Only session.ask creates this association. The question follows its listen item. */
+  ask: Type.Optional(Type.Object({
+    itemId: Type.String(),
+    requestId: Type.String(),
+    listenerOnly: Type.Optional(Type.Boolean()),
+    /** The waiter is a qualified return address on the originating link even if a local name matches. */
+    far: Type.Optional(Type.Boolean()),
+    expiresAt: Type.Optional(Type.Number()),
+  })),
   /** Who may answer the child's questions; only `person` is acted on yet. */
   answerBy: Type.Union([Type.Literal('person'), Type.Literal('upstream')]),
   /** `run.start`, `cli`, `host:<name>`, or the principal that added it. */
@@ -70,6 +79,8 @@ export type Wait = Static<typeof Wait>;
 export const WaitNoticeBlock = Type.Object({
   event: Type.Union([Type.Literal('agent.needs_you'), Type.Literal('turn.completed'), Type.Literal('agent.finished')]),
   wait: Type.String(),
+  /** Original session.ask id. A nested request.requestId identifies a question opened by the child. */
+  requestId: Type.Optional(Type.String()),
   child: Type.Object({ sessionKey: Type.String(), agent: Type.Optional(Type.String()) }),
   turnId: Type.Optional(Type.String()),
   /** `turn.completed`: the turn's status (`failed` for an input rejected or cancelled before a turn); `agent.finished`: a run's status. */

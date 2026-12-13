@@ -120,6 +120,9 @@
                   "wait": {
                     "type": "string"
                   },
+                  "requestId": {
+                    "type": "string"
+                  },
                   "child": {
                     "type": "object",
                     "required": [

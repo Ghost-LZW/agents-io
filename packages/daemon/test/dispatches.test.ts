@@ -768,7 +768,7 @@ describe('durable dispatch records (EX-9)', () => {
     expect(cliDisp.out).toContain(childRunningId);
   });
 
-  it('session.ask writes a durable kind: "request" dispatch that settles on turn completion and orphans on wait removal #EX-9', async () => {
+  it('session.ask writes a durable kind: "request" dispatch that settles on its answer and orphans on wait removal #EX-9', async () => {
     const w = await world();
     const c = await w.client();
     const asker = await c.createSession({ agent: 'coder', title: 'Asker' });
@@ -812,7 +812,7 @@ describe('durable dispatch records (EX-9)', () => {
       waiter: null,
     });
 
-    // 3. A second ask settles to completed when the worker completes a turn
+    // 3. An unrelated turn leaves the second dispatch open. Pull and answer that exact question.
     const asked2 = await c.ask({
       target: worker.sessionKey,
       line: 'confirm tests',
@@ -829,6 +829,10 @@ describe('durable dispatch records (EX-9)', () => {
       body: { t: 'turn.completed', turnId: 't_ask_1', status: 'completed' },
     });
     w.gw.waits.dispatcher.pumpChild(worker.sessionKey);
+    expect(w.gw.waits.dispatcher.registry.get(asked2.waitId!)?.state).toBe('active');
+    const receipt = (await c.listenNext({ target: worker.sessionKey, item: asked2.itemId! })).items[0]!;
+    expect(receipt.requestId).toBe(asked2.requestId);
+    expect(await c.tell({ target: receipt.replyTo!, from: worker.sessionKey, line: 'tests passed' })).toMatchObject({ delivery: 'delivered' });
 
     const all = await c.dispatched({ by: asker.sessionKey });
     const first = all.dispatches.find((d) => d.target.label === 'check build output');

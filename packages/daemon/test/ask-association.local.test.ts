@@ -1,0 +1,309 @@
+import { expect, it } from 'vitest';
+import type { FarCall } from '@agents-io/protocol';
+import { LocalClient } from '@agents-io/kernel';
+import { cleanups, daemon, until, type World } from './helpers.js';
+
+async function asSession(w: World, sessionKey: string): Promise<LocalClient> {
+  const { token } = w.gw.sessionTokens.mint({ hostId: 'h_aaaaaaaaaaaaaaaa', sessionKey, agent: 'default', machineId: null, bid: null });
+  const client = await LocalClient.connect(w.config.socketPath, { token });
+  cleanups.push(() => client.close());
+  return client;
+}
+
+const inputs = (w: World, target: string) =>
+  w.gw.hub.log.read(target, 0).flatMap((e) => e.body.t === 'input.admitted' && e.body.input ? [JSON.stringify(e.body.input.content)] : []);
+const done = (w: World, target: string) => w.gw.hub.log.read(target, 0).filter((e) => e.body.t === 'turn.completed').length;
+
+it('does not forward the previous turn to a new asker when a busy recipient answers later', async () => {
+  let release!: () => void;
+  const busy = new Promise<void>((r) => { release = r; });
+  const w = await daemon({ script: async (t) => {
+    const old = t.inputs.some((i) => i.content.some((c) => c.type === 'text' && c.text === 'unrelated work'));
+    if (old) await busy;
+    t.emit({ t: 'text.snapshot', text: old ? 'unrelated old answer' : 'actual project answer', final: true }, { audience: 'answer' });
+  } });
+  const admin = await w.client();
+  const target = 's:busy';
+  const from = 's:asker';
+  await admin.createSession({ sessionKey: from });
+  await admin.input(target, 'unrelated work');
+  await until(() => !!w.gw.hub.snapshot(target).turn);
+  const caller = await asSession(w, from);
+  try {
+    expect(await caller.ask({ target, line: 'new question', waiter: { session: from } })).toMatchObject({ delivery: 'delivered' });
+  } finally {
+    release();
+  }
+  await until(() => done(w, target) === 2 && done(w, from) >= 1);
+  expect(inputs(w, from)).toHaveLength(1);
+  expect(inputs(w, from)[0]).not.toContain('unrelated old answer');
+  expect(inputs(w, from)[0]).toContain('actual project answer');
+});
+
+const answers = async (client: LocalClient, target: string) =>
+  (await client.listenNext({ target, kinds: ['session'], waitMs: 0, once: true })).items;
+
+it('keeps a held ask through unrelated work, retries, restart and pull until the actual recipient replies', async () => {
+  const from = 's:caller';
+  const target = 's:recipient';
+  const other = 's:other';
+  const first = await daemon();
+  const admin = await first.client();
+  for (const sessionKey of [from, target, other]) {
+    await admin.createSession({ sessionKey });
+    await admin.listenHold({ target: sessionKey, hold: true });
+  }
+  const caller = await asSession(first, from);
+  const q = { target, waiter: { session: from }, line: 'Which color?', clientId: 'project-1' };
+  const [ask, retry] = await Promise.all([caller.ask(q), caller.ask(q)]);
+  expect(ask).toMatchObject({ delivery: 'queued', reason: 'held_for_pull' });
+  const ids = { requestId: ask.requestId, itemId: ask.itemId, waitId: ask.waitId };
+  expect(retry).toMatchObject(ids);
+  expect(first.gw.listen.manager.pendingCount(target)).toBe(1);
+  expect(first.gw.resolveSessionUpstream(target)).not.toMatchObject({ kind: 'agent', sessionKey: from });
+  expect(first.gw.hasNonOwnerWaiter(target)).toBe(false);
+  const reply = `reply:${ask.itemId}`;
+  const recipient = await asSession(first, target);
+  await expect(recipient.tell({ target: reply, line: 'too early' })).rejects.toMatchObject({ code: 'forbidden' });
+  await admin.input(target, 'unrelated before pull');
+  await until(() => done(first, target) === 1);
+  await first.gw.waits.dispatcher.idle();
+  expect(await answers(admin, from)).toEqual([]);
+  expect(first.gw.waits.dispatcher.list({ child: target, state: 'active' })).toMatchObject([
+    { id: ask.waitId, until: { inputId: `wake:${ask.itemId}` }, ask: { requestId: ask.requestId } },
+  ]);
+  await first.stop();
+
+  const next = await daemon({ dir: first.dir });
+  const owner = await next.client();
+  const sender = await asSession(next, from);
+  const reader = await asSession(next, target);
+  const stranger = await asSession(next, other);
+  expect(await sender.ask(q)).toMatchObject(ids);
+  const receipt = (await reader.listenNext({ item: ask.itemId! })).items;
+  expect(receipt).toMatchObject([{ id: ask.itemId, requestId: ask.requestId, replyTo: reply, clientId: q.clientId, summary: q.line }]);
+  await owner.input(target, 'unrelated after pull');
+  await until(() => done(next, target) === 2);
+  await next.gw.waits.dispatcher.idle();
+  expect(await answers(owner, from)).toEqual([]);
+  await expect(stranger.tell({ target: reply, line: 'wrong recipient' })).rejects.toMatchObject({ code: 'forbidden' });
+  const message = { target: reply, line: 'blue', clientId: 'reply-1' };
+  for (let i = 0; i < 2; i++) expect(await reader.tell(message)).toMatchObject({ delivery: 'delivered' });
+  await expect(reader.tell({ target: reply, line: 'second answer' })).rejects.toMatchObject({ code: 'bad_state' });
+  expect(await sender.ask(q)).toMatchObject(ids);
+  expect(await answers(owner, from)).toMatchObject([
+    { child: target, event: 'turn', requestId: ask.requestId, summary: expect.stringContaining('blue') },
+  ]);
+  expect(await answers(owner, other)).toEqual([]);
+  expect(next.gw.waits.dispatcher.registry.pendingAskDeliveries()).toEqual([]);
+});
+
+it('isolates simultaneous askers at an input listener even with the same clientId and a busy lane', async () => {
+  const target = 's:expert';
+  const { promise, resolve } = Promise.withResolvers<void>();
+  const turns: string[][] = [];
+  const w = await daemon({ script: async (t) => {
+    const lines = t.inputs.map((i) => i.content.map((c) => c.type === 'text' ? c.text : '').join(' '));
+    turns.push(lines);
+    if (lines.includes('first job')) await promise;
+    const answer = lines.join(' ').includes('question A') ? 'answer A' : lines.join(' ').includes('question B') ? 'answer B' : 'earlier job';
+    t.emit({ t: 'text.snapshot', text: answer, final: true }, { audience: 'answer' });
+  } });
+  const owner = await w.client();
+  for (const sessionKey of [target, 's:a', 's:b']) await owner.createSession({ sessionKey });
+  for (const sender of ['s:a', 's:b']) await owner.listenHold({ target: sender, hold: true });
+  await owner.listenAdd({ target, kinds: ['ask'], channel: { via: 'input' } });
+  await owner.input(target, 'first job');
+  await until(() => turns.length === 1);
+  const a = await asSession(w, 's:a');
+  const b = await asSession(w, 's:b');
+  const [qa, qb] = await Promise.all([
+    a.ask({ target, waiter: { session: 's:a' }, line: 'question A', clientId: 'same' }),
+    b.ask({ target, waiter: { session: 's:b' }, line: 'question B', clientId: 'same' }),
+  ]).finally(resolve);
+  expect(qa.requestId).not.toBe(qb.requestId);
+  expect(qa.waitId).not.toBe(qb.waitId);
+  await until(() => done(w, target) === 3);
+  await w.gw.waits.dispatcher.idle();
+  expect(turns.map((items) => items.length)).toEqual([1, 1, 1]);
+  for (const [sender, q, own, other] of [['s:a', qa, 'A', 'B'], ['s:b', qb, 'B', 'A']] as const) {
+    const replies = await answers(owner, sender);
+    expect(replies).toMatchObject([{ event: 'turn', requestId: q.requestId, summary: expect.stringContaining(`answer ${own}`) }]);
+    expect(replies[0]!.summary).not.toContain(`answer ${other}`);
+    expect(replies[0]!.summary).not.toContain('earlier job');
+  }
+});
+
+it('moves the pending item and wait with a role, preserving the asker across retry and old-holder activity', async () => {
+  const w = await daemon();
+  const owner = await w.client();
+  const [from, old, next] = ['s:coordinator', 's:first', 's:successor'] as const;
+  for (const sessionKey of [from, old, next]) {
+    await owner.createSession({ sessionKey });
+    await owner.listenHold({ target: sessionKey, hold: true });
+  }
+  await owner.setSessionRole(old, 'reviewer');
+  const caller = await asSession(w, from);
+  const q = { target: 'role:reviewer', waiter: { session: from }, line: 'Review change', clientId: 'review-1' };
+  const ask = await caller.ask(q);
+  expect(ask).toMatchObject({ delivery: 'queued', to: old });
+  await owner.roleHandover({ role: 'reviewer', to: next });
+  expect(await caller.ask(q)).toMatchObject({ itemId: ask.itemId, requestId: ask.requestId, waitId: ask.waitId, to: next });
+  expect(w.gw.waits.dispatcher.registry.get(ask.waitId!)).toMatchObject({ child: { sessionKey: next }, state: 'active' });
+  expect((await owner.dispatched({ by: from })).dispatches).toMatchObject([{ target: { sessionKey: next }, waitId: ask.waitId }]);
+  await owner.input(old, 'another job');
+  await until(() => done(w, old) === 1);
+  expect(await answers(owner, from)).toEqual([]);
+  const [receipt] = (await owner.listenNext({ target: next, kinds: ['ask'], once: true })).items;
+  expect(receipt).toMatchObject({ id: ask.itemId, requestId: ask.requestId });
+  const previous = await asSession(w, old);
+  await expect(previous.tell({ target: receipt!.replyTo!, line: 'wrong' })).rejects.toMatchObject({ code: 'forbidden' });
+  const reviewer = await asSession(w, next);
+  await reviewer.tell({ target: receipt!.replyTo!, line: 'reviewed' });
+  expect(await answers(owner, from)).toMatchObject([{ requestId: ask.requestId, child: next, summary: expect.stringContaining('reviewed') }]);
+  expect((await owner.dispatched({ by: from })).dispatches).toMatchObject([{ state: 'completed' }]);
+});
+
+it('expires a held question without borrowing a turn, status, or text from the child', async () => {
+  const w = await daemon({ script: async (t) => {
+    t.emit({ t: 'text.snapshot', text: 'unrelated answer', final: true }, { audience: 'answer' });
+  } });
+  const owner = await w.client();
+  const from = 's:waiting';
+  const target = 's:held';
+  for (const sessionKey of [from, target]) {
+    await owner.createSession({ sessionKey });
+    await owner.listenHold({ target: sessionKey, hold: true });
+  }
+  const caller = await asSession(w, from);
+  const ask = await caller.ask({ target, line: 'time limited', waiter: { session: from }, timeoutMs: 1000 });
+  await owner.input(target, 'unrelated');
+  await until(() => done(w, target) === 1);
+  expect(w.gw.listen.manager.pendingCount(from)).toBe(0);
+  await until(() => w.gw.waits.dispatcher.registry.get(ask.waitId!)?.state === 'done');
+  const result = await answers(owner, from);
+  expect(result).toMatchObject([{ event: 'failed', requestId: ask.requestId, summary: expect.stringContaining('ask_timeout') }]);
+  expect(JSON.stringify(result)).not.toContain('unrelated');
+  expect(w.gw.listen.manager.pendingCount(target)).toBe(0);
+  expect((await owner.dispatched({ by: from })).dispatches).toMatchObject([{ state: 'timeout' }]);
+});
+
+it('returns a linked answer only over its original link, retrying the same claim after restart', async () => {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  const w = await daemon({ script: async (t) => {
+    const old = t.inputs.some((i) => i.content.some((c) => c.type === 'text' && c.text === 'unrelated'));
+    if (old) await promise;
+    t.emit({ t: 'text.snapshot', text: old ? 'old answer' : 'linked answer', final: true }, { audience: 'answer' });
+  } });
+  const owner = await w.client();
+  const target = 's:worker';
+  const shadow = 's:asker@peer';
+  await owner.createSession({ sessionKey: shadow });
+  await owner.listenHold({ target: shadow, hold: true });
+  await owner.input(target, 'unrelated');
+  await until(() => !!w.gw.hub.snapshot(target).turn);
+  const sent: { link: string; call: FarCall }[] = [];
+  w.gw.listen.setFarRelay({ send: async (link, call) => {
+    sent.push({ link, call });
+    return { ok: false, code: 'unavailable', message: 'retry', retryable: true };
+  } });
+  const call = { kind: 'ask' as const, target, from: 's:asker', requestId: 'ask_from_peer', line: 'linked question' };
+  const first = await w.gw.listen.receiveFar('peer', call).finally(resolve);
+  expect(first).toMatchObject({ ok: true, value: { delivery: 'delivered', requestId: call.requestId } });
+  await until(() => sent.length === 1);
+  expect(sent).toMatchObject([{ link: 'peer', call: { kind: 'answer', requestId: call.requestId, clientId: expect.any(String), target: call.from, line: expect.stringContaining('linked answer') } }]);
+  expect(JSON.stringify(sent)).not.toContain('old answer');
+  expect(await answers(owner, shadow)).toEqual([]);
+  expect(w.gw.waits.dispatcher.registry.pendingAskDeliveries()).toHaveLength(1);
+  await w.stop();
+
+  const next = await daemon({ dir: w.dir });
+  next.gw.listen.setFarRelay({ send: async (link, answer) => {
+    sent.push({ link, call: answer });
+    return { ok: true, value: { delivery: 'queued' } };
+  } });
+  const again = await next.gw.listen.receiveFar('peer', call);
+  expect(again).toMatchObject({ ok: true, value: { requestId: call.requestId, itemId: first.ok && first.value.itemId, waitId: first.ok && first.value.waitId } });
+  await until(() => sent.length === 2, 4000);
+  expect(sent[1]).toEqual(sent[0]);
+  expect(next.gw.waits.dispatcher.registry.pendingAskDeliveries()).toEqual([]);
+  expect(inputs(next, target)).toHaveLength(2);
+  expect(await answers(await next.client(), shadow)).toEqual([]);
+});
+
+it('deduplicates a linked answer retried after its original inbox moves with a role', async () => {
+  const w = await daemon();
+  const owner = await w.client();
+  const [old, next] = ['s:coordinator', 's:replacement'] as const;
+  for (const sessionKey of [old, next]) {
+    await owner.createSession({ sessionKey });
+    await owner.listenHold({ target: sessionKey, hold: true });
+  }
+  await owner.setSessionRole(old, 'coordinator');
+  const call = {
+    kind: 'answer' as const, from: 's:worker', target: old, event: 'turn' as const,
+    clientId: 'answer-event', requestId: 'ask_original', line: 'linked result',
+  };
+  const accepted = await w.gw.listen.receiveFar('peer', call);
+  expect(accepted).toMatchObject({ ok: true, value: { delivery: 'queued' } });
+  await owner.roleHandover({ role: 'coordinator', to: next });
+  expect(await w.gw.listen.receiveFar('peer', call)).toEqual(accepted);
+  expect(await answers(owner, old)).toEqual([]);
+  expect(await answers(owner, next)).toMatchObject([
+    { from: 's:worker@peer', requestId: 'ask_original', summary: 'linked result' },
+  ]);
+});
+
+it('keeps the actual recipient after a pull while the asking role hands off the waiter', async () => {
+  const w = await daemon();
+  const owner = await w.client();
+  const [old, next, recipient, another] = ['s:old', 's:next', 's:expert', 's:other'] as const;
+  for (const sessionKey of [old, next, recipient, another]) {
+    await owner.createSession({ sessionKey });
+    await owner.listenHold({ target: sessionKey, hold: true });
+  }
+  await owner.setSessionRole(old, 'requester');
+  await owner.setSessionRole(recipient, 'expert');
+  const sender = await asSession(w, old);
+  const ask = await sender.ask({ target: 'role:expert', line: 'Question for expert', waiter: { session: old } });
+  const [item] = (await owner.listenNext({ target: recipient, item: ask.itemId! })).items;
+  await owner.roleHandover({ role: 'expert', to: another });
+  await owner.roleHandover({ role: 'requester', to: next });
+  const substitute = await asSession(w, another);
+  await expect(substitute.tell({ target: item!.replyTo!, line: 'not mine' })).rejects.toMatchObject({ code: 'forbidden' });
+  const actual = await asSession(w, recipient);
+  await actual.tell({ target: item!.replyTo!, line: 'original answer' });
+  expect(await answers(owner, old)).toEqual([]);
+  expect(await answers(owner, next)).toMatchObject([{ requestId: ask.requestId, child: recipient, summary: expect.stringContaining('original answer') }]);
+});
+
+it('closes pre-binding request waits on upgrade without changing ordinary turn waits', async () => {
+  const first = await daemon();
+  const owner = await first.client();
+  const from = 's:caller';
+  const target = 's:child';
+  for (const sessionKey of [from, target]) {
+    await owner.createSession({ sessionKey });
+    await owner.listenHold({ target: sessionKey, hold: true });
+  }
+  const wait = {
+    child: { sessionKey: target }, waiter: { session: from }, madeBy: `session:${from}`,
+    events: ['turn' as const], until: 'turn' as const, answerBy: 'person' as const,
+  };
+  const dispatcher = first.gw.waits.dispatcher;
+  dispatcher.register({ ...wait, id: 'wt_request' });
+  first.gw.dispatches.record({ kind: 'request', by: { sessionKey: from }, target: { sessionKey: target, label: 'legacy' }, waiter: wait.waiter, waitId: 'wt_request' });
+  dispatcher.register({ ...wait, id: 'wt_far', madeBy: 'far:s:remote@peer', waiter: { session: 's:remote@peer' } });
+  dispatcher.register({ ...wait, id: 'wt_normal' });
+  await first.stop();
+  const next = await daemon({ dir: first.dir });
+  const restored = next.gw.waits.dispatcher.registry;
+  expect(restored.get('wt_request')?.state).toBe('done');
+  expect(restored.get('wt_far')?.state).toBe('done');
+  expect(restored.get('wt_normal')?.state).toBe('active');
+  const admin = await next.client();
+  await admin.input(target, 'normal turn');
+  await until(() => restored.get('wt_normal')?.state === 'done');
+  expect(await answers(admin, from)).toHaveLength(1);
+  expect((await admin.dispatched({ by: from })).dispatches).toMatchObject([{ state: 'failed', outcome: { status: 'ask_unbound' } }]);
+});

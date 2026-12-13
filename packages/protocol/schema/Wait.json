@@ -137,6 +137,30 @@
         }
       ]
     },
+    "ask": {
+      "type": "object",
+      "required": [
+        "itemId",
+        "requestId"
+      ],
+      "properties": {
+        "itemId": {
+          "type": "string"
+        },
+        "requestId": {
+          "type": "string"
+        },
+        "listenerOnly": {
+          "type": "boolean"
+        },
+        "far": {
+          "type": "boolean"
+        },
+        "expiresAt": {
+          "type": "number"
+        }
+      }
+    },
     "answerBy": {
       "anyOf": [
         {

@@ -22,7 +22,7 @@ export function waitNoticeLine(n: { event: WaitEvent | 'notice'; block: WaitNoti
     return `[${nb.code}] ${oneLine(nb.text, textChars)}`;
   }
   const b = n.block;
-  const who = `${b.child.sessionKey}${b.child.agent !== undefined ? ` (${b.child.agent})` : ''}`;
+  const who = `${b.child.sessionKey}${b.child.agent !== undefined ? ` (${b.child.agent})` : ''}${b.requestId ? ` [${b.requestId}]` : ''}`;
   if (n.event === 'needs_you') {
     const r = b.request;
     if (!r) return `${who} needs you: ${b.state ?? 'waiting'}${b.message ? ` (${oneLine(b.message, 200)})` : ''}.`;

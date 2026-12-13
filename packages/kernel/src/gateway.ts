@@ -1970,7 +1970,9 @@ export class Gateway {
       },
       onWaitDone: (wait, delivery) => {
         try {
-          const status = delivery.block.status ?? 'completed';
+          if (wait.ask) this.listen.dropPendingItem(wait.ask.itemId);
+          const expired = wait.ask && !delivery.block.turnId && delivery.block.error?.code === 'ask_timeout';
+          const status = expired ? 'timeout' : delivery.block.status ?? 'completed';
           const state = status === 'failed' ? 'failed' : status === 'cancelled' || status === 'interrupted' ? 'cancelled' : status === 'timeout' ? 'timeout' : 'completed';
           this.dispatches.settleWaitRequest(wait.id, state, { status });
         } catch (err) {
@@ -2039,6 +2041,9 @@ export class Gateway {
           ...(info.waitId !== undefined ? { waitId: info.waitId } : {}),
           waiter: info.waiter !== undefined ? toDispatchWaiter(info.waiter) : null,
         });
+      },
+      onAskMoved: (waitId, target) => {
+        this.dispatches.db.prepare("UPDATE dispatches SET target_session = ? WHERE kind = 'request' AND wait_id = ? AND state IN ('active', 'orphaned')").run(target, waitId);
       },
       onAnswerListenerGone: (sessionKey) => {
         try {
@@ -2138,7 +2143,7 @@ export class Gateway {
       },
       agentOfSession: (key) => this.agentOfSession(key),
       bindingOfSession: (key) => this.latestBindingOfSession(key),
-      isSessionWatched: (key) => this.waits.dispatcher.registry.list({ child: key, state: 'active' }).length > 0,
+      isSessionWatched: (key) => this.sessionWaits(key).length > 0,
       hasNonOwnerWaiter: (key) => this.hasNonOwnerWaiter(key),
       isCallerWaiting: (key) => this.isCallerWaiting(key),
       affectedOfMachine: (machine) => this.machineAffectedSessions(machine),
@@ -2158,7 +2163,7 @@ export class Gateway {
       dispatches: this.dispatches,
       owners: () => this.ownerPrincipals(),
       isOwnerScreenSession: (key) => this.ownersTakeUnnamedCards(key),
-      isSessionWatched: (key) => this.waits.dispatcher.registry.list({ child: key, state: 'active' }).length > 0,
+      isSessionWatched: (key) => this.sessionWaits(key).length > 0,
       hasNonOwnerWaiter: (key) => this.hasNonOwnerWaiter(key),
       isCallerWaiting: (key) => this.isCallerWaiting(key),
       resolveSessionUpstream: (key, opts) => this.resolveSessionUpstream(key, opts),
@@ -2381,12 +2386,15 @@ export class Gateway {
         if (!e.sessionKey.startsWith('run:') && e.ts >= this.startedAt && this.isOurSession(e.sessionKey)) {
           endedUpstream = this.resolveSessionUpstream(e.sessionKey);
         }
+        const covered = endedUpstream?.kind === 'agent' && this.hasActiveWaitCovering(e.sessionKey, e.seq, 'finished');
         try {
+          // Settle a closed question as such before the generic session-end bookkeeping.
+          if (this.waits.dispatcher.list({ child: e.sessionKey, state: 'active' }).some((w) => w.ask)) this.waits.dispatcher.pumpChild(e.sessionKey);
           this.dispatches.markSessionEnded(e.sessionKey, e.ts, (id) => this.isWaitAlive(id));
         } catch (err) {
           this.log('warn', `dispatches: markSessionEnded(${e.sessionKey}) failed: ${(err as Error).message}`);
         }
-        if (endedUpstream?.kind === 'agent' && !this.hasActiveWaitCovering(e.sessionKey, e.seq, 'finished')) {
+        if (endedUpstream?.kind === 'agent' && !covered) {
           this.dispatchSessionNotice({
             eventId: `ended:${e.sessionKey}:${e.seq}`,
             category: 'notice',
@@ -2402,7 +2410,7 @@ export class Gateway {
         b.state === 'stalled' &&
         e.ts >= this.startedAt &&
         this.isOurSession(e.sessionKey) &&
-        !this.hasActiveWaitCovering(e.sessionKey, e.seq, 'needs_you')
+        !this.hasActiveWaitCovering(e.sessionKey, e.seq, 'needs_you', e.turnId)
       ) {
         this.dispatchSessionNotice({
           eventId: `stalled:${e.sessionKey}:${e.seq}`,
@@ -3287,7 +3295,11 @@ export class Gateway {
         gw.log('info', `folded owner notices at start: ${folded.folded} duplicate row(s) removed, ${folded.rehomed} row(s) rehomed`);
       }
       // After the dangling runs are settled: every active wait is told what its child did meanwhile (WN-2).
-      if (!o.restoreOnly) gw.waits.start();
+      if (!o.restoreOnly) {
+        gw.closeUnboundAsks();
+        gw.listen.manager.sweepExpired();
+        gw.waits.start();
+      }
       gw.repairDrivenAgentPins();
       gw.healObservedAgents();
       // Synthetic uncaught-restore-step fault hook (AIO_TEST_HOOKS=1 only) for testing preflight refusal.
@@ -10561,12 +10573,14 @@ ${a.summary}` }],
     if (from !== undefined) {
       // 2. What the old holder waits on, the successor waits on (a wait on the successor itself ends: nobody waits on itself).
       for (const w of this.waits.dispatcher.registry.list({ waiter: from, state: 'active' })) {
-        if (!('session' in w.waiter) || w.waiter.session !== from) continue;
+        if (!('session' in w.waiter) || w.waiter.session !== from || w.ask?.far) continue;
         if (w.child.sessionKey === to) {
+          if (w.ask) this.listen.dropPendingItem(w.ask.itemId);
           this.waits.dispatcher.stopWait(w.id);
           continue;
         }
         this.waits.dispatcher.registry.update({ ...w, waiter: { ...w.waiter, session: to } });
+        if (w.ask) this.dispatches.resumeWait(w.id, { session: to });
         candidates.add(w.child.sessionKey);
         waits++;
       }
@@ -11150,7 +11164,7 @@ ${a.summary}` }],
     if (parkWhat !== undefined && args.done === true) return refusal('bad_request', 'a session is either done (--done) or parked (--park "<what it waits for>"), not both', { sessionKey: key });
     // PL-14: the owner may park a session a retire put away (a retire that should have parked): it is put back, parked.
     if (this.index.archivedAt(key) !== undefined && !(ownerActs && parkWhat !== undefined)) return refusal('archived', `${key} is already put away`, { sessionKey: key });
-    const children = this.waits.dispatcher.registry.list({ waiter: key, state: 'active' }).map((w) => w.child.sessionKey);
+    const children = this.waits.dispatcher.registry.list({ waiter: key, state: 'active' }).filter((w) => !w.ask?.far).map((w) => w.child.sessionKey);
     if (children.length)
       return refusal('children_running', `${key} still waits on ${children.join(', ')}; hand them off or end those waits (aio wait) before retiring`, { sessionKey: key, children });
 
@@ -12004,6 +12018,24 @@ ${a.summary}` }],
     return map !== undefined && map.size > 0;
   }
 
+  /** Pre-binding asks stored no item id on the wait. Never infer one from timing, text or sender.
+   * Only a request dispatch or the reserved inbound link actor distinguishes these from wait.add. */
+  private closeUnboundAsks(): void {
+    const registry = this.waits.dispatcher.registry;
+    const request = this.dispatches.db.prepare("SELECT 1 FROM dispatches WHERE kind = 'request' AND wait_id = ? LIMIT 1");
+    for (const w of registry.list()) {
+      if (w.ask || w.state === 'done' || w.until !== 'turn') continue;
+      if (!('session' in w.waiter && w.madeBy === `far:${w.waiter.session}`) && !request.get(w.id)) continue;
+      registry.update({ ...w, state: 'done', endedAt: Date.now() });
+      this.dispatches.settleWaitRequest(w.id, 'failed', { status: 'ask_unbound' });
+    }
+  }
+
+  /** The return path of a question never makes its asker the session's general upstream. */
+  private sessionWaits(sessionKey: string) {
+    return this.waits.dispatcher.registry.list({ child: sessionKey, state: 'active' }).filter((w) => !w.ask);
+  }
+
   /**
    * Whether a live non-owner waiter is waiting on `sessionKey`:
    * - a live non-owner blocking caller (`callerWaits: true` from a non-owner principal or system/client/host caller), or
@@ -12018,7 +12050,7 @@ ${a.summary}` }],
       }
     }
     const owners = new Set(this.ownerPrincipals());
-    const activeWaits = this.waits.dispatcher.registry.list({ child: sessionKey, state: 'active' });
+    const activeWaits = this.sessionWaits(sessionKey);
     for (const w of activeWaits) {
       if ('session' in w.waiter) {
         if (w.waiter.session !== sessionKey) return true;
@@ -12099,7 +12131,7 @@ ${a.summary}` }],
     const owners = new Set(this.ownerPrincipals());
 
     // 1. Active waits
-    const activeWaits = opts?.ownership ? [] : this.waits.dispatcher.registry.list({ child: sessionKey, state: 'active' });
+    const activeWaits = opts?.ownership ? [] : this.sessionWaits(sessionKey);
     for (const w of activeWaits) {
       if ('session' in w.waiter && w.waiter.session !== sessionKey) {
         return { kind: 'agent', sessionKey: w.waiter.session, basis: 'wait' };
@@ -12223,11 +12255,16 @@ ${a.summary}` }],
     return { kind: 'none', ...(up.reason !== undefined ? { reason: up.reason } : {}) };
   }
 
-  private hasActiveWaitCovering(sessionKey: string, seq: number, event: 'needs_you' | 'finished'): boolean {
+  private hasActiveWaitCovering(sessionKey: string, seq: number, event: 'needs_you' | 'finished', turnId?: string): boolean {
     const owners = new Set(this.ownerPrincipals());
     const activeWaits = this.waits.dispatcher.registry.list({ child: sessionKey, state: 'active' });
     for (const w of activeWaits) {
       if (w.cursor >= seq) continue;
+      if (w.ask && event === 'finished') continue;
+      if (event === 'needs_you' && typeof w.until === 'object') {
+        const live = this.liveTurns.get(sessionKey);
+        if (!live || live.turnId !== turnId || !live.inputIds.includes(w.until.inputId) || (w.ask && live.inputIds.length !== 1)) continue;
+      }
       // WaitDispatcher delivers `session_ended` (`final: true`) to EVERY active wait regardless of `w.events`.
       if (event !== 'finished' && !w.events.includes(event)) continue;
       if ('session' in w.waiter) {
@@ -12502,7 +12539,7 @@ ${a.summary}` }],
       const covers =
         w.until === 'end' ||
         w.until === 'turn' ||
-        (inputId !== undefined && live.inputIds.includes(inputId));
+        (inputId !== undefined && live.inputIds.includes(inputId) && (!w.ask || live.inputIds.length === 1));
       if (!covers) continue;
       const willDeliver = w.until !== 'end' || w.events.includes('turn');
       if (!willDeliver) continue;
@@ -13543,7 +13580,7 @@ ${a.summary}` }],
     for (const key of on) out.add(key);
     for (const key of on) {
       for (const w of this.waits.dispatcher.registry.list({ child: key, state: 'active' })) {
-        if ('session' in w.waiter && w.waiter.session !== key) out.add(w.waiter.session);
+        if (!w.ask?.far && 'session' in w.waiter && w.waiter.session !== key) out.add(w.waiter.session);
       }
       const up = this.resolveSessionUpstream(key, { ignoreCallerWaiting: true });
       if (up.kind === 'agent') out.add(up.sessionKey);
@@ -15248,6 +15285,7 @@ ${a.summary}` }],
       return 'deferred';
     }
     const maxHop = items.reduce((m, i) => Math.max(m, i.hop ?? 0), 0);
+    const ask = items.length === 1 && items[0]!.kind === 'ask' ? items[0] : undefined;
     const sortedIds = items.map((i) => i.id).sort();
     const inputId =
       sortedIds.length === 1
@@ -15266,9 +15304,12 @@ ${a.summary}` }],
         adapter: 'listen',
       },
       content: [{ type: 'text', text }],
-      replyRoute: this.homeRoute(target) ?? localRoute(target),
+      // The lane coalesces consecutive inputs with the same principal and route. A private local
+      // thread keeps this answer separate without changing its standing or posting to a home chat.
+      replyRoute: ask ? { ...localRoute(target), threadId: ask.id } : this.homeRoute(target) ?? localRoute(target),
+      ...(ask ? { waitForTurn: true as const } : {}),
       source: { kind: 'inbox_wake', hop: maxHop + 1 },
-      channelContext: { channel: 'listen' },
+      channelContext: { channel: 'listen', ...(ask ? { askItem: ask.id } : {}) },
     };
     const r = await lane.command(
       { type: 'input', sessionKey: target, input, mode: 'queue' },

@@ -184,6 +184,8 @@ export interface ListenManagerOptions {
   onTimerChange?: (ev: ListenTimerChange) => void;
   /** Called whenever a listener transitions to `stopped`, `expired`, or `dead`. */
   onListenerEnded?: (listener: Listener) => void;
+  /** Move the pending question's wait in the same transaction. False drops a would-be self ask. */
+  onMoveAsk?: (id: string, from: string, to: string | undefined) => boolean;
   onError?: (err: unknown, context: string) => void;
 }
 
@@ -222,6 +224,8 @@ export interface EnqueueItemInput {
   hop?: number;
   /** Internal kernel/timer/wait producers skip sender/pair rate caps. */
   skipRateCheck?: boolean;
+  /** A question or its answer keeps its identity when the holder changes. Bind a new question before delivery. */
+  ask?: { itemId: string; register?: () => { ok: true } | Extract<EnqueueItemResult, { ok: false }> };
   /**
    * The sender's standing as the producer authenticated it when it sent this (RF-24): `owner`, the item wakes its
    * session on the owner's behalf; absent, as anyone else's (a restricted wake). Stored with the item and never
@@ -249,7 +253,7 @@ export type EnqueueItemResult =
   | { ok: true; item: ListenItem; duplicate: boolean; pendingCount: number }
   | {
       ok: false;
-      code: 'self' | 'loop_guard' | 'rate_limited' | 'queue_full' | 'bad_request';
+      code: 'self' | 'loop_guard' | 'rate_limited' | 'queue_full' | 'bad_request' | 'limit' | 'not_found' | 'forbidden';
       message: string;
       /** For a refusal about a rate (the sender's per-minute or per-hour cap, the per-pair cap): when its window ends. */
       retryAt?: number;
@@ -333,6 +337,8 @@ type RawItem = {
   created_at: number;
   delivered_at: number | null;
   state: 'pending' | 'delivered' | 'dropped';
+  typed_at?: number | null;
+  read_at?: number | null;
   meta_json?: string | null;
 };
 
@@ -383,7 +389,7 @@ type DeliveryWork =
 const INTERACTIVE = "state = 'pending' AND delivery_mode IS NULL";
 const TYPED_UNREAD = "state = 'delivered' AND typed_at IS NOT NULL AND read_at IS NULL";
 const UNREAD_TELLS = `kind = 'tell' AND (state = 'pending' OR (${TYPED_UNREAD}))`;
-const DROPPABLE = `${INTERACTIVE} AND expect = 'none' AND kind NOT IN ('timer', 'request')`;
+const DROPPABLE = `${INTERACTIVE} AND expect = 'none' AND kind NOT IN ('timer', 'request') AND NOT (kind = 'session' AND request_id IS NOT NULL)`;
 type ListenFilter = { kinds?: readonly ListenKind[]; child?: string; topic?: string };
 type PullOptions = ListenFilter & { waitMs?: number; once?: boolean; maxBatch?: number };
 
@@ -444,6 +450,10 @@ function toListener(r: RawListener): Listener {
 }
 
 function toItem(r: RawItem): ListenItem {
+  // Questions and their answers deduplicate by their original address, including across a move
+  // to another holder. Their public clientId need not be unique among the successor's items.
+  const clientId = (r.kind === 'ask' || r.kind === 'session') && r.meta_json
+    ? (JSON.parse(r.meta_json) as { clientId?: string }).clientId : r.client_id;
   return {
     id: r.id,
     seq: Number(r.seq),
@@ -458,8 +468,9 @@ function toItem(r: RawItem): ListenItem {
     ...(r.child !== null ? { child: r.child } : {}),
     ...(r.event !== null ? { event: r.event } : {}),
     ...(r.request_id !== null ? { requestId: r.request_id } : {}),
+    ...(r.kind === 'ask' && /^li_[0-9a-f]{32}$/.test(r.id) ? { replyTo: `reply:${r.id}` } : {}),
     ...(r.timer_id !== null ? { timerId: r.timer_id } : {}),
-    ...(r.client_id !== null ? { clientId: r.client_id } : {}),
+    ...(clientId != null ? { clientId } : {}),
     hop: Number(r.hop),
     createdAt: Number(r.created_at),
     ...(r.delivered_at !== null ? { deliveredAt: Number(r.delivered_at) } : {}),
@@ -904,6 +915,12 @@ export class ListenManager {
     return prior ? toItem(prior) : undefined;
   }
 
+  /** Only a delivered body is a receipt. A pane line alone just names an unread item. */
+  receivedAsk(id: string): ListenItem | undefined {
+    const r = this.q.iById!.get(id) as RawItem | undefined;
+    return r?.kind === 'ask' && r.state === 'delivered' && (r.typed_at == null || r.read_at != null) ? toItem(r) : undefined;
+  }
+
   /** Look up an existing listener by `(target, madeBy, clientId)` for idempotency checks. */
   findListenerByClientId(target: string, madeBy: string, clientId: string): Listener | undefined {
     const prior = this.q.lByDedup!.get(target.trim(), madeBy, clientId) as RawListener | undefined;
@@ -1078,7 +1095,9 @@ export class ListenManager {
         if (this.inFlightItems.has(raw.id) || raw.kind === 'timer') continue;
         if (raw.kind === 'request' && parseRuleMeta(raw.meta_json)?.standing === 'answer') continue;
         const dup = raw.client_id !== null && raw.client_id !== undefined && this.q.iByDedup!.get(to, raw.from_id, raw.client_id) !== undefined;
-        if (raw.from_id === to || dup || o.dropFrom?.includes(raw.from_id)) {
+        const drop = raw.from_id === to || dup || o.dropFrom?.includes(raw.from_id);
+        const selfAsk = raw.kind === 'ask' && this.o.onMoveAsk?.(raw.id, from, drop ? undefined : to) === false;
+        if (drop || selfAsk) {
           if (Number(this.q.iDropPending!.run(raw.id).changes ?? 0) > 0) {
             this.noteItem(raw.id);
             dropped++;
@@ -1252,8 +1271,10 @@ export class ListenManager {
           const meta = parseRuleMeta(raw.meta_json);
           if (meta && this.mayDeliverDirect(target, item) && (meta.standing === 'answer' || this.o.onDeliverRuleItem)) continue;
         }
+        // An answered input must identify exactly one question. Pulls can still claim several by id.
+        if (item.kind === 'ask' && batch.length) break;
         batch.push(item);
-        if (batch.length === this.limits.maxBatch) break;
+        if (item.kind === 'ask' || batch.length === this.limits.maxBatch) break;
       }
       if (batch.length) return { listener, batch };
     }
@@ -1318,8 +1339,9 @@ export class ListenManager {
       if (this.inFlightItems.has(raw.id) || !WAKE_KINDS.has(raw.kind) || raw.created_at < this.wakeSince || listening.has(raw.kind)) continue;
       const item = toItem(raw);
       if (this.pulling(target, item.kind, item) || !this.o.mayWake(target, item)) continue;
+      if (item.kind === 'ask' && batch.length) break;
       batch.push(item);
-      if (batch.length >= this.limits.maxBatch) break;
+      if (item.kind === 'ask' || batch.length >= this.limits.maxBatch) break;
     }
     return batch.length ? { kind: 'wake', batch } : undefined;
   }
@@ -1469,8 +1491,8 @@ export class ListenManager {
     const hop = input.hop ?? 0;
 
     // Idempotent duplicate check before bumping any rate counter.
-    if (input.clientId !== undefined) {
-      const prior = this.q.iByDedup!.get(target, from, input.clientId) as RawItem | undefined;
+    if (input.ask || input.clientId !== undefined) {
+      const prior = (input.ask ? this.q.iById!.get(input.ask.itemId) : this.q.iByDedup!.get(target, from, input.clientId!)) as RawItem | undefined;
       if (prior) {
         return { ok: true, item: toItem(prior), duplicate: true, pendingCount: this.pendingCount(target) };
       }
@@ -1509,9 +1531,10 @@ export class ListenManager {
     }
 
     const now = this.now();
-    const id = mintId('li');
+    const id = input.ask?.itemId ?? mintId('li');
     const quiet = input.kind === 'tell' && input.expect === 'none' && input.agentTell === true && input.urgent !== true;
     let queueFull = false;
+    let refused: Extract<EnqueueItemResult, { ok: false }> | undefined;
 
     this.tx(() => {
       const dropNeeded = quiet ? 0 : Math.max(0, this.interactiveCount(target) - this.limits.pendingCap + 1);
@@ -1521,6 +1544,15 @@ export class ListenManager {
           queueFull = true;
           return;
         }
+      }
+      if (input.ask?.register) {
+        const binding = input.ask.register();
+        if (!binding.ok) {
+          refused = binding;
+          return;
+        }
+      }
+      if (dropNeeded > 0) {
         for (let i = 0; i < dropNeeded; i++) {
           const oldest = this.q.iOldestNotice!.get(target) as { id: string } | undefined;
           if (!oldest) break;
@@ -1545,11 +1577,11 @@ export class ListenManager {
         input.event ?? null,
         input.requestId ?? null,
         input.timerId ?? null,
-        input.clientId ?? null,
+        input.ask ? null : input.clientId ?? null,
         hop,
         now,
         'pending',
-        null,
+        input.ask && input.clientId !== undefined ? JSON.stringify({ clientId: input.clientId }) : null,
         input.standing === 'owner' ? 'owner' : null,
         input.topic ?? null,
         input.urgent !== undefined ? Number(input.urgent) : null,
@@ -1557,6 +1589,7 @@ export class ListenManager {
       );
     });
 
+    if (refused) return refused;
     if (queueFull) {
       return {
         ok: false,

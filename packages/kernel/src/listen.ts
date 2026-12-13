@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   roleAddress,
   ROLE_ADDRESS_PREFIX,
@@ -63,7 +63,7 @@ import {
 import type { DatabaseSync } from 'node:sqlite';
 import { clientKeyIdOfOrigin } from './client-keys.js';
 import type { LogFn, Outcome } from './gateway.js';
-import { agentSessionOf, type KernelWaits } from './waits.js';
+import { agentSessionOf, askWaitId, type KernelWaits } from './waits.js';
 
 /*
  * Kernel side of wake, listen, timers, tell/ask, and pane typing
@@ -199,6 +199,8 @@ export interface KernelListenDeps {
     waitId?: string;
     waiter?: Waiter;
   }): void;
+  /** Follow a pending role question before the old holder can settle its dispatch by retiring. */
+  onAskMoved?(waitId: string, target: string): void;
   /** Feature `dispatches` (EX-9): called when a session no longer has any active `answer` listener. */
   onAnswerListenerGone?(sessionKey: string): void;
   limits?: Partial<ListenLimits>;
@@ -257,14 +259,20 @@ export function splitFarAddress(address: string): { target: string; link: string
   return { target, link };
 }
 
+// Names supplied by callers are data, never the routing key. Scope retries to the original address
+// (not its current role holder), sender and direction. A link can retry even without a clientId.
+const askKey = (...parts: string[]) => createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 32);
+const askRequestId = (from: string, target: string, clientId?: string) =>
+  `ask_${clientId === undefined ? randomUUID().replaceAll('-', '') : askKey(from, target, clientId)}`;
 const FAR_EVENTS = new Set(['needs_you', 'turn', 'finished', 'failed']);
 /** How long an ask's answer is tried again while the link back is down (RF-25): 5 tries over about four minutes. */
 const FAR_ANSWER_RETRY_MS = [2_000, 10_000, 30_000, 60_000, 120_000];
 
 export class KernelListen {
   readonly manager: ListenManager;
-  /** Backing waits created for listener-only `session.ask` calls, keyed by asking session. */
-  private readonly listenerAskWaits = new Map<string, Set<string>>();
+  /** Pending session deliveries live with the wait claim. Only the next retry is in memory. */
+  private readonly retries = new Set<ReturnType<typeof setTimeout>>();
+  private stopped = false;
   /** The module's way to linked deployments (feature `reach.far`, RF-25); none: `<target>@<link>` is a local name. */
   private farRelay: FarRelay | undefined;
 
@@ -294,20 +302,26 @@ export class KernelListen {
       ...(d.onItemDirty ? { onItemDirty: d.onItemDirty } : {}),
       ...(d.onTimerChange ? { onTimerChange: (ev) => d.onTimerChange!(ev) } : {}),
       onListenerEnded: (listener) => this.handleListenerEnded(listener),
+      onMoveAsk: (id, from, to) => this.moveAsk(id, from, to),
       onError: (err, ctx) => d.log('warn', `listen ${ctx}: ${(err as Error).message}`),
     });
     d.waits.setSessionWaitHandler((w, del) => this.onSessionWait(w, del));
   }
 
   start(): void {
+    this.stopped = false;
     this.manager.start();
   }
 
   stop(): void {
+    this.stopped = true;
+    for (const timer of this.retries) clearTimeout(timer);
+    this.retries.clear();
     this.manager.stop();
   }
 
   close(): void {
+    this.stop();
     this.manager.close();
   }
 
@@ -413,6 +427,10 @@ export class KernelListen {
    * Targeting `"owner"` writes a wait-free notice (`code: "tell"`, WN-9) directly to the owner's feed.
    */
   async tell(origin: Origin, f: SessionTellRequest): Promise<Outcome> {
+    // Pulls and pane pointers have no answerable turn. An exact item address uses the existing
+    // tell surface, never the displayed sender (which need not even be the waiter).
+    const reply = /^reply:(li_[0-9a-f]{32})$/.exec(f.target);
+    if (reply) return this.answerAsk(origin, f, reply[1]!);
     // `<target>@<link>` (RF-25): a session or role of a deployment a module links this one to.
     const far = this.farOf(f.target);
     if (far) return this.tellFar(origin, f, far);
@@ -636,6 +654,25 @@ export class KernelListen {
     return ok(res);
   }
 
+  private answerAsk(origin: Origin, f: SessionTellRequest, itemId: string): Outcome {
+    if (f.kind !== undefined) return fail('bad_request', 'a letter kind is for a tell to the owner');
+    const item = this.manager.receivedAsk(itemId);
+    const self = agentSessionOf(origin);
+    if (clientKeyIdOfOrigin(origin) !== undefined || (!isHost(origin) && !isOwner(origin) && (!self || self !== item?.target))
+        || (f.from !== undefined && f.from !== item?.target)) {
+      return fail('forbidden', 'only the recipient of a received question, its owner or host may answer it');
+    }
+    if (!item) return fail('not_found', 'no received question for that item');
+    const line = cleanOneLine(f.line, this.manager.limits.lineMaxChars);
+    if (!line) return fail('bad_request', 'an answer needs a line');
+    const text = f.body ? `${line}\n${f.body.slice(0, this.manager.limits.bodyMaxChars)}` : line;
+    const eventId = `reply:${itemId}:${askKey(f.clientId === undefined ? 'text' : 'client', f.clientId ?? text)}`;
+    if (!this.d.waits.dispatcher.answerAsk(askWaitId(itemId), item.target, text, eventId)) {
+      return fail('bad_state', 'this question is no longer waiting for an answer');
+    }
+    return ok({ delivery: 'delivered', itemId } satisfies SessionTellResult);
+  }
+
   /**
    * `session.ask`: send a request (`expect: "reply"`). Requires a waiter (`f.waiter`, or an active
    * listener on `f.from` for `'answer'`), otherwise refused with `no_waiter`. A role address (SI-12) asks the session
@@ -644,18 +681,17 @@ export class KernelListen {
   async ask(origin: Origin, f: SessionAskRequest): Promise<Outcome> {
     const far = this.farOf(f.target);
     if (far) return this.askFar(origin, f, far);
-    const label = roleOfAddress(f.target);
-    if (label === undefined && f.target.startsWith(ROLE_ADDRESS_PREFIX)) {
-      return ok({ delivery: 'unknown_recipient', requestId: f.clientId ? `ask_${f.clientId}` : `ask_${randomUUID().replace(/-/g, '').slice(0, 12)}`, reason: `target ${JSON.stringify(f.target)} names no role (write role:<label>)` } satisfies SessionAskResult);
-    }
-    if (label !== undefined) {
-      const r = this.d.resolveRole?.(label);
-      const requestId = f.clientId ? `ask_${f.clientId}` : `ask_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
-      if (!r) return ok({ delivery: 'unknown_recipient', requestId, reason: `${f.target} names no role (a role is a label of 1 to 40 characters)` } satisfies SessionAskResult);
+    const requestId = askRequestId(agentSessionOf(origin) ?? f.from ?? madeBy(origin), f.target, f.clientId);
+    let target = f.target;
+    let role: string | undefined;
+    if (target.startsWith(ROLE_ADDRESS_PREFIX)) {
+      const label = roleOfAddress(target);
+      const r = label !== undefined ? this.d.resolveRole?.(label) : undefined;
+      if (!r) return ok({ delivery: 'unknown_recipient', requestId, reason: `${target} names no role (a role is a label of 1 to 40 characters)` } satisfies SessionAskResult);
       if (r.holder === undefined)
         return ok({ delivery: 'unknown_recipient', requestId, role: r.role, reason: `no live session holds the role "${r.role}" to ask; aio tell role:${r.role} leaves a notice held until one does` } satisfies SessionAskResult);
-      const out = await this.ask(origin, { ...f, target: r.holder });
-      return out.ok ? ok({ ...(out.value as SessionAskResult), role: r.role, to: r.holder }) : out;
+      role = r.role;
+      target = r.holder;
     }
     const self = agentSessionOf(origin);
     if (self !== undefined) {
@@ -666,7 +702,7 @@ export class KernelListen {
         return fail('forbidden', `session ${self} may only use { session: ${self} } as ask waiter`);
       }
     } else {
-      const authErr = await this.checkAccess(origin, f.target);
+      const authErr = await this.checkAccess(origin, target);
       if (authErr) return authErr;
 
       if (f.from !== undefined) {
@@ -686,99 +722,73 @@ export class KernelListen {
       );
     }
 
-    const requestId = f.clientId ? `ask_${f.clientId}` : `ask_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
-    if (!this.d.knownTarget(f.target)) {
-      const res: SessionAskResult = { delivery: 'unknown_recipient', requestId, reason: `unknown target ${f.target}` };
-      return ok(res);
-    }
-    if (this.d.isSharedSession(f.target)) {
-      return fail('shared_session', `${f.target} is a shared conversation; agent requests are refused (RF-16)`);
-    }
-    const info = this.d.targetInfo(f.target);
+    return this.enqueueAsk(origin, f, { target, role, from, requestId, waiter: effectiveWaiter, listenerOnly: !f.waiter });
+  }
+
+  /** Local and received questions have exactly the same claim, admission, retry and completion path. */
+  private async enqueueAsk(
+    origin: Origin,
+    f: Pick<SessionAskRequest, 'target' | 'from' | 'line' | 'body' | 'clientId' | 'hop' | 'timeoutMs'>,
+    q: { target: string; role?: string; from: string; requestId: string; waiter: Waiter; listenerOnly?: boolean; far?: boolean },
+  ): Promise<Outcome> {
+    const { target, from, requestId, waiter, role } = q;
+    if (!this.d.knownTarget(target)) return ok({ delivery: 'unknown_recipient', requestId, reason: `unknown target ${target}` });
+    if (this.d.isSharedSession(target)) return fail('shared_session', `${target} is a shared conversation; agent requests are refused (RF-16)`);
+    const info = this.d.targetInfo(target);
     if (info && (info.projected ?? !info.observed) === false) {
-      return fail(
-        'not_answerable',
-        `session ${f.target} does not project turns; use aio tell; it can answer with aio tell <you>`,
-      );
+      return fail('not_answerable', `session ${target} does not project turns; use aio tell; it can answer with aio tell <you>`);
     }
-
-    // Dedup check BEFORE registering a backing wait so clientId retries never leak extra waits.
-    const existing = f.clientId !== undefined ? this.manager.findByClientId(f.target, from, f.clientId) : undefined;
-    if (existing) {
-      const status = await this.observeDelivery(f.target, existing.id, 'ask');
-      const res: SessionAskResult = {
-        delivery: status.delivered ? 'delivered' : 'queued',
-        requestId: existing.requestId ?? requestId,
-        itemId: existing.id,
-        ...(status.listenerId ? { listenerId: status.listenerId } : {}),
-        ...(status.channel ? { channel: status.channel } : {}),
-        ...(!status.delivered ? { queued: this.manager.pendingCount(f.target) } : {}),
-        ...(status.reason ? { reason: status.reason } : {}),
-      };
-      return ok(res);
-    }
-
-    const wr = await this.d.waits.add(
-      origin,
-      {
-        child: { sessionKey: f.target },
-        waiter: effectiveWaiter,
-        events: ['needs_you', 'turn', 'finished'],
-        until: 'turn',
-      },
-      { internal: true },
-    );
-    if (!wr.ok) return wr;
-    const waitId = (wr.value as Wait).id;
-
+    const itemId = `li_${askKey(q.far ? 'far' : 'local', from, f.target, f.clientId === undefined ? 'request' : 'client', f.clientId ?? requestId)}`;
+    const farWaiter = q.far || (agentSessionOf(origin) === undefined && 'session' in waiter && this.isFarSession(waiter.session));
+    const waitId = askWaitId(itemId);
     const enq = this.manager.enqueue({
-      target: f.target,
-      kind: 'ask',
-      expect: 'reply',
-      from,
-      standing: this.standingOf(origin),
-      summary: f.line,
-      requestId,
-      ...(f.body !== undefined ? { body: f.body } : {}),
-      ...(f.clientId !== undefined ? { clientId: f.clientId } : {}),
-      ...(f.hop !== undefined ? { hop: f.hop } : {}),
+      target, kind: 'ask', expect: 'reply', from, requestId,
+      standing: q.far ? 'owner' : this.standingOf(origin),
+      summary: f.line, body: f.body, clientId: f.clientId, hop: f.hop,
+      ask: {
+        itemId,
+        register: () => this.d.waits.registerAsk(origin, target, waiter, {
+          itemId, requestId,
+          ...(q.listenerOnly ? { listenerOnly: true } : {}),
+          ...(farWaiter ? { far: true } : {}),
+          ...(f.timeoutMs !== undefined ? { expiresAt: (this.d.now ?? Date.now)() + f.timeoutMs } : {}),
+        }),
+      },
     });
-    if (!enq.ok) {
-      this.d.waits.drop(waitId);
-      return this.refused(enq);
+    if (!enq.ok) return this.refused(enq);
+    if (!enq.duplicate && !q.far) {
+      const bySession = agentSessionOf(origin) ?? f.from;
+      this.d.onAskDispatched?.({
+        requestId, target, line: f.line, waitId, waiter,
+        ...(bySession !== undefined ? { bySession } : {}),
+        ...(origin.principal?.id !== undefined ? { byPrincipal: origin.principal.id } : isHost(origin) ? { byPrincipal: origin.via } : {}),
+      });
     }
-
-    if (!f.waiter && listenerSession !== undefined && hasFromListener) {
-      let set = this.listenerAskWaits.get(listenerSession);
-      if (!set) {
-        set = new Set();
-        this.listenerAskWaits.set(listenerSession, set);
-      }
-      set.add(waitId);
-    }
-
-    this.d.onAskDispatched?.({
-      requestId,
-      ...(listenerSession !== undefined ? { bySession: listenerSession } : {}),
-      ...(origin.principal?.id !== undefined ? { byPrincipal: origin.principal.id } : isHost(origin) ? { byPrincipal: origin.via } : {}),
-      target: f.target,
-      line: f.line,
-      waitId,
-      waiter: effectiveWaiter,
-    });
-
-    const status = await this.observeDelivery(f.target, enq.item.id, 'ask');
-    const res: SessionAskResult = {
+    const recipient = enq.item.target;
+    const status = await this.observeDelivery(recipient, itemId, 'ask');
+    return ok({
       delivery: status.delivered ? 'delivered' : 'queued',
-      requestId,
-      itemId: enq.item.id,
+      requestId: enq.item.requestId!, itemId, waitId,
+      ...(role !== undefined ? { role, to: recipient } : {}),
       ...(status.listenerId ? { listenerId: status.listenerId } : {}),
-      waitId,
       ...(status.channel ? { channel: status.channel } : {}),
-      ...(!status.delivered ? { queued: this.manager.pendingCount(f.target) } : {}),
+      ...(!status.delivered ? { queued: this.manager.pendingCount(recipient) } : {}),
       ...(status.reason ? { reason: status.reason } : {}),
-    };
-    return ok(res);
+    } satisfies SessionAskResult);
+  }
+
+  /** Only an unclaimed item moves. Reset the cursor to the new child's log, never to a turn in progress. */
+  private moveAsk(itemId: string, from: string, to: string | undefined): boolean {
+    const dispatcher = this.d.waits.dispatcher;
+    const w = dispatcher.registry.get(askWaitId(itemId));
+    if (!w?.ask || w.state === 'done' || w.child.sessionKey !== from) return true;
+    if (!to || (!w.ask.far && 'session' in w.waiter && w.waiter.session === to)) {
+      dispatcher.stopWait(w.id);
+      return false;
+    }
+    dispatcher.registry.update({ ...w, child: { sessionKey: to }, cursor: this.d.hub.log.head(to) });
+    this.d.onAskMoved?.(w.id, to);
+    return true;
   }
 
   // ---- Across deployments (feature `reach.far`, RF-25) --------------------
@@ -874,13 +884,14 @@ export class KernelListen {
     }
     const lim = this.manager.consumeSendLimit({ from: who.self, to: f.target, ...(f.hop !== undefined ? { hop: f.hop } : {}) });
     if (!lim.ok) return this.refused(lim);
-    const requestId = f.clientId ? `ask_${f.clientId}` : `ask_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const requestId = askRequestId(who.self, f.target, f.clientId);
     const call: FarCall = {
       kind: 'ask',
       target: far.target,
       from: who.self,
       line: f.line,
       requestId,
+      ...(f.timeoutMs !== undefined ? { timeoutMs: f.timeoutMs } : {}),
       ...(f.body !== undefined ? { body: f.body } : {}),
       ...(f.hop !== undefined ? { hop: f.hop } : {}),
       ...(f.clientId !== undefined ? { clientId: f.clientId } : {}),
@@ -921,6 +932,7 @@ export class KernelListen {
     if (call.kind === 'answer') {
       if (!FAR_EVENTS.has(call.event)) return fail('bad_request', `an answer's event is needs_you, turn, finished or failed`);
       if (typeof call.clientId !== 'string' || !call.clientId) return fail('bad_request', 'an answer names its clientId');
+      if (call.requestId !== undefined && (typeof call.requestId !== 'string' || !/^[A-Za-z0-9_.:-]{1,300}$/.test(call.requestId))) return fail('bad_request', 'invalid answer requestId');
       if (!this.d.knownTarget(call.target)) return ok({ delivery: 'unknown_recipient', reason: `unknown target ${call.target}` });
       const res = this.manager.enqueue({
         target: call.target,
@@ -930,11 +942,14 @@ export class KernelListen {
         standing: 'owner',
         child: from,
         event: call.event,
+        requestId: call.requestId,
         summary: cleanOneLine(call.line, 200) || call.event,
         clientId: `far:${call.clientId}`,
+        ...(call.requestId ? { ask: { itemId: `li_${askKey('far-answer', from, call.target, call.clientId)}` } } : {}),
         // Unlike a local wait's event, the far side says it: counted as any item from there (a refusal for a rate is
         // retryable, and the far side tries again).
       });
+      if (!res.ok && call.requestId && res.code === 'queue_full') return { ...res, retryable: true };
       if (!res.ok) return this.refused(res);
       return ok({ delivery: 'queued', itemId: res.item.id });
     }
@@ -1007,71 +1022,50 @@ export class KernelListen {
         ...roleOf,
       } satisfies SessionTellResult);
     }
-    // An ask: its answer is the asked session's turn, sent back to the asking session through the link (onSessionWait).
     if (typeof call.requestId !== 'string' || !/^[A-Za-z0-9_.:-]{1,300}$/.test(call.requestId)) return fail('bad_request', 'an ask names its requestId');
-    const info = this.d.targetInfo(target);
-    if (info && (info.projected ?? !info.observed) === false) {
-      return fail('not_answerable', `session ${target} does not project turns; use aio tell; it can answer with aio tell <you>`);
-    }
-    const existing = call.clientId !== undefined ? this.manager.findByClientId(target, from, call.clientId) : undefined;
-    if (existing) {
-      const status = await this.observeDelivery(target, existing.id, 'ask');
-      return ok({ delivery: status.delivered ? 'delivered' : 'queued', requestId: existing.requestId ?? call.requestId, itemId: existing.id, ...roleOf } satisfies SessionAskResult);
-    }
-    const wr = await this.d.waits.add(
+    if (call.clientId !== undefined && (typeof call.clientId !== 'string' || !call.clientId || call.clientId.length > 256))
+      return fail('bad_request', 'an ask clientId is a string of 1 to 256 characters');
+    if (call.timeoutMs !== undefined && (!Number.isInteger(call.timeoutMs) || call.timeoutMs < 1000 || call.timeoutMs > 3_600_000))
+      return fail('bad_request', 'an ask timeout is 1000 to 3600000 ms');
+    return this.enqueueAsk(
       { kind: 'system', principal: null, evidence: 'daemon', via: `far:${from}`, adapter: 'host' },
-      { child: { sessionKey: target }, waiter: { session: from }, events: ['needs_you', 'turn', 'finished'], until: 'turn' },
-      { internal: true },
+      call,
+      { target, role, from, requestId: call.requestId, waiter: { session: from }, far: true },
     );
-    if (!wr.ok) return wr;
-    const waitId = (wr.value as Wait).id;
-    const enq = this.manager.enqueue({
-      target,
-      kind: 'ask',
-      expect: 'reply',
-      from,
-      standing: 'owner',
-      summary: call.line,
-      requestId: call.requestId,
-      ...(call.body !== undefined ? { body: call.body } : {}),
-      ...(call.clientId !== undefined ? { clientId: call.clientId } : {}),
-      ...(call.hop !== undefined ? { hop: call.hop } : {}),
-    });
-    if (!enq.ok) {
-      this.d.waits.drop(waitId);
-      return this.refused(enq);
-    }
-    const status = await this.observeDelivery(target, enq.item.id, 'ask');
-    return ok({
-      delivery: status.delivered ? 'delivered' : 'queued',
-      requestId: call.requestId,
-      itemId: enq.item.id,
-      ...(status.listenerId ? { listenerId: status.listenerId } : {}),
-      waitId,
-      ...(status.channel ? { channel: status.channel } : {}),
-      ...(!status.delivered ? { queued: this.manager.pendingCount(target) } : {}),
-      ...(status.reason ? { reason: status.reason } : {}),
-      ...roleOf,
-    } satisfies SessionAskResult);
   }
 
-  /** An asked session's turn, for an asker on another deployment: sent back through the link, tried again while it is down. */
+  private retryAfter(delay: number, run: () => void): void {
+    const t = setTimeout(() => {
+      this.retries.delete(t);
+      if (!this.stopped) run();
+    }, delay);
+    t.unref?.();
+    this.retries.add(t);
+  }
+
+  /** An answer for another deployment, retried with the same event and question identity. */
   private sendAnswerFar(w: Wait, d: WaitDelivery, far: { target: string; link: string }, event: 'needs_you' | 'turn' | 'finished' | 'failed', summary: string): void {
-    const call: FarCall = { kind: 'answer', target: far.target, from: w.child.sessionKey, event, line: summary, clientId: `wait:${w.id}:${d.eventId}` };
+    const call: FarCall = {
+      kind: 'answer', target: far.target, from: w.child.sessionKey, event, line: summary,
+      clientId: `wait:${w.id}:${askKey(d.eventId)}`,
+      ...(w.ask ? { requestId: w.ask.requestId } : {}),
+    };
     const attempt = (i: number): void => {
       void this.farSend(far.link, call).then((out) => {
+        if (this.stopped) return; // the durable row is retried on the next start
         const retry = !out.ok && out.retryable === true && i < FAR_ANSWER_RETRY_MS.length;
         if (out.ok || !retry) {
+          if (w.ask) this.d.waits.dispatcher.registry.ackAskDelivery(w.id, d.eventId);
+          const reason = !out.ok ? out.code : out.value.delivery === 'unknown_recipient' ? 'unknown_recipient' : undefined;
           try {
-            this.d.onSessionWaitDelivered?.(w, d, summary, out.ok ? 'queued' : 'dropped', out.ok ? undefined : out.code);
+            this.d.onSessionWaitDelivered?.(w, d, summary, reason ? 'dropped' : 'queued', reason);
           } catch {
             // best effort
           }
           if (!out.ok) this.d.log('warn', `listen: the answer of ${w.child.sessionKey} to ${far.target}@${far.link} was not delivered (${out.code}: ${out.message})`);
           return;
         }
-        const t = setTimeout(() => attempt(i + 1), FAR_ANSWER_RETRY_MS[i]);
-        t.unref?.();
+        this.retryAfter(FAR_ANSWER_RETRY_MS[i]!, () => attempt(i + 1));
       });
     };
     attempt(0);
@@ -1711,10 +1705,11 @@ export class KernelListen {
   private handleListenerEnded(listener: Listener): void {
     if (listener.waitIds?.length) this.stopWaitIds(listener.waitIds);
     if (listener.kinds.includes('answer') && this.manager.activeListeners(listener.target, 'answer').length === 0) {
-      const askWaits = this.listenerAskWaits.get(listener.target);
-      if (askWaits) {
-        this.listenerAskWaits.delete(listener.target);
-        this.dropWaitIds([...askWaits]);
+      const pending = this.d.waits.dispatcher.list({ waiter: listener.target, state: 'active' });
+      for (const w of pending) {
+        if (!w.ask?.listenerOnly) continue;
+        this.dropPendingItem(w.ask.itemId);
+        this.dropWaitIds([w.id]);
       }
       this.d.onAnswerListenerGone?.(listener.target);
     }
@@ -1744,13 +1739,6 @@ export class KernelListen {
   private onSessionWait(w: Wait, d: WaitDelivery): void {
     if (!('session' in w.waiter)) return;
     const target = w.waiter.session;
-    if (d.final) {
-      const set = this.listenerAskWaits.get(target);
-      if (set) {
-        set.delete(w.id);
-        if (set.size === 0) this.listenerAskWaits.delete(target);
-      }
-    }
     const event =
       d.event === 'needs_you'
         ? 'needs_you'
@@ -1759,10 +1747,12 @@ export class KernelListen {
           : d.event === 'finished'
             ? 'finished'
             : 'turn';
-    const summary = waitNoticeLine({ event: d.event, block: d.block }, 200);
+    // Session items carry the id separately so a long link request id cannot crowd out the answer.
+    const { requestId, ...block } = d.block;
+    const summary = waitNoticeLine({ event: d.event, block }, 200);
     // An ask that came from another deployment (RF-25): its answer goes back through the link (tried again while no
     // relay is set: after a restart, until the module that links deployments is up).
-    const far = this.d.knownTarget(target) ? undefined : splitFarAddress(target);
+    const far = (w.ask ? w.ask.far : !this.d.knownTarget(target)) ? splitFarAddress(target) : undefined;
     if (far) {
       this.sendAnswerFar(w, d, far, event, summary);
       return;
@@ -1776,9 +1766,18 @@ export class KernelListen {
       child: w.child.sessionKey,
       event,
       summary,
-      clientId: `wait:${w.id}:${d.eventId}`,
+      requestId,
+      clientId: `wait:${w.id}:${w.ask ? askKey(d.eventId) : d.eventId}`,
+      ...(w.ask ? { ask: { itemId: `li_${askKey('answer', w.id, d.eventId)}` } } : {}),
       skipRateCheck: true,
     });
+    if (w.ask) {
+      if (!res.ok && res.code === 'queue_full') {
+        this.retryAfter(2_000, () => this.onSessionWait(w, d));
+        return;
+      }
+      this.d.waits.dispatcher.registry.ackAskDelivery(w.id, d.eventId);
+    }
     try {
       this.d.onSessionWaitDelivered?.(
         w,

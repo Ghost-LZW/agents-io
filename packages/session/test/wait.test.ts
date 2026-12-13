@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Body, ReplyRoute, Wait } from '@agents-io/protocol';
 import { Hub, SqliteSessionLog, WaitDispatcher, WaitRegistry, waitNoticeLine, type ChildEnd, type WaitChannel, type WaitRate } from '../src/index.js';
-import { draft } from './helpers.js';
+import { draft, input } from './helpers.js';
 
 /*
  * Waits (docs/design/waited-on, increment 1): a person waiter's feed, derived from the child's
@@ -38,7 +38,7 @@ function world(o: { path?: string; ended?: (k: string) => ChildEnd | undefined; 
     add({ t: 'turn.completed', turnId: id, status }, { turnId: id }, key);
   };
   const person = (id: string, w: Partial<Omit<Wait, 'child'>> & { child: string }) =>
-    waits.register({ id, child: { sessionKey: w.child }, waiter: { person: 'me' }, events: w.events ?? ['needs_you', 'turn', 'finished'], until: w.until ?? 'turn', answerBy: 'person', madeBy: 'cli' });
+    waits.register({ id, child: { sessionKey: w.child }, waiter: { person: 'me' }, events: w.events ?? ['needs_you', 'turn', 'finished'], until: w.until ?? 'turn', answerBy: 'person', madeBy: 'cli', ...(w.ask ? { ask: w.ask } : {}) });
   const feed = (q: Parameters<WaitRegistry['notices']>[1] = { all: true }) => registry.notices('me', q);
   return { log, hub, registry, waits, add, turn, person, feed };
 }
@@ -336,6 +336,137 @@ const question = (requestId: string, human: boolean | string[] = true): Body => 
   allowAlways: false,
   defaultDeny: false,
   resolver: human ? { kind: 'human', principals: human === true ? ['me'] : human, routes: [] } : { kind: 'auto', decision: { kind: 'deny', message: 'no' } },
+});
+
+describe('input-scoped wait associations', () => {
+  const itemId = 'li_question';
+  const requestId = 'ask_example';
+  const inputId = `wake:${itemId}`;
+  const bound = { child: 's', until: { inputId }, ask: { itemId, requestId } };
+  const admit = (w: ReturnType<typeof world>) => {
+    const wake = input('question', { id: inputId });
+    w.add({ t: 'input.admitted', inputId, disposition: 'queued', input: {
+      ...wake, origin: { ...wake.origin, kind: 'system', adapter: 'listen' }, waitForTurn: true, channelContext: { askItem: itemId },
+    } });
+  };
+
+  it('keeps the queued admission behind the cursor across an unrelated completion and restart #WN-2 #RF-16', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aio-wait-'));
+    dirs.push(dir);
+    const path = join(dir, 'log.sqlite');
+    const first = world({ path });
+    first.add({ t: 'turn.started', turnId: 'old', inputIds: ['other'], replyRoute: null });
+    first.person('wt_ask', bound);
+    admit(first);
+    first.add({ t: 'text.snapshot', final: true, text: 'previous answer' }, { turnId: 'old', audience: 'answer' });
+    first.add({ t: 'turn.completed', turnId: 'old', status: 'completed' });
+    first.waits.pumpChild('s');
+    expect(first.feed()).toEqual([]);
+    first.log.close();
+
+    const next = world({ path });
+    next.add({ t: 'turn.started', turnId: 'bound', inputIds: [inputId], replyRoute: null });
+    next.add({ t: 'input.consumed', turnId: 'bound', inputIds: [inputId] });
+    next.add({ t: 'text.snapshot', final: true, text: 'related answer' }, { turnId: 'bound', audience: 'answer' });
+    next.add({ t: 'turn.completed', turnId: 'bound', status: 'completed' });
+    next.waits.start();
+    const rows = next.feed();
+    expect(rows).toMatchObject([{ final: true, block: { requestId, lastText: 'related answer', turnId: 'bound' } }]);
+    expect(waitNoticeLine(rows[0]!)).toContain(requestId);
+    next.waits.stop();
+    next.log.close();
+  });
+
+  it('ignores unrelated and untagged attention, text and status even when closure is in the same slice #WN-2', () => {
+    const w = world({ ended: () => ({ status: 'failed', exitCode: 2, error: { code: 'unrelated' } }) });
+    w.person('wt_input', { child: 's', until: { inputId: 'wanted' } });
+    w.person('wt_ask', bound);
+    w.add({ t: 'turn.started', turnId: 'old', inputIds: ['other'], replyRoute: null });
+    w.add({ t: 'text.snapshot', text: 'unrelated answer', final: true }, { turnId: 'old', audience: 'answer' });
+    w.add({ t: 'notice', code: 'executor_away', message: 'unrelated status' }, { turnId: 'old' });
+    for (const tag of [{ turnId: 'old' }, {}]) {
+      w.add(question('unrelated request'), tag);
+      w.add({ t: 'session.state', state: 'stalled' }, tag);
+    }
+    w.waits.pumpChild('s');
+    expect(w.feed()).toEqual([]);
+    w.add({ t: 'turn.completed', turnId: 'old', status: 'failed', error: { code: 'unrelated', retryable: false } });
+    w.add({ t: 'notice', code: 'session_ended', message: 'unrelated reason' });
+    w.waits.pumpChild('s');
+    const rows = w.feed().map((n) => n.block);
+    expect(rows).toHaveLength(2);
+    expect(rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ event: 'agent.finished', status: 'ended' }),
+      expect.objectContaining({ event: 'turn.completed', status: 'failed', requestId, error: { code: 'ask_closed' } }),
+    ]));
+    expect(JSON.stringify(rows)).not.toMatch(/unrelated|lastText|exitCode/);
+    w.log.close();
+  });
+
+  it('keeps attention and answer context within the exact input, including retries after unconsumed turns #WN-2 #RF-16', () => {
+    const w = world();
+    w.person('wt_ask', bound);
+    w.turn('spoof', 'unrelated spoof', 's', [inputId]);
+    admit(w);
+    w.turn('old', 'unrelated answer', 's', ['another']);
+    w.turn('unconsumed', 'unrelated retry', 's', [inputId]);
+    w.waits.pumpChild('s');
+    expect(w.feed()).toEqual([]);
+    admit(w);
+    w.add({ t: 'turn.started', turnId: 'retry', inputIds: [inputId], replyRoute: null });
+    w.add({ t: 'turn.completed', turnId: 'retry', status: 'not_started' });
+    w.add({ t: 'turn.started', turnId: 'right', inputIds: [inputId], replyRoute: null });
+    w.add({ t: 'input.consumed', turnId: 'right', inputIds: [inputId] });
+    w.add({ t: 'notice', code: 'executor_away', message: 'unrelated notice' }, { turnId: 'old' });
+    w.add({ t: 'text.snapshot', text: 'unrelated late answer', final: true }, { turnId: 'old', audience: 'answer' });
+    w.add(question('followup'), { turnId: 'right' });
+    w.add({ t: 'session.state', state: 'stalled' }, { turnId: 'right' });
+    w.waits.pumpChild('s');
+    expect(w.feed()).toMatchObject([
+      { event: 'needs_you', block: { requestId, request: { requestId: 'followup' } } },
+      { event: 'needs_you', block: { requestId, state: 'stalled' } },
+    ]);
+    w.add({ t: 'text.snapshot', text: 'correct', final: true }, { turnId: 'right', audience: 'answer' });
+    w.add({ t: 'turn.completed', turnId: 'right', status: 'completed' });
+    w.waits.pumpChild('s');
+    expect(w.feed()).toHaveLength(3);
+    expect(w.feed()[2]).toMatchObject({ final: true, block: { requestId, turnId: 'right', lastText: 'correct' } });
+    expect(JSON.stringify(w.feed())).not.toContain('unrelated');
+    w.log.close();
+  });
+
+  it('discards mixed turn output and only accepts a specific explicit reply #RF-16 #WN-2', () => {
+    const w = world();
+    w.person('wt_ask', bound);
+    admit(w);
+    w.add({ t: 'turn.started', turnId: 'mixed', inputIds: [inputId], replyRoute: null });
+    w.add({ t: 'input.consumed', turnId: 'mixed', inputIds: [inputId] });
+    w.add({ t: 'input.consumed', turnId: 'mixed', inputIds: ['someone-else'] });
+    w.add(question('mixed-request'), { turnId: 'mixed' });
+    w.add({ t: 'text.snapshot', text: 'mixed answer', final: true }, { turnId: 'mixed', audience: 'answer' });
+    w.add({ t: 'turn.completed', turnId: 'mixed', status: 'completed' });
+    w.turn('other', 'unrelated');
+    w.waits.pumpChild('s');
+    expect(w.feed()).toEqual([]);
+    expect(w.waits.answerAsk('wt_ask', 'other', 'wrong', 'r1')).toBe(false);
+    expect(w.waits.answerAsk('wt_ask', 's', 'separate', 'r2')).toBe(true);
+    expect(w.feed()).toMatchObject([{ block: { lastText: 'separate', requestId } }]);
+    w.log.close();
+  });
+
+  it.each(['input.cancelled', 'input.rejected'] as const)('only closes the specific admitted input on %s, omitting raw reasons #WN-2 #RF-16', (t) => {
+    const w = world();
+    w.person('wt_ask', bound);
+    admit(w);
+    w.add({ t, inputIds: ['someone-else'], reason: 'unrelated' });
+    w.waits.pumpChild('s');
+    expect(w.feed()).toEqual([]);
+    w.add({ t, inputIds: [inputId], reason: 'private runtime message' });
+    w.waits.pumpChild('s');
+    expect(w.feed()).toMatchObject([{ final: true, block: { requestId, status: 'failed', error: { code: t.split('.')[1] } } }]);
+    expect(JSON.stringify(w.feed())).not.toContain('private');
+    w.log.close();
+  });
 });
 
 describe('wait dispatcher: needs_you (increment 2)', () => {

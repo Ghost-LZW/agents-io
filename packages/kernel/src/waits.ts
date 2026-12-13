@@ -104,6 +104,9 @@ export function agentSessionOf(o: Origin): string | undefined {
   return sessionKey ? sessionKey : undefined;
 }
 
+/** The listen item is unique across holders and retries, including different senders using the same clientId. */
+export const askWaitId = (itemId: string) => `wt_ask_${itemId}`;
+
 export class KernelWaits {
   readonly dispatcher: WaitDispatcher;
 
@@ -294,7 +297,13 @@ export class KernelWaits {
 
   /** The routes the active person waits on `child` are told on (a lane's `routeOf` finds a request's card route among them). */
   routesOf(child: string): ReplyRoute[] {
-    return this.dispatcher.list({ child, state: 'active' }).flatMap((w) => this.routeOf(w) ?? []);
+    return this.dispatcher.list({ child, state: 'active' }).flatMap((w) => {
+      if (typeof w.until === 'object') {
+        const ids = this.d.hub.snapshot(child).turn?.inputIds;
+        if (!ids?.includes(w.until.inputId) || (w.ask && ids.length !== 1)) return [];
+      }
+      return this.routeOf(w) ?? [];
+    });
   }
 
   /**
@@ -305,7 +314,14 @@ export class KernelWaits {
    */
   resolveStep(req: BodyOf<'request.opened'>, ctx: TurnContext, r: Resolver): Resolver {
     if (req.kind !== 'question' || r.kind !== 'auto' || r.decision.kind !== 'deny') return r;
-    const waits = this.dispatcher.list({ child: ctx.sessionKey, state: 'active' }).filter((w) => 'person' in w.waiter && w.answerBy === 'person');
+    const waits = this.dispatcher.list({ child: ctx.sessionKey, state: 'active' }).filter((w) => {
+      if (!('person' in w.waiter) || w.answerBy !== 'person') return false;
+      const until = w.until;
+      if (typeof until === 'string') return true;
+      const input = ctx.inputs.find((i) => i.inputId === until.inputId);
+      return !!input && (!w.ask || (ctx.inputs.length === 1 && input.origin.kind === 'system' && input.origin.adapter === 'listen'
+        && input.channelContext.askItem === w.ask.itemId && input.waitForTurn === true));
+    });
     if (!waits.length) return r;
     const principals = new Set<string>();
     const routes = new Set<string>();
@@ -408,6 +424,45 @@ export class KernelWaits {
   }
 
   /**
+   * KernelListen already checked access to the addressed session. Register synchronously inside the
+   * listen item's savepoint. An ask never kicks a running turn or resolves a short key as a task run.
+   */
+  registerAsk(origin: Origin, child: string, waiter: Waiter, ask: NonNullable<Wait['ask']>) {
+    // A trusted inbound call already identifies the remote waiter, even before a return relay is installed.
+    const refused = ask.far ? this.refuseWaiter(origin, waiter) : this.checkWaiter(origin, child, waiter);
+    if (refused) return refused;
+    if (clientKeyIdOfOrigin(origin) !== undefined && 'person' in waiter && waiter.route === undefined) {
+      waiter = { ...waiter, route: 'none' };
+    }
+    return this.dispatcher.register({
+      id: askWaitId(ask.itemId),
+      child: { sessionKey: child },
+      waiter,
+      events: [...WAIT_EVENTS],
+      until: { inputId: `wake:${ask.itemId}` },
+      ask,
+      answerBy: 'person',
+      madeBy: madeBy(origin),
+      cursor: this.d.hub.log.head(child),
+    });
+  }
+
+  private checkWaiter(origin: Origin, child: string, waiter: Waiter) {
+    const refused = this.refuseWaiter(origin, waiter);
+    if (refused) return refused;
+    if ('session' in waiter) {
+      if (waiter.session === child) {
+        return { ok: false, code: 'bad_request', message: `a session cannot wait on itself (${child})` } as const;
+      }
+      const exists = !this.d.sessionExists || this.d.sessionExists(waiter.session);
+      if (!exists && !this.d.knownSessionWaiter?.(waiter.session, agentSessionOf(origin))) {
+        return { ok: false, code: 'not_found', message: `no waiter session ${waiter.session}` } as const;
+      }
+    }
+    return undefined;
+  }
+
+  /**
    * `wait.add`. Someone who is neither an owner nor a host waits only on a session they may operate
    * (`Policy.control`): a person waiter is asked the child's questions (WN-6).
    */
@@ -438,19 +493,10 @@ export class KernelWaits {
         waiter = { person: me, route: 'none' };
       }
     }
-    const refused = this.refuseWaiter(origin, waiter);
+    const refused = this.checkWaiter(origin, child, waiter);
     if (refused) return refused;
     if (clientId !== undefined && 'person' in waiter && waiter.route === undefined) {
       waiter = { ...waiter, route: 'none' };
-    }
-    if ('session' in waiter) {
-      if (waiter.session === child) {
-        return fail('bad_request', `a session cannot wait on itself (${child})`);
-      }
-      const exists = !this.d.sessionExists || this.d.sessionExists(waiter.session);
-      if (!exists && !this.d.knownSessionWaiter?.(waiter.session, self)) {
-        return fail('not_found', `no waiter session ${waiter.session}`);
-      }
     }
     if (self !== undefined) {
       const knownChild = (this.d.sessionExists?.(child) ?? false) || this.d.hub.log.head(child) > 0;
@@ -524,7 +570,7 @@ export class KernelWaits {
       ...(child !== undefined ? { child } : {}),
       ...(self !== undefined ? { waiter: self } : f.waiter !== undefined ? { waiter: f.waiter } : {}),
     });
-    if (self !== undefined) return ok(all.filter((w) => 'session' in w.waiter && w.waiter.session === self));
+    if (self !== undefined) return ok(all.filter((w) => !w.ask?.far && 'session' in w.waiter && w.waiter.session === self));
     return ok(isHost(origin) || isOwner(origin) ? all : all.filter((w) => this.mayManage(origin, w)));
   }
 
@@ -595,7 +641,7 @@ export class KernelWaits {
    * Who may be named a waiter: any person or session for an owner or a host; oneself (feed only)
    * for anyone else. Session waiters deliver through `onSessionWait` (e.g. `KernelListen`).
    */
-  private refuseWaiter(origin: Origin, waiter: Waiter): { ok: false; code: string; message: string } | undefined {
+  private refuseWaiter(origin: Origin, waiter: Waiter): { ok: false; code: 'forbidden'; message: string } | undefined {
     const self = agentSessionOf(origin);
     if (self !== undefined) {
       if ('session' in waiter && waiter.session === self) return undefined;

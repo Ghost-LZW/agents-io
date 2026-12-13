@@ -562,6 +562,41 @@ describe('Wake, listen, timers, tell, ask, and pane consent (RF-16, RF-17, WN-9)
     expect(typedLines).toHaveLength(4);
   });
 
+  it('a pane pointer needs a read before an explicit answer, which goes to the named waiter even when from differs #RF-16 #RF-17', async () => {
+    const target = 'observe:example';
+    const typed: string[] = [];
+    const w = await startWorld({ reachListen: {
+      targetInfo: (key) => key === target
+        ? { observed: true, projected: true, pane: { mux: 'herdr', server: 'default', id: 'pane-example' }, machine: 'local' }
+        : { observed: false },
+      deliverPaneLine: async (_target, line, _items, mark) => {
+        typed.push(line);
+        mark?.();
+        return 'delivered';
+      },
+    } });
+    const owner = await w.connect();
+    for (const sessionKey of ['s:sender', 's:receiver']) {
+      await owner.createSession({ sessionKey });
+      await owner.listenHold({ target: sessionKey, hold: true });
+    }
+    await owner.listenAdd({ target, channel: { via: 'line' }, kinds: ['ask'] });
+    const ask = await owner.ask({ target, line: 'Ready?', from: 's:sender', waiter: { session: 's:receiver' } });
+    expect(typed).toEqual([expect.stringContaining(`aio listen --once --item ${ask.itemId}`)]);
+    const replyTo = `reply:${ask.itemId}`;
+    expect(await w.gw.listen.tell(sessionAgentOrigin(target), { target: replyTo, line: 'early' })).toMatchObject({ ok: false });
+    const read = await runCli(['listen', '--socket', w.socketPath, '--once', '--target', target, '--item', ask.itemId!]);
+    expect(read.code).toBe(0);
+    expect(read.out).toContain(ask.requestId);
+    expect(read.out).toContain(`aio tell ${replyTo} "<answer>"`);
+    const answer = await runCli(['tell', '--socket', w.socketPath, replyTo, 'ready']);
+    expect(answer.code).toBe(0);
+    expect((await owner.listenNext({ target: 's:sender', once: true })).items).toEqual([]);
+    expect((await owner.listenNext({ target: 's:receiver', once: true })).items).toMatchObject([
+      { requestId: ask.requestId, kind: 'session', child: target, summary: expect.stringContaining('ready') },
+    ]);
+  });
+
   it('a tell typed into a hand-opened terminal names the command that returns its body, and that command does (by id, or every typed item not yet read) #RF-17', async () => {
     const typedLines: string[] = [];
     const pane = { mux: 'herdr' as const, server: 'default', id: 'p-hand' };

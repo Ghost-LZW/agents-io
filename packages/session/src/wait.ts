@@ -118,6 +118,10 @@ export class WaitRegistry {
         wait_id TEXT NOT NULL, event_id TEXT NOT NULL, at INTEGER NOT NULL,
         PRIMARY KEY (wait_id, event_id)
       ) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS wait_ask_delivery (
+        wait_id TEXT NOT NULL, event_id TEXT NOT NULL, delivery TEXT NOT NULL,
+        PRIMARY KEY (wait_id, event_id)
+      );
       CREATE TABLE IF NOT EXISTS wait_notices (
         seq INTEGER PRIMARY KEY AUTOINCREMENT, principal TEXT NOT NULL, at INTEGER NOT NULL,
         wait_id TEXT, source TEXT NOT NULL DEFAULT 'wait', event_id TEXT NOT NULL, child TEXT NOT NULL, event TEXT NOT NULL,
@@ -137,7 +141,7 @@ export class WaitRegistry {
     const p = (sql: string) => this.db.prepare(sql);
     const cols = 'seq, at, wait_id, source, event_id, event, child, final, block, read_at';
     this.q = {
-      put: p('INSERT INTO waits (id, child, json) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET json = excluded.json'),
+      put: p('INSERT INTO waits (id, child, json) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET child = excluded.child, json = excluded.json'),
       del: p('DELETE FROM waits WHERE id = ?'),
       all: p('SELECT id, json FROM waits'),
       claim: p('INSERT OR IGNORE INTO wait_delivered (wait_id, event_id, at) VALUES (?, ?, ?)'),
@@ -321,6 +325,7 @@ export class WaitRegistry {
     this.tx(() => {
       this.q.del.run(id);
       this.q.delClaims.run(id);
+      this.db.prepare('DELETE FROM wait_ask_delivery WHERE wait_id = ?').run(id);
     });
     this.waits.delete(id);
     return true;
@@ -360,11 +365,31 @@ export class WaitRegistry {
     let tell = false;
     this.tx(() => {
       const fresh = Number(this.q.claim.run(w.id, d.eventId, now).changes) > 0;
-      if (fresh && d.tell) tell = true;
+      if (fresh && d.tell) {
+        tell = true;
+        // A crash after the claim but before local enqueue or link acknowledgement must not eat the answer.
+        if (w.ask) this.db.prepare('INSERT INTO wait_ask_delivery VALUES (?, ?, ?)').run(w.id, d.eventId, JSON.stringify(d));
+      }
       this.q.put.run(w.id, w.child.sessionKey, JSON.stringify(next));
     });
     this.waits.set(w.id, structuredClone(next));
     return tell;
+  }
+
+  pendingAskDeliveries(): { wait: Wait; delivery: WaitDelivery }[] {
+    const rows = this.db.prepare('SELECT wait_id, delivery FROM wait_ask_delivery ORDER BY rowid').all();
+    return rows.flatMap((r) => {
+      const wait = this.get(String(r.wait_id));
+      return wait?.ask ? [{ wait, delivery: JSON.parse(String(r.delivery)) as WaitDelivery }] : [];
+    });
+  }
+
+  ackAskDelivery(id: string, eventId: string): void {
+    this.db.prepare('DELETE FROM wait_ask_delivery WHERE wait_id = ? AND event_id = ?').run(id, eventId);
+  }
+
+  claimed(id: string, eventId: string): boolean {
+    return this.db.prepare('SELECT 1 FROM wait_delivered WHERE wait_id = ? AND event_id = ?').get(id, eventId) !== undefined;
   }
 
   /**
@@ -515,7 +540,8 @@ export class WaitRegistry {
    * end), their claims, and feed rows read before it. An unread row is never pruned.
    */
   prune(before: number): string[] {
-    const gone = [...this.waits.values()].filter((w) => w.state === 'done' && (w.endedAt ?? 0) < before && this.q.unreadOf.get(w.id) === undefined).map((w) => w.id);
+    const pending = new Set(this.db.prepare('SELECT DISTINCT wait_id FROM wait_ask_delivery').all().map((r) => r.wait_id));
+    const gone = [...this.waits.values()].filter((w) => w.state === 'done' && (w.endedAt ?? 0) < before && !pending.has(w.id) && this.q.unreadOf.get(w.id) === undefined).map((w) => w.id);
     this.tx(() => {
       for (const id of gone) {
         this.q.del.run(id);
@@ -625,6 +651,7 @@ export class WaitDispatcher {
   private readonly feedWaiters = new Map<string, Set<() => void>>();
   private unlisten: (() => void) | undefined;
   private pruneTimer: ReturnType<typeof setInterval> | undefined;
+  private readonly deadlines = new Map<string, ReturnType<typeof setTimeout>>();
   private stopped = false;
 
   constructor(private readonly o: WaitDispatcherOptions) {
@@ -645,7 +672,10 @@ export class WaitDispatcher {
     this.prune();
     this.pruneTimer ??= setInterval(() => this.prune(), 3_600_000);
     this.pruneTimer.unref?.();
-    const children = new Set(this.registry.list({ state: 'active' }).map((w) => w.child.sessionKey));
+    for (const { wait, delivery } of this.registry.pendingAskDeliveries()) this.o.onSessionWait?.(wait, delivery);
+    const active = this.registry.list({ state: 'active' });
+    for (const w of active) this.armDeadline(w);
+    const children = new Set(active.map((w) => w.child.sessionKey));
     for (const child of children) {
       this.settle(child);
       this.pumpChild(child);
@@ -658,6 +688,8 @@ export class WaitDispatcher {
     this.unlisten = undefined;
     if (this.pruneTimer) clearInterval(this.pruneTimer);
     this.pruneTimer = undefined;
+    for (const t of this.deadlines.values()) clearTimeout(t);
+    this.deadlines.clear();
     for (const set of this.feedWaiters.values()) for (const wake of [...set]) wake();
   }
 
@@ -677,6 +709,7 @@ export class WaitDispatcher {
     }
     const cursor = w.cursor ?? (isRunKey(w.child.sessionKey) ? 0 : this.o.log.head(w.child.sessionKey));
     const r = this.registry.add({ ...w, cursor, state: 'active', createdAt: this.now() });
+    this.armDeadline(r.wait);
     return { ok: true, ...r };
   }
 
@@ -690,6 +723,7 @@ export class WaitDispatcher {
 
   /** Forget a wait whose child never started (a run whose lane did not open). */
   delete(id: string): boolean {
+    this.clearDeadline(id);
     return this.registry.delete(id);
   }
 
@@ -698,6 +732,7 @@ export class WaitDispatcher {
     const w = this.registry.get(id);
     if (!w) return undefined;
     if (w.state !== 'active') return w;
+    this.clearDeadline(id);
     const next: Wait = { ...w, state: 'stopped', endedAt: this.now() };
     this.registry.update(next);
     return next;
@@ -717,6 +752,7 @@ export class WaitDispatcher {
       }
       const { endedAt: _e, ...rest } = w;
       this.registry.update({ ...rest, state: 'active' });
+      this.armDeadline(w);
       this.pumpChild(w.child.sessionKey);
     }
     return { ok: true, wait: this.registry.get(id)! };
@@ -825,6 +861,79 @@ export class WaitDispatcher {
     }
   }
 
+  private clearDeadline(id: string): void {
+    clearTimeout(this.deadlines.get(id));
+    this.deadlines.delete(id);
+  }
+
+  private armDeadline(w: Wait): void {
+    if (w.ask?.expiresAt === undefined || this.stopped) return;
+    this.clearDeadline(w.id);
+    const timer = setTimeout(() => {
+      this.deadlines.delete(w.id);
+      // Resolve the current child again. The question might have moved with a role.
+      const current = this.registry.get(w.id);
+      if (current?.state === 'active') this.pumpChild(current.child.sessionKey);
+    }, Math.max(0, w.ask.expiresAt - this.now()));
+    timer.unref?.();
+    this.deadlines.set(w.id, timer);
+  }
+
+  /** A pulled question can be answered by its recipient without assigning any of its turns to the asker. */
+  answerAsk(id: string, child: string, text: string, eventId: string): boolean {
+    this.pumpChild(child);
+    const w = this.registry.get(id);
+    if (!w?.ask || w.child.sessionKey !== child) return false;
+    if (w.state !== 'active') return w.state === 'done' && this.registry.claimed(id, eventId);
+    this.finishAsk(w, { status: 'completed', lastText: this.cut(text) }, eventId);
+    return true;
+  }
+
+  /** An expiry or a close is about the question only. It never borrows the child's current status or output. */
+  private finishAsk(w: Wait, outcome: Pick<WaitNoticeBlock, 'status' | 'error' | 'lastText'>, eventId = `ask:${w.ask!.itemId}`): void {
+    this.deliver(w, {
+      eventId,
+      event: 'turn',
+      final: true,
+      block: { event: 'turn.completed', wait: w.id, child: w.child, ...outcome },
+    }, this.o.log.head(w.child.sessionKey));
+  }
+
+  /** All paths, including an explicit answer, use the same durable claim and notification. */
+  private deliver(w: Wait, d: Omit<WaitDelivery, 'tell'>, cursor: number): Wait {
+    const delivery: WaitDelivery = { ...d, tell: d.final || w.events.includes(d.event) };
+    if (w.ask) delivery.block.requestId = w.ask.requestId;
+    if (d.final) this.clearDeadline(w.id);
+    if ('person' in w.waiter) {
+      const person = this.registry.canonicalPerson(w.waiter.person);
+      const seq = this.registry.deliver(w, delivery, cursor);
+      w = this.registry.get(w.id)!;
+      if (seq !== undefined) {
+        this.wakeFeed(person);
+        this.notifyFeed(person, seq);
+        this.onTold(w, delivery);
+      }
+    } else {
+      const told = this.registry.deliverSession(w, delivery, cursor);
+      w = this.registry.get(w.id)!;
+      if (told) {
+        try {
+          this.o.onSessionWait?.(w, delivery);
+        } catch (err) {
+          this.o.onError?.(err, w.id);
+        }
+      }
+    }
+    if (d.final) {
+      try {
+        this.o.onWaitDone?.(w, delivery);
+      } catch (err) {
+        this.o.onError?.(err, w.id);
+      }
+    }
+    return w;
+  }
+
   /**
    * Derive this wait's events from its child's log after its cursor and tell them. The cursor
    * moves only with a notice that ends a turn or the wait, or to a `turn.completed` (never into a
@@ -840,6 +949,11 @@ export class WaitDispatcher {
     let cursor = Math.max(w.cursor, floor);
     const inputId = typeof w.until === 'object' ? w.until.inputId : undefined;
     let inputTurn: string | undefined;
+    // A caller may choose an input id. For an ask also require the kernel's own durable admission,
+    // and keep that evidence behind the cursor while the input waits for a turn or a retry.
+    let admitted: number | undefined;
+    let consumed = false;
+    let mixed = false;
     let lastAnswer: string | undefined;
     let lastNotice: string | undefined;
     const texts = new Map<string, string>();
@@ -867,67 +981,63 @@ export class WaitDispatcher {
     };
     /** `advance`: the cursor moves to `seq` (a turn's end, the wait's end); else it stays and the claim dedupes. */
     const tell = (d: Omit<WaitDelivery, 'tell'>, seq: number, advance = true): boolean => {
-      const delivery: WaitDelivery = { ...d, tell: d.final || w.events.includes(d.event) };
-      if (isPerson) {
-        const told = this.registry.deliver(w, delivery, advance ? seq : w.cursor);
-        w = this.registry.get(w.id)!;
-        if (advance) cursor = seq;
-        if (told !== undefined) {
-          const person = this.registry.canonicalPerson((w.waiter as { person: string }).person);
-          this.wakeFeed(person);
-          this.notifyFeed(person, told);
-          this.onTold(w, d);
-        }
-      } else {
-        const told = this.registry.deliverSession(w, delivery, advance ? seq : w.cursor);
-        w = this.registry.get(w.id)!;
-        if (advance) cursor = seq;
-        if (told) {
-          try {
-            this.o.onSessionWait?.(w, delivery);
-          } catch (err) {
-            this.o.onError?.(err, w.id);
-          }
-        }
-      }
-      if (d.final) {
-        try {
-          this.o.onWaitDone?.(w, delivery);
-        } catch (err) {
-          this.o.onError?.(err, w.id);
-        }
-      }
+      w = this.deliver(w, d, advance ? seq : w.cursor);
+      if (advance) cursor = seq;
       return d.final;
     };
-    const covers = (turnId: string) => w.until === 'end' || w.until === 'turn' || (inputId !== undefined && inputTurn === turnId);
+    const covers = (turnId: string | undefined) => inputId === undefined || (!mixed && inputTurn !== undefined && inputTurn === turnId);
+    const deadline = w.ask?.expiresAt;
     for (let i = 0; i < events.length; i++) {
       const e = events[i]!;
+      if (deadline !== undefined && e.ts > deadline) break;
       const b = e.body;
       switch (b.t) {
+        case 'input.admitted':
+          if (w.ask && inputTurn !== undefined && b.disposition === 'steer' && e.turnId === inputTurn) mixed = true;
+          if (w.ask && b.inputId === inputId && b.input?.origin.kind === 'system' && b.input.origin.adapter === 'listen'
+              && b.input.channelContext.askItem === w.ask.itemId && b.input.waitForTurn && b.disposition !== 'steer') {
+            admitted = e.seq;
+          }
+          break;
         case 'text.snapshot':
-          if (b.final && e.audience === 'answer') {
+          if (b.final && e.audience === 'answer' && covers(e.turnId)) {
             lastAnswer = b.text;
             if (e.turnId !== undefined) texts.set(e.turnId, b.text);
           }
           break;
         case 'turn.started':
         case 'turn.adopted':
-          if (inputId !== undefined && b.inputIds.includes(inputId)) inputTurn = b.turnId;
-          if (isPerson && covers(b.turnId)) this.mirror(w, b.turnId);
-          break;
-        case 'input.consumed':
-          if (inputId !== undefined && b.inputIds.includes(inputId)) {
-            inputTurn = b.turnId;
-            if (isPerson) this.mirror(w, b.turnId);
+        case 'input.consumed': {
+          const takesInput = inputId !== undefined && b.inputIds.includes(inputId);
+          if (w.ask) {
+            if (admitted === undefined || (inputTurn !== undefined && inputTurn !== b.turnId)) break;
+            // Only a fresh turn can answer. A steer into an older turn or a second input in this
+            // one makes its output ambiguous. The recipient can still answer by item id.
+            if (b.t === 'input.consumed') {
+              if (inputTurn !== b.turnId) break;
+              if (takesInput) consumed = true;
+            } else if (!takesInput && inputTurn !== b.turnId) break;
+            if (b.inputIds.some((id) => id !== inputId)) mixed = true;
           }
+          if (takesInput && inputTurn !== b.turnId) {
+            inputTurn = b.turnId;
+            lastAnswer = lastNotice = undefined;
+          }
+          // An ask's final answer may still be invalidated by a later steer. Never mirror the live stream.
+          if (isPerson && !w.ask && (b.t !== 'input.consumed' || takesInput) && covers(b.turnId)) this.mirror(w, b.turnId);
           break;
+        }
         case 'notice':
           if (b.code !== 'session_ended') {
-            lastNotice = b.message;
+            if (covers(e.turnId)) lastNotice = b.message;
             break;
           }
           {
-            const end = this.o.ended?.(child);
+            if (w.ask) {
+              this.finishAsk(w, { status: 'failed', error: { code: 'ask_closed' } });
+              return;
+            }
+            const end = inputId === undefined || inputTurn !== undefined ? this.o.ended?.(child) : undefined;
             const block: WaitNoticeBlock = {
               event: 'agent.finished',
               wait: w.id,
@@ -941,7 +1051,7 @@ export class WaitDispatcher {
         case 'request.opened': {
           // The attention rule (attention.ts): a request a person is asked is `needs_you`.
           if (b.resolver?.kind !== 'human' || isClosedLater(i, b.requestId, e.turnId)) break;
-          if (!run && e.turnId !== undefined && !covers(e.turnId)) break;
+          if (!covers(e.turnId) || (w.ask && !consumed)) break;
           const block: WaitNoticeBlock = {
             event: 'agent.needs_you',
             wait: w.id,
@@ -966,7 +1076,7 @@ export class WaitDispatcher {
         }
         case 'session.state': {
           // A child whose harness reports it stalled, whatever its origin: `needs_you`, with no request.
-          if (b.state !== 'stalled') break;
+          if (b.state !== 'stalled' || !covers(e.turnId) || (w.ask && !consumed)) break;
           const block: WaitNoticeBlock = {
             event: 'agent.needs_you',
             wait: w.id,
@@ -981,23 +1091,29 @@ export class WaitDispatcher {
         }
         case 'input.rejected':
         case 'input.cancelled':
-          if (!run && inputId !== undefined && inputTurn === undefined && b.inputIds.includes(inputId)) {
+          if (inputId !== undefined && b.inputIds.includes(inputId) && (w.ask ? admitted !== undefined : inputTurn === undefined)) {
             const block: WaitNoticeBlock = {
               event: 'turn.completed',
               wait: w.id,
               child: childInfo(),
               status: 'failed',
-              error: { code: b.t === 'input.rejected' ? 'rejected' : 'cancelled', message: b.reason },
+              error: { code: b.t === 'input.rejected' ? 'rejected' : 'cancelled', ...(!w.ask ? { message: b.reason } : {}) },
             };
             if (tell({ eventId: `rejected:${child}:${inputId}`, event: 'turn', block, final: true }, e.seq)) return;
           }
           break;
         case 'turn.completed': {
-          if (run) break; // a run's one turn is its end: `finished`
+          if (run && !w.ask) break; // a run's one turn is its end: `finished`
           if (inputTurn !== undefined && inputTurn !== b.turnId) break;
-          if (b.status === 'not_started') {
-            // Never began (IN-10): nothing to tell; the input waits for a later turn.
-            if (inputTurn === b.turnId) inputTurn = undefined;
+          if (b.status === 'not_started' || (w.ask && (!consumed || mixed))) {
+            // Unconsumed inputs can be requeued (IN-10), even on 'completed'. A consumed but
+            // mixed turn has no attributable answer. Only an explicit reply can settle it.
+            if (inputTurn === b.turnId) {
+              if (consumed) admitted = undefined;
+              inputTurn = lastAnswer = lastNotice = undefined;
+              texts.delete(b.turnId);
+              mixed = consumed = false;
+            }
             safe = e.seq;
             break;
           }
@@ -1020,6 +1136,12 @@ export class WaitDispatcher {
         }
       }
     }
+    if (deadline !== undefined && this.now() >= deadline) {
+      this.finishAsk(w, { status: 'failed', error: { code: 'ask_timeout' } });
+      return;
+    }
+    if (deadline !== undefined && !this.deadlines.has(w.id)) this.armDeadline(w);
+    if (admitted !== undefined) safe = Math.min(safe, admitted - 1);
     if (!run && safe > cursor) this.registry.update({ ...w, cursor: safe });
     else if (w.cursor < cursor) this.registry.update({ ...w, cursor });
   }
@@ -1055,7 +1177,7 @@ export class WaitDispatcher {
     const route = ch.route(w);
     if (!route) return;
     const stalled = d.event === 'needs_you' && d.block.request === null;
-    if (!d.final && !stalled) return;
+    if (!d.final && !stalled && !w.ask) return;
     if (!d.final && !this.allowed(w, route)) return;
     this.line(w, route, { operationId: `wait:${w.id}:${d.eventId}`, text: waitNoticeLine({ event: d.event, block: d.block }) });
   }

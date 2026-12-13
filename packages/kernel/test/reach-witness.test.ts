@@ -706,7 +706,7 @@ describe('Host standing & witness validation (RF-19, RF-20)', () => {
       ),
     ).toMatchObject({ ok: true, value: { waitIds: [expect.any(String)] } });
 
-    // Complete turns on both hosted children -> unadoptedWaiter receives both `kind: 'session'` items!
+    // Only a session listener covers an arbitrary turn. The ask stays pending until delivered.
     const c1Before = gw.hub.log.read(hostedChild, 0).filter((e) => e.body.t === 'turn.completed').length;
     const c2Before = gw.hub.log.read(hostedChild2, 0).filter((e) => e.body.t === 'turn.completed').length;
     await seedInput(gw, hostedChild, 'run turn');
@@ -715,6 +715,9 @@ describe('Host standing & witness validation (RF-19, RF-20)', () => {
     await until(() => gw.hub.log.read(hostedChild2, 0).filter((e) => e.body.t === 'turn.completed').length > c2Before);
     gw.waits.dispatcher.pumpChild(hostedChild);
     gw.waits.dispatcher.pumpChild(hostedChild2);
+    expect(gw.listen.manager.pendingCount(unadoptedWaiter)).toBe(1);
+    expect(await gw.listen.add(ownerOrigin, { target: hostedChild, kinds: ['ask'], channel: { via: 'input' } })).toMatchObject({ ok: true });
+    await until(() => gw.listen.manager.pendingCount(unadoptedWaiter) === 2);
 
     const pulled = await until(async () => {
       const r = await gw.handleSessionRpc(
@@ -730,7 +733,7 @@ describe('Host standing & witness validation (RF-19, RF-20)', () => {
     expect(pulled.filter((i) => i.kind === 'session').map((i) => i.child).sort()).toEqual([hostedChild, hostedChild2]);
   });
 
-  it('delivers listener-only session.ask (without explicit waiter) to an unadopted session as kind: session, mentions session,answer on no_waiter, and cleans completed listenerAskWaits #RF-16 #RF-19', async () => {
+  it('delivers listener-only session.ask to an unadopted session and removes only outstanding listener waits #RF-16 #RF-19', async () => {
     const { gw } = await startWitnessWorld();
     const unadoptedAsker = `observe:${MACHINE_A}/nat-unadopted-listener-ask`;
     const hostedChild = 's:hosted-listener-child';
@@ -783,27 +786,25 @@ describe('Host standing & witness validation (RF-19, RF-20)', () => {
     expect(askPendingRes).toMatchObject({ ok: true, value: { delivery: 'queued', waitId: expect.any(String) } });
     const pendingWaitId = (askPendingRes as { ok: true; value: { waitId: string } }).value.waitId;
 
-    // Complete a turn on hostedChild -> reply arrives via listen.next as kind: 'session'
+    // A turn before the ask is admitted must leave the listener's wait active.
     const before = gw.hub.log.read(hostedChild, 0).filter((e) => e.body.t === 'turn.completed').length;
-    await seedInput(gw, hostedChild, 'answer listener ask');
+    await seedInput(gw, hostedChild, 'unrelated task');
     await until(() => gw.hub.log.read(hostedChild, 0).filter((e) => e.body.t === 'turn.completed').length > before);
     gw.waits.dispatcher.pumpChild(hostedChild);
-
-    const delivered = await until(async () => {
-      const r = await gw.handleSessionRpc(
-        { as: { session: unadoptedAsker, harness: 'codex' } },
-        'listen.next',
-        { once: true, waitMs: 0 },
-        { machineId: MACHINE_A },
-      );
-      if (!r.ok) return false;
-      const items = (r.value as { items: { kind: string; child?: string; event?: string }[] }).items;
-      return items.length >= 1 ? items : false;
-    });
-    expect(delivered).toEqual([expect.objectContaining({ kind: 'session', child: hostedChild, event: 'turn' })]);
+    expect(gw.waits.dispatcher.registry.get(completedWaitId)?.state).toBe('active');
+    expect(gw.listen.manager.pendingCount(unadoptedAsker)).toBe(0);
+    expect(await gw.listen.add(ownerOrigin, { target: hostedChild, kinds: ['ask'], channel: { via: 'input' } })).toMatchObject({ ok: true });
+    await until(() => gw.listen.manager.pendingCount(unadoptedAsker) === 1);
+    const delivered = await gw.handleSessionRpc(
+      { as: { session: unadoptedAsker, harness: 'codex' } },
+      'listen.next',
+      { once: true, waitMs: 0 },
+      { machineId: MACHINE_A },
+    );
+    expect(delivered).toMatchObject({ ok: true, value: { items: [{ kind: 'session', child: hostedChild, event: 'turn' }] } });
     expect(gw.waits.dispatcher.registry.get(completedWaitId)?.state).toBe('done');
 
-    // Stopping the listener drops only incomplete ask waits; completedWaitId was already pruned on d.final
+    // Stopping the listener drops only incomplete ask waits.
     const droppedIds: string[] = [];
     const origDrop = gw.waits.drop.bind(gw.waits);
     gw.waits.drop = (id: string) => {
@@ -838,13 +839,13 @@ describe('Host standing & witness validation (RF-19, RF-20)', () => {
       await gw.handleSessionRpc(
         { as: { session: unadoptedWaiter, harness: 'codex' } },
         'session.ask',
-        { target: hostedChild, line: 'fail safely' },
+        { target: hostedChild, line: 'FAIL_TURN' },
         { machineId: MACHINE_A },
       ),
     ).toMatchObject({ ok: true, value: { delivery: 'queued', waitId: expect.any(String) } });
 
     const before = gw.hub.log.read(hostedChild, 0).filter((e) => e.body.t === 'turn.completed').length;
-    await seedInput(gw, hostedChild, 'FAIL_TURN');
+    expect(await gw.listen.add(ownerOrigin, { target: hostedChild, kinds: ['ask'], channel: { via: 'input' } })).toMatchObject({ ok: true });
     await until(() => gw.hub.log.read(hostedChild, 0).filter((e) => e.body.t === 'turn.completed').length > before);
     gw.waits.dispatcher.pumpChild(hostedChild);
 

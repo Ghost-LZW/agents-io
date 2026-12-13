@@ -98,7 +98,7 @@ describe('a tell or an ask to <target>@<link> reaches another deployment (reach.
     await (await home.client()).createSession({ sessionKey: 's:expert' });
     const asker = await connectSession(company, 's:asker');
 
-    const asked = await asker.ask({ target: 's:expert@home', line: 'is the migration safe?', waiter: { session: 's:asker' } });
+    const asked = await asker.ask({ target: 's:expert@home', line: 'is the migration safe?', waiter: { session: 's:asker' }, timeoutMs: 30_000 });
     expect(asked).toMatchObject({ delivery: 'delivered', channel: 'input', requestId: expect.stringMatching(/^ask_/) });
     expect((asked as { waitId?: string }).waitId).toBeUndefined();
     await until(() => turnsDone(home, 's:expert') === 1);
@@ -107,7 +107,9 @@ describe('a tell or an ask to <target>@<link> reaches another deployment (reach.
     // The expert's turn is the answer: back through the link, a session event for the idle asker.
     await until(() => turnsDone(company, 's:asker') === 1);
     expect(wakes(company, 's:asker')[0]!.text).toMatch(/NOTICE \(session, expect=none\)\] from=s:expert@home/);
-    expect(sent.find((s) => s.call.kind === 'answer')).toMatchObject({ from: 'home', link: 'company', call: { target: 's:asker', from: 's:expert', event: 'turn' } });
+    expect(wakes(company, 's:asker')[0]!.text).toContain(asked.requestId);
+    expect(sent.find((s) => s.call.kind === 'ask')?.call).toMatchObject({ requestId: asked.requestId, timeoutMs: 30_000 });
+    expect(sent.find((s) => s.call.kind === 'answer')).toMatchObject({ from: 'home', link: 'company', call: { target: 's:asker', from: 's:expert', event: 'turn', requestId: asked.requestId } });
   });
 
   it('the loop guard holds across: hops past the limit are refused on either side; the pair window counts the far address #RF-25', async () => {

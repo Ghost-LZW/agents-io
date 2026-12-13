@@ -139,7 +139,9 @@ export const ListenItem = Type.Object({
   body: Type.Optional(Type.String({ maxLength: LISTEN_LIMITS.ruleBodyMaxChars })),
   child: Type.Optional(Type.String({ maxLength: 512 })),
   event: Type.Optional(Type.String({ maxLength: 64 })),
-  requestId: Type.Optional(Type.String({ maxLength: 128 })),
+  requestId: Type.Optional(Type.String({ maxLength: 300 })),
+  /** A pulled question's exact session.tell target for an explicit answer. */
+  replyTo: Type.Optional(Type.String()),
   timerId: Type.Optional(Type.String({ maxLength: 128 })),
   clientId: Type.Optional(Type.String({ maxLength: 256 })),
   hop: Type.Integer({ minimum: 0 }),

@@ -119,7 +119,10 @@
             "type": "string"
           },
           "requestId": {
-            "maxLength": 128,
+            "maxLength": 300,
+            "type": "string"
+          },
+          "replyTo": {
             "type": "string"
           },
           "timerId": {
