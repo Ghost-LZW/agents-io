@@ -200,6 +200,75 @@ describe('remote background Workflow #HX-4', () => {
     expect(await drain()).toEqual([]);
   });
 
+  it('accepts only an exact receipt after a newer turn, without reopening it or copying any result', async () => {
+    const { opened, launch, ended, next, terminal } = transcript();
+    const { send, drain, reconnect } = await proxy();
+    send(opened);
+    send(launch);
+    send(ended);
+    send(next);
+    await drain();
+    reconnect();
+    send(terminal, { task: { launchX: 2, endX: 4 } });
+    send(terminal, { task: { launchX: 1, endX: 3 } });
+    send(terminal, { task: { launchX: 2, endX: 3 }, gen: 2 });
+    expect(await drain()).toEqual([]);
+    const task = { launchX: 2, endX: 3 };
+    const src = send(terminal, { task });
+    send(terminal, { task });
+    const output = await drain();
+    expect(output).toMatchObject([{ src, itemId, body: { item: { detail: { ...detail, run: 'completed' } } } }]);
+    expect(output[0]).not.toHaveProperty('turnId');
+    expect(JSON.stringify(output)).not.toContain('private');
+  });
+
+  it.each(['reuse', 'replacement', 'mismatch', 'end', 'rebind'])('rejects an otherwise valid task receipt after %s', async mode => {
+    const { opened, launch, ended, next, terminal } = transcript();
+    const { send, drain, replace, log, host, bid } = await proxy();
+    send(opened);
+    send(launch);
+    send(ended);
+    send(next);
+    await drain();
+    if (mode === 'reuse') send({ ...launch, turnId: next.turnId });
+    if (mode === 'replacement') replace();
+    if (mode === 'end') log.all(sessionKey)[2]!.src = execSrc(JID2, bid, 3);
+    if (mode === 'rebind') host.setBinding(bid, { esid: `e_${'x'.repeat(26)}` });
+    if (mode === 'mismatch' && terminal.body.t === 'item.completed') {
+      (terminal.body.item.detail as { agentId: string }).agentId = 'different';
+    }
+    await drain();
+    send(terminal, { task: { launchX: 2, endX: 3 } });
+    expect(await drain()).toEqual([]);
+  });
+
+  it('settles an OpenCode job after intervening activity on the same session', async () => {
+    const { opened, ended, next } = transcript();
+    const { send, drain } = await proxy();
+    const native = 'n:fixture:aed2b55ce91583042ffe9999';
+    const event = (run: 'running' | 'completed'): HarnessEvent => ({
+      ts: 1, turnId, itemId: native, durability: 'durable', level: 'detail', audience: 'commentary',
+      body: { t: 'item.completed', item: {
+        itemId: native, type: 'command', title: 'private command', status: 'completed',
+        result: { preview: 'private output', truncated: false, isError: false },
+        execution: { run, background: true, jobId: 'sh_job', ...(run === 'completed' ? { exitCode: 0, durationMs: 6700 } : {}) },
+      } },
+    });
+    send(opened);
+    send(event('running'));
+    send(ended);
+    send(next);
+    send({ ...ended, turnId: next.turnId, body: { t: 'turn.completed', turnId: next.turnId!, status: 'completed' } });
+    await drain();
+    send(event('completed')); // An ordinary stale event has no receipt.
+    expect(await drain()).toEqual([]);
+    send(event('completed'), { task: { launchX: 2, endX: 3 } });
+    const rows = await drain();
+    expect(rows).toMatchObject([{ itemId: native, body: { item: { execution: { run: 'completed', jobId: 'sh_job', background: true, exitCode: 0, durationMs: 6700 } } } }]);
+    expect(rows[0]?.turnId).toBeUndefined();
+    expect(JSON.stringify(rows)).not.toContain('private');
+  });
+
   it('bounds the turn without evicting evidence or rearming consumed IDs', async () => {
     const { opened, launch, terminal, ended } = transcript();
     const { send, drain } = await proxy();

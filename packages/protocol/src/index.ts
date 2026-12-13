@@ -33,6 +33,7 @@ export * from './item-children.js';
 export * from './workspace-fs.js';
 export * from './workspace-checkpoint.js';
 export * from './activity-control.js';
+export * from './background-run.js';
 export * from './refs.js';
 export * from './reach.js';
 export * from './client.js';

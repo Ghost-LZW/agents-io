@@ -2002,6 +2002,8 @@ Native histories include OpenCode SQLite v1 and v2, Gemini and Qwen chat files, 
 
 OpenCode v2 supports native subagent conversations, background command and agent outcomes, shell approval, single and multiple choice, grouped questions and custom answers in recognized herdr panes. The executor follows task ids through the job table and the later notification, even when another model turn starts in between. Stop checks the current turn and the visible confirmation before a second Escape. A prompt rolled back by the terminal is interrupted and may remain as an editable draft.
 
+The host advertises `task.receipt` to accept delayed background command, subagent and workflow outcomes. The executor remembers a launch and a successful turn end on the same binding and sends their journal positions with the notification, including after a link reconnect. The host verifies the committed launch and turn end before updating the existing task independently of the foreground turn. A new process does not inherit outstanding receipts. A missing or stale proof cannot complete a task after a newer turn.
+
 ### 4.52 A terminal that takes input while it works gets a message at once (INVARIANTS IN-11)
 
 Claude Code takes a message typed while it works: it queues it and hands it to the model at its next step, mid-turn. An observed or pane-hosted session whose terminal does so says it in its declaration, and the host types a message into it at once instead of holding it until the turn ends (§4.50).

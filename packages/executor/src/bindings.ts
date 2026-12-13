@@ -98,6 +98,7 @@ import { instanceOf, resolveCwd, openBodyOf, planOpen, refusedField, runFor, wit
 import { readExecutorVersion, sessionTokenPath, sessionTokensDir } from './paths.js';
 import { answerQuery, paneInfo, shortenHome, type QueryModels } from './query.js';
 import { conformExecEv } from './wire-conform.js';
+import { TaskReceipts } from './task-receipts.js';
 import { pastInfoGet, pastList, shortenMessage } from './past.js';
 import { findProviders, providerContextOf, providerLaunch, providerServiceFor, type ProviderService } from './providers.js';
 import { withClaudeWindow } from './model-window.js';
@@ -290,6 +291,7 @@ export class HostRuntime {
   private readonly servers = new Map<string, Served>();
   /** Bindings whose harness session is open in this process. */
   private readonly live = new Map<string, Live>();
+  private readonly taskReceipts = new WeakMap<BindingState, TaskReceipts>();
   /** Per binding: its commands run one after another, in the order they came (the host sends them in `n` order). */
   private readonly chains = new Map<string, Promise<void>>();
   private readonly turnWaiters = new Map<string, Array<() => void>>();
@@ -4307,7 +4309,14 @@ export class HostRuntime {
   /** Number, journal and queue one durable event of a binding (sent after the next fsync). */
   private emit(b: BindingState, e: HarnessEvent, closed?: { reason: string }, obs?: ObsRecordCursor): void {
     if (e.body.t === 'turn.completed') void this.checkpoints?.finish(e.body.turnId, e.body.status === 'not_started');
-    this.journal.append({ k: 'ev', bid: b.bid, esid: b.esid, gen: b.gen, x: b.lastX + 1, cls: classOf(e), e, ...(closed ? { closed } : {}), ...(obs ? { obs } : {}) });
+    const x = b.lastX + 1;
+    let tracker = this.taskReceipts.get(b);
+    if (!tracker && e.body.t === 'item.completed') {
+      tracker = new TaskReceipts();
+      this.taskReceipts.set(b, tracker);
+    }
+    const task = tracker?.observe(b, x, e);
+    this.journal.append({ k: 'ev', bid: b.bid, esid: b.esid, gen: b.gen, x, cls: classOf(e), e, ...(task ? { task } : {}), ...(closed ? { closed } : {}), ...(obs ? { obs } : {}) });
     this.scheduleFlush();
   }
 
@@ -4843,6 +4852,7 @@ function ephItem(e: Pick<HarnessEvent, 'body' | 'itemId'>): string | undefined {
 export function evFrame(e: EvRecord, hostFeatures: ReadonlySet<string>): ExecEv {
   const frame: ExecEv = {
     t: 'ev', bid: e.bid, esid: e.esid, gen: e.gen, x: e.x, e: forHost(e.e, hostFeatures),
+    ...(e.task && hostFeatures.has(EXEC_HOST_FEATURES.taskReceipt) ? { task: e.task } : {}),
     ...(e.closed ? { closed: e.closed } : {}),
   };
   // Never send a frame the host would reject with 4400: the journal would replay it forever.

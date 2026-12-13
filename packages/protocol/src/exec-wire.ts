@@ -812,6 +812,9 @@ export const ExecEv = Type.Object({
   gen: Count,
   x: Pos,
   e: HarnessEvent,
+  /** When task.receipt was negotiated, exact event cursors for a delayed task completion.
+   * Never grant access, indicate a successful launch or change a turn by themselves. */
+  task: Type.Optional(Type.Object({ launchX: Pos, endX: Pos })),
   closed: Type.Optional(Type.Object({ reason: Type.String() })),
 });
 export type ExecEv = Static<typeof ExecEv>;
@@ -1446,7 +1449,7 @@ export const EXEC_FEATURES = { query: 'query', pane: 'pane', paneStartupPolicy: 
  * `blob.put`: the host takes blobs the executor pushes (`ExecBlobPut`: an image in a prompt typed in a
  * terminal, HX-13) into its store; an executor pushes none to a host that does not list it.
  */
-export const EXEC_HOST_FEATURES = { inventory: 'inventory', respond: 'respond', respondDriven: 'respond.driven', launchMaterial: 'launch.material', observed512: 'observed.512', compacted: 'session.compacted', agentRpc: 'agent.rpc', agentRpcAs: 'agent.rpc.as', agentRpcRules: 'agent.rpc.rules', update: 'update', blobs: 'blobs', blobPut: 'blob.put', closingIdle: 'closing.idle', eph: 'eph', skills: 'skills' } as const;
+export const EXEC_HOST_FEATURES = { inventory: 'inventory', respond: 'respond', respondDriven: 'respond.driven', launchMaterial: 'launch.material', observed512: 'observed.512', compacted: 'session.compacted', agentRpc: 'agent.rpc', agentRpcAs: 'agent.rpc.as', agentRpcRules: 'agent.rpc.rules', update: 'update', blobs: 'blobs', blobPut: 'blob.put', closingIdle: 'closing.idle', taskReceipt: 'task.receipt', eph: 'eph', skills: 'skills' } as const;
 
 /**
  * The query ops and the executor feature each needs. `models` (docs/design/session-placement

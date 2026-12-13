@@ -12,7 +12,7 @@ import {
 } from 'node:fs';
 import { open as openAsyncFs, type FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
-import { ensurePrivateDir, type ExecError, type ExecTurnState, type HarnessEvent } from '@agents-io/protocol';
+import { ensurePrivateDir, type ExecEv, type ExecError, type ExecTurnState, type HarnessEvent } from '@agents-io/protocol';
 import { randomId } from './ids.js';
 import type { InputRes, InputState, InputStep } from './observe/input.js';
 import type { OpenBody } from './open-args.js';
@@ -67,7 +67,7 @@ export type JournalRecord =
   | { k: 'bind'; bid: string; esid: string; gen: number; he: number; harness: string; open: OpenBody; nativeId?: string; paneAgain?: true; hand?: HandPaneRecord }
   | { k: 'gen'; bid: string; gen: number; he: number }
   | { k: 'native'; bid: string; nativeId: string }
-  | { k: 'ev'; bid: string; esid: string; gen: number; x: number; cls: EventClass; e: HarnessEvent; closed?: { reason: string }; obs?: ObsRecordCursor }
+  | { k: 'ev'; bid: string; esid: string; gen: number; x: number; cls: EventClass; e: HarnessEvent; task?: ExecEv['task']; closed?: { reason: string }; obs?: ObsRecordCursor }
   | { k: 'intent'; bid: string; cid: string; n: number; turnId: string; inst: string }
   | { k: 'res'; bid: string; cid: string; n: number; ok: boolean; value?: unknown; error?: ExecError }
   | { k: 'ack'; bid: string; x: number; floor?: true }
@@ -1332,6 +1332,7 @@ export class Journal {
           cls: e.cls,
           e: e.e,
           ...(e.closed ? { closed: e.closed } : {}),
+          ...(e.task ? { task: e.task } : {}),
           ...(e.obs ? { obs: e.obs } : {}),
         });
       }
