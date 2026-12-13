@@ -895,13 +895,15 @@ ends by its own events (`turn_aborted`, "Request interrupted by user").
 Added 2026-12-10 (INVARIANTS IN-11, HOSTS §4.52). Claude Code keeps its box under the spinner while
 it works; a message entered there is queued by the terminal (`queue-operation enqueue`) and handed to
 the model at its next step (`attachment queued_command` in the running turn), or run as the next
-prompt (`promptSource: "queued"`) when the turn ends first. So for a harness listed in
-`TYPES_WHILE_WORKING` (`screen.ts`: Claude Code only) the declaration says `typeAhead: true`, and:
+prompt (`promptSource: "queued"`) when the turn ends first. Antigravity uses Enter and can promote
+the matching queue preview once with Alt+M when offered. Its transcript confirms consumption with
+`USER_INPUT`. Codex requires the rollout parser and excludes child sessions. The executor checks
+`TYPES_WHILE_WORKING` and the current pane binding in `declarationNow` before declaring `typeAhead: true`.
 
 - step 2 accepts a working screen whose box shows, empty, with no menu, permission prompt or question
   on it (`typeableBox`) and herdr not `blocked`; a command (`/x`) still needs the idle box;
 - steps 5 and 7 check the same box before each Enter;
-- step 6 also takes the `enqueue` line as the receipt for a message typed while it worked: the host
+- for Claude Code, step 6 also takes the `enqueue` line as the receipt for a message typed while it worked: the host
   turn ends `completed` with the notice "queued in the terminal while it worked …";
 - the executor takes the turn although another is open on the binding (no `busy`); the host never
   writes it as a turn of the log: the lane records it in the running turn (IN-11).

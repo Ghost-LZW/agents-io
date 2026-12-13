@@ -542,7 +542,7 @@ describe('why a message waits is said in `input.admitted.queuedWhy`', () => {
     expect(admitted(events(), j.inputId)).toMatchObject({ disposition: 'queued', queuedWhy: 'blocked' });
   });
 
-  it('a terminal whose kind takes nothing while it works (Codex, agy): `harness` #IN-10', async () => {
+  it('a terminal without type-ahead waits for the harness #IN-10', async () => {
     const { lane, events } = await busy(false);
     const i = input('while it works');
     await lane.command({ type: 'input', sessionKey: 's1', input: i, mode: 'steer' });

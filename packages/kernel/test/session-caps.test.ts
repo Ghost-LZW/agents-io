@@ -57,15 +57,15 @@ describe('session caps derivation', () => {
     expect(capsLine(hosted)).not.toContain('owner only');
     expect(capsColumn(hosted)).toBe(capsColumn(pane));
 
-    // A terminal typed into says whether it takes a message while the agent works (IN-11): Claude Code yes, Codex and agy no.
+    // The current binding determines type-ahead support, including older executors that omit it (IN-11).
     expect(pane).toMatchObject({ typeAhead: false });
-    const claude = deriveSessionCaps({ probed: observeProbe, observe: decl({ input: 'pane', answers: 'screen', interrupt: 'keys', typeAhead: true }) });
-    expect(claude).toMatchObject({ input: 'limited', steer: 'none', typeAhead: true });
-    expect(errors(SessionCaps, claude)).toEqual([]);
-    expect(capsLine(claude)).toBe('can: input typed into its terminal, also while it works; cannot: stop');
-    const codex = deriveSessionCaps({ probed: observeProbe, observe: decl({ input: 'pane', answers: 'screen', interrupt: 'keys' }) });
-    expect(codex).toMatchObject({ input: 'limited', steer: 'none', typeAhead: false });
-    expect(capsLine(codex)).toBe('can: input typed into its terminal; cannot: input while it works (queued until it is free), stop');
+    const enabled = deriveSessionCaps({ probed: observeProbe, observe: decl({ input: 'pane', answers: 'screen', interrupt: 'keys', typeAhead: true }) });
+    expect(enabled).toMatchObject({ input: 'limited', steer: 'none', typeAhead: true });
+    expect(errors(SessionCaps, enabled)).toEqual([]);
+    expect(capsLine(enabled)).toBe('can: input typed into its terminal, also while it works; cannot: stop');
+    const legacy = deriveSessionCaps({ probed: observeProbe, observe: decl({ input: 'pane', answers: 'screen', interrupt: 'keys' }) });
+    expect(legacy).toMatchObject({ input: 'limited', steer: 'none', typeAhead: false });
+    expect(capsLine(legacy)).toBe('can: input typed into its terminal; cannot: input while it works (queued until it is free), stop');
     // Read only, or not a terminal: nothing said.
     expect(none).not.toHaveProperty('typeAhead');
     expect(deriveSessionCaps({ probed })).not.toHaveProperty('typeAhead');

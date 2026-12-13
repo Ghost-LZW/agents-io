@@ -1251,10 +1251,10 @@ export const SessionCaps = Type.Object({
   /** `native`: into the running turn; `tool_boundary`: between its tool calls; `none`: a steer is queued instead. */
   steer: Type.Optional(Type.Union([Type.Literal('native'), Type.Literal('tool_boundary'), Type.Literal('none')])),
   /**
-   * A terminal agents-io types into (`input` `limited`): true where it takes a message typed while the agent
-   * works (Claude Code, `ObserveDeclaration.typeAhead`, INVARIANTS IN-11), so a message sent mid-turn goes in at
-   * once, whatever `steer` says, unless the terminal shows a menu, a permission prompt or a question; false where
-   * it does not (Codex, agy: a message waits for the agent to be free). Absent: not a terminal typed into.
+   * True when the current terminal binding accepts input while the agent works (IN-11).
+   * Available in Claude Code, Antigravity and eligible Codex panes, even with steer set to none.
+   * Menus, decisions and explicit queue holds can defer delivery. False means wait for idle.
+   * Omitted outside pane input.
    */
   typeAhead: Type.Optional(Type.Boolean()),
   /** The running turn can be stopped from here; false: an interrupt is answered `unsupported`. */

@@ -2399,7 +2399,7 @@ export class Lane {
       return hint === 'profile' || hint === 'turn_changed' ? hint : 'other';
     }
     const o = this.observeDeclaration();
-    // A terminal whose kind takes nothing typed while it works (Codex, agy), or a harness that takes nothing mid-turn.
+    // A pane without type-ahead or a harness that takes input only between turns.
     if (o?.input === 'pane' || !this.caps || this.caps.steer === 'none') return 'harness';
     if (this.queue.length) return 'behind';
     return hint ?? 'other';

@@ -372,9 +372,9 @@ export const ObserveDeclaration = Type.Object(
     starting: Type.Optional(Type.Boolean()),
     /**
      * Its terminal takes a message typed while the agent works and hands it to the agent itself,
-     * mid-turn (Claude Code: at its next step; observe-only §5.8). Only with `input: "pane"`. The lane
-     * then types such a message at once instead of holding it until the turn ends (IN-11); the
-     * executor still types nothing while the pane shows a menu, a permission prompt or a question.
+     * mid-turn (observe-only §5.8). Only with `input: "pane"`. The lane tries immediate delivery
+     * unless the sender requested a hold (IN-11). The executor still types nothing while the
+     * pane shows a menu, a permission prompt or a question.
      * Absent: the terminal takes input only when idle (the queue is held, IN-10).
      */
     typeAhead: Type.Optional(Type.Boolean()),
