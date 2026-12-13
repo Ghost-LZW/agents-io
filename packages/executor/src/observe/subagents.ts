@@ -3,6 +3,7 @@ import { basename, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { clipText, REPORT_CLIP } from '@agents-io/harness-claude-code';
 import { isCallItem, type HarnessEvent, type ItemDetail, type ItemSummary, type NativeItemChildren } from '@agents-io/protocol';
+import { workflowEntries, workflowState, type WorkflowAgent } from './workflows.js';
 import type { ObservedKind } from './bind.js';
 import { fileKeyOf } from './discover.js';
 import { AgyTranscriptParser } from './parse-agy.js';
@@ -38,6 +39,11 @@ const WATCH_EVERY_MS = 1000;
 /** Steps (items) of one child read at most. */
 const CHILD_ITEMS_MAX = 5000;
 
+type ChildProgress = {
+  text?: string; steps: number; ended: boolean; stale: boolean; words?: string;
+  outcome?: 'completed' | 'failed' | 'killed';
+};
+
 interface ChildParser {
   line(value: unknown): HarnessEvent[];
   /** The message still buffered (Claude Code's last words before a line closes them). */
@@ -68,6 +74,8 @@ export class ChildRead {
   private readonly parser: ChildParser;
   readonly items = new Map<string, ItemSummary>();
   private readonly calls = new Set<string>();
+  private lastMessage?: { turn?: string; text: string; id: string };
+  private messages = 0;
   words: string | undefined;
   latest: string | undefined;
   ended = false;
@@ -78,6 +86,7 @@ export class ChildRead {
   constructor(
     readonly kind: ObservedKind,
     readonly path: string,
+    private readonly includeMessages = false,
   ) {
     this.tail = tailFor(kind, path);
     this.parser = parserFor(kind, path);
@@ -113,8 +122,10 @@ export class ChildRead {
     if (this.startedAt === undefined && e.ts) this.startedAt = e.ts;
     if (b.t === 'item.started' || b.t === 'item.completed') {
       const it = b.item;
-      if (it.type === 'user_message') return false; // its prompt: the card shows it
-      if (!this.items.has(it.itemId) && this.items.size >= CHILD_ITEMS_MAX) return false;
+      if (it.type === 'user_message' && !this.includeMessages) return false;
+      if (it.type === 'user_message') this.lastMessage = undefined;
+      if (it.status === 'running' || it.type === 'user_message') this.ended = false;
+      if (!this.includeMessages && !this.items.has(it.itemId) && this.items.size >= CHILD_ITEMS_MAX) return false;
       const was = this.items.get(it.itemId);
       this.items.set(it.itemId, was ? { ...was, ...it } : it);
       // Only a call is a step: its thinking (`reasoning`, a thinking block with no words titled
@@ -126,6 +137,16 @@ export class ChildRead {
     }
     if (b.t === 'text.snapshot') {
       if (!b.text.trim()) return false;
+      if (this.includeMessages) {
+        const last = this.lastMessage;
+        // Several providers repeat the final snapshot after the last tool or
+        // extend a prior snapshot while streaming an answer.
+        const extendsPrevious = last && last.turn === e.turnId && b.text.startsWith(last.text);
+        const itemId = extendsPrevious ? last.id : 'reply:' + (++this.messages);
+        this.items.set(itemId, { itemId, type: 'agent_message', title: oneLine(b.text, 100), status: 'completed',
+          result: { preview: b.text, truncated: false, isError: false } });
+        this.lastMessage = { text: b.text, turn: e.turnId, id: itemId };
+      }
       this.words = b.text;
       this.latest = oneLine(b.text, 160);
       return true;
@@ -238,52 +259,26 @@ async function claudeCallResult(transcript: string, toolUseId: string): Promise<
   return undefined;
 }
 
-interface WorkflowAgent {
-  agentId: string;
-  label?: string;
-  phase?: string;
-  result?: string;
-  started?: boolean;
-}
-
-/** A workflow run's agents, in the order they started, and whether the run ended. */
-export function claudeWorkflow(dir: string): { agents: WorkflowAgent[]; ended: boolean } {
-  const byId = new Map<string, WorkflowAgent>();
-  let text = '';
-  try {
-    text = readFileSync(join(dir, 'journal.jsonl'), 'utf8');
-  } catch {}
-  for (const l of text.split('\n')) {
-    if (!l.trim()) continue;
-    let v: Line;
-    try {
-      v = JSON.parse(l) as Line;
-    } catch {
-      continue;
-    }
-    const id = typeof v.agentId === 'string' ? v.agentId : undefined;
-    if (!id) continue;
-    const a = byId.get(id) ?? { agentId: id };
-    if (v.type === 'started') {
-      a.started = true;
-      if (typeof v.label === 'string') a.label = v.label;
-      if (typeof v.phase === 'string') a.phase = v.phase;
-    } else if (v.type === 'result') a.result = typeof v.result === 'string' ? v.result : JSON.stringify(v.result ?? '');
-    byId.delete(id);
-    byId.set(id, a);
+/** A workflow's current attempts in start order. Some older runs record only metadata. */
+export function claudeWorkflow(dir: string) {
+  const { rows, replaced } = workflowEntries(dir);
+  const byId = new Map(rows.map(a => [a.agentId, { ...a }]));
+  for (const name of list(dir)) {
+    const id = /^agent-([a-zA-Z0-9_-]{1,128})\.meta\.json$/.exec(name)?.[1];
+    if (!id || replaced.has(id)) continue;
+    const entry = byId.get(id) ?? { agentId: id };
+    const meta = readMeta(join(dir, name));
+    if (!entry.label && typeof meta?.description === 'string') entry.label = meta.description;
+    if (!entry.phase && typeof meta?.workflowPhase === 'string') entry.phase = meta.workflowPhase;
+    if (entry.result === undefined && meta?.finished === true) entry.result = '';
+    byId.set(id, entry);
   }
-  for (const n of list(dir)) {
-    const m = /^agent-(.+)\.meta\.json$/.exec(n);
-    if (!m || byId.has(m[1]!)) continue;
-    const meta = readMeta(join(dir, n));
-    byId.set(m[1]!, { agentId: m[1]!, ...(meta?.description ? { label: meta.description } : {}), ...(meta?.workflowPhase ? { phase: meta.workflowPhase } : {}) });
-  }
-  const runFile = join(dir, '..', '..', '..', 'workflows', `${basename(dir)}.json`);
-  return { agents: [...byId.values()], ended: existsSync(runFile) };
+  const workflow = workflowState(dir);
+  return { agents: [...byId.values()], ended: workflow.status !== 'running', workflow };
 }
 
 /** One workflow agent as a `subagent` item (`subagent:<agent id>`, its own children read by that id). */
-function workflowAgentItem(dir: string, a: WorkflowAgent): ItemSummary {
+function workflowAgentItem(dir: string, a: WorkflowAgent, ended: boolean): ItemSummary {
   const meta = readMeta(join(dir, `agent-${a.agentId}.meta.json`));
   let stale = false;
   try {
@@ -295,7 +290,9 @@ function workflowAgentItem(dir: string, a: WorkflowAgent): ItemSummary {
     kind: 'subagent',
     agentType: meta?.agentType ?? 'workflow agent',
     agentId: a.agentId,
-    description: oneLine(a.phase ? `${label} · ${a.phase}` : label, 1000),
+    description: oneLine(label, 1000),
+    ...(a.phase ? { phase: oneLine(a.phase, 256) } : {}),
+    ...(a.attempt ? { attempt: a.attempt } : {}),
     ...(meta?.pickedEffortModel ?? meta?.model ? { model: (meta?.pickedEffortModel ?? meta?.model)! } : {}),
     ...(a.result ? { report: clipText(a.result, REPORT_CLIP) } : {}),
   };
@@ -303,9 +300,9 @@ function workflowAgentItem(dir: string, a: WorkflowAgent): ItemSummary {
     itemId: `subagent:${a.agentId}`,
     type: 'subagent',
     title: oneLine(label, 200),
-    status: done ? 'completed' : stale ? 'skipped' : 'running',
+    status: a.failed ? 'failed' : done ? 'completed' : ended || stale ? 'skipped' : 'running',
     detail,
-    ...(a.result ? { result: { preview: oneLine(a.result, 400), truncated: a.result.length > 400, isError: false } } : {}),
+    ...(a.result ? { result: { preview: oneLine(a.result, 400), truncated: a.result.length > 400, isError: !!a.failed } } : {}),
   };
 }
 
@@ -325,33 +322,68 @@ export async function readItemChildren(
   itemId: string,
   find: FindTranscript,
   agentId?: string,
+  includeMessages = false,
 ): Promise<NativeItemChildren> {
   if (kind === 'claude-code') {
     const byAgent = itemId.startsWith('subagent:') ? claudeAgentById(transcript, itemId.slice('subagent:'.length)) : undefined;
     const rec = byAgent ?? claudeAgentByCall(transcript, itemId) ?? (agentId ? claudeAgentById(transcript, agentId) : undefined);
-    if (rec) return readChild(kind, rec.path, rec.meta?.finished === true);
+    if (rec) return readChild(kind, rec.path, rec.meta?.finished === true, includeMessages);
     const r = await claudeCallResult(transcript, itemId);
     const runId = typeof r?.runId === 'string' ? r.runId : undefined;
     const dir = runId ? claudeWorkflowDir(transcript, runId) : undefined;
     if (dir) {
       const wf = claudeWorkflow(dir);
-      return { found: true, items: wf.agents.map((a) => workflowAgentItem(dir, a)), running: !wf.ended };
+      return { found: true, items: wf.agents.map((a) => workflowAgentItem(dir, a, wf.ended)), workflow: wf.workflow, running: !wf.ended };
     }
     const agent = typeof r?.agentId === 'string' ? claudeAgentById(transcript, r.agentId) : undefined;
-    if (agent) return readChild(kind, agent.path, agent.meta?.finished === true);
+    if (agent) return readChild(kind, agent.path, agent.meta?.finished === true, includeMessages);
     return { found: false, items: [] };
   }
   const child = agentId ?? (await childIdOf(kind, transcript, itemId));
   const path = child ? find(child, kind) : undefined;
   if (!path) return { found: false, items: [] };
-  return readChild(kind, path, false);
+  return readChild(kind, path, false, includeMessages);
 }
 
-function readChild(kind: ObservedKind, path: string, finished: boolean): NativeItemChildren {
-  const c = new ChildRead(kind, path);
-  c.poll();
-  const running = !finished && !c.ended && Date.now() - c.lastAt < SUBAGENT_STALL_MS;
-  return { found: true, items: [...c.items.values()], ...(c.words ? { words: c.words } : {}), running };
+// Consecutive pages and a running panel's refresh need only one parse per file revision.
+type ReadPage = { revision: string; items: ItemSummary[]; words?: string; ended: boolean; lastAt: number };
+const recent = new Map<string, ReadPage>();
+function readChild(kind: ObservedKind, path: string, finished: boolean, includeMessages: boolean): NativeItemChildren {
+  const key = JSON.stringify([kind, path, includeMessages]);
+  const st = statSync(path);
+  const revision = [st.dev, st.ino, st.size, st.mtimeMs, st.ctimeMs].join(':');
+  let page = recent.get(key);
+  if (!page || page.revision !== revision) {
+    const c = new ChildRead(kind, path, includeMessages);
+    c.poll();
+    const items = includeMessages ? [...c.items.values()].flatMap(partsOf) : [...c.items.values()];
+    page = { revision, items, words: c.words, ended: c.ended, lastAt: c.lastAt };
+    if (st.size <= 4_000_000) {
+      if (recent.size >= 8) recent.delete(recent.keys().next().value!);
+      recent.set(key, page);
+    }
+  }
+  const running = !finished && !page.ended && Date.now() - page.lastAt < SUBAGENT_STALL_MS;
+  return { found: true, items: page.items, ...(page.words ? { words: page.words } : {}), running };
+}
+
+// A long transcript message can span many wire frames. The client can join
+// adjacent fragments after paging without clipping or duplicating the text.
+function partsOf(item: ItemSummary): ItemSummary[] {
+  if (item.type !== 'user_message' && item.type !== 'agent_message') return [item];
+  const body = item.type === 'user_message' ? item.inputSummary : item.result?.preview;
+  if (!body || body.length <= 8192) return [item];
+  const out: ItemSummary[] = [];
+  for (let start = 0; start < body.length;) {
+    let end = Math.min(start + 8192, body.length);
+    if (end < body.length && /[\uD800-\uDBFF]/.test(body[end - 1]!)) end--;
+    const text = body.slice(start, end);
+    out.push({ ...item, itemId: start ? item.itemId + ':part:' + start : item.itemId,
+      ...(start ? { continuationOf: item.itemId } : {}),
+      ...(item.type === 'user_message' ? { inputSummary: text } : { result: { preview: text, truncated: false, isError: false } }) });
+    start = end;
+  }
+  return out;
 }
 
 /** The child conversation a Codex or agy subagent item names (its `agentId`), read back from the session's record. */
@@ -463,8 +495,8 @@ export class SubagentWatch {
         this.running.delete(id);
         continue;
       }
-      if (progress.ended && w.child && this.o.kind !== 'claude-code' && (w.item.detail as { background?: true } | undefined)?.background) {
-        out.push(this.endedEvent(w, progress.words));
+      if (progress.ended && (w.workflow || (w.child && this.o.kind !== 'claude-code')) && (w.item.detail as { background?: true } | undefined)?.background) {
+        out.push(this.endedEvent(w, progress.words, progress.outcome));
         this.running.delete(id);
         continue;
       }
@@ -503,31 +535,33 @@ export class SubagentWatch {
     if (path) w.child = new ChildRead(this.o.kind, path);
   }
 
-  private childProgress(w: Watched): { text?: string; steps: number; ended: boolean; stale: boolean; words?: string } | undefined {
+  private childProgress(w: Watched): ChildProgress {
     const c = w.child!;
     c.poll();
     const stale = this.now() - c.lastAt > SUBAGENT_STALL_MS;
     return { ...(c.latest ? { text: c.latest } : {}), steps: c.steps, ended: c.ended, stale, ...(c.words ? { words: c.words } : {}) };
   }
 
-  private workflowProgress(w: Watched): { text?: string; steps: number; ended: boolean; stale: boolean; words?: string } {
+  private workflowProgress(w: Watched): ChildProgress {
     const wf = claudeWorkflow(w.workflow!);
-    const started = wf.agents.filter((a) => a.started !== false);
+    const started = wf.agents;
     const done = wf.agents.filter((a) => a.result !== undefined).length;
     const latest = [...started].reverse().find((a) => a.result === undefined) ?? started.at(-1);
     const text = latest ? `${latest.label ?? latest.agentId}${latest.phase ? ` · ${latest.phase}` : ''} (${done}/${started.length})` : undefined;
-    return { ...(text ? { text } : {}), steps: started.length, ended: wf.ended, stale: false };
+    const outcome = wf.workflow.status;
+    return { ...(text ? { text } : {}), steps: started.length, ended: wf.ended, stale: false,
+      words: wf.workflow.error || wf.workflow.summary, outcome: outcome === 'running' ? undefined : outcome };
   }
 
   /** A background run's end its harness did not write into the session: the item again, ended, with its last words. */
-  private endedEvent(w: Watched, words: string | undefined): HarnessEvent {
+  private endedEvent(w: Watched, words: string | undefined, outcome: 'completed' | 'failed' | 'killed' = 'completed'): HarnessEvent {
     const d = (w.item.detail ?? { kind: 'subagent' }) as Record<string, unknown>;
     const report = words?.trim();
     const item: ItemSummary = {
       ...w.item,
-      status: 'completed',
-      detail: { ...d, kind: 'subagent', background: true, run: 'completed', ...(report ? { report: clipText(report, REPORT_CLIP) } : {}) } as ItemDetail,
-      ...(report ? { result: { preview: oneLine(report, 400), truncated: report.length > 400, isError: false } } : {}),
+      status: outcome === 'failed' ? 'failed' : 'completed',
+      detail: { ...d, kind: 'subagent', background: true, run: outcome, ...(report ? { report: clipText(report, REPORT_CLIP) } : {}) } as ItemDetail,
+      ...(report ? { result: { preview: oneLine(report, 400), truncated: report.length > 400, isError: outcome === 'failed' } } : {}),
       ...(report && report.length > 400 ? { full: { ...(w.item.full ?? {}), result: Buffer.byteLength(report, 'utf8') } } : {}),
     };
     return {

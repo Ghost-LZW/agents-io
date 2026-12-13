@@ -102,6 +102,8 @@ export const ItemDetail = Type.Union(
       {
         kind: Type.Literal('subagent'),
         agentType: Type.Optional(Type.String({ maxLength: 200 })),
+        phase: Type.Optional(Type.String({ maxLength: 256 })),
+        attempt: Type.Optional(Type.Integer({ minimum: 1 })),
         agentId: Type.Optional(Type.String({ maxLength: 256 })),
         description: Type.Optional(Type.String({ maxLength: 1000 })),
         prompt: Type.Optional(ItemClip),
@@ -150,6 +152,8 @@ export type ItemSender = Static<typeof ItemSender>;
 
 export const ItemSummary = Type.Object({
   itemId: Type.String(),
+  /** Original child message ID when a transcript page splits long text into parts. */
+  continuationOf: Type.Optional(Type.String()),
   type: Type.Union([
     Type.Literal('command'),
     Type.Literal('file_change'),

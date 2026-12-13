@@ -11626,6 +11626,7 @@ ${a.summary}` }],
     if (m.state === 'away') return none('machine_away');
     try {
       const raw = (await provider.query(auth.machine, 'session.item.children', {
+        ...(q.includeMessages ? { includeMessages: true } : {}),
         sessionKey: q.sessionKey,
         ...(auth.instance ? { instance: auth.instance } : {}),
         ...(auth.kind ? { kind: auth.kind } : {}),
@@ -11645,6 +11646,7 @@ ${a.summary}` }],
           ...(raw.reason === 'not_found' || raw.reason === 'unsupported' ? { reason: raw.reason } : {}),
           items,
           ...(typeof raw.words === 'string' ? { words: raw.words } : {}),
+          ...(raw.workflow && typeof raw.workflow === 'object' ? { workflow: raw.workflow } : {}),
           ...(typeof raw.running === 'boolean' ? { running: raw.running } : {}),
           total: num(raw.total) ?? items.length,
           ...(num(raw.calls) !== undefined ? { calls: num(raw.calls) } : {}),

@@ -795,6 +795,7 @@ export const ClientFrame = Type.Union([
       itemId: Type.String({ minLength: 1, maxLength: 256 }),
       offset: Type.Optional(Type.Integer({ minimum: 0 })),
       limit: Type.Optional(Type.Integer({ minimum: 1, maximum: ITEM_CHILDREN_LIMITS.maxLimit })),
+      includeMessages: Type.Optional(Type.Boolean()),
     },
     { additionalProperties: false },
   ),

@@ -22,6 +22,17 @@ export const ITEM_CHILDREN_LIMITS = {
  * then says where it starts: the earlier ones are `offset` items). `words`: what the subagent said
  * last (its report, once it ended); `running`: its record says it still runs.
  */
+export const WorkflowSummary = Type.Object({
+  status: Type.Union([Type.Literal('running'), Type.Literal('completed'), Type.Literal('failed'), Type.Literal('killed')]),
+  phases: Type.Array(Type.String({ maxLength: 256 }), { maxItems: 256 }),
+  name: Type.Optional(Type.String({ maxLength: 512 })),
+  summary: Type.Optional(Type.String({ maxLength: 4000 })),
+  error: Type.Optional(Type.String({ maxLength: 4000 })),
+  startedAt: Type.Optional(Type.Integer({ minimum: 0 })),
+  durationMs: Type.Optional(Type.Integer({ minimum: 0 })),
+});
+export type WorkflowSummary = Static<typeof WorkflowSummary>;
+
 export const SessionItemChildrenAnswer = Type.Object({
   sessionKey: Type.String(),
   itemId: Type.String(),
@@ -29,6 +40,7 @@ export const SessionItemChildrenAnswer = Type.Object({
   reason: Type.Optional(ItemFullReason),
   items: Type.Array(ItemSummary),
   words: Type.Optional(Type.String()),
+  workflow: Type.Optional(WorkflowSummary),
   running: Type.Optional(Type.Boolean()),
   total: Type.Integer({ minimum: 0 }),
   /** How many of all `total` items are calls (`isCallItem`): what a subagent's figures count, never its thinking. */
@@ -42,6 +54,8 @@ export interface SessionItemChildrenQuery {
   itemId: string;
   offset?: number;
   limit?: number;
+  /** Include user and agent messages at their original positions. Tool counts are unchanged. */
+  includeMessages?: boolean;
 }
 
 /**
@@ -58,6 +72,7 @@ export interface NativeItemChildren {
   found: boolean;
   items: ItemSummary[];
   words?: string;
+  workflow?: WorkflowSummary;
   running?: boolean;
 }
 
@@ -72,6 +87,7 @@ export function pageItemChildren(base: { sessionKey: string; itemId: string }, f
     available: found.found,
     ...(found.found ? {} : { reason: 'not_found' as const }),
     items: found.items.slice(from, from + size),
+    ...(found.workflow ? { workflow: found.workflow } : {}),
     ...(words ? { words: words.length > ITEM_CHILDREN_LIMITS.wordsChars ? words.slice(0, ITEM_CHILDREN_LIMITS.wordsChars) : words } : {}),
     ...(found.running !== undefined ? { running: found.running } : {}),
     total,

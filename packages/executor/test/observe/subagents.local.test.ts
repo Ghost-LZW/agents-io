@@ -248,6 +248,63 @@ describe('session.item.children: a subagent own conversation', () => {
     expect(w1.items.map((i) => i.itemId)).toEqual(['toolu_w1']);
   });
 
+  it('interleaves an opt-in child transcript with its calls without counting replies as tools', async () => {
+    const { main } = claudeSession();
+    const child = await readItemChildren('claude-code', main, 'toolu_A', none, undefined, true);
+    expect(child.items.map(it => it.type)).toEqual(['user_message', 'tool', 'tool', 'agent_message']);
+    expect(child.items[0]!.inputSummary ?? child.items[0]!.title).toContain('Read src/date.ts');
+    expect(child.items[3]!.result?.preview).toBe(child.words);
+    expect(pageItemChildren({ sessionKey: 's', itemId: 'toolu_A' }, child, undefined, 2)).toMatchObject({ total: 4, offset: 2, calls: 2 });
+  });
+
+  it('splits large transcript messages at character boundaries and invalidates cached pages after a rewrite', async () => {
+    const { main, sub } = claudeSession();
+    const path = join(sub, 'agent-agent1.jsonl');
+    const source = readFileSync(path, 'utf8');
+    const long = 'a'.repeat(8191) + '🍏' + '复'.repeat(10000);
+    writeFileSync(path, source.replace('The parser is off by one day.', long));
+    const read = () => readItemChildren('claude-code', main, 'toolu_A', none, undefined, true);
+    const rows = (await read()).items.filter(i => i.type === 'agent_message');
+    expect(rows).toHaveLength(3);
+    expect(rows[0]!.result?.preview.length).toBe(8191);
+    expect(rows[1]!.continuationOf).toBe(rows[0]!.itemId);
+    expect(rows.map(i => i.result!.preview).join('')).toBe(long);
+    expect((await read()).items.length).toBe(6);
+    writeFileSync(path, source);
+    expect((await read()).items.length).toBe(4);
+  });
+
+  it('keeps phase order, replaces a failed attempt and ends a workflow on its reported outcome', async () => {
+    const { main, sub, dir } = claudeSession();
+    const path = join(dir, 'sess-1', 'workflows', 'wf_run1.json');
+    const journal = join(sub, 'workflows', 'wf_run1', 'journal.jsonl');
+    const phases = [{ title: 'Survey' }, { title: 'Review' }, { title: 'Release' }];
+    writeFileSync(path, JSON.stringify({ status: 'running', phases }));
+    writeFileSync(journal, jsonl([
+      { type: 'started', agentId: 'w1', key: 'lane' },
+      { type: 'failed', agentId: 'w1', error: 'expired' },
+      { type: 'started', agentId: 'w2', key: 'lane' },
+      { type: 'started', agentId: 'w3', label: 'Check', phase: 'Review' },
+      { type: 'result', agentId: 'w2', result: 'fixed' },
+      { type: 'failed', agentId: 'w3', error: 'review failed' },
+    ]));
+    const wf = await readItemChildren('claude-code', main, 'toolu_W', none);
+    expect(wf.workflow).toMatchObject({ status: 'running', phases: ['Survey', 'Review', 'Release'] });
+    expect(wf.running).toBe(true);
+    expect(wf.items).toMatchObject([
+      { itemId: 'subagent:w2', status: 'completed', detail: { phase: 'Survey', attempt: 2 } },
+      { itemId: 'subagent:w3', status: 'failed', detail: { phase: 'Review' }, result: { preview: 'review failed', isError: true } },
+    ]);
+    writeFileSync(path, JSON.stringify({ status: 'failed', error: 'review failed', phases }));
+    const out: HarnessEvent[] = [];
+    const w = new SubagentWatch({ kind: 'claude-code', transcript: () => main, find: () => undefined, emit: events => out.push(...events) });
+    const item: ItemSummary = { itemId: 'toolu_W', type: 'subagent', title: 'Survey', status: 'completed', detail: { kind: 'subagent', agentType: 'workflow', agentId: 'wf_run1', background: true, run: 'running' } };
+    w.saw({ ts: Date.now(), itemId: 'toolu_W', level: 'detail', audience: 'commentary', durability: 'durable', body: { t: 'item.completed', item } });
+    w.poll();
+    expect(out[0]?.body).toMatchObject({ t: 'item.completed', item: { detail: { run: 'failed' }, result: { preview: 'review failed', isError: true } } });
+    expect(w.size).toBe(0);
+  });
+
   it('an unknown item has none', async () => {
     const { main } = claudeSession();
     expect(await readItemChildren('claude-code', main, 'toolu_B', none)).toMatchObject({ found: false, items: [] });

@@ -222,6 +222,7 @@ export async function answerMethod(
     if (!host.sessionItemChildrenQuery) return { ok: false, code: 'unsupported', message: 'session.item.children is not supported by this server' };
     try {
       const q: SessionItemChildrenQuery = {
+        ...(f.includeMessages ? { includeMessages: true } : {}),
         sessionKey: f.sessionKey,
         itemId: f.itemId,
         ...(f.offset !== undefined ? { offset: f.offset } : {}),

@@ -4599,7 +4599,7 @@ export class HostRuntime {
     const base = { sessionKey, itemId };
     const t = kind && nativeId ? this.transcripts(nativeId, kind) : undefined;
     if (!t) return { ok: true, value: pageItemChildren(base, { found: false, items: [] }, offset, limit) };
-    const found = await readItemChildren(t.kind, t.path, itemId, (id, k) => this.transcripts(id, k)?.path).catch(() => ({ found: false, items: [] }));
+    const found = await readItemChildren(t.kind, t.path, itemId, (id, k) => this.transcripts(id, k)?.path, undefined, args.includeMessages === true).catch(() => ({ found: false, items: [] }));
     return { ok: true, value: pageItemChildren(base, found, offset, limit) };
   }
 
