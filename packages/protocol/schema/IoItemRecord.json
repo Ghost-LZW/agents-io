@@ -78,6 +78,9 @@
     "summary": {
       "type": "string"
     },
+    "hasBody": {
+      "type": "boolean"
+    },
     "body": {
       "type": "string"
     },

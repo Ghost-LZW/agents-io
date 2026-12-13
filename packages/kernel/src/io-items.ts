@@ -106,6 +106,7 @@ interface RawExplainRow {
 }
 
 interface RawListenItemRow {
+  has_body: number;
   body?: string | null;
   id: string;
   target: string;
@@ -1031,7 +1032,7 @@ export class IoItemStore {
     let curAt = initialCursor ? Math.min(until, initialCursor.at) : until;
     let { curRawId, strictBefore } = prefixedStreamBoundary(initialCursor, 'li:');
     const stmt = this.d.listenDb.prepare(`
-      SELECT id, target, kind, from_id, summary, ${original ? 'body,' : ''} child, event, request_id, created_at, delivered_at, state
+      SELECT id, target, kind, from_id, summary, body IS NOT NULL AS has_body, ${original ? 'body,' : ''} child, event, request_id, created_at, delivered_at, state
       FROM listen_items
       WHERE ${original ? 'id = ? AND' : ''} kind IN ('tell', 'ask') AND created_at >= ? AND (
         (? = 0 AND created_at <= ?)
@@ -1078,6 +1079,7 @@ export class IoItemStore {
             code: r.kind,
             sessionKey: r.target,
             ...(r.summary ? { summary: cleanSummary(r.summary) } : {}),
+            ...(r.has_body ? { hasBody: true } : {}),
             ...(typeof r.body === 'string' ? { body: redactLine(r.body) } : {}),
             from: {
               ...(fromSession ? { sessionKey: fromSession } : {}),

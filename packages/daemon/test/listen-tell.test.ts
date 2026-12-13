@@ -621,7 +621,7 @@ it('inspects a single original by ledger id without draining its recipient or in
   const other = await c.tell({ target, line: 'another', body: 'unrelated body\nBearer synthetic-test-value' });
   const originalId = `li:${first.itemId}`;
   const page = await c.itemsList({ kind: 'tell', sessionKey: target });
-  expect(page.items.map(i => i.id)).toContain(originalId);
+  expect(page.items.find(i => i.id === originalId)).toMatchObject({ hasBody: true });
   expect(page.items.every(i => !('body' in i))).toBe(true);
   const r = await c.itemsList({ originalId });
   expect(r).toMatchObject({ items: [{ id: originalId, body: text, summary: 'status' }], hasMore: false });
