@@ -138,13 +138,10 @@ func TestBusyThenFinished(t *testing.T) {
 		s.row.Status = "idle"
 	})
 	r.waitItem(id, stateDone)
-	time.Sleep(50 * time.Millisecond)
+	eventually(t, "working then done", func() bool { return strings.Join(fr.acksFor("om_1"), ",") == "working,done" })
 	delivers, _, sends := fr.snapshot()
 	if len(delivers) != 1 || sends != 1 || textOf(delivers[0]) != "here is the final answer" {
 		t.Errorf("delivers = %v", delivers)
-	}
-	if got := strings.Join(fr.acksFor("om_1"), ","); got != "working,done" {
-		t.Errorf("marks = %s", got)
 	}
 }
 
