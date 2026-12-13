@@ -2326,6 +2326,8 @@ export const SessionConfig = Type.Object(
     harness: Type.Object({ instance: Type.String(), kind: Type.String(), plan: Type.Boolean(), compact: Type.Boolean() }, { additionalProperties: true }),
     caps: Type.Object({
       modelSwitch: Type.Optional(SwitchCap),
+      /** Continuing this conversation keeps the source open unless the owner explicitly selects retirement. */
+      manualClose: Type.Optional(Type.Boolean()),
       effortSwitch: Type.Optional(SwitchCap),
       efforts: Type.Optional(Type.Array(Type.String())),
       attachments: Type.Optional(AttachmentCaps),

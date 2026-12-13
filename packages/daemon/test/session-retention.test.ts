@@ -97,6 +97,8 @@ describe('the host archives by itself #SR-1', () => {
     await session(w, 'owner-ended', 'ok');
     await session(w, 'worker', 'ok');
     w.gw.dispatches.record({ kind: 'session', by: { sessionKey: 'owner-ended' }, target: { sessionKey: 'worker' }, waiter: { session: 'owner-ended' } });
+    expect(w.gw.sessionConfig('owner-ended').caps.manualClose).toBe(true);
+    expect(w.gw.sessionConfig('worker').caps.manualClose).toBeUndefined();
     clock.at = Date.now() + 4 * DAY;
     expect(await w.gw.sessionRetention.sweep()).toEqual({ deadAtStart: 0, ended: 1 });
     expect(info(w, 'owner-failed')?.archivedAt).toBeUndefined();

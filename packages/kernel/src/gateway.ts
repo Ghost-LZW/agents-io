@@ -9075,6 +9075,7 @@ ${a.summary}` }],
       presets: this.presetViews(),
       harness: { instance: run.harness, kind: run.kind, plan: run.plan, compact: run.compact !== undefined },
       caps: {
+        ...(this.manualOwnerSession(key) ? { manualClose: true } : {}),
         ...(caps?.modelSwitch !== undefined ? { modelSwitch: caps.modelSwitch } : {}),
         ...(caps?.effortSwitch !== undefined ? { effortSwitch: caps.effortSwitch } : {}),
         ...(caps?.efforts !== undefined ? { efforts: caps.efforts } : {}),

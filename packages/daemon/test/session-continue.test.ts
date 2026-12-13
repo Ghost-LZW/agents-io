@@ -38,6 +38,7 @@ describe('session.continue', () => {
     const owner = await w.client();
     await owner.createSession({ sessionKey: 's:old' });
     await owner.setSessionRole('s:old', 'project lead');
+    expect(w.gw.sessionConfig('s:old').caps.manualClose).toBe(true);
     const r = await w.gw.continueSession({ sessionKey: 's:old', opId: 'handoff', ...(retire ? { retire: true } : {}) }, ownerOf(w));
     expect(r).toMatchObject({ ok: true, value: { handedOver: true, retired: retire } });
     expect(w.gw.index.archivedAt('s:old') !== undefined).toBe(retire);
@@ -101,6 +102,7 @@ describe('session.continue', () => {
     const owner = await w.client();
     await owner.createSession({ sessionKey: 's:old' });
     await owner.setSessionRole('s:old', 'company lead');
+    expect(w.gw.sessionConfig('s:old').caps.manualClose).toBeUndefined();
     const stranger: Origin = { kind: 'peer', principal: { id: 'external:someone', labels: ['external'] }, evidence: 'shared_secret', via: 'display', adapter: 'display' };
     expect(await w.gw.continueSession({ sessionKey: 's:old', opId: 'x' }, stranger)).toMatchObject({ ok: false, code: 'forbidden' });
     expect(await w.gw.continueSession({ sessionKey: 's:nobody', opId: 'y' }, ownerOf(w))).toMatchObject({ ok: false, code: 'not_found' });
