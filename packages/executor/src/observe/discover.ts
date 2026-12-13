@@ -1628,7 +1628,9 @@ export class Discovery {
       const origin = m.dir && entry.bound && m.reg?.sessionId === entry.nativeId ? claudeOrigin(m.dir, m.row.command) : undefined;
       list.push({ entry, pid: m.row.pid, startSec: p.startSec, owner: p.owner, ...(origin ? { claudeOrigin: origin } : {}), ...(p.blocked !== undefined ? { blocked: true } : {}), ...(p.evidenceUnavailable === true ? { evidenceUnavailable: true } : {}), ...(b.bound && b.path ? { path: b.path } : {}), ...(p.cwd ? { cwd: p.cwd } : {}), ...(m.herdr ? { herdr: m.herdr } : {}) });
     }
-    if (this.o.codexApp !== 'off') {
+    // A recorded server must match this listener in the same process snapshot (addDesktop).
+    // Avoid probing Codex home directories and sockets on every scan of a terminal-only machine.
+    if (this.o.codexApp !== 'off' && rows.some((row) => row.command.includes('--listen unix://'))) {
       for (const pane of launchedList) excluded.add(pane.id);
       for (const local of list) if (local.entry.nativeId) excluded.add(`${local.entry.kind}:${local.entry.nativeId}`);
       outside += await this.addDesktop(list, byPid, excluded);

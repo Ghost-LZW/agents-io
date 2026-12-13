@@ -163,7 +163,7 @@ describe('aio exec status --json', () => {
     dirs.push(dir);
     const r = await capture(() => main(['run', '--json', '--config', join(dir, 'c.json')]));
     expect(r.code).toBe(2);
-    expect(r.err).toMatch(/--json is an option of observe, status, pane, models, panes clean, secret/);
+    expect(r.err).toMatch(/--json is an option of codex-app, observe, status, pane, models, panes clean, secret/);
     const f = await capture(() => main(['status', '--follow', 'x', '--config', join(dir, 'c.json')]));
     expect(f.code).toBe(2);
     expect(f.err).toMatch(/--follow is an option of observe/);

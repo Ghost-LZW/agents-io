@@ -295,9 +295,11 @@ async function start(o: StartOptions = {}) {
  * Stop the test's executor and start it again on the same state, config and herdr (an executor
  * restart, or a daemon's local child restarting with it); the host's `resume` acks what it had.
  */
-async function restartExec(t: Awaited<ReturnType<typeof start>>, o: StartOptions = t.o): Promise<RunningExecutor> {
+async function restartExec(t: Awaited<ReturnType<typeof start>>, whileStopped?: () => void): Promise<RunningExecutor> {
   const acked = Math.max(0, ...t.host.evs(B).map((e) => e.x));
   await t.exec.stop();
+  whileStopped?.();
+  const o = t.o;
   const links = t.host.links.length;
   const again = await startExecutor({ stateDir: t.stateDir, configPath: t.configPath, log: quietLog(t.logs), timers, self: ['/usr/bin/node', '/opt/aio-exec/main.js'], pane: paneRun(t.herdrExec, o) });
   cleanup.push(() => again.stop());
@@ -1251,9 +1253,8 @@ describe('exit and restarts of a pane-hosted session, step 1c (session-placement
     t.herdr.onEnter = () => undefined;
     expect(await t.host.cmd(turn(3, 'turn_2', 'more'))).toMatchObject({ ok: true, value: { state: 'accepted' } });
     await t.host.waitFor(() => t.herdr.keys.length === 1);
-    await restartExec(t);
-    // Claude Code took it while the executor was down.
-    writeTurn(t.claudeDir, t.st.cwd, t.uuid, 'more', 'echo: more', { n: 2 });
+    // Claude Code took it while the executor was down. Persist the receipt before recovery starts.
+    await restartExec(t, () => writeTurn(t.claudeDir, t.st.cwd, t.uuid, 'more', 'echo: more', { n: 2 }));
     const done = await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'turn.completed' && b.turnId === 'turn_2'));
     expect(done).toMatchObject({ status: 'completed' });
     expect(bodies(t.host)).toContainEqual(expect.objectContaining({ t: 'turn.started', turnId: 'turn_2', initiator: 'host' }));
