@@ -383,6 +383,15 @@ export async function runKeepCommand(opts: {
     keeperVersion: info.version,
     ...(info.keeperFingerprint ? { keeperFingerprint: info.keeperFingerprint } : {}),
     installSignalHandlers: false,
+    recoverCurrentAfterRescueTimeout: true,
+    onRescueExitTimeout: (pid) => {
+      try {
+        supervisor.noteExit(`executor rescue timed out waiting for pid ${pid} to exit after SIGKILL`);
+        registration?.unregister();
+      } finally {
+        process.exit(1);
+      }
+    },
     // The slots dir or keeper.sock is gone (watchOwnership): nothing can reach this keeper again.
     onOwnerGone: (reason) => {
       process.stderr.write(`[keeper] ${reason}: stopped the executor and exiting\n`);

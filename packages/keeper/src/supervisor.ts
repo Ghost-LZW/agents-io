@@ -6,6 +6,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  readFileSync,
   readdirSync,
   renameSync,
   statSync,
@@ -13,6 +14,7 @@ import {
 } from 'node:fs';
 import { createConnection, type Socket } from 'node:net';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { KEEPER_PROTOCOL_VERSION } from '@agents-io/protocol/lite';
 import type {
   ConfigFollowStatus,
@@ -71,6 +73,7 @@ import {
   isLikelyDaemonProcess,
   isPidRunningNonZombie,
   keeperAdoptSocketPath,
+  keeperStatePath,
   otherSlot,
   readCurrentSlot,
   readKeeperState,
@@ -161,6 +164,8 @@ export interface KeeperSupervisorOptions extends Partial<KeeperTimingConfig> {
   onStatusChange?: (status: HostSlotsStatus) => void;
   /** Callback invoked if synchronous `process.execve` fails after `keeper.sock` was closed. */
   onFatalReloadError?: (err: Error) => void;
+  onRescueExitTimeout?: (pid: number) => never;
+  recoverCurrentAfterRescueTimeout?: boolean;
   /**
    * Called, with why, after the keeper stopped by itself because what owns it is gone: `keeper.sock`
    * was unlinked or replaced, or the slots dir was removed (`watchOwnership`). Its serve child has
@@ -336,6 +341,7 @@ function killProcessGroupForce(pid: number): void {
 // ---- Managed daemon child process -----------------------------------------
 
 interface ExitInfo {
+  observed?: boolean;
   code: number | null;
   signal: NodeJS.Signals | null;
   at: number;
@@ -344,13 +350,14 @@ interface ExitInfo {
 const MAX_ADOPT_LINE_BYTES = 1024 * 1024;
 
 interface ChildTransport {
+  requireObservedExit?: boolean;
   send(msg: KeeperToDaemonMsg): boolean;
   onMessage(fn: (raw: unknown) => void): void;
   exitPromise: Promise<ExitInfo>;
 }
 
 function spawnedChildTransport(proc: ChildProcess): ChildTransport {
-  return {
+  const transport: ChildTransport = {
     send(msg) {
       if (!proc.connected) return false;
       try {
@@ -365,15 +372,20 @@ function spawnedChildTransport(proc: ChildProcess): ChildTransport {
     },
     exitPromise: new Promise<ExitInfo>((resolveExit) => {
       let done = false;
-      const finish = (code: number | null, signal: NodeJS.Signals | null) => {
+      const finish = (code: number | null, signal: NodeJS.Signals | null, observed: boolean) => {
         if (done) return;
         done = true;
-        resolveExit({ code, signal, at: Date.now() });
+        resolveExit({ code, signal, at: Date.now(), observed });
       };
-      proc.once('exit', (code, signal) => finish(code, signal));
-      proc.once('error', () => finish(1, null));
+      proc.once('exit', (code, signal) => finish(code, signal, true));
+      const onError = () => {
+        if (proc.pid && transport.requireObservedExit) proc.once('error', onError);
+        else finish(1, null, false);
+      };
+      proc.once('error', onError);
     }),
   };
+  return transport;
 }
 
 /**
@@ -562,6 +574,10 @@ class ManagedChild {
     });
   }
 
+  setRescueExitFence(required: boolean): void {
+    this.transport.requireObservedExit = required;
+  }
+
   static fromSpawned(slot: SlotId, version: string, gen: number, proc: ChildProcess): ManagedChild {
     return new ManagedChild(slot, version, gen, proc.pid ?? 0, Date.now(), spawnedChildTransport(proc));
   }
@@ -614,14 +630,13 @@ class ManagedChild {
     return this.waitForMessageWithProgress({
       predicate,
       inactivityMs: timeoutMs,
-      timeoutMessage: `timed out after ${timeoutMs}ms waiting for daemon response`,
     });
   }
 
   waitForMessageWithProgress<T extends DaemonToKeeperMsg>(opts: {
     predicate: (msg: DaemonToKeeperMsg) => msg is T;
     inactivityMs: number;
-    timeoutMessage?: string;
+    timeoutError?: () => Error;
     onMessage?: (msg: DaemonToKeeperMsg, resetTimer: () => void) => void;
   }): Promise<T> {
     if (this.exited) {
@@ -658,7 +673,7 @@ class ManagedChild {
         if (timer) clearTimeout(timer);
         timer = setTimeout(() => {
           finishErr(
-            new Error(opts.timeoutMessage ?? `timed out after ${opts.inactivityMs}ms waiting for daemon response`),
+            opts.timeoutError?.() ?? new Error(`timed out after ${opts.inactivityMs}ms waiting for daemon response`),
           );
         }, opts.inactivityMs);
       };
@@ -719,6 +734,12 @@ interface ActiveProbation {
 
 // ---- KeeperSupervisor -----------------------------------------------------
 
+class StartupProgressTimeout extends Error {
+  constructor(timeoutMs: number, readonly child: ManagedChild) {
+    super(`timed out after ${timeoutMs}ms waiting for daemon startup progress`);
+  }
+}
+
 export class KeeperSupervisor {
   readonly slotsDir: string;
   readonly socketPath: string;
@@ -760,6 +781,7 @@ export class KeeperSupervisor {
   private lastKnownHadConnectedChannels = false;
   private lastKnownUsesChannelKeys = false;
   private readonly spentRescues = new Set<string>();
+  private recoveryTimer?: NodeJS.Timeout;
 
   private expectedExitGens = new Set<number>();
   private started = false;
@@ -968,6 +990,7 @@ export class KeeperSupervisor {
     this.noteExit(opts.why ?? 'stopped');
     this.noteStep(`stopping (${opts.why ?? 'stopped'})${this.probation ? ': the probation ends unfinished' : ''}`);
     this.stopping = true;
+    clearTimeout(this.recoveryTimer);
 
     this.stopSteadyHealthLoop();
     this.clearAutoReloadTimer();
@@ -1288,7 +1311,7 @@ export class KeeperSupervisor {
   private async waitForServingWithProgress(
     child: ManagedChild,
     slot: SlotId,
-    opts?: { onProgress?: (p: StartupProgress) => void },
+    opts?: { onProgress?: (p: StartupProgress) => void; fixedDeadline?: boolean },
   ): Promise<DaemonServingMsg> {
     const startAt = Date.now();
     this.bootingSlot = slot;
@@ -1311,7 +1334,7 @@ export class KeeperSupervisor {
       return await child.waitForMessageWithProgress({
         predicate: (m): m is DaemonServingMsg => m.t === 'serving' && m.gen === child.gen,
         inactivityMs: this.config.readyTimeoutMs,
-        timeoutMessage: `timed out after ${this.config.readyTimeoutMs}ms waiting for daemon startup progress`,
+        timeoutError: () => new StartupProgressTimeout(this.config.readyTimeoutMs, child),
         onMessage: (msg, resetTimer) => {
           if (msg.t !== 'starting' || msg.gen !== child.gen) return;
           const m = msg as DaemonStartupMsg;
@@ -1334,7 +1357,7 @@ export class KeeperSupervisor {
           if (records > maxRecords) maxRecords = records;
           if (segmentsDone > maxSegmentsDone) maxSegmentsDone = segmentsDone;
 
-          resetTimer();
+          if (!opts?.fixedDeadline) resetTimer();
           const nowMsg = Date.now();
           this.startup = {
             stage: m.stage,
@@ -1419,6 +1442,15 @@ export class KeeperSupervisor {
     return this.attachHealthObserver(ManagedChild.fromSpawned(slot, meta.version, gen, proc));
   }
 
+  private watchRescueExit(child: ManagedChild): void {
+    const onTimeout = this.opts.onRescueExitTimeout;
+    if (!onTimeout || this.state !== 'rescuing' || child.exited) return;
+    const timer = setTimeout(() => {
+      if (!child.exited) onTimeout(child.pid);
+    }, this.config.orphanSigkillWaitMs);
+    void child.exitPromise.then(() => clearTimeout(timer));
+  }
+
   private attachHealthObserver(child: ManagedChild): ManagedChild {
     child.onHealthy = (msg, at) => this.handleIncomingHealthy(child, msg, at);
     child.onConfigStatus = (msg) => {
@@ -1454,6 +1486,7 @@ export class KeeperSupervisor {
 
     const killNow = () => {
       if (child.exited) return;
+      if (!forcedKill && reason === 'rollback') this.watchRescueExit(child);
       forcedKill = true;
       child.killGroup('SIGKILL');
     };
@@ -1605,18 +1638,25 @@ export class KeeperSupervisor {
     slot: SlotId,
     meta: SlotMetadata,
     onProgress?: (p: StartupProgress) => void,
+    mode: 'normal' | 'recover-current' = 'normal',
   ): Promise<{ child: ManagedChild; serving: DaemonServingMsg; health: DaemonHealthyMsg }> {
     const child = this.spawnSlotChild(slot, meta, false);
+    const recovering = mode === 'recover-current';
+    if (this.opts.recoverCurrentAfterRescueTimeout && this.state === 'rescuing') child.setRescueExitFence(true);
     // Persist child PID immediately so a keeper SIGKILL during startup can reap this child.
     if (child.pid > 0) {
       this.keeperState.activePid = child.pid;
       if (this.keeperState.pending && this.keeperState.pending.slot === slot) {
         this.keeperState.pending.pid = child.pid;
       }
-      this.persistKeeperState();
+      if (!recovering) this.persistKeeperState();
     }
     try {
-      const serving = await this.waitForServingWithProgress(child, slot, onProgress ? { onProgress } : undefined);
+      if (recovering) {
+        if (child.pid <= 1 || !this.ownsSlotsDir()) throw new Error('cannot establish recovery child ownership');
+        this.persistKeeperState();
+      }
+      const serving = await this.waitForServingWithProgress(child, slot, { onProgress, fixedDeadline: recovering });
       if (serving.channels.some((c) => c.state === 'failed')) {
         throw new Error('one or more channels entered failed state at startup');
       }
@@ -1633,6 +1673,7 @@ export class KeeperSupervisor {
     } catch (err) {
       this.expectedExitGens.add(child.gen);
       child.killGroup('SIGKILL');
+      this.watchRescueExit(child);
       await child.exitPromise;
       killProcessGroupForce(child.pid);
       if (this.keeperState.activePid === child.pid) {
@@ -1810,6 +1851,7 @@ export class KeeperSupervisor {
         await this.tryTriggerRescue(
           `active slot ${this.activeSlot} (${this.activeMeta.version}) crashed ${this.consecutiveQuickCrashes} times within ${this.config.rescueQuickCrashWindowMs}ms`,
           lastFatal,
+          this.gen === child.gen ? child : null,
         );
         return;
       }
@@ -1921,16 +1963,21 @@ export class KeeperSupervisor {
     return { slot: targetSlot, meta: targetMeta };
   }
 
-  private async tryTriggerRescue(reason: string, lastFatalMessage?: string): Promise<void> {
+  private async tryTriggerRescue(reason: string, lastFatalMessage?: string, previous = this.activeChild): Promise<void> {
     if (this.stopping || this.mutatingOp !== null || this.state !== 'steady' || !this.activeSlot || !this.activeMeta) {
       return;
     }
+    let recoverable = !!this.opts.recoverCurrentAfterRescueTimeout && !this.keeperState.pending &&
+      !this.keeperState.adopt && !this.backupPath && !lastFatalMessage && !this.bootingChild &&
+      !this.prewarmChild && !this.probation && this.keeperState.active === this.activeSlot &&
+      this.keeperState.activePid === this.activeChild?.pid;
     this.stopSteadyHealthLoop();
     this.clearBootingState();
 
     const candidate = this.findRescueCandidate();
     if (!candidate) {
       if (this.activeChild && !this.activeChild.exited) {
+        if (this.opts.onRescueExitTimeout) this.setState('rescuing');
         await this.drainAndAwaitExit(this.activeChild, 'rollback', this.config.rollbackDrainTimeoutMs);
         this.activeChild = null;
       }
@@ -1939,12 +1986,14 @@ export class KeeperSupervisor {
     }
 
     const fromSlot = this.activeSlot;
+    const fromMeta = this.activeMeta;
     const fromVersion = this.activeMeta.version;
     const failingFatalMessage = lastFatalMessage ?? this.activeChild?.fatal?.message;
     this.spentRescues.add(`${fromVersion}>${candidate.meta.version}`);
     this.consecutiveQuickCrashes = 0;
     this.clearBootingState();
     this.steadyUnhealthySince = null;
+    if (recoverable) previous?.setRescueExitFence(true);
     this.setState('rescuing');
 
     if (this.activeChild && !this.activeChild.exited) {
@@ -1977,6 +2026,7 @@ export class KeeperSupervisor {
           await this.drainAndAwaitExit(child, 'shutdown', this.config.rollbackDrainTimeoutMs);
           return;
         }
+        child.setRescueExitFence(false);
         this.activeSlot = candidate.slot;
         this.activeMeta = candidate.meta;
         this.activeChild = child;
@@ -2016,6 +2066,8 @@ export class KeeperSupervisor {
         return;
       } catch (err) {
         if (this.stopping) return;
+        recoverable &&= err instanceof StartupProgressTimeout && err.child.exitInfo?.observed === true &&
+          !err.child.fatal && !err.child.serving;
         lastErr = (err as Error).message;
       }
     }
@@ -2040,6 +2092,57 @@ export class KeeperSupervisor {
       reason: degradedMsg,
     };
     this.enterDegraded(degradedMsg);
+    if (recoverable && previous?.exitInfo?.observed && !previous.fatal) {
+      this.scheduleCurrentRecovery(fromSlot, fromMeta, candidate.meta);
+    }
+  }
+
+  private scheduleCurrentRecovery(slot: SlotId, meta: SlotMetadata, standby: SlotMetadata): void {
+    if (this.stopping || this.mutatingOp || this.reloading) return;
+    const snapshot = JSON.parse(JSON.stringify(this.keeperState)) as KeeperState;
+    const generation = this.gen;
+    if (snapshot.active !== null || snapshot.activePid !== undefined || snapshot.pending || snapshot.adopt ||
+        snapshot.lastHandover?.outcome !== 'degraded') return;
+    for (const entry of [meta, standby]) {
+      if (!((snapshot.served[entry.version] ?? 0) > 0) || findFailedVersion(snapshot, entry.version) ||
+          snapshot.dbMinReaderVersion > entry.schemaVersion) return;
+    }
+    const unchanged = (child?: ManagedChild) => {
+      const expected = child ? { ...snapshot, activePid: child.pid } : snapshot;
+      return !this.stopping && !this.reloading && !this.mutatingOp && this.ownsSlotsDir() &&
+        this.state === (child ? 'rescuing' : 'degraded') && this.gen === generation + (child ? 1 : 0) &&
+        !this.activeChild && !this.prewarmChild && !this.bootingChild && !this.probation && !this.backupPath &&
+        this.spentRescues.has(`${meta.version}>${standby.version}`) && readCurrentSlot(this.slotsDir) === slot &&
+        isDeepStrictEqual(readSlotMeta(this.slotsDir, slot), meta) &&
+        isDeepStrictEqual(readSlotMeta(this.slotsDir, otherSlot(slot)), standby) &&
+        isDeepStrictEqual(JSON.parse(JSON.stringify(this.keeperState)), expected) &&
+        isDeepStrictEqual(JSON.parse(readFileSync(keeperStatePath(this.slotsDir), 'utf8')), expected);
+    };
+    this.recoveryTimer = setTimeout(() => {
+      this.backgroundOp = this.backgroundOp.then(async () => {
+        if (this.stopping || this.mutatingOp || !this.ownsSlotsDir()) return;
+        await withSlotsLock(this.slotsDir, () => this.recoverCurrent(slot, meta, unchanged), { waitTimeoutMs: 0 });
+      }).catch((error) => this.noteStep(`current recovery skipped: ${(error as Error).message}`));
+    }, 30_000);
+  }
+
+  private async recoverCurrent(slot: SlotId, meta: SlotMetadata, unchanged: (child?: ManagedChild) => boolean): Promise<void> {
+    if (!unchanged()) return;
+    const reason = this.degradedReason;
+    this.setState('rescuing');
+    let recovering: ManagedChild | undefined;
+    try {
+      const { child, serving, health } = await this.bootDirectSlot(slot, meta, undefined, 'recover-current');
+      recovering = child;
+      if (child.exited || !unchanged(child)) throw new Error('child exited or keeper state changed');
+      child.setRescueExitFence(false);
+      this.installSteadyChild(slot, meta, child, serving, health);
+    } catch (error) {
+      if (recovering && !recovering.exited) {
+        await this.drainAndAwaitExit(recovering, 'rollback', this.config.rollbackDrainTimeoutMs);
+      }
+      if (!this.stopping) this.enterDegraded(`${reason}; current recovery failed: ${(error as Error).message}`);
+    }
   }
 
   // ---- Probation loop & automatic step-back -------------------------------
@@ -2594,6 +2697,7 @@ export class KeeperSupervisor {
     }
 
     let released = false;
+    clearTimeout(this.recoveryTimer);
     this.mutatingOp = req.cmd;
     const source = (req as { source?: unknown }).source;
     this.noteStep(`${req.cmd} asked${typeof source === 'string' ? ` (${source})` : ''}`);
