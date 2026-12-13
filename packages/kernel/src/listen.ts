@@ -1239,6 +1239,9 @@ export class KernelListen {
   async next(origin: Origin, f: ListenNextRequest, signal?: AbortSignal): Promise<Outcome> {
     const authErr = await this.checkAccess(origin, f.target);
     if (authErr) return authErr;
+    if (f.waitId !== undefined && (f.item !== undefined || !f.child || f.kinds?.length !== 1 || f.kinds[0] !== 'session')) {
+      return fail('bad_request', 'waitId filters session events from one child only');
+    }
     if (f.topic !== undefined && (f.item !== undefined || f.child !== undefined || f.kinds?.some((k) => k !== 'tell'))) {
       return fail('bad_request', 'topic filters a batch of tells only');
     }
@@ -1256,6 +1259,7 @@ export class KernelListen {
         ...(f.maxBatch !== undefined ? { maxBatch: f.maxBatch } : {}),
         ...(f.kinds !== undefined ? { kinds: f.kinds } : {}),
         ...(f.child !== undefined ? { child: f.child } : {}),
+        ...(f.waitId !== undefined ? { waitId: f.waitId } : {}),
         ...(f.topic !== undefined ? { topic: f.topic } : {}),
       },
       signal,

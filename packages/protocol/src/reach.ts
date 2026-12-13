@@ -435,6 +435,8 @@ export const ListenNextFields = {
   maxBatch: Type.Optional(Type.Integer({ minimum: 1, maximum: LISTEN_LIMITS.maxBatch })),
   kinds: Type.Optional(Type.Array(ListenKind, { minItems: 1 })),
   child: Type.Optional(Type.String({ minLength: 1, maxLength: 512 })),
+  /** Restrict a session-event pull for a child to one wait and leave its other answers pending. */
+  waitId: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
   /**
    * One item sent to `target`, by listen id or the corresponding `li:` id from items.list:
    * returned with its body and marked read, claimed if still pending; `not_found` otherwise.

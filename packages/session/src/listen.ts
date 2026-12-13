@@ -392,7 +392,7 @@ const INTERACTIVE = "state = 'pending' AND delivery_mode IS NULL";
 const TYPED_UNREAD = "state = 'delivered' AND typed_at IS NOT NULL AND read_at IS NULL";
 const UNREAD_TELLS = `kind = 'tell' AND (state = 'pending' OR (${TYPED_UNREAD}))`;
 const DROPPABLE = `${INTERACTIVE} AND expect = 'none' AND kind NOT IN ('timer', 'request') AND NOT (kind = 'session' AND request_id IS NOT NULL)`;
-type ListenFilter = { kinds?: readonly ListenKind[]; child?: string; topic?: string };
+type ListenFilter = { kinds?: readonly ListenKind[]; child?: string; topic?: string; waitId?: string };
 type PullOptions = ListenFilter & { waitMs?: number; once?: boolean; maxBatch?: number };
 
 /**
@@ -1253,6 +1253,12 @@ export class ListenManager {
       args.push(f.child);
       if (source === 'pending') index = 'listen_pending_child';
     }
+    if (f.waitId !== undefined) {
+      // Both ordinary and ask receipts already have this durable idempotency key. Do not use LIKE
+      // here: '_' occurs in real wait ids and ':' terminates the id before the event suffix.
+      filters.push("kind = 'session' AND instr(client_id, ?) = 1");
+      args.push(`wait:${f.waitId}:`);
+    }
     if (kinds.length !== LISTEN_KINDS.length && source !== 'unreadTell') {
       filters.push(`kind IN (${kinds.map(() => '?').join(',')})`);
       args.push(...kinds);
@@ -1897,12 +1903,12 @@ export class ListenManager {
    * Claim one page transactionally. A plain pull still drains unread pane lines first. A tell-only
    * pull follows the original sequence across pending (quiet or interactive) and typed notices.
    */
-  claimBatch(target: string, maxBatch = this.limits.maxBatch, kinds?: readonly ListenKind[], child?: string, topic?: string): { items: ListenItem[]; remaining: number } {
+  claimBatch(target: string, maxBatch = this.limits.maxBatch, kinds?: readonly ListenKind[], child?: string, topic?: string, waitId?: string): { items: ListenItem[]; remaining: number } {
     const cap = Math.min(Math.max(1, maxBatch), this.limits.maxBatch);
     const now = this.now();
     const items: ListenItem[] = [];
     const claimedTimers: ListenItem[] = [];
-    const f = { kinds, child, topic };
+    const f = { kinds, child, topic, waitId };
     const tells = topic !== undefined || (kinds?.length === 1 && kinds[0] === 'tell');
     this.tx(() => {
       for (const source of tells ? ['unreadTell'] as const : ['typed', 'pending'] as const) {
@@ -1999,7 +2005,7 @@ export class ListenManager {
     const maxBatch = Math.min(Math.max(1, o.maxBatch ?? this.limits.maxBatch), this.limits.maxBatch);
     const waitMs = Math.min(Math.max(0, o.waitMs ?? 0), this.limits.maxWaitMs);
 
-    const first = this.claimBatch(target, maxBatch, o.kinds, o.child, o.topic);
+    const first = this.claimBatch(target, maxBatch, o.kinds, o.child, o.topic, o.waitId);
     if (first.items.length > 0 || waitMs <= 0 || this.stopped || signal?.aborted) {
       return { target, items: first.items, remaining: first.remaining, ...(first.items.length === 0 && waitMs > 0 ? { timedOut: true } : {}) };
     }
@@ -2030,7 +2036,7 @@ export class ListenManager {
         // Disconnect leaves items pending (never claims after abort).
         return { target, items: [], remaining: this.pendingCount(target) };
       }
-      const claimed = this.claimBatch(target, maxBatch, o.kinds, o.child, o.topic);
+      const claimed = this.claimBatch(target, maxBatch, o.kinds, o.child, o.topic, o.waitId);
       if (claimed.items.length > 0) {
         return { target, items: claimed.items, remaining: claimed.remaining };
       }

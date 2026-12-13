@@ -15,7 +15,7 @@ import { homedir, tmpdir, uptime } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import type { CallerWhoamiAnswer } from './client.js';
 import { ensurePrivateDir } from './keyfile.js';
-import type { AgentsListAnswer, ListenItem, ListenSummaryResult, SessionChallengeResult } from './reach.js';
+import type { AgentsListAnswer, ListenItem, ListenNextRequest, ListenSummaryResult, SessionChallengeResult } from './reach.js';
 
 /*
  * The plain half of agent reach (reach.ts has the schemas): its constants and limits, the framing
@@ -23,6 +23,14 @@ import type { AgentsListAnswer, ListenItem, ListenSummaryResult, SessionChalleng
  * CLI's lines. No TypeBox here, so a client that only reaches a session (`aio whoami`, `aio tell`,
  * …) starts without building the protocol's schemas (`@agents-io/protocol/lite`).
  */
+
+/**
+ * Each CLI prints a single event. Scope the claim to that wait before dequeueing, even on a
+ * completed wait retry. Another wait or an answer from the same child belongs to its own caller.
+ */
+export function waitReceiptQuery(target: string, wait: { id: string; child: { sessionKey: string } }, waitMs: number): ListenNextRequest {
+  return { target, kinds: ['session'], child: wait.child.sessionKey, waitId: wait.id, maxBatch: 1, waitMs };
+}
 
 /** Event kinds a listener can subscribe to (`ListenKind`). */
 export const LISTEN_KINDS = ['tell', 'session', 'timer', 'ask', 'answer', 'mail', 'ref.read', 'request'] as const;

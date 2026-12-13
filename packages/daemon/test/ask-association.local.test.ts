@@ -1,4 +1,4 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import type { FarCall } from '@agents-io/protocol';
 import { LocalClient } from '@agents-io/kernel';
 import { cli } from './cli-helpers.js';
@@ -419,4 +419,41 @@ it('reports unbound legacy requests to their original waiters without changing o
   await until(() => restored.get('wt_normal')?.state === 'done');
   expect(await answers(admin, from)).toHaveLength(1);
   expect((await admin.dispatched({ by: from })).dispatches).toMatchObject([{ state: 'failed', outcome: { status: 'ask_unbound' } }]);
+});
+
+it('aio wait leaves an earlier answer from the same child in the queue, even on a completed wait retry', async () => {
+  const w = await daemon();
+  const admin = await w.client();
+  const from = 's:dispatcher';
+  const child = 's:worker';
+  for (const sessionKey of [from, child]) {
+    await admin.createSession({ sessionKey });
+    await admin.listenHold({ target: sessionKey, hold: true });
+  }
+  const session = await asSession(w, from);
+  const recipient = await asSession(w, child);
+  const ask = await session.ask({ target: child, line: 'What colour?', waiter: { session: from } });
+  await recipient.listenNext({ target: child, item: ask.itemId });
+  await recipient.tell({ target: `reply:${ask.itemId}`, line: 'blue' });
+  await until(() => w.gw.listen.manager.pendingCount(from) === 1);
+  const { token } = w.gw.sessionTokens.mint({ hostId: 'h_aaaaaaaaaaaaaaaa', sessionKey: from, agent: 'default', machineId: null, bid: null });
+  vi.stubEnv('AIO_SESSION_PASS', token);
+  cleanups.push(() => { vi.unstubAllEnvs(); });
+  const args = ['wait', child, '--id', 'next-job', '--socket', w.config.socketPath, '--json'];
+  const detached = await cli([...args, '--detach']);
+  args.push('--timeout', '3s');
+  expect(detached.code, detached.err).toBe(0);
+  const wait = JSON.parse(detached.out);
+  expect(wait.waiter).toEqual({ session: from });
+  expect(wait.id).not.toBe(ask.waitId);
+  await admin.input(child, 'finish a different job');
+  await until(() => w.gw.listen.manager.pendingCount(from) === 2);
+  const first = await cli(args);
+  expect(first.code, first.err).toBe(0);
+  expect(JSON.parse(first.out)).toMatchObject({ child, kind: 'session', clientId: expect.stringMatching(`^wait:${wait.id}:`) });
+  const again = await cli(args);
+  expect(JSON.parse(again.out)).toMatchObject({ state: 'done', wait: wait.id });
+  expect((await session.listenNext({ target: from, child, kinds: ['session'] })).items).toMatchObject([
+    { requestId: ask.requestId, summary: 'blue' },
+  ]);
 });

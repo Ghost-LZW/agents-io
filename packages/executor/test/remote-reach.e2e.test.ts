@@ -411,10 +411,8 @@ describe('remote agent reach over executor link (A1-A4)', () => {
     expect(tCancelled.code).toBe(0);
     expect(JSON.parse(tCancelled.out).state).toBe('cancelled');
 
-    const lStopped = await runCli('exec-aio', ['listen', 'stop', listener.id, '--json'], { cwd: execBase, env: alphaEnv, aioSymlink: aioLink });
-    expect(lStopped.code).toBe(0);
-    expect(JSON.parse(lStopped.out).state).toBe('stopped');
-
+    // Keep the explicit queue listener until both children are collected. Without it a detached
+    // completion can wake an idle alpha before the wait on beta has even registered.
     // 3. aio wait child-filtering (P0-5): waiting on s:beta does NOT consume s:gamma's item!
     const waitChildPromise = runCli('exec-aio', ['wait', 's:beta', '--timeout', '15s', '--json'], {
       cwd: execBase,
@@ -432,6 +430,7 @@ describe('remote agent reach over executor link (A1-A4)', () => {
     const waitBetaRes = await waitChildPromise;
     expect(waitBetaRes.code, waitBetaRes.err).toBe(0);
     expect(JSON.parse(waitBetaRes.out)).toMatchObject({ kind: 'session', child: 's:beta' });
+    expect(JSON.parse(waitBetaRes.out).requestId).not.toBe(JSON.parse(askRes.out).requestId);
 
     // Verify gamma's session item stayed untouched in queue!
     const gammaPull = await runCli('exec-aio', ['listen', 'next', '--once', '--for', 'session', '--child', 's:gamma', '--json'], {
@@ -441,6 +440,10 @@ describe('remote agent reach over executor link (A1-A4)', () => {
     });
     expect(gammaPull.code).toBe(0);
     expect(JSON.parse(gammaPull.out).items[0]).toMatchObject({ kind: 'session', child: 's:gamma' });
+
+    const lStopped = await runCli('exec-aio', ['listen', 'stop', listener.id, '--json'], { cwd: execBase, env: alphaEnv, aioSymlink: aioLink });
+    expect(lStopped.code).toBe(0);
+    expect(JSON.parse(lStopped.out).state).toBe('stopped');
 
     // P1-2 review fix: `aio wait <bareRunId>` resolves run:<id> server-side, receives `finished` (doesn't hang),
     // and immediately returns 0 when already `done` (no 30s stall).

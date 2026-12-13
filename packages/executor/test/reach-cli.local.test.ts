@@ -277,6 +277,7 @@ describe('executor reach-cli process proof, default socket, formatting, and exit
     expect(nextRes.out.trim().split('\n')).toEqual([
       'li_1\ttell\ts:alpha\tfyi',
       'li_2\tREQ(ask)\ts:alpha\tneed answer',
+      '  request ask_1',
     ]);
 
     const consentReq = await runReach(['listen', 'consent', 'request'], env);

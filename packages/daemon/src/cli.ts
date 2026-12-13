@@ -40,6 +40,7 @@ import {
   itemsFrameLine,
   listenItemLines,
   listenSummaryLines,
+  waitReceiptQuery,
   maintenanceText,
   parseRuleDuration,
   parseUntil,
@@ -5166,12 +5167,7 @@ async function waitSessionMode(
     };
 
     if (wait.state === 'done') {
-      const immediate = await client.listenNext({
-        target: self,
-        kinds: ['session'],
-        child: resolvedChild,
-        waitMs: 0,
-      });
+      const immediate = await client.listenNext(waitReceiptQuery(self, wait, 0));
       if (immediate.items.length > 0) return emitWaitItem(immediate.items[0]!);
       if (a.values.json) print({ child: resolvedChild, wait: wait.id, state: 'done' });
       else console.log(`${resolvedChild} done`);
@@ -5194,12 +5190,7 @@ async function waitSessionMode(
         if (a.values.json) print({ child: resolvedChild, wait: wait.id, status: 'timeout' });
         return 124;
       }
-      const chunk = await client.listenNext({
-        target: self,
-        kinds: ['session'],
-        child: resolvedChild,
-        waitMs: Math.min(left, EXEC_RPC_LIMITS.maxPollWaitMs),
-      });
+      const chunk = await client.listenNext(waitReceiptQuery(self, wait, Math.min(left, EXEC_RPC_LIMITS.maxPollWaitMs)));
       if (chunk.items.length > 0) return emitWaitItem(chunk.items[0]!);
       const now = (await client.waitList({ child: resolvedChild, waiter: self })).find((w) => w.id === wait.id);
       if (now?.state === 'done') {

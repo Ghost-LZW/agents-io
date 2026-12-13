@@ -4709,6 +4709,11 @@
           "maxLength": 512,
           "type": "string"
         },
+        "waitId": {
+          "minLength": 1,
+          "maxLength": 256,
+          "type": "string"
+        },
         "item": {
           "minLength": 1,
           "maxLength": 128,

@@ -23,6 +23,7 @@ import {
   itemsFrameLine,
   listenItemLines,
   listenSummaryLines,
+  waitReceiptQuery,
   maintenanceText,
   parseRuleDuration,
   parseUntil,
@@ -1385,12 +1386,7 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
           return 0;
         };
         if (wait.state === 'done') {
-          const immediate = await client.call<ListenNextResult>('listen.next', {
-            target: self,
-            kinds: ['session'],
-            child: resolvedChild,
-            waitMs: 0,
-          });
+          const immediate = await client.call<ListenNextResult>('listen.next', waitReceiptQuery(self, wait, 0));
           if (immediate.items.length > 0) return emitWaitItem(immediate.items[0]!);
           if (jsonOut) print({ child: resolvedChild, wait: wait.id, state: 'done' });
           else process.stdout.write(`${resolvedChild} done\n`);
@@ -1405,12 +1401,7 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
             else process.stderr.write(`aio wait: timed out waiting for ${resolvedChild}\n`);
             return 124;
           }
-          const chunk = await client.call<ListenNextResult>('listen.next', {
-            target: self,
-            kinds: ['session'],
-            child: resolvedChild,
-            waitMs: Math.min(left, EXEC_RPC_LIMITS.maxPollWaitMs),
-          });
+          const chunk = await client.call<ListenNextResult>('listen.next', waitReceiptQuery(self, wait, Math.min(left, EXEC_RPC_LIMITS.maxPollWaitMs)));
           if (chunk.items.length > 0) return emitWaitItem(chunk.items[0]!);
           const now = (await client.call<Wait[]>('wait.list', { child: resolvedChild, waiter: self })).find((w) => w.id === wait.id);
           if (now?.state === 'done') {
