@@ -648,7 +648,7 @@ export class ObserveSession implements HarnessSession {
     if (port)
       this.input = new PaneInput({
         kind: interactiveKind,
-        ...(interactiveKind === 'opencode' ? { nativeTurn: () => this.target?.nativeSteer ? this.parser.turnId : undefined } : {}),
+        ...(interactiveKind === 'opencode' || interactiveKind === 'gemini' ? { nativeTurn: () => this.target?.nativeSteer ? this.parser.turnId : undefined } : {}),
         inputLine: nativeKind(interactiveKind) ? nativeInputLine : interactiveKind === 'agy' ? agyInputLine : interactiveKind === 'codex' ? codexInputLine : claudeInputLine,
         rolloutOffset: () => this.tail?.receiptOffset(),
         pane: () => this.inputPane(),
@@ -665,9 +665,9 @@ export class ObserveSession implements HarnessSession {
       });
     // A person's terminal runs what that person chose: taken as it is; a model or effort chosen from here after is typed, the first one too.
     this.input?.followed(o.run);
-    if (port && (!nativeKind(interactiveKind) || interactiveKind === 'opencode'))
+    if (port && (!nativeKind(interactiveKind) || interactiveKind === 'opencode' || interactiveKind === 'gemini'))
       this.cards = new PaneCards({
-        form: () => interactiveKind === 'opencode' && this.parser instanceof NativeParser ? this.parser.form : undefined,
+        form: () => (interactiveKind === 'opencode' || interactiveKind === 'gemini') && this.parser instanceof NativeParser ? this.parser.form : undefined,
         questions: () => this.parser instanceof CodexTranscriptParser ? this.parser.asyncQueue : undefined,
         kind: interactiveKind,
         pane: () => (this.takesCards() ? this.inputPane() : undefined),
@@ -714,7 +714,7 @@ export class ObserveSession implements HarnessSession {
 
   /** Cards and stop here: keys journaled, and a host that takes them (`InputOption.cards`). */
   private takesCards(): boolean {
-    return (!nativeKind(this.o.kind) || this.o.kind === 'opencode') && this.o.input?.key !== undefined && this.o.input.cards?.() === true;
+    return (!nativeKind(this.o.kind) || this.o.kind === 'opencode' || this.o.kind === 'gemini') && this.o.input?.key !== undefined && this.o.input.cards?.() === true;
   }
 
   /** The herdr pane typed input goes into now: only while this terminal agent is bound to `this.native` and herdr answers for it. */
@@ -1193,7 +1193,7 @@ export class ObserveSession implements HarnessSession {
 
   private declarationNow(): ObserveDeclaration {
     const input = this.input !== undefined && (this.target?.codexApp !== undefined || this.inputPane() !== undefined);
-    const typeAhead = TYPES_WHILE_WORKING[this.o.kind] && (this.o.kind !== 'opencode' || this.target?.nativeSteer === true) && (this.o.kind !== 'codex' || (this.parser instanceof CodexTranscriptParser && this.target?.entry.sessionKind !== 'subagent'));
+    const typeAhead = TYPES_WHILE_WORKING[this.o.kind] && (!nativeKind(this.o.kind) || this.target?.nativeSteer === true) && (this.o.kind !== 'codex' || (this.parser instanceof CodexTranscriptParser && this.target?.entry.sessionKind !== 'subagent'));
     return declarationOf(this.target, input, input && this.cards !== undefined && this.takesCards(), this.o.attachments?.store.available === true, typeAhead, nativeKind(this.o.kind) ? undefined : paneDriverForScreen(this.o.kind).terminalCaps());
   }
 
@@ -1392,7 +1392,7 @@ export class ObserveSession implements HarnessSession {
         this.awaiting = undefined;
         // A pane move, or herdr answering again: the declaration changed.
         if (JSON.stringify(this.declarationNow()) !== this.declaration) this.signal([this.bound()]);
-        if (now.entry.state === 'idle') {
+        if (now.entry.state === 'idle' && !(this.tail instanceof NativeTail && this.tail.waitingForTools)) {
           this.signal(this.parser.idle());
           this.input?.idle();
         }

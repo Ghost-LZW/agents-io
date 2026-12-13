@@ -1,5 +1,7 @@
+import type { PaneForm } from './pane-forms.js';
 import { inlineAgentDetail, withReplyModel, type Body, type HarnessEvent, type ItemSummary } from '@agents-io/protocol';
-import { formOf, type OpenCodeForm } from './opencode-forms.js';
+import { geminiForm } from './gemini-forms.js';
+import { formOf } from './opencode-forms.js';
 import { observedEnd } from './end.js';
 import { digest, fileTool, nativeInput, nativeItemId, nativePath, stringOf, type NativeRecord } from './native-records.js';
 import type { ClaudeInputLine } from './parse-claude.js';
@@ -31,7 +33,7 @@ function summary(r: NativeRecord, itemId: string, previous?: ItemSummary): ItemS
   const job = r.k === 'job';
   const name = r.name || previous?.title || 'tool';
   const v = r.input ?? {};
-  const sub = !!r.agent || /^(?:agent|task|subagent|workflow|delegate|spawn_agent)$/i.test(name);
+  const sub = !!r.agent || /^(?:agent|task|subagent|workflow|delegate|invoke_agent|spawn_agent)$/i.test(name);
   const shell = /^(?:run_shell_command|execute|shell|bash|terminal|exec_command|powershell|command|run_terminal_cmd)$/i.test(name);
   const edit = fileTool(name);
   const read = /^(?:read|read_file|list|list_directory|glob|grep|search|ls|rg)$/i.test(name);
@@ -58,12 +60,15 @@ function summary(r: NativeRecord, itemId: string, previous?: ItemSummary): ItemS
     ...(r.text ? { result: { preview: clip(r.text), truncated: r.text.length > 8192, isError: run === 'failed' } } : {}),
   };
   if (type === 'subagent') {
-    const detail = previous?.detail?.kind === 'subagent' ? previous.detail : inlineAgentDetail(v, /^workflow$/i.test(name));
+    const detail =
+      previous?.detail?.kind === 'subagent'
+        ? previous.detail
+        : inlineAgentDetail(v.agent_name ? { ...v, agentType: v.agent_name } : v, /^workflow$/i.test(name));
     item.detail = {
       ...detail,
       kind: 'subagent',
       ...(r.agent ? { agentId: r.agent } : {}),
-      ...(job ? { run, background: true } : {}),
+      ...(job ? { run, background: true } : name === 'invoke_agent' ? { run } : {}),
       ...(typeof v.prompt === 'string' ? { prompt: clipDetail(v.prompt) } : {}),
       ...(r.text ? { report: clipDetail(r.text) } : {}),
     };
@@ -90,7 +95,7 @@ export class NativeParser {
   turnId: string | undefined;
   modelId: string | undefined;
   toolResults = 0;
-  form?: OpenCodeForm;
+  form?: PaneForm;
   private waitsForIdle = false;
   private closed?: string;
   private ts = 0;
@@ -183,8 +188,8 @@ export class NativeParser {
       this.emit({ t: 'text.snapshot', text, final: false }, id);
     } else if (r.k === 'job' || r.k === 'tool') {
       const item = summary(r, id, this.tools.get(id));
-      if (!parent && r.name === 'question' && r.call) {
-        if (r.status === 'running') this.form = formOf(r.call, r.input?.questions);
+      if (!parent && (r.name === 'question' || r.name === 'ask_user') && r.call) {
+        if (r.status === 'running') this.form = (r.name === 'ask_user' ? geminiForm : formOf)(r.call, r.input?.questions);
         else if (this.form?.id === r.call) this.form = undefined;
       }
       const running = item.status === 'running';

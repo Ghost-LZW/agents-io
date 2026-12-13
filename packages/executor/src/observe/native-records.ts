@@ -15,12 +15,16 @@ export type NativeRecord = {
   input?: Row;
   agent?: string;
   job?: string;
+  /** Session-local process number supplied by Gemini. Not a job identity. */
+  pid?: number;
   status?: 'running' | 'completed' | 'failed' | 'interrupted';
   exit?: number;
   declined?: true;
   stop?: string;
   source?: string;
   untilIdle?: true;
+  /** A user steering envelope recorded by Gemini, distinct from an ordinary queued prompt. */
+  steering?: true;
   /** A provider-recorded change, never a path to read from the workspace. */
   diff?: string;
 };
@@ -53,8 +57,8 @@ export function nativeInput(v: Row) {
 const tokenFields: Record<string, string[]> = {
   input_tokens: ['input', 'inputTokens', 'prompt_tokens', 'input_tokens', 'promptTokenCount'],
   output_tokens: ['output', 'outputTokens', 'completion_tokens', 'output_tokens', 'candidatesTokenCount'],
-  cache_read_input_tokens: ['cacheRead', 'cache_read_input_tokens', 'cachedContentTokenCount'],
-  reasoning_tokens: ['reasoning', 'thoughtsTokenCount'],
+  cache_read_input_tokens: ['cacheRead', 'cached', 'cache_read_input_tokens', 'cachedContentTokenCount'],
+  reasoning_tokens: ['reasoning', 'thoughts', 'thoughtsTokenCount'],
 };
 function usage(v: Row) {
   const counts: Record<string, number> = {};
@@ -95,6 +99,52 @@ function cleanPrompt(text: string, kind: NativeKind): string {
     return '';
   return text;
 }
+/** Gemini puts user text and an internal instruction in the same content part.
+ * Keep the envelope out of the transcript, and distinguish this from a queued prompt. */
+function steeringHint(text: string) {
+  const hint = /^User (steering update|hints):\s*<user_input>\s*([\s\S]*?)\s*<\/user_input>\s*Internal instruction:/.exec(text);
+  if (!hint) return;
+  return hint[1] === 'hints' ? hint[2]!.replace(/^- /gm, '') : hint[2]!;
+}
+// A shell receipt may be wrapped in an automatic user steering update. It
+// wakes the model, but is never evidence that a human prompt was consumed.
+function geminiReceipt(text: string) {
+  const data = /^(?:<output>\s*([\s\S]*?)\s*<\/output>|Background execution update:\s*<background_output>\s*([\s\S]*?)\s*<\/background_output>)/.exec(
+    text,
+  );
+  if (!data) return;
+  const m =
+    /^\[Background command completed (successfully|with error: [^\n]*)\. Output saved to [^\n]*[/\\]background-processes[/\\]background-([1-9]\d{0,8})\.log\]\s*([\s\S]*)$/.exec(
+      data[1] ?? data[2]!,
+    );
+  if (!m) return;
+  return {
+    pid: Number(m[2]),
+    status: m[1] === 'successfully' ? ('completed' as const) : ('failed' as const),
+    text: m[3]!.trim() || m[1]!.replace(/^successfully$/, ''),
+  };
+}
+
+function geminiShell(r: NativeRecord, call: Row) {
+  if (!r.text || r.name !== 'run_shell_command') return;
+  const output = /^<untrusted_context>\r?\n([\s\S]*?)\r?\n<\/untrusted_context>$/.exec(r.text)?.[1];
+  if (!output) return;
+  const launch = /^Command moved to background \(PID: ([1-9]\d{0,8})\)\. Output hidden\. Press Ctrl\+B to view\.$/.exec(output);
+  if (launch && call.resultDisplay === output && r.status === 'completed' && r.call) {
+    r.pid = Number(launch[1]);
+    r.ts = when(call.timestamp) || r.ts;
+    r.job = 'gemini-' + digest(r.call);
+    r.k = 'job';
+    r.status = 'running';
+    r.text = output;
+    return;
+  }
+  if (!output.startsWith('Output: ')) return;
+  const body = output.slice(8).replace(/\r?\nProcess Group PGID: \d+$/, '');
+  const exit = /\nExit Code: (-?\d{1,9})(?:\nSignal: \S+)?$/.exec(body);
+  if (exit && Number(exit[1]) && (call.status === 'error' || r.status === 'failed')) r.exit = Number(exit[1]);
+  r.text = body;
+}
 function statusOf(v: unknown): NativeRecord['status'] {
   switch (stringOf(v).toLowerCase()) {
     case 'error':
@@ -134,9 +184,17 @@ export function toolOf(row: Row, key: string, ts: number, result = false): Nativ
   const input = row.input ?? row.args ?? row.arguments ?? row.function?.arguments ?? state.input ?? row.toolArgs;
   const id = row.callID ?? row.callId ?? row.call_id ?? row.toolCallId ?? row.tool_call_id ?? row.tool_use_id ?? row.id;
   const output = state.output ?? state.content ?? row.output ?? row.result?.content ?? row.result ?? row.response ?? (result ? row.content : undefined);
-  const err = state.error ?? row.error;
-  const status =
-    err || row.isError || row.is_error || row.success === false
+  const responses = listOf(output).flatMap((p) =>
+    p.functionResponse?.response && !p.hidden && !p.thought && (!p.functionResponse.id || p.functionResponse.id === id)
+      ? [p.functionResponse.response]
+      : [],
+  );
+  const report = row.resultDisplay?.isSubagentProgress === true ? row.resultDisplay : undefined;
+  const stopped = stringOf(report?.terminateReason);
+  const err = state.error ?? row.error ?? responses.find((p) => p.error)?.error;
+  const status = /CANCEL|ABORT|INTERRUPT/.test(stopped)
+    ? 'interrupted'
+    : err || row.isError || row.is_error || row.success === false || /^(?:ERROR|MAX_TURNS|TIMEOUT|FAIL)/.test(stopped)
       ? 'failed'
       : state.status || row.status
         ? statusOf(state.status ?? row.status)
@@ -147,7 +205,17 @@ export function toolOf(row: Row, key: string, ts: number, result = false): Nativ
   const agent = state.metadata?.sessionId ?? state.metadata?.sessionID ?? row.childSessionId ?? row.agentId;
   const job = state.metadata?.shellID ?? state.metadata?.jobID ?? (state.metadata?.status === 'running' ? agent : undefined);
   const code = state.metadata?.exit ?? row.exitCode ?? row.exit_code ?? row.result?.exitCode;
-  const text = errorOf(err) || visible(output) || stringOf(output?.output) || stringOf(output?.stdout);
+  const text =
+    stringOf(report?.result) ||
+    errorOf(err) ||
+    visible(output) ||
+    stringOf(output?.output) ||
+    stringOf(output?.stdout) ||
+    responses
+      .map((r) => stringOf(r.output) || visible(r.content))
+      .filter(Boolean)
+      .join('\n') ||
+    stringOf(row.resultDisplay);
   const diff = stringOf(state.metadata?.diff) || stringOf(row.metadata?.diff) || stringOf(row.result?.diff) || stringOf(row.resultDisplay?.fileDiff);
   return {
     k: validSession(job) ? 'job' : 'tool',
@@ -181,6 +249,10 @@ export class RecordDecoder {
     const rows: NativeRecord[] = [];
     const add = (k: NativeRecord['k'], fields: Partial<NativeRecord>, part = '') => rows.push({ k, ts, key: key + ':' + k + part, ...fields });
 
+    if (kind === 'gemini' && type === 'info' && /^Request cancel(?:l)?ed\.?$/i.test(stringOf(v.content).trim())) {
+      add('finish', { status: 'interrupted' });
+      return rows;
+    }
     if (kind === 'opencode' && type === 'synthetic') {
       const meta = objectOf(v.metadata);
       const job = meta.jobID ?? meta.shellID ?? meta.childID;
@@ -237,7 +309,11 @@ export class RecordDecoder {
     const parts = listOf(content);
     if (role === 'user' && !v.isMeta && !v.isSidechain && !msg.isMeta) {
       const text = cleanPrompt(visible(content), kind);
-      if (text.trim()) add('user', { text });
+      const hint = kind === 'gemini' ? steeringHint(text) : undefined;
+      const receipt = kind === 'gemini' ? geminiReceipt(hint ?? text) : undefined;
+      if (receipt && (hint || text.startsWith('Background execution update:'))) add('wake', receipt);
+      else if (hint) add('user', { text: hint, steering: true, ...(parts.some((p) => p.functionResponse) ? { untilIdle: true as const } : {}) });
+      else if (text.trim()) add('user', { text });
     }
     const isAssistant = role === 'assistant' || role === 'model' || role === 'ai';
     if (isAssistant && visible(content).trim()) add('text', { text: visible(content) });
@@ -247,7 +323,9 @@ export class RecordDecoder {
     ];
     for (let i = 0; i < calls.length; i++) {
       const call = calls[i]!;
-      rows.push(toolOf(call, key + ':call:' + i, ts, call.type === 'tool_result'));
+      const tool = toolOf(call, key + ':call:' + i, ts, call.type === 'tool_result');
+      if (kind === 'gemini') geminiShell(tool, call);
+      rows.push(tool);
     }
     if (role === 'tool' || role === 'toolResult' || role === 'tool_result') rows.push(toolOf(msg, key + ':result', ts, true));
     const stop = msg.finish ?? msg.stopReason ?? msg.stop_reason ?? msg.finishReason;

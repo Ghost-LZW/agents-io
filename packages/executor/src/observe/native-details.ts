@@ -1,5 +1,6 @@
 import { constants } from 'node:fs';
-import { open } from 'node:fs/promises';
+import { open, lstat } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import {
   ITEM_FULL_LIMITS,
   WORKSPACE_LIMITS,
@@ -13,7 +14,8 @@ import {
 } from '@agents-io/protocol';
 import { fileKeyOf } from './discover.js';
 import type { NativeKind } from './native-kind.js';
-import { dbSession, parsed } from './native-history.js';
+import { dbSession, parsed, readPart, validSession } from './native-history.js';
+import { geminiOutput } from './gemini-jobs.js';
 import { openCodeRows } from './native-opencode.js';
 import { digest, fileTool, listOf, nativeInput, nativeItemId, nativePath, RecordDecoder, stringOf, type NativeRecord } from './native-records.js';
 
@@ -71,6 +73,59 @@ async function* fileRows(kind: NativeKind, path: string) {
   }
 }
 
+/** Gemini records the child id on its parent call. The child file contains
+ * internal setup and recovery prompts. Only the actual delegated brief, tools,
+ * replies and final report belong in this conversation. */
+function geminiHeader(path: string) {
+  try {
+    return parsed(readPart(path, 16384).split('\n', 1)[0]);
+  } catch {
+    return undefined;
+  }
+}
+
+async function* geminiChildren(path: string, session: string, launch: NativeRecord, budget: { bytes: number }): AsyncGenerator<NativeRecord> {
+  if (!validSession(session) || !launch.call || !validSession(launch.agent) || budget.bytes <= 0) return;
+  const parent = geminiHeader(path);
+  if (parent?.sessionId !== session || parent.kind === 'subagent') return;
+  const root = join(dirname(path), session);
+  const target = join(root, launch.agent + '.jsonl');
+  const meta = await lstat(root).catch(() => undefined);
+  if (!meta?.isDirectory()) return;
+  const stat = await lstat(target).catch(() => undefined);
+  if (!stat?.isFile() || stat.size > budget.bytes) return;
+  const child = geminiHeader(target);
+  if (child?.kind !== 'subagent' || child.sessionId !== launch.agent || child.projectHash !== parent.projectHash) return;
+  budget.bytes -= stat.size;
+  const source = launch.call;
+  const prompt = stringOf(launch.input?.prompt);
+  if (prompt) yield { k: 'user', source, key: launch.agent + ':brief', ts: launch.ts, text: prompt };
+  let last: string | undefined;
+  for await (const r of fileRows('gemini', target)) {
+    if (r.k !== 'tool' && r.k !== 'text') continue;
+    if (r.k === 'tool' && r.name === 'complete_task') continue;
+    if (r.k === 'text') last = r.text;
+    yield { ...r, key: launch.agent + ':' + r.key, source };
+  }
+  if (launch.status === 'completed' && launch.text && launch.text !== last)
+    yield { k: 'text', source, key: launch.agent + ':report', text: launch.text, ts: launch.ts };
+}
+
+export async function geminiChildRecords(path: string, itemId: string) {
+  const session = geminiHeader(path)?.sessionId;
+  if (!validSession(session)) return;
+  const key = fileKeyOf(session, path);
+  if (!itemId.startsWith('n:' + key + ':')) return;
+  let launch: NativeRecord | undefined;
+  for await (const r of fileRows('gemini', path)) {
+    if (r.k === 'tool' && r.name === 'invoke_agent' && nativeItemId(key, r) === itemId) launch = r;
+  }
+  if (!launch) return;
+  const rows = [launch];
+  for await (const child of geminiChildren(path, session, launch, { bytes: ITEM_FULL_LIMITS.maxLineBytes })) rows.push(child);
+  return { key, rows };
+}
+
 /** Resolve opaque item ids inside one bound record. For OpenCode the session id is
  * part of the database locator; never visit sibling sessions or free-form file paths. */
 async function* entries(kind: NativeKind, path: string, q: Query) {
@@ -85,15 +140,34 @@ async function* entries(kind: NativeKind, path: string, q: Query) {
         }).rows
       : fileRows(kind, path);
   let turnId: string | undefined;
+  const children = new Map<string, { launch: NativeRecord; turnId?: string }>();
+  let found = false;
   for await (const r of rows) {
     if (!r.source) {
-      if (r.k === 'finish') turnId = undefined;
+      if (r.k === 'finish' && kind !== 'gemini') turnId = undefined;
       if ((r.k === 'user' && (!turnId || !r.untilIdle)) || (r.k === 'wake' && !turnId)) turnId = 'o:' + fileKey + ':' + digest(r.key);
     }
     if (r.k !== 'user' && r.k !== 'text' && r.k !== 'tool' && r.k !== 'job') continue;
     const itemId = nativeItemId(fileKey, r);
-    if (q.itemId && q.itemId !== itemId) continue;
+    if (q.itemId && q.itemId !== itemId) {
+      if (kind === 'gemini' && r.name === 'invoke_agent' && r.agent) {
+        children.set(itemId, { launch: r, turnId });
+        if (children.size > 64) children.delete(children.keys().next().value!);
+      }
+      continue;
+    }
+    found = true;
     yield { itemId, turnId, r };
+  }
+  if (found || !q.itemId || !children.size) return;
+  const budget = { bytes: ITEM_FULL_LIMITS.maxLineBytes };
+  for (const child of Array.from(children.values()).reverse()) {
+    for await (const r of geminiChildren(path, q.nativeId, child.launch, budget)) {
+      if (nativeItemId(fileKey, r) !== q.itemId) continue;
+      yield { itemId: q.itemId, turnId: child.turnId, r };
+      found = true;
+    }
+    if (found) return;
   }
 }
 
@@ -107,7 +181,9 @@ export async function readNativeFull(kind: NativeKind, path: string, q: Query & 
       const input = nativeInput(r.input ?? {});
       if (input && (!out.input || !r.job)) out.input = input;
       // The launch acknowledgement is superseded by the command's later receipt.
-      if (r.text !== undefined) out.result = r.text;
+      const live = kind === 'gemini' && r.pid ? geminiOutput(path, r, ITEM_FULL_LIMITS.maxLineBytes) : undefined;
+      if (live?.text) out.result = live.text;
+      else if (r.text !== undefined) out.result = r.text;
       else if (r.job && r.status !== 'running') delete out.result;
     }
   }

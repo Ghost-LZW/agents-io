@@ -1,17 +1,9 @@
 import { stripVTControlCharacters } from 'node:util';
-import { setTimeout as sleep } from 'node:timers/promises';
-import type { Decision, RequestQuestion } from '@agents-io/protocol';
+import { formRunner, type FormOptions, type PaneForm } from './pane-forms.js';
 import { digest, listOf, stringOf } from './native-records.js';
-import type { InputPane, PaneKey } from './pane.js';
 import type { PaneMenu } from './screen.js';
 
-export interface OpenCodeForm {
-  id: string;
-  fp: string;
-  questions: RequestQuestion[];
-}
-
-export function formOf(id: string, input: unknown): OpenCodeForm | undefined {
+export function formOf(id: string, input: unknown): PaneForm | undefined {
   const questions = listOf(input).map((q, i) => ({
     id: 'q' + i,
     header: stringOf(q.header),
@@ -102,7 +94,7 @@ type Page = { index: number; cursor: number; choices: Set<number>; values: strin
 const compact = (s: string) => s.replace(/\s+/gu, '');
 const same = (a: string, b: string) => compact(a) === compact(b);
 
-function pageOf(screen: string, form: OpenCodeForm): Page | undefined {
+function pageOf(screen: string, form: PaneForm): Page | undefined {
   const body = frame(screen);
   if (!body || body[0]?.line !== 'Questions') return;
   const footer = body.at(-1)!.line;
@@ -146,7 +138,7 @@ function pageOf(screen: string, form: OpenCodeForm): Page | undefined {
   return { index, cursor, choices, values, ...(editor ? { editor: custom === 'Type your own answer' ? '' : custom } : {}) };
 }
 
-export function openCodeMenu(screen: string, form?: OpenCodeForm): PaneMenu | undefined {
+export function openCodeMenu(screen: string, form?: PaneForm): PaneMenu | undefined {
   const permission = openCodePermission(screen);
   if (permission) return permission;
   if (!form) return;
@@ -155,44 +147,10 @@ export function openCodeMenu(screen: string, form?: OpenCodeForm): PaneMenu | un
   return { kind: 'question', title: form.questions[0]!.text, cursor: page.cursor + 1, fp: form.fp, options: [], form };
 }
 
-export async function answerOpenCode(opts: {
-  form: OpenCodeForm;
-  decision: Decision;
-  pane: InputPane;
-  valid: () => boolean;
-  journal: (key: PaneKey) => void;
-  settleMs: number;
-  pollMs: number;
-}) {
-  const { form, pane, decision } = opts;
+export async function answerOpenCode(opts: FormOptions) {
+  const { form, decision } = opts;
   const qs = form.questions;
-  const answers = qs.map((q) => {
-    if (decision.kind === 'deny') return [];
-    if (decision.kind !== 'answer') throw new Error('a question needs an answer');
-    const raw = decision.answers[q.id] ?? (qs.length === 1 ? Object.values(decision.answers)[0] : undefined);
-    const values = Array.isArray(raw) ? raw : raw ? [raw] : [];
-    if (!values.length || (!q.multiSelect && values.length !== 1) || values.some((v) => !v.trim() || /[\x00-\x1f\x7f]/.test(v)))
-      throw new Error('incomplete answer');
-    const options = q.options ?? [];
-    if (values.filter((v) => !options.some((o) => o.label === v)).length > 1) throw new Error('only one custom answer can be entered');
-    return [...new Set(values)];
-  });
-  const read = async (matches: (p: Page) => boolean) => {
-    const until = Date.now() + opts.settleMs;
-    for (;;) {
-      const raw = await pane.read(40);
-      const page = raw && pageOf(raw, form);
-      if (!opts.valid()) throw new Error('the question changed');
-      if (page && matches(page)) return page;
-      if (Date.now() >= until) throw new Error('the displayed answers changed');
-      await sleep(opts.pollMs);
-    }
-  };
-  const press = async (key: PaneKey, text?: string) => {
-    if (!(await pane.holds()) || !opts.valid()) throw new Error('the pane changed');
-    opts.journal(key);
-    if (!(await (key === 'paste' ? pane.paste(text!) : pane.key(key)))) throw new Error('the key was not acknowledged');
-  };
+  const { answers, read, press } = formRunner(opts, pageOf);
   let page = await read((p) => p.editor === undefined);
   if (decision.kind === 'deny') return press('escape');
   while (page.index > 0) {

@@ -243,7 +243,7 @@ async function follow(d: Discovery, target: ObservedLocal, o: ObserveCliOptions,
           print(bound(nativeId));
           tail = tailFrom(0);
           rewatch();
-        } else if (now?.entry.state === 'idle') {
+        } else if (now?.entry.state === 'idle' && !(tail instanceof NativeTail && tail.waitingForTools)) {
           emit(parser.idle());
         }
         if (now) cur = now;

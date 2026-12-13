@@ -7,6 +7,7 @@ import { workflowEntries, workflowState, type WorkflowAgent } from './workflows.
 import type { ObservedKind } from './bind.js';
 import { fileKeyOf } from './discover.js';
 import { NativeParser } from './parse-native.js';
+import { geminiChildRecords } from './native-details.js';
 import { openCodeRows } from './native-opencode.js';
 import { dbSession } from './native-history.js';
 import { digest } from './native-records.js';
@@ -329,13 +330,14 @@ export async function readItemChildren(
   agentId?: string,
   includeMessages = false,
 ): Promise<NativeItemChildren> {
-  if (kind === 'opencode') {
-    const session = dbSession(transcript);
-    if (!session) return { found: false, items: [] };
-    const key = fileKeyOf(session, transcript);
+  if (kind === 'opencode' || kind === 'gemini') {
+    const session = kind === 'opencode' ? dbSession(transcript) : undefined;
+    const gemini = kind === 'gemini' ? await geminiChildRecords(transcript, itemId) : undefined;
+    if (!session && !gemini) return { found: false, items: [] };
+    const key = gemini?.key ?? fileKeyOf(session!, transcript);
     // Resolve the call only through the bound parent's jobs and direct children.
     const matches = (call: string) => itemId === 'n:' + key + ':' + digest(':' + call);
-    const { rows } = openCodeRows(transcript, 0, matches);
+    const { rows } = gemini ?? openCodeRows(transcript, 0, matches);
     const parser = new NativeParser(key);
     const children = new Map<string, ItemSummary>();
     let words: string | undefined;

@@ -1,6 +1,8 @@
+import type { PaneForm } from './pane-forms.js';
 import { randomBytes } from 'node:crypto';
 import { questionAnswer, questionCard } from '@agents-io/harness-codex';
-import { answerOpenCode, openCodeMenu, type OpenCodeForm } from './opencode-forms.js';
+import { answerGemini, geminiMenu } from './gemini-forms.js';
+import { answerOpenCode, openCodeMenu } from './opencode-forms.js';
 import { answerInEditor, confirmsNote, hasQuestionEditor, showsQuestions, type PaneQuestion } from './codex-questions.js';
 import type { Decision, HarnessEvent } from '@agents-io/protocol';
 import { shortenHome } from '../query.js';
@@ -63,7 +65,7 @@ export interface PaneCardsOptions {
   /** Which terminal UI's screen grammar to read (default `'claude-code'`). */
   kind?: ScreenKind;
   questions?: () => Map<string, PaneQuestion> | undefined;
-  form?: () => OpenCodeForm | undefined;
+  form?: () => PaneForm | undefined;
   /** The pane now; undefined: no read and no key now. */
   pane: () => InputPane | undefined;
   /** Journal a key (fsync) under its command's cid before it is pressed; throws: not pressed. Absent: nothing is ever pressed. */
@@ -101,7 +103,7 @@ const HELD_WHY: Record<MenuHeld, 'kept_beyond_session' | 'free_text' | 'permissi
   mode: 'permission_mode',
 };
 
-export const harnessLabel = (kind: ScreenKind): string => (kind === 'codex' ? 'Codex' : kind === 'agy' ? 'Antigravity' : kind === 'claude-code' ? 'Claude Code' : kind === 'opencode' ? 'OpenCode' : kind);
+export const harnessLabel = (kind: ScreenKind): string => (kind === 'codex' ? 'Codex' : kind === 'agy' ? 'Antigravity' : kind === 'claude-code' ? 'Claude Code' : kind === 'opencode' ? 'OpenCode' : kind === 'gemini' ? 'Gemini' : kind);
 
 const heldNote = (why: MenuHeld, kind: ScreenKind): string => {
   const name = harnessLabel(kind);
@@ -503,7 +505,7 @@ export class PaneCards {
           return;
         }
         this.feedback = false;
-        const menu = this.kind === 'opencode' ? openCodeMenu(raw, this.o.form?.()) : readMenu(this.kind, raw, { cwd: this.o.cwd?.() });
+        const menu = this.kind === 'opencode' ? openCodeMenu(raw, this.o.form?.()) : this.kind === 'gemini' ? geminiMenu(raw, this.o.form?.()) : readMenu(this.kind, raw, { cwd: this.o.cwd?.() });
         if (menu) {
           this.unrecognized = undefined;
           this.question = undefined;
@@ -664,12 +666,13 @@ export class PaneCards {
     let pressed = 0;
     try {
       const form = this.o.form?.();
-      if (this.kind === 'opencode' && form && form.fp === c.fp) {
+      if ((this.kind === 'opencode' || this.kind === 'gemini') && form && form.fp === c.fp) {
         const pane = this.o.pane();
         const key = this.o.key;
-        if (!pane || !key) throw this.stale(c, 'OpenCode', 0, 'the pane changed');
+        if (!pane || !key) throw this.stale(c, harnessLabel(this.kind), 0, 'the pane changed');
         try {
-          await answerOpenCode({ pane, form, decision,
+          const answerForm = this.kind === 'gemini' ? answerGemini : answerOpenCode;
+          await answerForm({ pane, form, decision,
             valid: () => !this.closed && this.o.form?.()?.fp === c.fp && this.o.turn() === c.turnId &&
               (mark === undefined || mark === this.o.mark?.()),
             journal: k => { key(cid, k); pressed++; },
@@ -789,7 +792,7 @@ export class PaneCards {
     const card = this.open ?? this.restored;
     const onCard = menu !== undefined && card?.fp === menu.fp && menu.promptClass !== 'login' && menu.allowDeny !== false;
     if (!onCard && readScreen(this.kind, raw).kind !== 'working') return false;
-    if (this.kind === 'opencode' && (!before || before !== this.o.turn())) return false;
+    if ((this.kind === 'opencode' || this.kind === 'gemini') && (!before || before !== this.o.turn())) return false;
     this.o.key(cid, 'escape');
     const sent = await pane.key('escape');
     // OpenCode asks for a second Escape. Confirm only that exact prompt in the same

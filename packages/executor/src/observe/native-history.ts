@@ -370,10 +370,21 @@ export class NativeCatalog {
     return rows;
   }
 
+  private steering(row: NativeFile) {
+    const home = this.env.GEMINI_CLI_HOME || this.home;
+    for (const root of row.cwd ? [row.cwd, home] : [home]) {
+      const enabled = parsed(head(join(root, '.gemini', 'settings.json'), 512 * 1024))?.experimental?.modelSteering;
+      if (typeof enabled === 'boolean') return enabled;
+    }
+    return false;
+  }
+
   find(kind: NativeKind, id: string, p?: BindProc): NativeFile | undefined {
     if (!validSession(id)) return;
     const files = this.scan(kind, id).filter((row) => row.nativeId === id && (!p || matches(row, p, true)));
-    return files.length === 1 ? files[0] : undefined;
+    if (files.length !== 1) return;
+    const row = files[0]!;
+    return kind === 'gemini' && p && this.steering(row) ? { ...row, steer: true as const } : row;
   }
 
   candidates(kind: NativeKind, p: BindProc) {

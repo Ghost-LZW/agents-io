@@ -1,3 +1,4 @@
+import type { PaneForm } from './pane-forms.js';
 import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import path from 'node:path';
@@ -15,8 +16,9 @@ import path from 'node:path';
  */
 
 import { nativeKind, type NativeKind, NATIVE_KINDS } from './native-kind.js';
-import { openCodeMenu, type OpenCodeForm } from './opencode-forms.js';
-import { nativeScreen, openCode } from './native-screen.js';
+import { geminiMenu } from './gemini-forms.js';
+import { openCodeMenu } from './opencode-forms.js';
+import { geminiBox, nativeScreen, openCode } from './native-screen.js';
 
 export type ScreenKind = 'claude-code' | 'agy' | 'codex' | NativeKind;
 
@@ -181,6 +183,11 @@ export function isFeedbackPrompt(kind: ScreenKind, text: string): boolean {
 export function readScreen(kind: ScreenKind, text: string): PaneScreen {
   if (nativeKind(kind)) {
     const { raw, lines } = tailLines(text);
+    if (kind === 'gemini') {
+      if (geminiMenu(text)) return { kind: 'dialog' };
+      const box = geminiBox(lines, raw);
+      if (box.kind !== 'unknown') return box;
+    }
     return nativeScreen(kind, lines, i => !unmuted((raw[i] ?? '').replace(/\x1b\[38;2;128;128;128m/g, '\x1b[90m'), true).replace(/[│┃❯›>]/g, '').trim());
   }
   if (kind === 'agy') return readAgyScreen(text);
@@ -233,7 +240,7 @@ export function readClaudeScreen(text: string): ClaudeScreen {
  */
 export const TYPES_WHILE_WORKING: Readonly<Record<ScreenKind, boolean>> = {
   ...Object.fromEntries(NATIVE_KINDS.map(k => [k, false])) as Record<NativeKind, boolean>,
-  'claude-code': true, codex: true, agy: true, opencode: true,
+  'claude-code': true, codex: true, agy: true, opencode: true, gemini: true,
 };
 
 /**
@@ -247,6 +254,10 @@ export function typeableBox(kind: ScreenKind, text: string): Extract<PaneScreen,
   if (sc.kind === 'idle') return sc;
   if (sc.kind !== 'working' || !TYPES_WHILE_WORKING[kind]) return undefined;
   const { raw, lines } = tailLines(text);
+  if (kind === 'gemini') {
+    const box = geminiBox(lines, raw, true);
+    return box.kind === 'idle' ? box : undefined;
+  }
   if (kind === 'opencode') {
     const box = openCode(lines, () => false, true);
     return box.kind === 'idle' ? box : undefined;
@@ -550,7 +561,7 @@ export interface MenuOption {
 
 export interface PaneMenu {
   horizontal?: true;
-  form?: OpenCodeForm;
+  form?: PaneForm;
   kind: 'permission' | 'question';
   codexWriteIn?: number;
   target?: 'file' | 'command' | 'url' | 'tool';
@@ -863,6 +874,7 @@ function detectPromptClass(
 /** The menu at the bottom of the screen for `kind`, when there surely is one; else undefined. */
 export function readMenu(kind: ScreenKind, text: string, opts?: ReadMenuOptions): PaneMenu | undefined {
   if (kind === 'opencode') return openCodeMenu(text);
+  if (kind === 'gemini') return geminiMenu(text);
   if (nativeKind(kind)) return;
   if (kind === 'agy') return readAgyMenu(text, opts);
   if (kind === 'codex') return readCodexMenu(text, opts);

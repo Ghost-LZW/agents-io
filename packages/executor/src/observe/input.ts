@@ -64,7 +64,7 @@ export type InputResState = 'accepted' | 'unconfirmed' | 'blocked' | 'failed' | 
 
 /** A step journaled before its bytes (fsync). */
 export type InputStep =
-  | { step: 'intent'; turnId: string; fp: string; offset: number; inputIds: string[]; nativeId?: string; nativeRpc?: true; slash?: string; steer?: CodexSteer; agy?: AgyDelivery; opencode?: OpenCodeDelivery }
+  | { step: 'intent'; turnId: string; fp: string; offset: number; inputIds: string[]; nativeId?: string; nativeRpc?: true; slash?: string; steer?: CodexSteer; agy?: AgyDelivery; nativeDelivery?: NativeDelivery }
   | { step: 'pasted'; turnId: string }
   | { step: 'entered'; turnId: string; n: number; offset?: number; alternate?: true };
 
@@ -73,7 +73,7 @@ interface AgyDelivery {
   deadline: number;
 }
 
-interface OpenCodeDelivery extends AgyDelivery {
+interface NativeDelivery extends AgyDelivery {
   turn: string;
 }
 
@@ -115,7 +115,9 @@ export interface InputState {
   step: 'intent' | 'pasted' | 'entered';
   steer?: CodexSteer;
   agy?: AgyDelivery;
-  opencode?: OpenCodeDelivery;
+  nativeDelivery?: NativeDelivery;
+  /** Older journals named this for the first supported provider. */
+  opencode?: NativeDelivery;
   res?: { state: InputResState; nativeTurn?: string; slash?: boolean };
 }
 
@@ -196,7 +198,7 @@ export function attachmentStager(store: AttachmentStore | undefined, dir: () => 
 export interface PaneInputOptions {
   /** Which terminal UI's screen grammar to read (default `'claude-code'`). */
   kind?: ScreenKind;
-  /** OpenCode v2 keeps all added prompts in one turn until its idle outcome. */
+  /** The observed turn accepting a native addition (OpenCode v2 or Gemini with model steering). */
   nativeTurn?: () => string | undefined;
   /** How a transcript line is read as a receipt (default `claudeInputLine`). */
   inputLine?: (value: unknown) => ClaudeInputLine | undefined;
@@ -330,7 +332,7 @@ export async function checkPaneIdleEmpty(
     }
   }
   if (raw === undefined) return { why: `${pane.where()}: herdr did not show its screen` };
-  if ((kind === 'codex' || kind === 'agy' || kind === 'opencode') && st === 'working' && sc.kind === 'idle') return { why: `${pane.where()}: it is working without a confirmed working composer` };
+  if ((kind === 'codex' || kind === 'agy' || kind === 'opencode' || kind === 'gemini') && st === 'working' && sc.kind === 'idle') return { why: `${pane.where()}: it is working without a confirmed working composer` };
   if (sc.kind === 'dialog') return { why: `${pane.where()}: ${sc.nav ? 'its own menu or side pane is open in its terminal (close it there)' : 'it is asking a question in its terminal'}` };
   // Working: typed only where its terminal takes input then, into the box it shows, with no menu or question (IN-11).
   const box = sc.kind === 'working' && opts.working ? typeableBox(kind, raw) : sc.kind === 'idle' ? sc : undefined;
@@ -504,7 +506,7 @@ interface Delivery {
   busy?: boolean;
   steer?: CodexSteer;
   agy?: AgyDelivery;
-  opencode?: OpenCodeDelivery;
+  nativeDelivery?: NativeDelivery;
   entered?: boolean;
   interrupted?: boolean;
   steerBoundary?: boolean;
@@ -615,8 +617,8 @@ export class PaneInput {
       // `intent` too: a crash between the paste and its `pasted` record leaves only the intent.
       if (s.step !== 'entered') this.staleFp = s.fp;
       const d: Delivery = { turnId: s.turnId, inputIds: s.inputIds, fp: s.fp, ...(s.slash !== undefined ? { slash: s.slash } : {}), offset: s.offset, found: false, done: false };
-      if (s.opencode) {
-        d.opencode = s.opencode;
+      if (s.nativeDelivery || s.opencode) {
+        d.nativeDelivery = s.nativeDelivery ?? s.opencode;
         d.entered = s.step === 'entered';
       }
       if (s.agy) {
@@ -650,7 +652,7 @@ export class PaneInput {
     // A message (never a command: it would wait in its terminal's queue as text) may go in while the agent works, where its terminal takes that (IN-11).
     const active = this.codex?.active;
     const current = this.o.nativeTurn?.();
-    const working = this.kind === 'opencode' ? !!current && !text.startsWith('/') : this.codex ? active !== undefined && !text.startsWith('/') : TYPES_WHILE_WORKING[this.kind] && slashOf(text) === undefined;
+    const working = nativeKind(this.kind) ? !!current && !text.startsWith('/') : this.codex ? active !== undefined && !text.startsWith('/') : TYPES_WHILE_WORKING[this.kind] && slashOf(text) === undefined;
     const check = await this.checkScreen(pane, { interactive: true, began, working });
     if (this.closed) throw coded('input_unavailable', `the session closed before the message was typed into ${pane.where()}; nothing was typed`);
     const why = check?.why ?? ((await pane.holds()) ? undefined : `${pane.where()}: it no longer holds the agent this session follows`);
@@ -679,22 +681,22 @@ export class PaneInput {
       this.armReady();
       throw coded('agent_blocked', `${pane.where()}: its working composer or turn changed; nothing was typed`);
     }
-    if (this.kind === 'opencode' && current && (!check?.busy || current !== this.o.nativeTurn?.())) {
+    if (nativeKind(this.kind) && current && (!check?.busy || current !== this.o.nativeTurn?.())) {
       this.armReady();
-      throw coded('agent_blocked', 'the OpenCode turn or composer changed before typing');
+      throw coded('agent_blocked', 'the native turn or composer changed before typing');
     }
     const deadline = began + PANE_STEER_BUDGET_MS;
-    const opencode = this.kind === 'opencode' && current && check?.busy && !slash
-      ? { turn: current, digest: messageDigest(text), deadline } : undefined;
+    const nativeDelivery = nativeKind(this.kind) && current && check?.busy && !slash
+      ? { turn: current, digest: messageDigest(this.kind === 'gemini' ? text.replace(/\s+/g, ' ') : text), deadline } : undefined;
     const steer = active ? { turn: active, digest: messageDigest(text), deadline } : undefined;
     const agy = this.kind === 'agy' && check?.busy && !slash ? { digest: messageDigest(text), deadline } : undefined;
     // Step 3: on disk before any byte reaches the pane (OV-4).
-    this.o.step({ step: 'intent', turnId, fp, offset, inputIds, ...(steer ? { steer } : {}), ...(agy ? { agy } : {}), ...(opencode ? { opencode } : {}), ...(nativeId !== undefined ? { nativeId } : {}), ...(slash !== undefined ? { slash } : {}) });
+    this.o.step({ step: 'intent', turnId, fp, offset, inputIds, ...(steer ? { steer } : {}), ...(agy ? { agy } : {}), ...(nativeDelivery ? { nativeDelivery } : {}), ...(nativeId !== undefined ? { nativeId } : {}), ...(slash !== undefined ? { slash } : {}) });
     late();
     const d: Delivery = { turnId, inputIds, text, fp, ...(slash !== undefined ? { slash } : {}), offset, found: false, done: false, ...(check?.busy ? { busy: true } : {}) };
     if (steer) d.steer = steer;
     if (agy) d.agy = agy;
-    if (opencode) d.opencode = opencode;
+    if (nativeDelivery) d.nativeDelivery = nativeDelivery;
     this.delivery = d;
     this.ready = undefined;
     this.staleFp = undefined;
@@ -892,7 +894,7 @@ export class PaneInput {
     }
     if (!(await this.enter(d, pane, 1, extended))) return;
     if (d.steer) return;
-    if (d.opencode) return this.awaitPaneReceipt(d);
+    if (d.nativeDelivery) return this.awaitPaneReceipt(d);
     if (d.agy) {
       await this.promoteAgy(d, pane);
       return this.awaitPaneReceipt(d);
@@ -916,8 +918,8 @@ export class PaneInput {
    * delivery ended here (not sent, our text in the box) or meanwhile.
    */
   private async enter(d: Delivery, pane: InputPane, n: number, extended = false): Promise<boolean> {
-    const status = d.steer || d.agy || d.opencode ? await pane.status() : undefined;
-    const screen = d.steer || d.agy || d.opencode ? await pane.read(SCREEN_LINES) : undefined;
+    const status = d.steer || d.agy || d.nativeDelivery ? await pane.status() : undefined;
+    const screen = d.steer || d.agy || d.nativeDelivery ? await pane.read(SCREEN_LINES) : undefined;
     const holds = await pane.holds();
     if (extended && holds && !d.done && !this.closed) this.o.drain?.();
     if (d.found || d.done || this.closed) return false;
@@ -931,13 +933,13 @@ export class PaneInput {
       return false;
     }
     try {
-      if (d.steer || d.agy || d.opencode) {
+      if (d.steer || d.agy || d.nativeDelivery) {
         this.o.drain?.();
         if (d.done || this.closed) return false;
         const box = screen === undefined ? undefined : this.boxOf(screen, d);
         if (status === 'blocked' || !box || !holdsOurs(box, d.text!)) throw new Error('the working composer or turn changed');
-        if (d.opencode && (!boxHolds(box.box, d.text!) || this.o.nativeTurn?.() !== d.opencode.turn ||
-            readScreen('opencode', screen!).kind !== 'working')) throw new Error('OpenCode left the current turn');
+        if (d.nativeDelivery && (!boxHolds(box.box, d.text!) || this.o.nativeTurn?.() !== d.nativeDelivery.turn ||
+            readScreen(this.kind, screen!).kind !== 'working')) throw new Error('the terminal left the current turn');
         if (d.steer && (!boxHolds(box.box, d.text!) || !this.codex?.canSubmit(d.steer.turn))) throw new Error('the working composer or turn changed');
         if (d.steer && this.codex?.active && readScreen('codex', screen!).kind !== 'working') throw new Error('the working composer disappeared');
         if (this.o.rolloutOffset) {
@@ -946,7 +948,7 @@ export class PaneInput {
           d.offset = offset;
         }
       }
-      this.o.step({ step: 'entered', turnId: d.turnId, n, ...(d.steer || d.agy || d.opencode ? { offset: d.offset } : {}) });
+      this.o.step({ step: 'entered', turnId: d.turnId, n, ...(d.steer || d.agy || d.nativeDelivery ? { offset: d.offset } : {}) });
       d.entered = true;
     } catch (e) {
       this.staleFp = d.fp;
@@ -985,9 +987,9 @@ export class PaneInput {
   /** agy may not append USER_INPUT until the current model step finishes. The preview
    * and "Sending to agent" indicate progress, not a receipt. A restart only watches. */
   private async awaitPaneReceipt(d: Delivery): Promise<void> {
-    const delivery = d.agy ?? d.opencode;
+    const delivery = d.agy ?? d.nativeDelivery;
     if (this.closed || d.done || d.found || !delivery) return;
-    const provider = d.opencode ? 'OpenCode' : 'Antigravity';
+    const provider = d.nativeDelivery ? (this.kind === 'gemini' ? 'Gemini' : 'OpenCode') : 'Antigravity';
     const remaining = Math.min(PANE_STEER_BUDGET_MS, delivery.deadline - Date.now());
     if (remaining > 0 && await this.waitFound(d, remaining)) return;
     if (!this.closed && !d.done && !d.found) this.settle(d, 'unconfirmed', 'ambiguous', 'delivery_unconfirmed', provider + ' did not confirm the message; it is not sent again');
@@ -1012,7 +1014,7 @@ export class PaneInput {
 
   /** A delivery an earlier process journaled without a result: only its receipt is looked for. */
   private async resumed(d: Delivery, step: InputState['step']): Promise<void> {
-    if ((d.opencode || d.agy) && d.entered) return this.awaitPaneReceipt(d);
+    if ((d.nativeDelivery || d.agy) && d.entered) return this.awaitPaneReceipt(d);
     if (d.steer && d.entered) return this.watchSteer(d);
     if (await this.waitFound(d, this.pace.resumeMs)) return;
     if (d.found || d.done || this.closed) return;
@@ -1065,7 +1067,7 @@ export class PaneInput {
    */
   lineEvents(value: unknown, offset: number, parsed: HarnessEvent[]): HarnessEvent[] {
     const d = this.delivery;
-    const watching = d !== undefined && !d.done && !d.found && offset >= d.offset && (!(d.steer || d.agy || d.opencode) || d.entered);
+    const watching = d !== undefined && !d.done && !d.found && offset >= d.offset && (!(d.steer || d.agy || d.nativeDelivery) || d.entered);
     const il = watching || this.awaitTurn || this.control || this.codex ? this.inputLine(value) : undefined;
     const receipt = this.codex?.read(value, offset, parsed, il);
     if (watching && this.codex && !d.entered && (il || codexOpensTurn(value) || parsed.some(event =>
@@ -1081,9 +1083,11 @@ export class PaneInput {
     if (watching && il) {
       // Typed while it worked (IN-11): its terminal putting the message in its own queue is a receipt too, the first of the lines it writes.
       const text = il.k === 'prompt' || il.k === 'queued' || (il.k === 'enqueued' && d.busy === true) ? il.text : undefined;
-      const hit = d.opencode
-        ? text !== undefined && il.k === 'prompt' && messageDigest(text) === d.opencode.digest &&
-          parsed.some(e => e.body.t === 'item.completed' && e.body.item.type === 'user_message' && !e.parentItemId && e.turnId === d.opencode!.turn)
+      const hit = d.nativeDelivery
+        ? text !== undefined && il.k === 'prompt' && messageDigest(text) === d.nativeDelivery.digest &&
+          (this.kind !== 'gemini' || (value as { steering?: true }).steering === true) &&
+          parsed.some(e => e.body.t === 'item.completed' && e.body.item.type === 'user_message' && !e.parentItemId &&
+            (e.turnId === d.nativeDelivery!.turn || (this.kind === 'gemini' && parsed.some(p => p.body.t === 'turn.started' && p.turnId === e.turnId))))
         : d.steer
         ? matchesSteer(d.steer, d.offset, receipt)
         : d.slash !== undefined
@@ -1101,7 +1105,7 @@ export class PaneInput {
           this.map.set(opened.body.turnId, { host: d.turnId, inputIds: d.inputIds, consumed: false });
           res = { step: 'res', turnId: d.turnId, state: 'accepted', nativeTurn: opened.body.turnId };
         } else {
-          if (d.steer || d.opencode) parsed = parsed.filter(event => event.body.t !== 'item.completed' || event.body.item.type !== 'user_message');
+          if (d.steer || d.nativeDelivery) parsed = parsed.filter(event => event.body.t !== 'item.completed' || event.body.item.type !== 'user_message');
           // Taken into a turn already running in the terminal (`queued_command`, the edge of §5.3), or put in the
           // terminal's own queue while it worked (`enqueued`, IN-11): the host turn ends here.
           const running = d.steer?.turn ?? parsed.find(event => event.turnId !== undefined)?.turnId;
@@ -1116,8 +1120,14 @@ export class PaneInput {
         d.done = true;
       }
     }
-    if (watching && d.opencode && !d.done && parsed.some(e => e.body.t === 'turn.completed' && e.body.turnId === d.opencode!.turn)) {
-      this.settle(d, 'unconfirmed', 'ambiguous', 'delivery_unconfirmed', 'OpenCode ended the turn without confirming this message; it is not sent again');
+    if (watching && d.nativeDelivery && !d.done && !d.found) {
+      // Gemini can promote a steering hint into the very next provider prompt when an
+      // answer completed without another tool step. Only its explicit envelope counts.
+      const boundary = parsed.some(e => e.body.t === 'turn.completed' && e.body.turnId === d.nativeDelivery!.turn &&
+        (this.kind !== 'gemini' || e.body.status !== 'completed'));
+      if (boundary || parsed.some(e => e.body.t === 'turn.started' && e.body.turnId !== d.nativeDelivery!.turn)) {
+        this.settle(d, 'unconfirmed', 'ambiguous', 'delivery_unconfirmed', 'the native turn changed without confirming this message; it is not sent again');
+      }
     }
     if (watching && d.steer && !d.done && this.codex?.active !== d.steer.turn) {
       if (this.codex?.active) {
@@ -1217,7 +1227,7 @@ export class PaneInput {
   close(): void {
     this.closed = true;
     this.ready = undefined;
-    if (this.delivery?.opencode && !this.delivery.done) this.settle(this.delivery, 'unconfirmed', 'ambiguous', 'delivery_unconfirmed', 'the session closed before OpenCode confirmed the message; it is not sent again');
+    if (this.delivery?.nativeDelivery && !this.delivery.done) this.settle(this.delivery, 'unconfirmed', 'ambiguous', 'delivery_unconfirmed', 'the session closed before its terminal confirmed the message; it is not sent again');
     if (this.delivery?.agy && !this.delivery.done) this.settle(this.delivery, 'unconfirmed', 'ambiguous', 'delivery_unconfirmed', 'the session closed before Antigravity confirmed the message; it is not sent again');
     if (this.delivery?.steer && !this.delivery.done) this.settle(this.delivery, 'unconfirmed', 'ambiguous', 'delivery_unconfirmed', 'the session closed before Codex confirmed the message; it is not sent again');
     this.delivery?.wake?.();

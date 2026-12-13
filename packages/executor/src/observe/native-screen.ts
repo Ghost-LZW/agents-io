@@ -34,6 +34,35 @@ export function openCode(lines: string[], muted: (i: number) => boolean, typing 
   return { kind: 'idle', box: /^Ask anything(?:\.\.\.|…)/i.test(text) && muted(start + 1) ? '' : text };
 }
 
+/** Gemini's Ink UI has a horizontal editor, not the boxed prompt used by older
+ * clients. The cancel cue is above both the mode bar and the input. */
+export function geminiBox(lines: string[], raw: string[], typing = false): PaneScreen {
+  const rule = (line: string) => /^\s*─{8,}\s*$/.test(line);
+  const end = lines.findLastIndex(rule);
+  if (end < 2 || end < lines.length - 5 || !/(?:workspace\s+\(\/directory\)|\bsandbox\s+\/model\b)/i.test(lines.slice(end + 1).join(' '))) return unknown;
+  const start = lines.slice(0, end).findLastIndex(rule);
+  if (start < 0 || start >= end - 1 || !/^\s*>\s?/.test(lines[start + 1]!)) return unknown;
+  // The line with mode shortcuts lies between the two separators above the prompt.
+  const above = lines.slice(Math.max(0, start - 5), start);
+  const working = above.some((l) => /\(\s*esc to cancel(?:,\s*[^)]*)?\)\s*$/i.test(l));
+  if (working && !typing) return busy;
+  if (!working && typing) return unknown;
+  const rows = lines.slice(start + 1, end);
+  const placeholder =
+    rows.length === 1 &&
+    /^\s*> {2,}Type your message or @path\/to\/file\s*$/i.test(rows[0]!) &&
+    (!raw[start + 1]?.includes('\x1b[') || />\s*\x1b\[(?:0m\x1b\[)?7m \x1b\[0m\s+Type your message/i.test(raw[start + 1]!));
+  return {
+    kind: 'idle',
+    box: placeholder
+      ? ''
+      : rows
+          .map((row, i) => row.replace(i === 0 ? /^\s*> ?/ : /^ {0,3}/, ''))
+          .join('\n')
+          .trim(),
+  };
+}
+
 function framed(kind: NativeKind, lines: string[], muted: (i: number) => boolean): PaneScreen {
   const end = lines.findLastIndex((row) => /^\s*[╰└]─{5,}[╯┘]\s*$/.test(row));
   if (end < 2 || end < lines.length - 7) return unknown;
