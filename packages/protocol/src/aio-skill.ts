@@ -13,10 +13,10 @@ export const AIO_SKILL_DESC_MAX_CHARS = 200;
 
 export const AIO_SKILL_TEXT = `---
 name: aio
-description: Use aio to reach other agents or the owner, set timers and manage session rules.
+description: Reach agents or the owner, set timers and manage session rules.
 ---
 
-# Reach agents and the owner with aio
+# Agent messages
 
 \`--json\` for JSON; \`aio --help\` for the rest.
 
@@ -24,7 +24,7 @@ description: Use aio to reach other agents or the owner, set timers and manage s
 - \`aio agents\`: sessions you can reach (\`you\`: yours); \`aio rename me <purpose>\` titles it.
 - \`aio tell <session> <line>\`: quiet, one-way. \`--topic <id>\` groups, \`--urgent\` wakes. Also \`role:<label>\`, \`<session>@<link>\`.
 - \`aio tell owner <line>\`: a letter to the owner (<=200 chars); \`--kind problem\`: what is wrong with your task.
-- \`aio ask <session> <line> --waiter me\`: a question.
+- \`aio ask <session> <line> --waiter me\`. Follow it with \`aio items --request ask_ID\`.
 - \`aio session read <session>\`: \`--search <text>\`, then \`--turn <n>\`.
 - \`aio listen --summary\`: preview. \`aio items --original li:ID\` reads one without claiming. Repeat \`aio listen --once --for tell\` until empty. \`aio listen hold on\` pauses wakes.
 - \`aio timer set <delay> <note>\`: wake later.

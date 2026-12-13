@@ -355,6 +355,20 @@ describe('remote agent reach over executor link (A1-A4)', () => {
     expect(askRes.code, askRes.err).toBe(0);
     expect(JSON.parse(askRes.out)).toMatchObject({ delivery: expect.stringMatching(/^(queued|delivered)$/), requestId: expect.any(String) });
 
+    // The installed executor must send the stable ask id, not accidentally list everything.
+    const askId = JSON.parse(askRes.out).requestId;
+    const query = async (argv: string[]) => {
+      const result = await runCli('exec-aio', ['items', ...argv, '--json'], { cwd: execBase, env: alphaEnv, aioSymlink: aioLink });
+      expect(result.code, result.err).toBe(0);
+      return JSON.parse(result.out).items as Array<{ id: string; requestId?: string; kind: string; summary?: string }>;
+    };
+    const thread = await query(['--request', askId]);
+    expect(thread.every((r) => r.requestId === askId)).toBe(true);
+    const question = thread.find((r) => r.kind === 'ask');
+    expect(question).toMatchObject({ summary: 'please review' });
+    expect(await query(['--original', question!.id])).toMatchObject([{ id: question!.id, requestId: askId }]);
+    expect(await query(['--request', 'ask_' + '0'.repeat(32)])).toEqual([]);
+
     // Agent timer below default policy.timerMinSeconds (60s) is refused with exit 65 bad_request.
     const tTooShort = await runCli('exec-aio', ['timer', 'set', '30s', 'too-soon', '--json'], {
       cwd: execBase,

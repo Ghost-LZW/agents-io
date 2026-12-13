@@ -162,8 +162,10 @@ local ends (as the local principal)
   aio deliveries [--session <key>] [--request <id>] [--item <key>] [--limit <n>] [--json]
                                                                       (durable feed channel delivery receipts, newest first;
                                                                        --json: { deliveries }; 69 older daemon, 77 not allowed)
-  aio items     [--since <ts|dur>] [--until <ts|dur>] [--kind <k[,k2]>] [--letter-kind problem] [--session <key>] [--addressee <target>] [--nobody] [--limit <n>] [--cursor <c>] [--json]
-                                                                      (the IO item record, newest first, including items that went to nobody: an owner
+  aio items     [--original <li:id> | --request <ask_id>] [--since <ts|dur>] [--until <ts|dur>] [--kind <k[,k2]>] [--letter-kind problem] [--session <key>] [--addressee <target>] [--nobody] [--limit <n>] [--cursor <c>] [--json]
+                                                                      (--request ask_ID finds a question and its replies across dates.
+                                                                       --original li:ID includes one original body without claiming the message.
+                                                                       The IO item record, newest first, includes items that went to nobody. An owner
                                                                        sees every item; inside a session, the items of that session only (what it sent,
                                                                        received, or was read by; --session may only name it); --kind read: who read
                                                                        which session; --json: { items, nextCursor?, hasMore }; 69 older daemon,
@@ -581,7 +583,7 @@ const EXAMPLES: Record<string, string[]> = {
   ],
   agents: ['aio agents', 'aio agents --json'],
   session: ['aio session read s:coder:k3q', 'aio session read rf_7k2q4m1z0a --before 10 --limit 5', 'aio session read s:coder:k3q --json'],
-  items: ['aio items --limit 20', 'aio items --kind read --json'],
+  items: ['aio items --limit 20', 'aio items --kind read --json', 'aio items --request ask_0123456789ab', 'aio items --original li:li_0123456789ab'],
 };
 
 /** Another name of a command (`aio help topics` is `aio topic`'s). */
