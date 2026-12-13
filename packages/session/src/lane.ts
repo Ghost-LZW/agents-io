@@ -35,6 +35,7 @@ import {
   type ReplyRoute,
   type RequestNextAction,
   type RequestPassUp,
+  type RequestHistory,
   type RequestRiskLevel,
   type RequestWaitState,
   type ResolvedBy,
@@ -110,6 +111,10 @@ export interface PendingRequestSnapshot {
 
 /** Options for `Lane.reopenRequest` when transitioning a pending request to a new resolver. */
 export interface ReopenRequestOptions {
+  /** Recheck a pending transition in the lane after asynchronous grant cleanup. */
+  expectedTurnKey?: string;
+  expectedAgent?: string;
+  stillAuthorized?: () => boolean;
   passUp?: RequestPassUp;
   waitingSince?: number;
   agentDeadlineAt?: number;
@@ -149,6 +154,7 @@ export const PARK_INTERRUPT_GRACE_MS = 10_000;
 
 /** Persisted waiting-lifecycle state hydrated for a request across a daemon restart. */
 export interface InitialRequestWaitState {
+  history?: RequestHistory;
   state?: RequestWaitState;
   openedAt?: number;
   waitingSince?: number;
@@ -192,6 +198,8 @@ export interface RequestWaitStateUpdate {
   parkedResumeHint?: string;
   settledAt?: number;
   settledReason?: string;
+  /** Attribution and deliberate rationale only. The answer itself stays out of wait history. */
+  outcome?: { by: ResolvedBy; decisionKind?: Decision['kind']; note?: string };
   /** True when this update is a state/milestone change after the initial open. */
   updated?: boolean;
   /** True when a reminder's durable stage advance was already committed atomically by `onRequestMilestone`. */
@@ -282,6 +290,10 @@ export interface RequestStepFireResult {
  * timing, `RS-7` confirmation gating, and `settle()` ordering without importing `@agents-io/kernel`.
  */
 export interface RequestScheduleDriver {
+  /** An unavailable delegate can fall through to the human before a grant is created. */
+  initialPassUp?(req: BodyOf<'request.opened'>): RequestPassUp | undefined;
+  /** Rule review inputs lose their standing when the asking lane revokes the grant. */
+  isGrantInputActive?(inputId: string, target: string): boolean;
   nextMilestone(ctx: RequestMilestoneQuery): RequestNextMilestone | undefined;
   fireSteps(ctx: RequestStepFireArgs): Promise<RequestStepFireResult>;
 }
@@ -857,7 +869,7 @@ export class Lane {
   private requests = new Map<string, PendingRequest>();
   /** Request ids resolved in this session (rebuilt from log); used only to distinguish `already_resolved` from `unknown_request` when no pending request matches. */
   private resolvedIds = new Set<string>();
-  /** `(turnId, requestId)` keys already resolved; used only to drop duplicate harness-side `request.resolved` for the same turn (RQ-1). */
+  /** Resolved (turnId, requestId) pairs suppress duplicate live offers and settlements (RQ-1). */
   private resolvedByTurn = new Set<string>();
   /**
    * Latest expired-parked requests by `requestId` for returning `request_expired` + `resumeHint`
@@ -1783,6 +1795,9 @@ export class Lane {
       if (this.closed) return false;
       const p = this.requests.get(requestId);
       if (!p) return false;
+      if (opts?.expectedTurnKey !== undefined && requestTurnKey(p.turnId, p.openedAt) !== opts.expectedTurnKey) return false;
+      if (opts?.expectedAgent !== undefined && (p.resolver.kind !== 'agent' || p.resolver.sessionKey !== opts.expectedAgent)) return false;
+      if (opts?.stillAuthorized && !opts.stillAuthorized()) return false;
       return this.applyReopenRequest(requestId, p, resolver, opts, this.generation);
     });
   }
@@ -1797,10 +1812,11 @@ export class Lane {
     requestId: string,
     decision: Decision,
     origin: Origin,
-    opts?: { onBehalfOf?: string; byOverride?: ResolvedBy; reason?: string; expectedTurnKey?: string },
+    opts?: { onBehalfOf?: string; byOverride?: ResolvedBy; reason?: string; expectedTurnKey?: string; stillAuthorized?: () => boolean; note?: string },
   ): Promise<CommandResult> {
     return this.serial(() => {
       if (this.closed) return Promise.resolve({ ok: false, reason: 'closed' } as const);
+      if (opts?.stillAuthorized && !opts.stillAuthorized()) return Promise.resolve({ ok: false, reason: 'grant_expired' } as const);
       return this.resolveCommand(
         requestId,
         decision,
@@ -1809,6 +1825,7 @@ export class Lane {
         opts?.byOverride,
         opts?.reason,
         opts?.expectedTurnKey,
+        opts?.note,
       );
     });
   }
@@ -2242,7 +2259,7 @@ export class Lane {
       case 'interrupt':
         return this.interrupt(cmd.origin, cmd.turnId, cmd.cancelQueue ?? false, hooks);
       case 'resolve':
-        return this.resolveCommand(cmd.requestId, cmd.decision, cmd.origin, cmd.onBehalfOf);
+        return this.resolveCommand(cmd.requestId, cmd.decision, cmd.origin, cmd.onBehalfOf, undefined, undefined, cmd.expectedTurnId, cmd.note);
       case 'control':
         return { ok: false, reason: 'unsupported' };
       case 'subscribe':
@@ -2251,9 +2268,16 @@ export class Lane {
     }
   }
 
+  private revokedReview(input: InputRecord): boolean {
+    return input.origin.kind === 'system' && input.origin.adapter === 'rule' &&
+      input.origin.principal?.id === 'system:rule' && Boolean(input.delegationChain?.length) &&
+      this.o.requestScheduler?.isGrantInputActive?.(input.inputId, this.sessionKey) === false;
+  }
+
   /** `decided` (`CommandHooks`): with its admission, or its rejection when a policy hook threw. */
   private async input(input: InputRecord, mode: InputMode, expectedTurnId?: string, decided?: CommandHooks['decided']): Promise<CommandResult> {
     if (this.isKnownInput(input.inputId)) return { ok: true, disposition: 'duplicate' };
+    if (this.revokedReview(input)) return { ok: false, reason: 'grant_expired' };
     if (input.waitForTurn !== undefined && (mode !== 'queue' || input.waitForTurn !== true)) return { ok: false, reason: 'invalid_wait_for_turn' };
     this.known.add(input.inputId);
     this.notePerson(input);
@@ -2521,6 +2545,7 @@ export class Lane {
     if (!this.turn || !this.queue.length || queueHeld(this.queue[0]!)) return;
     if (!this.canTypeAhead([this.queue[0]!.input])) return;
     const batch = this.takeBatch(true);
+    if (!batch.length) return;
     if (!(await this.typeAhead(batch.map((q) => q.input)))) this.queue.unshift(...batch);
   }
 
@@ -3099,7 +3124,14 @@ export class Lane {
       // Consecutive only: never let a later input jump ahead of someone else's.
       while (this.queue[0] && !queueHeld(this.queue[0]) && !(typing && this.queue[0].input.waitForTurn) && !command(this.queue[0].input) && batchKey(this.queue[0].input) === key) batch.push(this.queue.shift()!);
     }
-    return batch;
+    return this.withdrawRevokedReviews(batch);
+  }
+
+  private withdrawRevokedReviews(batch: Queued[]): Queued[] {
+    const withdrawn = batch.filter((q) => this.revokedReview(q.input));
+    if (!withdrawn.length) return batch;
+    this.emit({ body: { t: 'input.cancelled', inputIds: withdrawn.map((q) => q.input.inputId), reason: 'withdrawn' } });
+    return batch.filter((q) => !withdrawn.includes(q));
   }
 
   /** The caps the lane goes by from now on, told to `onCaps`. */
@@ -3378,6 +3410,7 @@ export class Lane {
     while (!this.turn && this.queue.length && !this.closed && !this.blockedHold && (!this.ahead || this.ahead.late)) {
       if (queueHeld(this.queue[0]!)) return;
       const batch = this.takeBatch();
+      if (!batch.length) continue;
       const inputs = batch.map((q) => q.input);
       const t: ActiveTurn = {
         turnId: this.newId('turn'),
@@ -3428,6 +3461,15 @@ export class Lane {
             this.rejectQueue();
           }
           break;
+        }
+        // A transfer or owner answer can land during plan/open while lane.take
+        // is still queued behind us. Never start a revoked review. Re-plan any
+        // other inputs together, preserving their order and pending context.
+        const remaining = this.withdrawRevokedReviews(batch);
+        if (remaining.length !== batch.length) {
+          this.turn = undefined;
+          this.queue.unshift(...remaining);
+          continue;
         }
         const handed = [...ctx.records, ...inputs];
         if (this.adapter.dispatch === 'durable' && s.prepareTurn) {
@@ -3647,6 +3689,7 @@ export class Lane {
       }
       const restored: Queued[] = [];
       const lost: string[] = [];
+      const withdrawn: string[] = [];
       // In order of first admission: the snapshot lists a requeued input after the inputs queued behind
       // it (its re-admission comes later), where the previous lane had put it back at the head.
       const order = (id: string) => first.get(id)?.seq ?? Number.MAX_SAFE_INTEGER;
@@ -3656,10 +3699,12 @@ export class Lane {
       for (const id of controls ? ids : [...ids].sort((a, b) => order(a) - order(b))) {
         const f = first.get(id);
         const until = deadlines.get(id);
-        if (f?.input) restored.push({ input: f.input, attempts: f.admissions - 1, at: f.at, ...(pauses.has(id) ? { paused: true } : {}),
+        if (f?.input && this.revokedReview(f.input)) withdrawn.push(id);
+        else if (f?.input) restored.push({ input: f.input, attempts: f.admissions - 1, at: f.at, ...(pauses.has(id) ? { paused: true } : {}),
           ...(until && until > Date.now() ? { edit: { until } } : {}) });
         else lost.push(id);
       }
+      if (withdrawn.length) this.emit({ body: { t: 'input.cancelled', inputIds: withdrawn, reason: 'withdrawn' } });
       if (lost.length) this.emit({ body: { t: 'input.rejected', inputIds: lost, reason: HOST_RESTARTED } });
       // The previous host told the senders already: no second notice for the same outage.
       this.awayToldBefore = told;
@@ -3956,7 +4001,7 @@ export class Lane {
                 : by === 'runtime_cancelled'
                   ? 'withdrawn'
                   : 'answered';
-          this.notifySettledWaitState(p, settledState, e.ts, reason);
+          this.notifySettledWaitState(p, settledState, e.ts, reason, undefined, { by, decisionKind: decision?.kind });
         }
         this.refreshState();
         return;
@@ -4440,6 +4485,9 @@ export class Lane {
       return;
     }
     if (already) this.replayableResolved.delete(key);
+    // A live reconnect can re-offer the same request after respond already succeeded.
+    // Only a matching, unconfirmed replay above may send the decision again.
+    if (!already && reqTurnId !== undefined && this.isResolvedInTurn(reqTurnId, b.requestId)) return;
     // Harnesses replay pending requests after a reconnect or restart adoption: confirm hydrated
     // entries without duplicating `request.opened` and arm remaining milestones from `waitingSince`.
     const existing = this.requests.get(b.requestId);
@@ -4627,6 +4675,10 @@ export class Lane {
 
     const riskLevel = classifyRequestRisk(b);
     if (resolver.kind === 'agent') resolver = await this.guardAgentResolver(b, resolver, ctx, reqTurnId, owner);
+    const passUp = resolver.kind === 'human' ? this.o.requestScheduler?.initialPassUp?.(b) : undefined;
+    if (passUp && resolver.kind === 'human') {
+      resolver = { ...resolver, note: formatPassUpHumanNote(resolver.note, passUp) };
+    }
     // A pane card (observe-only §6, `RQ-8` §5.6) is answered as any request is (decision 68): the policy's
     // resolver as it is, and whoever settles it, the decision is pressed as keys in the pane (`settle`, OV-5).
     // Only when the policy has nobody to ask does it go to the people who may type there (`screenPeople`): a
@@ -4681,6 +4733,7 @@ export class Lane {
       ...(defaultAt !== undefined ? { defaultAt } : {}),
       ...(expiresAt !== undefined ? { expiresAt } : {}),
       ...(agentResolver ? this.pendingAgentFields(b, agentResolver, ctx, gen, now) : {}),
+      ...(passUp ? { passUp } : {}),
       waitPolicy,
     };
     this.expiredByRequest.delete(b.requestId);
@@ -4978,7 +5031,9 @@ export class Lane {
 
     let preNotified = false;
     if (nextAgent) {
-      this.notifyWaitState(q, { updated: true });
+      // The replacement request.opened below publishes this state. An update here
+      // would still be paired with the previous resolver in the hub snapshot.
+      this.notifyWaitState(q, { updated: false });
       preNotified = true;
     } else if (next.kind === 'human' || next.kind === 'host') {
       preNotified = this.prepareInitialWaitState(q);
@@ -5519,7 +5574,7 @@ export class Lane {
 
   private notifyWaitState(
     p: PendingRequest,
-    extra?: { parkedResumeHint?: string; settledAt?: number; settledReason?: string; updated?: boolean; reminderCommitted?: boolean },
+    extra?: { parkedResumeHint?: string; settledAt?: number; settledReason?: string; outcome?: RequestWaitStateUpdate['outcome']; updated?: boolean; reminderCommitted?: boolean },
   ): void {
     if (!p.waitTracked || !this.o.onRequestWaitState) return;
     try {
@@ -5550,6 +5605,7 @@ export class Lane {
         ...(extra?.parkedResumeHint !== undefined ? { parkedResumeHint: extra.parkedResumeHint } : {}),
         ...(extra?.settledAt !== undefined ? { settledAt: extra.settledAt } : {}),
         ...(extra?.settledReason !== undefined ? { settledReason: extra.settledReason } : {}),
+        ...(extra?.outcome !== undefined ? { outcome: extra.outcome } : {}),
         ...(extra?.updated !== undefined ? { updated: extra.updated } : {}),
         ...(extra?.reminderCommitted !== undefined ? { reminderCommitted: extra.reminderCommitted } : {}),
       });
@@ -5558,13 +5614,14 @@ export class Lane {
     }
   }
 
-  private notifySettledWaitState(p: PendingRequest, state: RequestWaitState, settledAt: number, settledReason?: string, parkedResumeHint?: string): void {
+  private notifySettledWaitState(p: PendingRequest, state: RequestWaitState, settledAt: number, settledReason?: string, parkedResumeHint?: string, outcome?: RequestWaitStateUpdate['outcome']): void {
     p.waitState = state;
     p.nextAction = undefined;
     p.nextActionAt = undefined;
     p.nextReminderIndex = undefined;
     this.notifyWaitState(p, {
       settledAt,
+      ...(outcome ? { outcome } : {}),
       ...(settledReason !== undefined ? { settledReason } : {}),
       ...(parkedResumeHint !== undefined ? { parkedResumeHint } : {}),
       updated: true,
@@ -5704,7 +5761,7 @@ export class Lane {
   }
 
   /** Record and deliver a decision. First caller wins; later ones get false. */
-  private async settle(id: string, decision: Decision, by: ResolvedBy, reason?: string): Promise<boolean> {
+  private async settle(id: string, decision: Decision, by: ResolvedBy, reason?: string, note?: string): Promise<boolean> {
     const p = this.requests.get(id);
     if (!p) return false;
     // RQ-6 fail-closed defense-in-depth: neither a timeout, a declared default, nor an appointed
@@ -5764,7 +5821,9 @@ export class Lane {
       if (pressed && s?.prepareRespond) {
         s.prepareRespond(id, toHarness);
       }
-      this.notifySettledWaitState(p, settledState, settledAt, reason);
+      this.notifySettledWaitState(p, settledState, settledAt, reason, undefined, {
+        by, decisionKind: recorded?.kind, ...(!secret && note ? { note } : {}),
+      });
     });
     this.dropPending(id, p);
     const k = turnReqKey(p.turnId, id);
@@ -5801,6 +5860,7 @@ export class Lane {
     byOverride?: ResolvedBy,
     reason?: string,
     expectedTurnKey?: string,
+    note?: string,
   ): Promise<CommandResult> {
     const p = this.requests.get(requestId);
     if (!p) {
@@ -5836,6 +5896,9 @@ export class Lane {
       }
       return { ok: false, reason: this.resolvedIds.has(requestId) ? 'already_resolved' : 'unknown_request' };
     }
+    if (expectedTurnKey !== undefined && requestTurnKey(p.turnId, p.openedAt) !== expectedTurnKey) {
+      return { ok: false, reason: byOverride ? 'grant_expired' : 'already_resolved' };
+    }
     // Local adopting harness hydrated request not yet confirmed by harness re-offer: refuse
     // retryably instead of settling a potentially dead request or losing a secret answer (RS-7, RQ-1).
     if (p.confirmed === false && !this.isDurableBinding()) {
@@ -5850,9 +5913,6 @@ export class Lane {
           return { ok: false, reason: 'grant_expired' };
         }
         if (origin.principal?.id !== `session:${p.resolver.sessionKey}`) {
-          return { ok: false, reason: 'grant_expired' };
-        }
-        if (expectedTurnKey !== undefined && requestTurnKey(p.turnId, p.openedAt) !== expectedTurnKey) {
           return { ok: false, reason: 'grant_expired' };
         }
         if (classifyRequestRisk(p.body) === 'high' || p.body.kind === 'permissions' || p.body.requireHuman === true) {
@@ -5895,7 +5955,7 @@ export class Lane {
       by = { kind: 'host', ...(origin.principal ? { id: origin.principal.id } : {}), ...whereObj };
     } else return { ok: false, reason: 'not_awaiting_resolve' };
     if (!decisionAllowed(p.body, decision)) return { ok: false, reason: 'decision_not_allowed' };
-    const settled = await this.settle(requestId, decision, by, reason);
+    const settled = await this.settle(requestId, decision, by, reason, note);
     return settled ? { ok: true } : { ok: false, reason: 'not_eligible' };
   }
 }

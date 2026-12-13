@@ -482,6 +482,7 @@ import { checkLaunch, launchView, sameLaunch, type LaunchCheck } from './launch.
 import { RUN_RULE, Runs, type RunOverrides } from './runs.js';
 import { DispatchStore, dispatchStateOfRun, toDispatchWaiter } from './dispatches.js';
 import { RequestWaitStore, parseGrantScope } from './request-wait.js';
+import { openedHistory } from './request-history.js';
 import { IoRuleEngine, IoRuleStore, type ExecutionInspection, type SessionResolveCmd } from './io-rules.js';
 import { IoItemStore } from './io-items.js';
 import { describePlaces, itemPlaces, rulePlaces, type PlaceSources } from './places.js';
@@ -1716,7 +1717,7 @@ export class Gateway {
                 fallbackHuman.kind === 'human' ? fallbackHuman : undefined,
               );
               if (matched) return matched;
-              if (isRuleReviewTurn && owners.length > 0) {
+              if ((isRuleReviewTurn || this.ioRuleEngine.initialPassUp(req)) && owners.length > 0) {
                 return fallbackHuman;
               }
             }
@@ -2180,6 +2181,10 @@ export class Gateway {
       // A role nobody holds (SI-12): held on its one address until the role is given.
       enqueueRuleItem: (input) => this.listen.enqueueRuleItem({ ...input, target: this.heldAddress(input.target) }),
       dropPendingListenItem: (itemId) => this.listen.dropPendingItem(itemId),
+      dropStaleReview: (target, ruleId, inputId) => {
+        const item = this.listen.manager.findByClientId(target, `rule:${ruleId}`, inputId);
+        if (item) this.listen.dropPendingItem(item.id);
+      },
       withdrawQueuedInput: (targetSessionKey, inputId) => this.withdrawRuleQueuedInput(targetSessionKey, inputId),
       reopenRequest: async (sessionKey, requestId, resolver, opts) => {
         const lane = this.lanes.get(sessionKey);
@@ -2192,7 +2197,7 @@ export class Gateway {
         return lane.resolveRequest(requestId, decision, origin, {
           byOverride: by,
           reason: 'appointed_agent',
-          ...(opts?.expectedTurnKey !== undefined ? { expectedTurnKey: opts.expectedTurnKey } : {}),
+          ...opts,
         });
       },
       turnHopOfSession: (sessionKey) => this.turnHopOfSession(sessionKey),
@@ -2625,7 +2630,7 @@ export class Gateway {
                   decision: args.decision!,
                   ...(args.note !== undefined ? { note: args.note } : {}),
                 };
-          const r = await this.ioRuleEngine.resolveFromSessionCaller(sessionKey, cmd);
+          const r = await this.ioRuleEngine.resolveFromSessionCaller(sessionKey, cmd, { expectedTurnKey: args.turnId });
           if (!r.ok) throw new ToolError(r.message === r.code ? r.code : `${r.code}: ${r.message}`);
           return r.value as AnswerRequestResult;
         },
@@ -2825,6 +2830,14 @@ export class Gateway {
       forkSession: (args, origin) => gw().forkSession(args, origin) as ReturnType<KernelBackend['forkSession']>,
       continueSession: (args, origin) => gw().continueSession(args, origin) as ReturnType<KernelBackend['continueSession']>,
       requestsList: async (origin, opts) => gw().requestsList(origin, opts) as Awaited<ReturnType<KernelBackend['requestsList']>>,
+      requestHistory: (origin, lookup) => {
+        const g = gw();
+        if (clientKeyIdOfOrigin(origin) || g.requireOwnerOrHost(origin, 'requests.history')) return;
+        return g.requestWait.settledHistory({
+          openedAt: lookup.openedAt,
+          matches: (id) => g.isOurSession(id.sessionKey) && lookup.matches(id),
+        });
+      },
       requestsAppointedList: async (origin, query) =>
         gw().requestsAppointedList(origin, query) as Awaited<ReturnType<NonNullable<KernelBackend['requestsAppointedList']>>>,
       requestsOverturn: async (origin, args) =>
@@ -10581,9 +10594,13 @@ ${a.summary}` }],
     // 5. One notice to the successor: the role's card (a handover's pointer is the role's handoff from now on).
     if (pointer !== undefined) this.setRoleCard(role, { handoff: pointer }, by);
     const sent = this.tellRoleCard(to, role, { ...(from !== undefined ? { from } : {}), ...(given ? { line: given } : {}), children });
+    // Answer items are deliberately excluded from retarget(). Move responsibility
+    // through the asking lane only after the upstream pointer and role agree.
+    const requestsMoved = from !== undefined ? this.ioRuleEngine.onRoleHandover(from, to, role) : undefined;
     // The card and what moved go to the successor together: pushed to its listener, or, when it does not listen, as its
     // input (RF-24): a terminal a person opened, idle at its prompt, is woken by it.
     this.listen.manager.triggerDelivery(to);
+    await requestsMoved;
     if (sent) {
       await this.listen.manager.idleTarget(to);
       if (this.listen.itemState(sent.itemId) === 'delivered') sent.delivery = 'delivered';
@@ -10592,7 +10609,7 @@ ${a.summary}` }],
 
     // 6. A role can move without ending the conversation that held it.
     let retired: SessionRoleHandoverAnswer['retired'];
-    if (from !== undefined && retirePrevious) {
+    if (from !== undefined && retirePrevious && (caller.retirePrevious === true || !this.hub.snapshot(from).pendingRequests.length)) {
       if (caller.retirePrevious === true && caller.self === undefined) {
         // Ownership already moved. A failed close must leave the original listed and report retired=false.
         const r = await this.sessionArchive({ sessionKey: from }, caller.origin);
@@ -12625,7 +12642,9 @@ ${a.summary}` }],
     const harnessModel = placement?.model ?? row?.start?.model ?? row?.origin?.model;
     const openedAt = meta?.openedAt ?? row?.createdAt ?? 0;
     const turnKey = requestTurnKey(meta?.turnId, openedAt);
-    const waitRec = this.requestWait.get(sessionKey, turnKey, req.requestId) ?? this.requestWait.getActive(sessionKey, req.requestId);
+    const waitRec = this.requestWait.get(sessionKey, turnKey, req.requestId) ??
+      (meta === undefined ? this.requestWait.getActive(sessionKey, req.requestId) : undefined);
+    const privateWait = origin.kind !== 'peer' && !clientKeyIdOfOrigin(origin) && this.ownerOrHost(origin, owners);
     const riskLevel = waitRec?.riskLevel ?? classifyRequestRisk(req);
     const isWaitingResolver = req.resolver?.kind === 'human' || req.resolver?.kind === 'host';
     const isAgentResolver = req.resolver?.kind === 'agent';
@@ -12702,9 +12721,10 @@ ${a.summary}` }],
       ...(waitingSince !== undefined ? { waitingSince } : {}),
       ...(defaultAt !== undefined ? { defaultAt } : {}),
       ...(declaredDefaults !== undefined ? { declaredDefaults } : {}),
-      ...(waitRec?.passUp !== undefined ? { passUp: waitRec.passUp } : {}),
-      ...(appointed !== undefined ? { appointed } : {}),
-      ...(activeRule !== undefined ? { activeRule } : {}),
+      ...(privateWait ? { history: waitRec?.history ?? openedHistory(sessionKey, openedAt) } : {}),
+      ...(privateWait && waitRec?.passUp !== undefined ? { passUp: waitRec.passUp } : {}),
+      ...(privateWait && appointed !== undefined ? { appointed } : {}),
+      ...(privateWait && activeRule !== undefined ? { activeRule } : {}),
     };
   }
 
@@ -13723,6 +13743,11 @@ ${a.summary}` }],
               })?.resumeHint ?? buildResumeHint(e.sessionKey, undefined, b.reason === 'expired_unparkable'))
             : buildResumeHint(e.sessionKey, undefined, b.reason === 'expired_unparkable')
           : undefined;
+        const history = full && !clientKeyIdOfOrigin(origin)
+          ? (e.turnId !== undefined
+              ? this.requestWait.get(e.sessionKey, e.turnId, b.requestId)
+              : this.requestWait.findLatestBySessionReq(e.sessionKey, b.requestId))?.history
+          : undefined;
         fn({
           type: 'resolved',
           sessionKey: e.sessionKey,
@@ -13732,6 +13757,7 @@ ${a.summary}` }],
           requestId: b.requestId,
           decision: b.decision,
           by: b.by,
+          ...(history ? { history } : {}),
           ...(b.reason !== undefined ? { reason: b.reason } : {}),
           ...(resumeHint !== undefined ? { resumeHint } : {}),
         });
@@ -13868,6 +13894,8 @@ ${a.summary}` }],
       requestId: body.requestId,
       state: settledState,
       settledAt: ts,
+      by: body.by,
+      decisionKind: body.decision?.kind,
       ...(body.reason !== undefined ? { settledReason: body.reason } : {}),
     });
   }
@@ -15299,7 +15327,7 @@ ${a.summary}` }],
       }
       return meta.standing === 'answer' ? failAnswer(reason) : 'deferred';
     }
-    if (meta.standing === 'answer' && !this.ioRuleEngine.isGrantInputActive(meta.inputId)) {
+    if (meta.standing === 'answer' && !this.ioRuleEngine.isGrantInputActive(meta.inputId, target)) {
       return 'dead';
     }
     const input: InputRecord = {

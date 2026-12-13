@@ -188,6 +188,39 @@ export const RequestPassUp = Type.Object(
 );
 export type RequestPassUp = Static<typeof RequestPassUp>;
 
+/** Owner-only responsibility changes for one request. Times are epoch milliseconds.
+ * Actors name sessions or kinds, never principals, grants, or credentials. */
+export const RequestHistoryEntry = Type.Object(
+  {
+    at: Type.Integer({ minimum: 0, maximum: 253_402_300_799_999 }),
+    kind: Type.Union([
+      Type.Literal('opened'),
+      Type.Literal('assigned'),
+      Type.Literal('transferred'),
+      Type.Literal('passed_up'),
+      Type.Literal('answered'),
+      Type.Literal('cancelled'),
+      Type.Literal('expired'),
+    ]),
+    by: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+    to: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+    reason: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+    note: Type.Optional(Type.String({ maxLength: 1000 })),
+  },
+  { additionalProperties: false },
+);
+export type RequestHistoryEntry = Static<typeof RequestHistoryEntry>;
+export const REQUEST_HISTORY_LIMIT = 16;
+export const RequestHistory = Type.Array(RequestHistoryEntry, { maxItems: REQUEST_HISTORY_LIMIT });
+export type RequestHistory = Static<typeof RequestHistory>;
+
+/** In-process lookup for a disconnected owner's card. A provider may have
+ * hashed the identifiers into its key, even when the card had no action. */
+export interface RequestHistoryLookup {
+  openedAt: number;
+  matches(identity: { sessionKey: string; requestId: string; turnId?: string }): boolean;
+}
+
 /** Minimal request fields needed by `classifyRequestRisk`. */
 export interface ClassifiableRequest {
   kind: RequestKind;
@@ -295,6 +328,8 @@ export const OpenRequest = Type.Object(
     declaredDefaults: Type.Optional(Type.Record(Type.String(), Type.Union([Type.String(), Type.Array(Type.String())]))),
     /** Findings carried when an appointed reviewer passed the request up to a person. */
     passUp: Type.Optional(RequestPassUp),
+    /** Opening, routing and findings for this original request, in order. */
+    history: Type.Optional(RequestHistory),
     /** Active appointed-agent review metadata when `waitState === 'pending_agent'` (`RQ-8`). */
     appointed: Type.Optional(
       Type.Object(
@@ -359,7 +394,7 @@ export type RequestsListAnswer = Static<typeof RequestsListAnswer>;
  */
 export type RequestChangeEvent =
   | { type: 'opened'; updated?: boolean; sessionKey: string; seq: number; ts: number; turnId?: string; request: OpenRequest }
-  | { type: 'resolved'; sessionKey: string; seq: number; ts: number; turnId?: string; requestId: string; decision: Decision | null; by: ResolvedBy; reason?: string; resumeHint?: string };
+  | { type: 'resolved'; sessionKey: string; seq: number; ts: number; turnId?: string; requestId: string; decision: Decision | null; by: ResolvedBy; reason?: string; resumeHint?: string; history?: RequestHistory };
 
 /** Regex pattern for valid appointment identifiers (`RQ-8`). */
 export const APPOINTMENT_ID_PATTERN = '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$';

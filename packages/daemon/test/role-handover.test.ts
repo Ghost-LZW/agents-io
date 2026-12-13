@@ -142,6 +142,41 @@ describe('aio role handover (session.role.handover) #SI-12', () => {
     expect(items(w, 's:next').some((i) => i.body?.includes('(retired)'))).toBe(false);
   });
 
+  it("keeps an outgoing holder's own question attached to its asking turn #SI-12 #RQ-1", async () => {
+    const decisions: unknown[] = [];
+    const w = await daemon({
+      policy: { resolve: async () => ({ kind: 'human', principals: ['local:me'], routes: [] }) },
+      raw: { policy: { owners: ['local:me'] } },
+      script: async (t) => {
+        if (t.inputs.some((i) => i.content.some((part) => part.type === 'text' && part.text === 'pick a sample'))) {
+          t.emit({
+            t: 'request.opened', requestId: 'sample', kind: 'question', title: 'Pick a sample',
+            questions: [{ id: 'q', text: 'Which sample?' }], risk: {},
+            allowedDecisions: ['answer', 'deny'], allowAlways: false, defaultDeny: false,
+          });
+          decisions.push(await t.waitDecision('sample'));
+        }
+        t.emit({ t: 'text.snapshot', text: 'done', final: true }, { audience: 'answer' });
+      },
+    });
+    const owner = await w.client();
+    for (const sessionKey of ['s:first', 's:next']) await owner.createSession({ sessionKey });
+    await owner.setSessionRole('s:first', 'project lead');
+    await owner.input('s:first', 'pick a sample');
+    await until(() => w.gw.hub.snapshot('s:first').pendingRequests.length === 1);
+    const [before] = (await owner.requestsList()).requests;
+    const moved = await owner.roleHandover({ role: 'project lead', to: 's:next' });
+    expect(moved.retired).toBeUndefined();
+    expect(w.gw.index.archivedAt('s:first')).toBeUndefined();
+    expect((await owner.requestsList()).requests).toEqual([before]);
+    expect(decisions).toEqual([]);
+    const decision = { kind: 'answer', answers: { q: 'sample A' } } as const;
+    await owner.command({ type: 'resolve', sessionKey: 's:first', requestId: 'sample', expectedTurnId: before!.turnId, decision });
+    await until(() => decisions.length === 1);
+    expect(decisions).toEqual([decision]);
+    expect((await owner.requestsList()).requests).toEqual([]);
+  });
+
   it('resolves a role on creation and reassignment, rejects cycles and follows handover #SI-12', async () => {
     const world = await daemon({ script });
     const owner = await world.client();

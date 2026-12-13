@@ -222,7 +222,7 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   schedule: `usage: aio schedule add --id <id> --text <text> (--cron <expr> [--tz <zone>] | --at <iso> | --every <minutes>) [--session <key>] [--missed once|skip]
        aio schedule list [--session <key>] [--json] | remove <id> [--json]
   turns of your session on a schedule (prints the schedule as JSON); its wakes count toward the self-wake cap`,
-  answer: `usage: aio answer <sessionKey> <requestId> (--allow | --deny [msg] | --choose <n[,m]> | --text <ans> | --pass-on) [--note <text>] [--json]
+  answer: `usage: aio answer <sessionKey> <requestId> [--turn <turnId>] (--allow | --deny [msg] | --choose <n[,m]> | --text <ans> | --pass-on) [--note <text>] [--json]
   answer a request a rule routed to you, within its grant; --pass-on hands it back; --note: at most 1000 characters`,
   rules: `usage: aio rules list [--all] [--json]
        aio rules add (--file <path|-> | --on <events> (--inbox | --channel <name> [--account <id>] [--conversation <id>] [--thread <id>] [--standing observe] [--after <dur>] | --step <spec>…)) [--id <slug>] [--label <text>] [--priority <n>] [--disabled] [--kinds <k1,k2>] [--min-risk <lvl>] [--max-risk <lvl>] [--min-duration-ms <ms>] [--watched | --unwatched] [--has-waiter | --no-waiter] [--json]
@@ -1578,7 +1578,7 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
 
       case 'answer': {
         const usage =
-          'usage: aio answer <sessionKey> <requestId> (--allow | --deny [msg] | --choose <n[,m]> | --text <ans> | --pass-on) [--note <text>] [--json]';
+          'usage: aio answer <sessionKey> <requestId> [--turn <turnId>] (--allow | --deny [msg] | --choose <n[,m]> | --text <ans> | --pass-on) [--note <text>] [--json]';
         if (values.always === true) {
           throw new ReachCliError('decision_not_allowed', 'delegate agents cannot use --always (allow_session is forbidden)', 65, false);
         }
@@ -1614,6 +1614,7 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
               decision: buildAgentAnswerDecision({ allow, deny, choose, text, extra }),
               ...(note !== undefined ? { note } : {}),
             };
+        if (values.turn) command.expectedTurnId = values.turn;
         const r = await client.call<{
           ok?: boolean;
           action?: string;

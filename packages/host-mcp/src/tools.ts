@@ -250,6 +250,7 @@ export function moduleToolInput(def: Pick<ModuleToolDef, 'name' | 'input'>): z.Z
 export interface AnswerRequestArgs {
   sessionKey: string;
   requestId: string;
+  turnId?: string;
   action: 'answer' | 'pass_on';
   decision?: Decision;
   note?: string;
@@ -781,6 +782,8 @@ export class HostTools {
     if (!sessionKey) throw new ToolError('session_key must be a non-empty string');
     const requestId = str(args.request_id ?? args.requestId, 'request_id')!.trim();
     if (!requestId) throw new ToolError('request_id must be a non-empty string');
+    const turnId = str(args.turn_id ?? args.turnId, 'turn_id', true)?.trim();
+    if (turnId === '') throw new ToolError('turn_id must be a non-empty string');
     const action = str(args.action, 'action', true) ?? 'answer';
     if (action !== 'answer' && action !== 'pass_on') {
       throw new ToolError('action must be "answer" or "pass_on"');
@@ -801,6 +804,7 @@ export class HostTools {
       return await handler(b.sessionKey, {
         sessionKey,
         requestId,
+        ...(turnId !== undefined ? { turnId } : {}),
         action,
         ...(decision !== undefined ? { decision } : {}),
         ...(note !== undefined ? { note } : {}),

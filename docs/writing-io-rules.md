@@ -100,12 +100,23 @@ What happens when `worker-agent` opens a request:
    ```bash
    aio answer worker-agent:1 req_42 --allow --note "Safe workspace read"
    # or pass on to the owner with a note:
-   aio answer worker-agent:1 req_42 --pass-on --note "Needs owner confirmation"
+   aio answer worker-agent:1 req_42 --turn turn_1 --pass-on --note "Both samples passed. Which should we use?"
    ```
 3. If `helper-agent:main` answers, `owner-requests` channel steps never fire, the answer is recorded honestly as `by.kind = "agent"` with `ruleId: "helper-low-risk"`, and the owner can audit (`aio requests --by-agent`) or overturn it (`aio requests overturn <sessionKey> <requestId> [--revoke-rule]`).
 4. If `helper-agent:main` passes on, finishes without answering, fails, or hits its `2m` timeout, the grant is revoked and the request enters human waiting with a fresh `waitingSince` clock (`0s` inbox with the pass-on note → `30s` `chat-channel` → `2h` reminder → `24h` park).
 
 ---
+
+## Answering the original question
+
+In the example above, the owner can inspect the findings and answer the same one-question request from another client.
+
+```bash
+aio requests --session worker-agent:1
+aio answer worker-agent:1 req_42 --turn turn_1 --text "Use sample A"
+```
+
+Copy the turn id from the request to avoid answering a later question that reused its id. Passing on requires the assigned session. Include the checks you ran and the decision still needed in `--note`. The request stays open until someone answers, the runtime withdraws it or its waiting policy settles it. Handover only moves the grant when the original rule still authorizes the successor. Otherwise the person can answer in place.
 
 ## Managing & Dry-Running Rules at Runtime
 

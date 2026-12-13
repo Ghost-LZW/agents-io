@@ -204,7 +204,7 @@ local ends (as the local principal)
                                                                        --once claims pending items (with --timeout/--wait: long-polls, exit 124 on timeout);
                                                                        a hand-opened terminal is typed into (line/input) as one line while idle, no consent asked;
                                                                        asks, urgent tells and role cards can wake a session. Ordinary agent tells wait for a pull.)
-  aio answer    <session key | run id> <request id> (--allow [--always] | --always | --deny [why] | --choose 1[,2] | --text <answer> | --pass-on) [--note <text>] [--json]
+  aio answer    <session key | run id> <request id> [--turn <turn id>] (--allow [--always] | --always | --deny [why] | --choose 1[,2] | --text <answer> | --pass-on) [--note <text>] [--json]
                                                                       (answers an open request as owner, or as a delegated agent session under a rule grant;
                                                                        --always: owner-only allow for the rest of the session; --pass-on: delegated agent
                                                                        sessions only (hands back to next step / owner); --note: optional rationale (<=1000 chars);
@@ -2794,13 +2794,20 @@ export function formatRequestLines(r: RequestsListAnswer, now = Date.now()): str
       const nextCol = formatRequestNextAction(q, now);
       const meta = [
         q.kind,
+        ...(q.turnId ? [`turn:${escapeTerminalPath(q.turnId)}`] : []),
         ...(q.riskLevel ? [`risk:${q.riskLevel}`] : []),
         ...(q.appointed ? [`delegate:${q.appointed.sessionKey}`] : []),
         ...(q.answerable ? ['answerable'] : ['read-only']),
         ...(q.machine ? [q.machine] : []),
       ].join(', ');
-      const passUpSuffix = q.passUp?.note ? `\t[pass-up: ${escapeTerminalPath(q.passUp.note)}]` : '';
+      const steps = q.history?.filter((step) => step.kind !== 'opened') ?? [];
+      const passUpSuffix = !steps.length && q.passUp?.note ? `\t[pass-up: ${escapeTerminalPath(q.passUp.note)}]` : '';
       lines.push(`${q.sessionKey}\t${q.requestId}\t${waitCol}\t${nextCol}\t${meta}\t${title}${passUpSuffix}`);
+      for (const step of steps) {
+        const route = [step.by, step.to].filter(Boolean).join(' → ');
+        const detail = [step.kind.replaceAll('_', ' '), route, step.reason, step.note].filter(Boolean).join('  ');
+        lines.push(`  ${escapeTerminalPath(detail)}`);
+      }
     }
   }
   if (parked.length > 0) {
@@ -6152,9 +6159,10 @@ async function answerCmd(a: CliArgs): Promise<number> {
   const [first, requestId, ...why] = a.rest;
   const sessionTokenMode = Boolean(sessionTokenFromEnv());
   const usage = sessionTokenMode
-    ? 'usage: aio answer <session key> <request id> (--allow | --deny [why] | --choose 1[,2] | --text <answer> | --pass-on) [--note <text>] [--json]'
-    : 'usage: aio answer <session key | run id> <request id> (--allow [--always] | --always | --deny [why] | --choose 1[,2] | --text <answer>) [--note <text>] [--json]';
+    ? 'usage: aio answer <session key> <request id> [--turn <turn id>] (--allow | --deny [why] | --choose 1[,2] | --text <answer> | --pass-on) [--note <text>] [--json]'
+    : 'usage: aio answer <session key | run id> <request id> [--turn <turn id>] (--allow [--always] | --always | --deny [why] | --choose 1[,2] | --text <answer>) [--note <text>] [--json]';
   if (!first || !requestId) throw new ConfigError(usage);
+  let expectedTurnId = str(a, 'turn');
   const choose = str(a, 'choose');
   const text = str(a, 'text');
   const note = str(a, 'note');
@@ -6243,7 +6251,7 @@ async function answerCmd(a: CliArgs): Promise<number> {
           requestId?: string;
           settled?: boolean;
           escalated?: boolean;
-        }>(resolveCmd);
+        }>({ ...resolveCmd, ...(expectedTurnId ? { expectedTurnId } : {}) });
         if (a.values.json) print(res);
         else console.log(`${res.action ?? (passOn ? 'pass_on' : 'answer')}\t${res.sessionKey ?? first}\t${res.requestId ?? requestId}`);
         return 0;
@@ -6281,6 +6289,7 @@ async function answerCmd(a: CliArgs): Promise<number> {
     else if (a.values.deny === true) decision = { kind: 'deny', ...(why.length ? { message: why.join(' ') } : {}) };
     else {
       const reqState = await openRequest(client, child, requestId);
+      expectedTurnId ??= reqState.lastTurnId;
       const req = reqState.open;
       if (!req) {
         if (reqState.lastResolvedReason === 'expired_parked' || reqState.lastResolvedReason === 'expired_unparkable') {
@@ -6318,6 +6327,7 @@ async function answerCmd(a: CliArgs): Promise<number> {
         sessionKey: child,
         requestId,
         decision,
+        ...(expectedTurnId ? { expectedTurnId } : {}),
         ...(note !== undefined ? { note } : {}),
       });
     } catch (e) {
@@ -6356,12 +6366,18 @@ async function answerCmd(a: CliArgs): Promise<number> {
   }
 }
 
-/** The request as it was opened, while it is still open, plus latest resolution metadata (the child's log, read to its head). */
+type AnswerPrompt = Pick<BodyOf<'request.opened'>, 'questions' | 'title'>;
+
+/** Prefer the current request. Only read the log for older daemons and late answers
+ * where the last resolution determines whether this id expired or was reused. */
 async function openRequest(
   c: LocalClient,
   sessionKey: string,
   requestId: string,
-): Promise<{ open?: BodyOf<'request.opened'>; lastResolvedReason?: string; lastOpenedTitle?: string; lastTurnId?: string }> {
+): Promise<{ open?: AnswerPrompt; lastResolvedReason?: string; lastOpenedTitle?: string; lastTurnId?: string }> {
+  const current = await c.requestsList({ sessionKey }).catch(() => undefined);
+  const open = current?.requests.find((q) => q.requestId === requestId);
+  if (open) return { open, lastTurnId: open.turnId };
   const sub = await c.subscribe({ sessionKey, tier: 'full', fromSeq: 0 });
   let found: BodyOf<'request.opened'> | undefined;
   let lastResolvedReason: string | undefined;
@@ -6401,10 +6417,10 @@ async function openRequest(
   };
 }
 
-const questionsOf = (req: BodyOf<'request.opened'>) => (req.questions?.length ? req.questions : [{ id: '0', text: req.title }]);
+const questionsOf = (req: AnswerPrompt) => (req.questions?.length ? req.questions : [{ id: '0', text: req.title }]);
 
 /** `--choose 1,2` (one question) or `1;2,3` (one group per question): the options' labels, as numbered. */
-function chosen(req: BodyOf<'request.opened'>, s: string): Record<string, string | string[]> | string {
+function chosen(req: AnswerPrompt, s: string): Record<string, string | string[]> | string {
   const qs = questionsOf(req);
   const groups = s.split(';').map((g) => g.split(',').map((x) => x.trim()).filter(Boolean));
   if (groups.length !== qs.length) return `--choose: ${qs.length} question${qs.length === 1 ? '' : 's'}, ${groups.length} answer${groups.length === 1 ? '' : 's'} (";" between questions)`;
@@ -6423,7 +6439,7 @@ function chosen(req: BodyOf<'request.opened'>, s: string): Record<string, string
 }
 
 /** `--text …`: the answer to the one question; with several, a JSON object by question id. */
-function typed(req: BodyOf<'request.opened'>, text: string): Record<string, string | string[]> | string {
+function typed(req: AnswerPrompt, text: string): Record<string, string | string[]> | string {
   const qs = questionsOf(req);
   if (qs.length === 1) return { [qs[0]!.id]: text };
   try {

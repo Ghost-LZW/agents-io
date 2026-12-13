@@ -83,6 +83,149 @@ async function cliAsSession(token: string, argv: string[]) {
 }
 
 describe('IO Rules Part C: Agent target delivery, ordinary resolve/answer_request, safety matrix, overturn, and handover', () => {
+  it.each(['upstream', 'role', 'pinned', 'ineligible', 'cycle', 'cancel', 'decline', 'preempt'] as const)(
+    'one original obligation through %s handover, reconnect and racing answers #SI-12 #RQ-1 #IR-3 #IR-4 #RQ-8',
+    async (route) => {
+      const worker = 's:worker';
+      const from = 's:first';
+      const to = 's:next';
+      const role = 'project lead';
+      const reviews: string[] = [];
+      const decisions: Decision[] = [];
+      const cancel = Promise.withResolvers<void>();
+      const finish = Promise.withResolvers<void>();
+      const request: BodyOf<'request.opened'> = {
+        t: 'request.opened', requestId: 'r-1', kind: 'question', title: 'Choose a sample',
+        questions: [{ id: 'q', text: 'Which sample should be used?' }], risk: {},
+        allowedDecisions: ['answer', 'deny'], allowAlways: false, defaultDeny: false,
+      };
+      const script: FakeTurnScript = async (t) => {
+        const key = sessionKeyOf(t);
+        if (key === worker) {
+          t.emit(request);
+          if (route === 'cancel') {
+            await cancel.promise;
+            t.emit({ t: 'request.resolved', requestId: request.requestId, by: 'runtime_cancelled', decision: null, reason: 'withdrawn' });
+          } else {
+            decisions.push(await t.waitDecision(request.requestId));
+            t.emit(request); // reconnect re-offer after the original task resumed
+          }
+        } else if (promptTextOf(t).includes('Request ID: r-1')) {
+          reviews.push(key);
+          await finish.promise;
+        }
+        t.emit({ t: 'text.snapshot', text: 'done', final: true }, { audience: 'answer' });
+      };
+      const w = await daemon({
+        script, policy: { resolve: async () => ({ kind: 'human', principals: ['local:me'], routes: [] }) },
+        raw: {
+          sessionRetention: { manualOwnerSessions: true }, policy: { owners: ['local:me'] },
+          rules: route === 'upstream' ? [] : [{
+            id: 'sample-review', on: ['question'], when: { sessions: [worker] },
+            steps: [
+              { target: route === 'pinned' ? { kind: 'agent', sessionKey: from } : { kind: 'agent', role },
+                standing: 'answer', timeout: '60s' },
+              ...(route === 'pinned' ? [{ target: { kind: 'agent', sessionKey: to }, standing: 'answer', timeout: '60s' }] : []),
+            ],
+          }],
+        },
+      });
+      cleanups.push(() => { finish.resolve(); cancel.resolve(); });
+      const owner = await w.client();
+      for (const sessionKey of [from, to]) await owner.createSession({ sessionKey });
+      await owner.setSessionRole(from, role);
+      await owner.createSession({ sessionKey: worker, ...(route === 'upstream' ? { dispatchedBy: `role:${role}` } : {}) });
+      const previous = await connectSessionClient(w, from, 'default');
+      const next = await connectSessionClient(w, to, 'default');
+      const current = async () => (await owner.requestsList({ sessionKey: worker })).requests;
+      await owner.input(worker, 'pick a sample');
+      await until(() => reviews.length === 1);
+      const [original] = await current();
+      expect(original?.history).toMatchObject([
+        { kind: 'opened', by: worker, at: original!.openedAt },
+        { kind: 'assigned', to: from, reason: route === 'pinned' ? 'rule' : route === 'upstream' ? 'upstream' : 'role' },
+      ]);
+      const turn = original!.turnId!;
+      const late = { type: 'resolve', sessionKey: worker, requestId: request.requestId, expectedTurnId: turn,
+        decision: { kind: 'deny' } } as const;
+      const answer = { ...late, decision: { kind: 'answer', answers: { q: 'sample A' } } } as const;
+      const decline = { ...late, note: 'Neither sample passed. token=sample-hidden' };
+      let declined = false;
+      const change = { role, from, to, opId: 'handover-1' };
+      if (route === 'ineligible') {
+        // The owner may give a role to an isolated session. Its role alone
+        // must never give it standing to answer this existing request.
+        (w.gw as unknown as { moduleSessionIsolated: Map<string, boolean> }).moduleSessionIsolated.set(to, true);
+      }
+      const moved = await owner.roleHandover(change);
+      expect(moved.retired).toBeUndefined();
+      expect(await owner.roleHandover(change)).toEqual(moved);
+      expect(w.gw.index.archivedAt(from)).toBeUndefined();
+      expect(await current()).toHaveLength(1);
+      const [after] = await current();
+      expect(after).toMatchObject({ requestId: original!.requestId, turnId: turn, openedAt: original!.openedAt });
+      await expect(previous.client.command(late)).rejects.toMatchObject({ code: expect.stringMatching(/forbidden|grant_expired/) });
+      if (route === 'pinned' || route === 'ineligible') {
+        expect(after).toMatchObject({ resolverKind: 'human', passUp: { by: from, reason: 'role_handover' } });
+        expect(after!.appointed).toBeUndefined();
+        expect(after!.history?.map((e) => e.kind)).toEqual(['opened', 'assigned', 'passed_up']);
+        await expect(next.client.command(late)).rejects.toMatchObject({ code: 'forbidden' });
+      } else {
+        await until(() => reviews.length === 2);
+        expect(after!.appointed).toMatchObject({ sessionKey: to, deadlineAt: original!.appointed!.deadlineAt });
+        expect(after!.history).toMatchObject([...original!.history!, { kind: 'transferred', by: from, to, reason: 'role_handover' }]);
+        if (route === 'cancel') {
+          cancel.resolve();
+        } else if (route === 'decline') {
+          await next.client.command(decline);
+          declined = true;
+          await expect(owner.command(answer)).rejects.toMatchObject({ code: 'already_resolved' });
+        } else if (route === 'preempt') {
+          const attempts = await Promise.allSettled([next.client.command(decline), owner.command(answer)]);
+          expect(attempts.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+          declined = attempts[0].status === 'fulfilled';
+        } else if (route === 'cycle') {
+          await owner.roleHandover({ role, from: to, to: from });
+          expect((await current())[0]?.passUp).toMatchObject({ by: to, reason: 'role_handover' });
+        } else {
+          const passed = await cliAsSession(next.token, [
+            'answer', '--socket', w.config.socketPath, worker, request.requestId, '--turn', turn,
+            '--pass-on', '--note', 'Both samples passed. Need your preference. token=sample-hidden', '--json',
+          ]);
+          expect(passed.code).toBe(0);
+          expect(JSON.parse(passed.out)).toMatchObject({ ok: true, action: 'pass_up', escalated: true });
+          const [open] = await current();
+          expect(open!.passUp).toMatchObject({ by: to, reason: 'agent_pass_up', note: expect.stringContaining('Both samples passed') });
+          expect(open!.history?.at(-1)).toMatchObject({ kind: 'passed_up', by: to, to: 'human', note: open!.passUp!.note });
+          expect(JSON.stringify(open)).not.toContain('sample-hidden');
+          await expect(next.client.command(late)).rejects.toMatchObject({ code: 'grant_expired' });
+        }
+      }
+      if (route !== 'cancel' && route !== 'decline' && route !== 'preempt') {
+        expect(decisions).toHaveLength(0);
+        const reconnected = await w.client();
+        const attempts = await Promise.allSettled([owner.command(answer), reconnected.command(answer)]);
+        expect(attempts.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+        expect(attempts.find((r) => r.status === 'rejected')).toMatchObject({ reason: { code: 'already_resolved' } });
+      }
+      await until(() => w.gw.hub.log.read(worker, 0).some((e) => e.body.t === 'turn.completed'));
+      finish.resolve();
+      expect(decisions).toEqual(route === 'cancel' ? [] : [declined ? decline.decision : answer.decision]);
+      expect(w.gw.hub.log.read(worker, 0).filter((e) => e.body.t === 'request.resolved')).toHaveLength(1);
+      expect(await current()).toEqual([]);
+      expect(w.gw.requestWait.findActiveGrant(worker, request.requestId)).toBeUndefined();
+      const row = w.gw.requestWait.get(worker, turn, request.requestId)!;
+      expect(row.history.at(-1)).toMatchObject(route === 'cancel' ? { kind: 'cancelled' } : declined
+        ? { kind: 'answered', by: to, reason: 'deny', note: expect.stringContaining('Neither sample passed.') }
+        : { kind: 'answered', by: 'human', reason: 'answer' });
+      expect(row.history.filter((step) => ['answered', 'cancelled'].includes(step.kind))).toHaveLength(1);
+      expect(JSON.stringify(row.history)).not.toContain('sample-hidden');
+      expect(reviews).toEqual(route === 'pinned' || route === 'ineligible' ? [from] : [from, to]);
+      expect((await owner.dispatched()).dispatches.filter((d) => d.kind === 'request' && d.state === 'active')).toEqual([]);
+      expect(w.gw.hub.log.read(from, 0).some((e) => e.body.t === 'session.ended')).toBe(false);
+    },
+  );
+
   it('Real two-session E2E: listen_items + WN-3 delivery, session-token resolve RPC (--choose/--text normalization), opt-in answer_request MCP, audit/prune exemption, and no legacy review_token unless opted-in #IR-3 #IR-4 #RQ-1 #RQ-8 #WN-3 #CF-6 #FD-5', async () => {
     const workerDecisions: Array<{ id: string; decision: Decision }> = [];
     const helperSeenInputs: InputRecord[] = [];
@@ -723,6 +866,15 @@ describe('IO Rules Part C: Agent target delivery, ordinary resolve/answer_reques
     await owner.input('s:worker-multi', 'run multi fallback');
     await until(() => workerDecisions.has('req-multi-1'), 5000);
     expect(workerDecisions.get('req-multi-1')).toEqual({ kind: 'answer', answers: { q0: 'yes-from-step-2' } });
+    expect(w.gw.requestWait.findLatestBySessionReq('s:worker-multi', 'req-multi-1')?.history).toMatchObject([
+      { kind: 'opened' },
+      { kind: 'assigned', to: 's:h-passon' },
+      { kind: 'passed_up', by: 's:h-passon', to: 's:h-noreply', reason: 'agent_pass_up', note: 'Step 0 unsure' },
+      { kind: 'assigned', to: 's:h-noreply' },
+      { kind: 'passed_up', by: 's:h-noreply', to: 's:h-final', reason: 'agent_no_reply', note: 'Step 1 reviewed logs but could not decide' },
+      { kind: 'assigned', to: 's:h-final' },
+      { kind: 'answered', by: 's:h-final', note: 'Step 2 resolved' },
+    ]);
     // Revoked/superseded grants from step 0 and step 1 are rejected (`forbidden` once step 2 owns the row)
     await expect(
       hPassonClient.command({ type: 'resolve', sessionKey: 's:worker-multi', requestId: 'req-multi-1', decision: { kind: 'deny' } } as ClientCommand),
@@ -743,6 +895,11 @@ describe('IO Rules Part C: Agent target delivery, ordinary resolve/answer_reques
     expect(escOpen.passUp?.reason).toBe('agent_timeout');
     expect(escOpen.passUp?.by).toBe('s:h-timeout');
     expect(escOpen.passUp?.note).toContain('Needs specialist or owner');
+    expect(escOpen.history?.slice(-3)).toMatchObject([
+      { kind: 'passed_up', by: 's:h-passon-2', reason: 'agent_pass_up', note: 'Needs specialist or owner' },
+      { kind: 'assigned', to: 's:h-timeout' },
+      { kind: 'passed_up', by: 's:h-timeout', to: 'human', reason: 'agent_timeout' },
+    ]);
     expect(escOpen.waitingSince).toBeGreaterThanOrEqual(escStartAt + 4500);
     // Timeout NEVER synthesizes an answer!
     expect(workerDecisions.has('req-esc-1')).toBe(false);
@@ -1119,6 +1276,9 @@ describe('IO Rules Part C: Agent target delivery, ordinary resolve/answer_reques
       return list.requests.find((r) => r.requestId === 'unavail-q-1' && r.waitState === 'open' && r.resolverKind === 'human') ?? false;
     }, 3000);
     expect(unavailOpen.resolverKind).toBe('human');
+    expect(unavailOpen.history).toMatchObject([
+      { kind: 'opened' }, { kind: 'passed_up', by: 's:archived-del', to: 'human', reason: 'delegate_unavailable' },
+    ]);
     expect(w.gw.hub.log.read('s:archived-del', 0).some((e) => e.body.t === 'input.admitted')).toBe(false);
 
     (w.gw as unknown as { moduleSessionIsolated: Map<string, boolean> }).moduleSessionIsolated.set('s:deliv-isolated', true);

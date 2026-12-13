@@ -25,6 +25,8 @@ import type {
   AppointmentDraft,
   AppointmentsListAnswer,
   RequestChangeEvent,
+  RequestHistory,
+  RequestHistoryLookup,
   RequestOverturnArgs,
   RequestOverturnResult,
   RequestsListAnswer,
@@ -1345,6 +1347,8 @@ export interface KernelContext {
   readonly requests?: {
     list(origin: Origin, opts?: { sessionKey?: string; includeParked?: boolean }): Promise<{ ok: true; value: RequestsListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
     onChange(origin: Origin, fn: (ev: RequestChangeEvent) => void): () => void;
+    /** Owner-only metadata for a known request, e.g. a card that settled while disconnected. */
+    history?(origin: Origin, lookup: RequestHistoryLookup): RequestHistory | undefined;
     /** Feature `requests.appointed` (RQ-8): list requests answered by appointed agents (owner-only). */
     appointedList?(origin: Origin, query?: AppointedDecisionsListQuery): Promise<{ ok: true; value: AppointedDecisionsListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
     /** Feature `requests.appointed` (RQ-8): overturn or record a post-hoc correction for an appointed-agent decision (owner-only). */

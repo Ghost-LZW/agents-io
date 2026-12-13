@@ -368,6 +368,76 @@
               }
             }
           },
+          "history": {
+            "maxItems": 16,
+            "type": "array",
+            "items": {
+              "additionalProperties": false,
+              "type": "object",
+              "required": [
+                "at",
+                "kind"
+              ],
+              "properties": {
+                "at": {
+                  "minimum": 0,
+                  "maximum": 253402300799999,
+                  "type": "integer"
+                },
+                "kind": {
+                  "anyOf": [
+                    {
+                      "const": "opened",
+                      "type": "string"
+                    },
+                    {
+                      "const": "assigned",
+                      "type": "string"
+                    },
+                    {
+                      "const": "transferred",
+                      "type": "string"
+                    },
+                    {
+                      "const": "passed_up",
+                      "type": "string"
+                    },
+                    {
+                      "const": "answered",
+                      "type": "string"
+                    },
+                    {
+                      "const": "cancelled",
+                      "type": "string"
+                    },
+                    {
+                      "const": "expired",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "by": {
+                  "minLength": 1,
+                  "maxLength": 128,
+                  "type": "string"
+                },
+                "to": {
+                  "minLength": 1,
+                  "maxLength": 128,
+                  "type": "string"
+                },
+                "reason": {
+                  "minLength": 1,
+                  "maxLength": 128,
+                  "type": "string"
+                },
+                "note": {
+                  "maxLength": 1000,
+                  "type": "string"
+                }
+              }
+            }
+          },
           "appointed": {
             "additionalProperties": true,
             "type": "object",

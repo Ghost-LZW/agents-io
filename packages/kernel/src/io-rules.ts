@@ -8,7 +8,6 @@ import {
   classifyRequestRisk,
   formatTimeLimit,
   parseRuleDuration,
-  redactLine,
   restoreEach,
   restoreEachAsync,
   riskRank,
@@ -95,6 +94,7 @@ import {
   type LegacyLoweredIoRule,
 } from './io-rules-plan.js';
 import { parseGrantScope, type RequestWaitStore } from './request-wait.js';
+import { requestNote } from './request-history.js';
 
 /*
  * Durable IO Rules store & read-only simulation helper (docs/design/io-rules/README.md §1.2, §6 Part A).
@@ -1189,6 +1189,7 @@ export type SessionResolveCmd =
       type: 'resolve';
       sessionKey: string;
       requestId: string;
+      expectedTurnId?: string;
       decision: Decision;
       note?: string;
     }
@@ -1196,6 +1197,7 @@ export type SessionResolveCmd =
       type: 'resolve';
       sessionKey: string;
       requestId: string;
+      expectedTurnId?: string;
       passOn: true;
       note?: string;
     };
@@ -1231,6 +1233,7 @@ export interface IoRuleEngineDeps {
   isSessionOwnerEligible?: (sessionKey: string) => boolean | undefined;
   enqueueRuleItem?: (input: EnqueueRuleItemInput) => EnqueueItemResult;
   dropPendingListenItem?: (itemId: string) => boolean;
+  dropStaleReview?: (target: string, ruleId: string, inputId: string) => void;
   withdrawQueuedInput?: (targetSessionKey: string, inputId: string) => Promise<void>;
   reopenRequest?: (
     sessionKey: string,
@@ -1244,7 +1247,7 @@ export interface IoRuleEngineDeps {
     decision: Decision,
     by: ResolvedBy,
     origin: Origin,
-    opts?: { expectedTurnKey?: string },
+    opts?: { expectedTurnKey?: string; stillAuthorized?: () => boolean; note?: string },
   ) => Promise<CommandResult>;
   turnHopOfSession?: (sessionKey: string) => number;
   getPendingRequest?: (sessionKey: string, requestId: string) => PendingRequestSnapshot | undefined;
@@ -1292,6 +1295,8 @@ interface ActiveAgentGrant {
   appointmentId: string;
   stepIndex: number;
   targetSessionKey: string;
+  /** The original rule's target, before a role or upstream address was resolved. */
+  target: IoRuleTarget | undefined;
   inputId: string;
   dispatchId: string;
   deadlineAt: number;
@@ -1322,10 +1327,7 @@ function sha256Hex(input: string): string {
 }
 
 function sanitizeNote(raw: string | undefined, maxChars = MAX_NOTE_CHARS): string | undefined {
-  if (raw === undefined) return undefined;
-  const cleaned = redactLine(raw).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').trim();
-  if (!cleaned) return undefined;
-  return cleaned.length > maxChars ? `${cleaned.slice(0, Math.max(1, maxChars - 1))}…` : cleaned;
+  return requestNote(raw, maxChars);
 }
 
 function isDecisionAllowed(b: BodyOf<'request.opened'>, d: Decision): boolean {
@@ -1516,7 +1518,13 @@ export class IoRuleEngine implements RequestScheduleDriver {
   /** Carried pass-up notes across multi-step agent fallback within the same rule. */
   private readonly stepPriorNotes = new Map<string, string[]>();
   /** Transient rationale notes stashed by `resolveFromSessionCaller` until `recordAgentDecision`. */
-  private readonly replyNotes = new Map<string, string>();
+  private readonly replyNotes = new Map<string, { inputId: string; note: string }>();
+  /** The policy and lane share the opening object until the first wait is committed. */
+  private readonly skippedAnswers = new WeakMap<BodyOf<'request.opened'>, RequestPassUp>();
+
+  initialPassUp(req: BodyOf<'request.opened'>): RequestPassUp | undefined {
+    return this.skippedAnswers.get(req);
+  }
   private unsubHub?: () => void;
   private stopped = false;
 
@@ -2419,6 +2427,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
     const callerWaiting = this.sessionCallerWaitingOf(ctx.sessionKey);
     // The agent above the session: `default:request-lifecycle` asks it first.
     const upstream = answeringUpstream(this.d, ctx.sessionKey);
+    let unavailable: RequestPassUp | undefined;
 
     const { plan } = planIoEvent(
       activeRules,
@@ -2440,8 +2449,15 @@ export class IoRuleEngine implements RequestScheduleDriver {
       {
         now,
         maxDelegationDepth: this.maxDepth(),
-        ...(this.d.checkDelegateSession ? { checkDelegateSession: this.d.checkDelegateSession } : {}),
-      ...(this.d.resolveRole ? { resolveRole: this.d.resolveRole } : {}),
+        checkDelegateSession: (key, standing) => {
+          const issue = this.d.checkDelegateSession?.(key, standing);
+          // The default upstream step deliberately omits skips in rules.test.
+          // Keep its actual unavailability for the person receiving this request.
+          if (standing === 'answer' && issue && !unavailable) {
+            unavailable = { at: now, by: key, reason: issue.code, note: sanitizeNote(issue.reason) };
+          }
+          return issue;
+        },
         ...(this.d.resolveRole ? { resolveRole: this.d.resolveRole } : {}),
         ...(this.d.hasPendingAgentPath ? { hasPendingAgentPath: this.d.hasPendingAgentPath } : {}),
         isChannelReachable: this.d.isChannelReachable,
@@ -2451,6 +2467,12 @@ export class IoRuleEngine implements RequestScheduleDriver {
     );
 
     if (plan.agentAnswerSteps.length === 0) {
+      const skipped = plan.skipped.find((s) => s.standing === 'answer' &&
+        (s.code === 'delegate_unavailable' || s.code === 'no_role_holder' || s.code === 'delegate_ineligible'));
+      if (skipped?.target.kind === 'agent') {
+        unavailable = { at: now, by: this.agentKey(skipped.target), reason: skipped.code, note: sanitizeNote(skipped.reason) };
+      }
+      if (unavailable) this.skippedAnswers.set(req, unavailable);
       if (plan.escalationNotice) {
         this.d.appendNotice?.(
           ctx.sessionKey,
@@ -2571,9 +2593,10 @@ export class IoRuleEngine implements RequestScheduleDriver {
   }
 
   /** Whether `inputId` still belongs to an active, unsettled `standing: 'answer'` grant. */
-  isGrantInputActive(inputId: string): boolean {
+  isGrantInputActive(inputId: string, target?: string): boolean {
     const grant = this.activeGrantsByInputId.get(inputId);
-    return grant !== undefined && !grant.settled;
+    return grant !== undefined && !grant.settled && this.now() < grant.deadlineAt &&
+      (target === undefined || grant.targetSessionKey === target);
   }
 
   /**
@@ -2671,6 +2694,8 @@ export class IoRuleEngine implements RequestScheduleDriver {
         this.d.requestWait.clearPendingAgentGrant(sessionKey, req.turnKey, req.requestId, { reason, note });
         const human = await this.resolveHumanFallback(sessionKey, req.body, req.turnId, req.resolver.escalate);
         const reopened = await this.d.reopenRequest?.(sessionKey, req.requestId, human, {
+          expectedTurnKey: req.turnKey,
+          expectedAgent: req.resolver.sessionKey,
           passUp,
           waitingSince: now,
           notice: {
@@ -2701,6 +2726,10 @@ export class IoRuleEngine implements RequestScheduleDriver {
     restoreEach(
       stale,
       (rec) => {
+        const ruleId = parseGrantScope(rec.grantScopeJson)?.ruleId ?? rec.appointmentId;
+        if (ruleId && rec.reviewInputId && rec.agentSessionKey) {
+          this.d.dropStaleReview?.(rec.agentSessionKey, ruleId, rec.reviewInputId);
+        }
         if (rec.reviewTokenHash || rec.grantScopeJson || rec.agentDeadlineAt !== undefined) {
           this.d.requestWait.clearPendingAgentGrant(rec.sessionKey, rec.turnKey, rec.requestId);
           count++;
@@ -2763,9 +2792,10 @@ export class IoRuleEngine implements RequestScheduleDriver {
     const grantKey = this.grantKeyOf(askingSessionKey, turnKey, req.requestId);
 
     const existing = this.activeGrants.get(grantKey);
-    if (existing && !existing.settled && existing.ruleId === ruleId && existing.stepIndex === stepIndex) {
-      return;
-    }
+    if (existing && !existing.settled) return;
+    const pending = this.d.getPendingRequest?.(askingSessionKey, req.requestId);
+    if (this.d.getPendingRequest && (!pending || pending.turnKey !== turnKey ||
+        pending.resolver.kind !== 'agent' || pending.resolver.sessionKey !== resolver.sessionKey)) return;
 
     const now = this.now();
     const risk = classifyRequestRisk(req);
@@ -2808,6 +2838,8 @@ export class IoRuleEngine implements RequestScheduleDriver {
             ...(combined ? { note: combined } : {}),
           };
           await this.d.reopenRequest?.(askingSessionKey, req.requestId, human, {
+            expectedTurnKey: turnKey,
+            expectedAgent: targetSessionKey,
             passUp,
             waitingSince: this.now(),
             notice: {
@@ -2855,19 +2887,27 @@ export class IoRuleEngine implements RequestScheduleDriver {
       return;
     }
 
-    const deadlineAt =
-      req.expiresAt !== undefined && Number.isFinite(req.expiresAt)
-        ? Math.min(now + resolver.timeoutMs, req.expiresAt)
-        : now + resolver.timeoutMs;
+    // A replacement holder inherits only the time still left on the original grant.
+    const deadlineAt = Math.min(now + resolver.timeoutMs, req.expiresAt ?? Infinity, pending?.agentDeadlineAt ?? Infinity);
     if (deadlineAt <= now) {
       immediateRefusal('agent_timeout', 'Request deadline passed before agent review could start.', true);
       return;
     }
 
-    const rule = this.d.store.findRule(ruleId, { includeAll: true, now });
+    const rule = this.d.store.findRule(ruleId, { includeAll: false, now });
+    const target = rule?.steps[stepIndex]?.target;
+    if (!rule) {
+      immediateRefusal('rule_revoked', 'The rule is no longer active.', true);
+      return;
+    }
+    if ((target?.kind === 'upstream' && !this.isUpstream(askingSessionKey, targetSessionKey)) ||
+        (target?.kind === 'agent' && this.agentKey(target) !== targetSessionKey)) {
+      immediateRefusal('role_handover', 'The assigned session no longer holds this request.', true);
+      return;
+    }
     const hasAnswerMcpTool = this.d.agentTools?.(targetSessionKey)?.includes('answer_request') === true;
 
-    const hashPart = sha256Hex(`${askingSessionKey}/${turnKey}/${req.requestId}`).slice(0, 20);
+    const hashPart = sha256Hex(JSON.stringify([askingSessionKey, turnKey, req.requestId, targetSessionKey])).slice(0, 20);
     const inputId = `rule:${ruleId}:${stepIndex}:${hashPart}`;
     const appointmentId = resolver.appointmentId || rule?.legacyAppointmentId || ruleId;
 
@@ -2886,6 +2926,8 @@ export class IoRuleEngine implements RequestScheduleDriver {
       waitingSince: openedAt,
       riskLevel: risk,
       agentSessionKey: targetSessionKey,
+      assignment: target?.kind === 'upstream' ? 'upstream' :
+        target?.kind === 'agent' && roleOfAddress(agentTargetKey(target)) !== undefined ? 'role' : 'rule',
       ruleId,
       appointmentId,
       appointedBy: resolver.appointedBy,
@@ -2932,6 +2974,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
       appointmentId,
       stepIndex,
       targetSessionKey,
+      target,
       inputId,
       dispatchId: dispatch?.id ?? '',
       deadlineAt,
@@ -3076,21 +3119,22 @@ export class IoRuleEngine implements RequestScheduleDriver {
 
     lines.push('');
     lines.push('Respond using the ordinary answering command:');
+    const turn = args.turnId ? ` --turn ${args.turnId}` : '';
     if (allowedForAgent.includes('allow_once')) {
-      lines.push(`  Approve once: aio answer ${args.askingSessionKey} ${req.requestId} --allow --note "<brief rationale>"`);
+      lines.push(`  Approve once: aio answer ${args.askingSessionKey} ${req.requestId} --allow${turn} --note "<brief rationale>"`);
     }
     if (allowedForAgent.includes('deny')) {
-      lines.push(`  Deny:         aio answer ${args.askingSessionKey} ${req.requestId} --deny "<reason>" --note "<brief rationale>"`);
+      lines.push(`  Deny:         aio answer ${args.askingSessionKey} ${req.requestId} --deny "<reason>"${turn} --note "<brief rationale>"`);
     }
     if (allowedForAgent.includes('answer')) {
-      lines.push(`  Answer:       aio answer ${args.askingSessionKey} ${req.requestId} --text "<answer>" --note "<brief rationale>"`);
+      lines.push(`  Answer:       aio answer ${args.askingSessionKey} ${req.requestId} --text "<answer>"${turn} --note "<brief rationale>"`);
       lines.push(`                (or --choose <n> for numbered options)`);
     }
-    lines.push(`  Pass on:      aio answer ${args.askingSessionKey} ${req.requestId} --pass-on --note "<findings for the owner>"`);
+    lines.push(`  Pass on:      aio answer ${args.askingSessionKey} ${req.requestId} --pass-on${turn} --note "<what you checked and why the owner is needed>"`);
 
     if (args.hasAnswerMcpTool) {
       lines.push(
-        `Or call the MCP tool \`answer_request\` with { session_key: ${JSON.stringify(args.askingSessionKey)}, request_id: ${JSON.stringify(req.requestId)}, action: "answer" | "pass_on", decision?, note? }.`,
+        `Or call the MCP tool \`answer_request\` with { session_key: ${JSON.stringify(args.askingSessionKey)}, request_id: ${JSON.stringify(req.requestId)}, ${args.turnId ? `turn_id: ${JSON.stringify(args.turnId)}, ` : ''}action: "answer" | "pass_on", decision?, note? }.`,
       );
     }
 
@@ -3418,6 +3462,41 @@ export class IoRuleEngine implements RequestScheduleDriver {
     return joined.length > MAX_NOTE_CHARS ? `${joined.slice(0, MAX_NOTE_CHARS - 1)}…` : joined;
   }
 
+  private isUpstream(asking: string, target: string): boolean {
+    const up = answeringUpstream(this.d, asking);
+    return up?.kind === 'agent' && up.sessionKey === target;
+  }
+
+  /** A role change never conveys a session-specific appointment. Only the same
+   * live rule step can authorize a successor, for the same request and deadline. */
+  private mayFollow(grant: ActiveAgentGrant, role: string, to: string): boolean {
+    if (this.stopped || this.now() >= grant.deadlineAt || grant.delegationChain.includes(to) ||
+        this.d.isSessionOwnerEligible?.(to) !== true || this.d.checkDelegateSession?.(to, 'answer') ||
+        this.d.canDeliverToAgent?.(to)?.ok === false || this.d.requestWait.hasPendingAgentPath(to, grant.askingSessionKey)) return false;
+    const rule = this.d.store.findRule(grant.ruleId, { now: this.now() });
+    const step = rule?.steps[grant.stepIndex];
+    if (!rule || rule.createdBy !== grant.resolver.appointedBy || step?.standing !== 'answer') return false;
+    if (grant.target?.kind === 'upstream' && step.target.kind === 'upstream') {
+      return this.isUpstream(grant.askingSessionKey, to);
+    }
+    return grant.target?.kind === 'agent' && step.target.kind === 'agent' &&
+      roleOfAddress(agentTargetKey(grant.target)) === role &&
+      roleOfAddress(agentTargetKey(step.target)) === role && this.agentKey(step.target) === to;
+  }
+
+  /** Called synchronously after the role and upstream pointers move. Revoke all
+   * outgoing grants before yielding, even when one target's lane is busy. */
+  async onRoleHandover(from: string, to: string, role: string): Promise<void> {
+    const outgoing = [...this.activeGrants.values()].filter((g) => !g.settled && g.targetSessionKey === from);
+    await Promise.all(outgoing.map((grant) => this.passOnGrant(grant, {
+      reason: 'role_handover',
+      note: 'The previous holder handed over the role. Its answer grant cannot follow, so the original person is needed.',
+      dispatchState: 'cancelled',
+      dispatchError: 'role_handover',
+      handover: { to, role },
+    })));
+  }
+
   private async passOnGrant(
     grant: ActiveAgentGrant,
     info: {
@@ -3425,14 +3504,16 @@ export class IoRuleEngine implements RequestScheduleDriver {
       note?: string;
       dispatchState: 'completed' | 'timeout' | 'cancelled' | 'failed';
       dispatchError?: string;
+      handover?: { to: string; role: string };
     },
-  ): Promise<void> {
-    if (grant.settled) return;
+  ): Promise<boolean> {
+    if (grant.settled) return false;
     grant.settled = true;
     this.cleanupGrantTracking(grant);
 
     const cleanNote = sanitizeNote(info.note);
-    this.d.requestWait.clearPendingAgentGrant(grant.askingSessionKey, grant.turnKey, grant.requestId, {
+    const handover = info.handover;
+    this.d.requestWait.clearPendingAgentGrant(grant.askingSessionKey, grant.turnKey, grant.requestId, handover ? undefined : {
       reason: info.reason,
       ...(cleanNote !== undefined ? { note: cleanNote } : {}),
     });
@@ -3456,15 +3537,30 @@ export class IoRuleEngine implements RequestScheduleDriver {
     if (grant.listenItemId) {
       this.d.dropPendingListenItem?.(grant.listenItemId);
     }
-    if (
-      grant.reviewTurnId === undefined &&
-      (info.dispatchState === 'timeout' || info.dispatchState === 'cancelled' || info.dispatchState === 'failed')
-    ) {
-      await this.d.withdrawQueuedInput?.(grant.targetSessionKey, grant.inputId).catch(() => undefined);
+    if (grant.reviewTurnId === undefined) {
+      // A delegate can be blocked opening a harness. Revoke immediately and
+      // let its lane remove the queued review independently of the asker.
+      void this.d.withdrawQueuedInput?.(grant.targetSessionKey, grant.inputId).catch(() => undefined);
+    }
+
+    const expected = { expectedTurnKey: grant.turnKey, expectedAgent: grant.targetSessionKey };
+    if (handover) {
+      const { role, to } = handover;
+      const previous = this.d.requestWait.get(grant.askingSessionKey, grant.turnKey, grant.requestId);
+      // Do not reissue a review to a previous holder when roles cycle.
+      const seen = previous?.history.some((step) => (step.kind === 'assigned' || step.kind === 'transferred') && step.to === to);
+      const stillAuthorized = () => this.mayFollow(grant, role, to);
+      if (!seen && stillAuthorized()) {
+        const moved = await this.d.reopenRequest?.(grant.askingSessionKey, grant.requestId,
+          { ...grant.resolver, sessionKey: to },
+          { ...expected, stillAuthorized, agentDeadlineAt: grant.deadlineAt });
+        if (moved) return true;
+      }
     }
 
     const terminalPassOn =
       this.stopped ||
+      handover !== undefined ||
       info.reason === 'rule_revoked' ||
       info.reason === 'host_handover' ||
       info.reason === 'host_restarted' ||
@@ -3489,7 +3585,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
         lastReason: info.reason,
         lastNote: cleanNote,
       });
-      if (advanced) return;
+      if (advanced) return true;
     }
 
     this.stepPriorNotes.delete(grant.grantKey);
@@ -3507,14 +3603,15 @@ export class IoRuleEngine implements RequestScheduleDriver {
       grant.turnId,
       grant.resolver.escalate,
     );
-    await this.d.reopenRequest?.(grant.askingSessionKey, grant.requestId, human, {
+    return await this.d.reopenRequest?.(grant.askingSessionKey, grant.requestId, human, {
+      ...expected,
       passUp,
       waitingSince: now,
       notice: {
         code: 'request_appointed_escalated',
         message: `Escalated request "${grant.request.title}" from ${passUp.by} (${passUp.reason})${passUp.note ? `: ${passUp.note}` : ''}`,
       },
-    });
+    }) ?? false;
   }
 
   /**
@@ -3584,6 +3681,8 @@ export class IoRuleEngine implements RequestScheduleDriver {
         ...(combined !== undefined ? { note: combined } : {}),
       };
       const reopened = await this.d.reopenRequest?.(args.askingSessionKey, args.req.requestId, nextResolver, {
+        expectedTurnKey: args.turnKey,
+        expectedAgent: args.lastBy,
         passUp,
         waitingSince: now,
         agentDeadlineAt: nextDeadlineAt,
@@ -3633,7 +3732,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
     const expiredCode = 'grant_expired';
     const scopeCode = 'out_of_rule_scope';
 
-    const waitRow = this.d.requestWait.findActiveGrant(cmd.sessionKey, cmd.requestId, opts?.expectedTurnKey);
+    const waitRow = this.d.requestWait.findActiveGrant(cmd.sessionKey, cmd.requestId, opts?.expectedTurnKey ?? cmd.expectedTurnId);
     if (!waitRow) {
       const latest = this.d.requestWait.findLatestBySessionReq(cmd.sessionKey, cmd.requestId);
       if (latest && latest.agentSessionKey === callerSessionKey) {
@@ -3705,40 +3804,17 @@ export class IoRuleEngine implements RequestScheduleDriver {
     const note = sanitizeNote(cmd.note);
     const grantKey = this.grantKeyOf(cmd.sessionKey, waitRow.turnKey, cmd.requestId);
     const activeGrant = this.activeGrants.get(grantKey);
+    const expired = { ok: false as const, code: expiredCode, message: 'this grant has ended or is already being answered', retryable: false };
+    if (!activeGrant || activeGrant.settled || activeGrant.settling || activeGrant.targetSessionKey !== callerSessionKey ||
+        activeGrant.inputId !== waitRow.reviewInputId) return expired;
 
     if ('passOn' in cmd && cmd.passOn === true) {
-      if (activeGrant && !activeGrant.settled) {
-        await this.passOnGrant(activeGrant, {
-          reason: 'agent_pass_up',
-          ...(note !== undefined ? { note } : {}),
-          dispatchState: 'completed',
-        });
-      } else {
-        this.d.requestWait.clearPendingAgentGrant(cmd.sessionKey, waitRow.turnKey, cmd.requestId, {
-          reason: 'agent_pass_up',
-          ...(note !== undefined ? { note } : {}),
-        });
-        const human = await this.resolveHumanFallback(
-          cmd.sessionKey,
-          liveReq.body,
-          liveReq.turnId,
-          liveReq.resolver.kind === 'agent' ? liveReq.resolver.escalate : undefined,
-        );
-        const passUp: RequestPassUp = {
-          by: callerSessionKey,
-          at: now,
-          reason: 'agent_pass_up',
-          ...(note !== undefined ? { note } : {}),
-        };
-        await this.d.reopenRequest?.(cmd.sessionKey, cmd.requestId, human, {
-          passUp,
-          waitingSince: now,
-          notice: {
-            code: 'request_appointed_escalated',
-            message: `Escalated request "${liveReq.body.title}" from ${passUp.by} (${passUp.reason})${passUp.note ? `: ${passUp.note}` : ''}`,
-          },
-        });
-      }
+      const passed = await this.passOnGrant(activeGrant, {
+        reason: 'agent_pass_up',
+        ...(note !== undefined ? { note } : {}),
+        dispatchState: 'completed',
+      });
+      if (!passed) return expired;
       return {
         ok: true,
         value: {
@@ -3831,13 +3907,13 @@ export class IoRuleEngine implements RequestScheduleDriver {
       adapter: 'rule',
     };
 
-    if (activeGrant) activeGrant.settling = true;
+    activeGrant.settling = true;
     if (note !== undefined) {
-      this.replyNotes.set(grantKey, note);
+      this.replyNotes.set(grantKey, { inputId: activeGrant.inputId, note });
     }
 
     const resumeDeferredPassOn = (): void => {
-      if (!activeGrant) return;
+      if (this.replyNotes.get(grantKey)?.inputId === activeGrant.inputId) this.replyNotes.delete(grantKey);
       activeGrant.settling = false;
       if (activeGrant.settled) return;
       const deferred =
@@ -3864,16 +3940,19 @@ export class IoRuleEngine implements RequestScheduleDriver {
         effectiveDecision,
         byOverride,
         callerOrigin,
-        { expectedTurnKey: waitRow.turnKey },
+        {
+          expectedTurnKey: waitRow.turnKey,
+          stillAuthorized: () => !activeGrant.settled && this.activeGrants.get(grantKey) === activeGrant &&
+            this.now() < activeGrant.deadlineAt && !!this.d.store.findRule(ruleId, { now: this.now() }),
+          note,
+        },
       );
     } catch (err) {
-      this.replyNotes.delete(grantKey);
       resumeDeferredPassOn();
       return { ok: false, code: 'internal', message: (err as Error).message, retryable: false };
     }
 
     if (!res.ok) {
-      this.replyNotes.delete(grantKey);
       resumeDeferredPassOn();
       const code =
         res.reason === 'already_resolved' ||
@@ -3885,22 +3964,16 @@ export class IoRuleEngine implements RequestScheduleDriver {
       return { ok: false, code, message: res.message ?? res.reason, retryable: false };
     }
 
-    if (activeGrant) {
-      activeGrant.settling = false;
-      if (!activeGrant.settled) {
-        activeGrant.settled = true;
-        this.cleanupGrantTracking(activeGrant);
-      }
-      if (!activeGrant.dispatchSettled && activeGrant.dispatchId) {
-        activeGrant.dispatchSettled = true;
-        this.d.dispatches?.settleById(activeGrant.dispatchId, 'completed', { status: 'completed' });
-      }
-      if (activeGrant.listenItemId) {
-        this.d.dropPendingListenItem?.(activeGrant.listenItemId);
-      }
-    } else if (waitRow.dispatchId) {
-      this.d.dispatches?.settleById(waitRow.dispatchId, 'completed', { status: 'completed' });
+    activeGrant.settling = false;
+    if (!activeGrant.settled) {
+      activeGrant.settled = true;
+      this.cleanupGrantTracking(activeGrant);
     }
+    if (!activeGrant.dispatchSettled && activeGrant.dispatchId) {
+      activeGrant.dispatchSettled = true;
+      this.d.dispatches?.settleById(activeGrant.dispatchId, 'completed', { status: 'completed' });
+    }
+    if (activeGrant.listenItemId) this.d.dropPendingListenItem?.(activeGrant.listenItemId);
     this.stepPriorNotes.delete(grantKey);
     this.d.requestWait.clearPendingAgentGrant(cmd.sessionKey, waitRow.turnKey, cmd.requestId);
 
@@ -3919,7 +3992,8 @@ export class IoRuleEngine implements RequestScheduleDriver {
   /** Clear any stashed rationale note when a request resolves via a non-agent path. */
   clearReplyNote(sessionKey: string, requestId: string, turnId?: string): void {
     if (this.replyNotes.size === 0) return;
-    if (turnId !== undefined && this.replyNotes.delete(this.grantKeyOf(sessionKey, turnId, requestId))) {
+    if (turnId !== undefined) {
+      this.replyNotes.delete(this.grantKeyOf(sessionKey, turnId, requestId));
       return;
     }
     const prefix = `${sessionKey}\0`;
@@ -3965,7 +4039,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
     const delegateAgent = this.d.agentOfSession(delegateSessionKey);
 
     const nKey = this.grantKeyOf(args.sessionKey, turnKey, args.requestId);
-    const note = this.replyNotes.get(nKey);
+    const note = this.replyNotes.get(nKey)?.note;
     this.replyNotes.delete(nKey);
 
     const recorded = this.d.requestWait.recordAgentAnswer({

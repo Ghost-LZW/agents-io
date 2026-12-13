@@ -186,7 +186,7 @@ describe('executor reach-cli aio answer command', () => {
     });
 
     // --pass-on with --note
-    const rPass = await runReach(['answer', 'worker-agent:1', 'req-6', '--pass-on', '--note', 'needs owner review', '--json'], env);
+    const rPass = await runReach(['answer', 'worker-agent:1', 'req-6', '--pass-on', '--turn', 'turn-6', '--note', 'needs owner review', '--json'], env);
     expect(rPass.code, rPass.err).toBe(0);
     expect(JSON.parse(rPass.out)).toMatchObject({ ok: true, action: 'pass_up', escalated: true });
     expect(calls.at(-1)).toEqual({
@@ -196,6 +196,7 @@ describe('executor reach-cli aio answer command', () => {
           type: 'resolve',
           sessionKey: 'worker-agent:1',
           requestId: 'req-6',
+          expectedTurnId: 'turn-6',
           passOn: true,
           note: 'needs owner review',
         },

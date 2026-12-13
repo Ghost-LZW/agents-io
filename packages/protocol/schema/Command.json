@@ -806,6 +806,14 @@
         "requestId": {
           "type": "string"
         },
+        "expectedTurnId": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "note": {
+          "maxLength": 1000,
+          "type": "string"
+        },
         "decision": {
           "anyOf": [
             {

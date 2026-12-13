@@ -107,6 +107,8 @@ export const ClientCommand = Type.Union([
     type: Type.Literal('resolve'),
     sessionKey: Type.String({ minLength: 1 }),
     requestId: Type.String({ minLength: 1 }),
+    /** Bind a reply to the turn that asked, when the caller has its id. */
+    expectedTurnId: Type.Optional(Type.String({ minLength: 1 })),
     decision: Decision,
     note: Type.Optional(Type.String({ maxLength: 1000 })),
     /** Host connections only: answer as this principal (checked against a `human` resolver's principals; recorded with `via`). */
@@ -118,6 +120,7 @@ export const ClientCommand = Type.Union([
       type: Type.Literal('resolve'),
       sessionKey: Type.String({ minLength: 1 }),
       requestId: Type.String({ minLength: 1 }),
+      expectedTurnId: Type.Optional(Type.String({ minLength: 1 })),
       passOn: Type.Literal(true),
       note: Type.Optional(Type.String({ maxLength: 1000 })),
     },

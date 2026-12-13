@@ -258,6 +258,7 @@ export const OPT_IN_TOOL_DEFS = {
     input: {
       session_key: z.string().min(1).describe('Asking session key from the request prompt'),
       request_id: z.string().min(1).describe('Request id from the request prompt'),
+      turn_id: z.string().min(1).optional().describe('Original asking turn from the prompt, when given'),
       action: z.enum(['answer', 'pass_on']).optional().describe('"answer" (default) to resolve within rule scope, or "pass_on" to hand back to the next step / owner'),
       decision: z
         .object({

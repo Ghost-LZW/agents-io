@@ -83,13 +83,14 @@ describe('opt-in answer_request host-mcp tool', () => {
     const passText = await tools.call(binding, 'answer_request', {
       session_key: 's:worker',
       request_id: 'r2',
+      turn_id: 'turn-2',
       action: 'pass_on',
       note: 'Needs owner confirmation',
     });
     expect(JSON.parse(passText)).toEqual({ ok: true, action: 'pass_up', sessionKey: 's:worker', requestId: 'r2', escalated: true });
     expect(calls[1]).toEqual({
       sessionKey: 's:helper',
-      args: { sessionKey: 's:worker', requestId: 'r2', action: 'pass_on', note: 'Needs owner confirmation' },
+      args: { sessionKey: 's:worker', requestId: 'r2', turnId: 'turn-2', action: 'pass_on', note: 'Needs owner confirmation' },
     });
 
     // Refuses allow_session & native & invalid pass_on+decision

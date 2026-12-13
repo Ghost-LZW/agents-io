@@ -35,6 +35,8 @@ export const Command = Type.Union([
     type: Type.Literal('resolve'),
     sessionKey: Type.String(),
     requestId: Type.String(),
+    expectedTurnId: Type.Optional(Type.String({ minLength: 1 })),
+    note: Type.Optional(Type.String({ maxLength: 1000 })),
     decision: Decision,
     /** The origin's host relays the answer of this principal (system origins only). */
     onBehalfOf: Type.Optional(Type.String()),

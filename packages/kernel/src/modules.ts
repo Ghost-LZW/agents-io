@@ -1288,6 +1288,7 @@ export interface KernelBackend {
   rulesSetEnabled?(origin: Origin, ruleId: string, enabled: boolean): Promise<{ ok: true; value: RulesSetEnabledResult } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.requests.onChange`: live committed `request.opened` / `request.resolved` events visible to `origin`. */
   onRequestChange(origin: Origin, fn: (ev: RequestChangeEvent) => void): () => void;
+  requestHistory?: NonNullable<KernelContext['requests']>['history'];
   /** `KernelContext.attention.onChange`: live committed `Attention` updates visible to `origin` (LN-11). */
   onAttentionChange(origin: Origin, fn: (sessionKey: string, attention: Attention) => void): () => void;
   /** `KernelContext.notices.read`: read the owner's durable feed (`WaitNotice[]`). */
@@ -1799,6 +1800,11 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
           if (refused) throw new Error(`module ${id}: requests.onChange refused origin (${refused})`);
         }
         return live().onRequestChange(origin, fn);
+      },
+      history: (origin, ref) => {
+        if (!isObject(origin) || !isObject(ref) || !Number.isSafeInteger(ref.openedAt) || typeof ref.matches !== 'function') return;
+        if (!builtin && (origin.kind !== 'human' || moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.()))) return;
+        return live().requestHistory?.(origin, ref);
       },
       appointedList: async (origin, query) => {
         if (!isObject(origin)) throw new Error(`module ${id}: requests.appointedList takes the caller's origin`);

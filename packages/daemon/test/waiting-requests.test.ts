@@ -709,13 +709,18 @@ describe('waiting requests: config validation, policy precedence, CLI, all 5 lat
     // Turn 2: reuse requestId="1" and answer it normally.
     await c.command({ type: 'input', sessionKey: 's:cli-reuse', input: { content: [{ type: 'text', text: 'turn 2' }] }, mode: 'queue' });
     await until(() => w.gw.hub.log.read('s:cli-reuse', 0).filter((e) => e.body.t === 'request.opened').length === 2, 4000);
-    await c.command({
-      type: 'resolve',
-      sessionKey: 's:cli-reuse',
-      requestId: '1',
-      decision: { kind: 'answer', answers: { '0': 'beta' } },
-    });
+    const originalTurn = w.gw.hub.log.read('s:cli-reuse', 0).find((e) => e.body.t === 'request.opened')!.turnId!;
+    const stale = await cli(['answer', 's:cli-reuse', '1', '--turn', originalTurn, '--text', 'alpha', '--json', '--socket', w.config.socketPath]);
+    expect(stale.code).not.toBe(0);
+    const current = (await c.requestsList({ sessionKey: 's:cli-reuse' })).requests[0]!;
+    expect(current.turnId).not.toBe(originalTurn);
+    expect(formatRequestLines({ requests: [current] })[0]).toContain(`turn:${current.turnId}`);
+    const answer = await cli(['answer', 's:cli-reuse', '1', '--choose', '2', '--note', 'Selected sample B', '--socket', w.config.socketPath]);
+    expect(answer.code).toBe(0);
     await until(() => w.gw.hub.log.read('s:cli-reuse', 0).filter((e) => e.body.t === 'turn.completed').length === 2, 4000);
+    expect(w.gw.requestWait.get('s:cli-reuse', current.turnId!, '1')?.history.at(-1)).toMatchObject({
+      kind: 'answered', reason: 'answer', note: 'Selected sample B',
+    });
 
     // Now Turn 2's answered resolution is the latest for "1": aio answer --choose and --text must exit 1 (NOT Turn 1's exit 65 request_expired!).
     const chooseAfter = await cli(['answer', 's:cli-reuse', '1', '--choose', '1', '--socket', w.config.socketPath]);

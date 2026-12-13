@@ -28,6 +28,38 @@ const req = (id: string, extra: Partial<BodyOf<'request.opened'>> = {}): BodyOf<
 });
 
 describe('Lane: turns and queue', () => {
+  it('a review revoked while planning never starts and the remaining queue still runs #IN-1 #IR-3 #RQ-8', async () => {
+    let granted = true;
+    const planning = gate();
+    const resume = gate();
+    const { lane, events } = setup({
+      policy: policy({ plan: async () => { planning.open(); await resume.promise; return RUN; } }),
+      requestScheduler: {
+        isGrantInputActive: () => granted,
+        nextMilestone: () => undefined,
+        fireSteps: async () => { throw new Error('no request milestone'); },
+      },
+    });
+    const review: InputRecord = {
+      ...input('review', { id: 'review-1' }),
+      origin: { kind: 'system', adapter: 'rule', via: 'rule:example', evidence: 'device_only',
+        principal: { id: 'system:rule', labels: ['system'] } },
+      delegationChain: ['s:worker'],
+    };
+    const send = (i: InputRecord) => lane.command({ type: 'input', sessionKey: 's1', mode: 'queue', input: i });
+    const admitted = send(review);
+    await planning.promise;
+    granted = false;
+    const queued = send(input('continue', { id: 'ordinary' }));
+    resume.open();
+    await Promise.all([admitted, queued]);
+    await lane.whenIdle();
+    expect(turnsOf(events())).toEqual([['ordinary']]);
+    expect(terminalOf(events(), review.inputId)).toMatchObject([{ t: 'input.cancelled', reason: 'withdrawn' }]);
+    expect(await send({ ...review, inputId: 'stale' })).toMatchObject({ ok: false, reason: 'grant_expired' });
+    await lane.close();
+  });
+
   it('runs a turn and wraps harness events into a gapless, conforming session stream #LN-1', async () => {
     const { lane, raw, events } = setup();
     const i = input('hello');
@@ -1919,8 +1951,12 @@ describe('Lane: durable open requests & withdrawal across restarts (RS-7, RQ-1, 
       h.session!.push(req('1', { title: 'Run ls' }), { turnId: t1 });
       await until(() => bodies(log.read('s_same', 0), 'request.opened').length === 1);
       expect(await lane.command({ type: 'resolve', sessionKey: 's_same', requestId: '1', decision: { kind: 'allow_once' }, origin: origin('fake:alice') })).toEqual({ ok: true });
+      // A reconnect re-offers the same question after respond succeeded.
+      h.session!.push(req('1', { title: 'Run ls' }), { turnId: t1 });
       h.session!.push({ t: 'turn.completed', turnId: t1, status: 'completed' }, { turnId: t1 });
       await until(() => bodies(log.read('s_same', 0), 'turn.completed').length === 1);
+      expect(bodies(log.read('s_same', 0), 'request.opened')).toHaveLength(1);
+      expect(bodies(log.read('s_same', 0), 'request.resolved')).toHaveLength(1);
 
       await lane.command({ type: 'input', sessionKey: 's_same', input: input('turn 2', { id: 'i2' }), mode: 'queue' });
       await until(() => h.session!.starts.length === 2);
@@ -1928,6 +1964,8 @@ describe('Lane: durable open requests & withdrawal across restarts (RS-7, RQ-1, 
       h.session!.push(req('1', { title: 'Run rm -rf /tmp/x' }), { turnId: t2 });
       await until(() => bodies(log.read('s_same', 0), 'request.opened').length === 2);
       expect(lane.hasPendingRequest('1')).toBe(true);
+      expect(await lane.command({ type: 'resolve', sessionKey: 's_same', requestId: '1', expectedTurnId: t1,
+        decision: { kind: 'allow_once' }, origin: origin('fake:alice') })).toEqual({ ok: false, reason: 'already_resolved' });
       // Turn 1's allow_once must NOT have been replayed to turn 2.
       expect(h.session!.responses).toEqual([{ requestId: '1', decision: { kind: 'allow_once' } }]);
 

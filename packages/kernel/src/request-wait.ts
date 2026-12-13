@@ -6,6 +6,8 @@ import type {
   Decision,
   OverturnStatus,
   ParkedRequest,
+  RequestHistory,
+  RequestHistoryLookup,
   RequestKind,
   RequestNextAction,
   RequestPassUp,
@@ -19,6 +21,7 @@ import {
   type InitialRequestWaitState,
   type RequestWaitStateUpdate,
 } from '@agents-io/session';
+import { appendHistory, finalHistory, openedHistory, passHistory, readHistory, requestNote } from './request-history.js';
 
 /*
  * Durable waiting-lifecycle state for harness requests (Part A `RQ-7`, feature `requests.waiting`).
@@ -54,6 +57,7 @@ interface StoredWaitRow {
   dispatch_id: string | null;
   pass_up_note: string | null;
   pass_up_reason: string | null;
+  history_json: string | null;
   parked_resume_hint: string | null;
   settled_at: number | null;
   settled_reason: string | null;
@@ -97,6 +101,7 @@ export interface RequestWaitRecord {
   reviewInputId?: string;
   dispatchId?: string;
   passUp?: RequestPassUp;
+  history: RequestHistory;
   parkedResumeHint?: string;
   settledAt?: number;
   settledReason?: string;
@@ -184,6 +189,7 @@ export interface SetPendingAgentGrantArgs {
   stepIndex: number;
   agentDeadlineAt: number;
   grantScope: RequestGrantScope;
+  assignment?: 'upstream' | 'role' | 'rule';
   reviewInputId?: string;
   dispatchId?: string;
   kind?: RequestKind;
@@ -414,6 +420,9 @@ export interface MarkRequestSettledArgs {
   state: 'answered' | 'default_assumed' | 'withdrawn';
   settledAt: number;
   settledReason?: string;
+  by?: ResolvedBy;
+  decisionKind?: string;
+  note?: string;
   kind?: RequestKind;
   title?: string;
   openedAt?: number;
@@ -487,15 +496,24 @@ function rowToRecord(r: StoredWaitRow): RequestWaitRecord {
   const remindedAt = parseRemindedAt(r.reminded_at_json);
   const nextAction = r.next_action ?? undefined;
   const nextReminderIndex = nextAction === 'remind' ? r.reminder_stage + 1 : undefined;
-  const passUp: RequestPassUp | undefined =
-    r.pass_up_reason !== null
-      ? {
-          by: r.agent_session_key ?? 'agent',
-          at: r.waiting_since,
-          reason: r.pass_up_reason,
-          ...(r.pass_up_note !== null ? { note: r.pass_up_note } : {}),
-        }
-      : undefined;
+  // Older rows know only the last delegate and findings. Reconstruct what they
+  // actually record, without inventing a succession of steps or replaying them.
+  const saved = readHistory(r.history_json);
+  let history = saved ?? openedHistory(r.session_key, r.opened_at);
+  const lastPass = history.findLast((step) => step.kind === 'passed_up');
+  const reason = requestNote(r.pass_up_reason, 128);
+  const note = requestNote(r.pass_up_note);
+  const passUp: RequestPassUp | undefined = reason
+    ? { by: lastPass?.by ?? requestNote(r.agent_session_key, 128) ?? 'agent', at: lastPass?.at ?? r.waiting_since, reason, ...(note ? { note } : {}) }
+    : undefined;
+  if (!saved) {
+    if (r.agent_session_key) history = appendHistory(history, { kind: 'assigned', at: r.opened_at, to: r.agent_session_key });
+    if (passUp) history = passHistory(history, passUp);
+  }
+  // During a rolling upgrade an older writer may settle an already upgraded row.
+  if (!ACTIVE_STATES.has(r.state)) {
+    history = finalHistory(history, { state: r.state, settledAt: r.settled_at ?? r.updated_at, settledReason: r.settled_reason ?? undefined });
+  }
   return {
     sessionKey: r.session_key,
     turnKey: r.turn_key,
@@ -520,6 +538,7 @@ function rowToRecord(r: StoredWaitRow): RequestWaitRecord {
     ...(r.review_input_id !== null ? { reviewInputId: r.review_input_id } : {}),
     ...(r.dispatch_id !== null ? { dispatchId: r.dispatch_id } : {}),
     ...(passUp !== undefined ? { passUp } : {}),
+    history,
     ...(r.parked_resume_hint !== null ? { parkedResumeHint: r.parked_resume_hint } : {}),
     ...(r.settled_at !== null ? { settledAt: r.settled_at } : {}),
     ...(r.settled_reason !== null ? { settledReason: r.settled_reason } : {}),
@@ -567,6 +586,7 @@ export class RequestWaitStore {
     | 'get'
     | 'getActive'
     | 'getStateAndSteps'
+    | 'settledByOpening'
     | 'markReminderSent'
     | 'recordExecutedSteps'
     | 'updateSchedule'
@@ -617,6 +637,7 @@ export class RequestWaitStore {
         dispatch_id TEXT,
         pass_up_note TEXT,
         pass_up_reason TEXT,
+        history_json TEXT,
         parked_resume_hint TEXT,
         settled_at INTEGER,
         settled_reason TEXT,
@@ -640,6 +661,8 @@ export class RequestWaitStore {
         ON request_wait_state (next_action_at) WHERE next_action_at IS NOT NULL;
       CREATE INDEX IF NOT EXISTS request_wait_state_state
         ON request_wait_state (state, updated_at);
+      CREATE INDEX IF NOT EXISTS request_wait_state_opened
+        ON request_wait_state (opened_at);
       CREATE INDEX IF NOT EXISTS request_wait_state_token
         ON request_wait_state (review_token_hash) WHERE review_token_hash IS NOT NULL;
     `);
@@ -648,6 +671,7 @@ export class RequestWaitStore {
       (this.db.prepare('PRAGMA table_info(request_wait_state)').all() as Array<{ name: string }>).map((c) => c.name),
     );
     const additiveCols: ReadonlyArray<readonly [string, string]> = [
+      ['history_json', 'TEXT'],
       ['rule_step_index', 'INTEGER'],
       ['executed_steps_json', 'TEXT'],
       ['grant_scope_json', 'TEXT'],
@@ -676,9 +700,9 @@ export class RequestWaitStore {
           session_key, turn_key, request_id, state, opened_at, waiting_since, risk_level,
           next_action, next_action_at, reminder_stage, reminded_at_json, default_at, expires_at,
           agent_session_key, appointment_id, appointed_by, agent_deadline_at,
-          pass_up_note, pass_up_reason,
+          pass_up_note, pass_up_reason, history_json,
           request_kind, request_title, executed_steps_json, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(session_key, turn_key, request_id) DO UPDATE SET
           state = excluded.state,
           waiting_since = excluded.waiting_since,
@@ -707,7 +731,8 @@ export class RequestWaitStore {
             WHEN excluded.state = 'pending_agent' THEN request_wait_state.grant_scope_json
             ELSE NULL
           END,
-          pass_up_note = COALESCE(excluded.pass_up_note, request_wait_state.pass_up_note),
+          history_json = excluded.history_json,
+          pass_up_note = CASE WHEN excluded.pass_up_reason IS NOT NULL THEN excluded.pass_up_note ELSE request_wait_state.pass_up_note END,
           pass_up_reason = COALESCE(excluded.pass_up_reason, request_wait_state.pass_up_reason),
           request_kind = COALESCE(excluded.request_kind, request_wait_state.request_kind),
           request_title = COALESCE(excluded.request_title, request_wait_state.request_title),
@@ -720,10 +745,11 @@ export class RequestWaitStore {
           next_action, next_action_at, reminder_stage,
           agent_session_key, appointment_id, appointed_by, rule_step_index, agent_deadline_at,
           grant_scope_json, review_token_hash, review_input_id, dispatch_id,
-          request_kind, request_title, updated_at
-        ) VALUES (?, ?, ?, 'pending_agent', ?, ?, ?, 'agent_timeout', ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          request_kind, request_title, history_json, updated_at
+        ) VALUES (?, ?, ?, 'pending_agent', ?, ?, ?, 'agent_timeout', ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(session_key, turn_key, request_id) DO UPDATE SET
           state = 'pending_agent',
+          history_json = excluded.history_json,
           risk_level = excluded.risk_level,
           next_action = 'agent_timeout',
           next_action_at = excluded.next_action_at,
@@ -745,7 +771,8 @@ export class RequestWaitStore {
         SET review_token_hash = NULL,
             agent_deadline_at = NULL,
             grant_scope_json = NULL,
-            pass_up_note = COALESCE(?, pass_up_note),
+            history_json = COALESCE(?, history_json),
+            pass_up_note = CASE WHEN ? IS NOT NULL THEN ? ELSE pass_up_note END,
             pass_up_reason = COALESCE(?, pass_up_reason),
             updated_at = ?
         WHERE session_key = ? AND turn_key = ? AND request_id = ?
@@ -786,6 +813,9 @@ export class RequestWaitStore {
       getStateAndSteps: this.db.prepare(
         'SELECT state, executed_steps_json FROM request_wait_state WHERE session_key = ? AND turn_key = ? AND request_id = ?',
       ),
+      settledByOpening: this.db.prepare(
+        "SELECT * FROM request_wait_state WHERE opened_at = ? AND state IN ('answered', 'withdrawn', 'expired_parked', 'default_assumed')",
+      ),
       markReminderSent: this.db.prepare(`
         UPDATE request_wait_state
         SET state = 'reminded',
@@ -820,11 +850,12 @@ export class RequestWaitStore {
             default_at = ?,
             expires_at = ?,
             updated_at = ?
-        WHERE session_key = ? AND turn_key = ? AND request_id = ?
+        WHERE session_key = ? AND turn_key = ? AND request_id = ? AND state IN ('open', 'reminded', 'pending_agent')
       `),
       markSettled: this.db.prepare(`
         UPDATE request_wait_state
         SET state = ?,
+            history_json = ?,
             next_action = NULL,
             next_action_at = NULL,
             agent_deadline_at = NULL,
@@ -841,10 +872,11 @@ export class RequestWaitStore {
         INSERT INTO request_wait_state (
           session_key, turn_key, request_id, state, opened_at, waiting_since, risk_level,
           next_action, next_action_at, reminder_stage, settled_at, settled_reason,
-          request_kind, request_title, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, ?, ?, ?, ?, ?)
+          request_kind, request_title, history_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(session_key, turn_key, request_id) DO UPDATE SET
           state = excluded.state,
+          history_json = excluded.history_json,
           next_action = NULL,
           next_action_at = NULL,
           agent_deadline_at = NULL,
@@ -859,6 +891,7 @@ export class RequestWaitStore {
       markExpiredParked: this.db.prepare(`
         UPDATE request_wait_state
         SET state = 'expired_parked',
+            history_json = ?,
             next_action = NULL,
             next_action_at = NULL,
             agent_deadline_at = NULL,
@@ -876,10 +909,11 @@ export class RequestWaitStore {
         INSERT INTO request_wait_state (
           session_key, turn_key, request_id, state, opened_at, waiting_since, risk_level,
           next_action, next_action_at, reminder_stage, parked_resume_hint, settled_at, settled_reason,
-          request_kind, request_title, updated_at
-        ) VALUES (?, ?, ?, 'expired_parked', ?, ?, ?, NULL, NULL, 0, ?, ?, ?, ?, ?, ?)
+          request_kind, request_title, history_json, updated_at
+        ) VALUES (?, ?, ?, 'expired_parked', ?, ?, ?, NULL, NULL, 0, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(session_key, turn_key, request_id) DO UPDATE SET
           state = 'expired_parked',
+          history_json = excluded.history_json,
           next_action = NULL,
           next_action_at = NULL,
           agent_deadline_at = NULL,
@@ -998,6 +1032,25 @@ export class RequestWaitStore {
   upsertOpen(args: UpsertOpenRequestWait): void {
     const now = args.updatedAt ?? this.now();
     const state = args.state ?? (args.reminderStage && args.reminderStage > 0 ? 'reminded' : 'open');
+    const previous = this.get(args.sessionKey, args.turnKey, args.requestId);
+    if (previous && !ACTIVE_STATES.has(previous.state) && previous.openedAt === args.openedAt) return;
+    let history = previous?.openedAt === args.openedAt ? previous.history : openedHistory(args.sessionKey, args.openedAt);
+    const target = state === 'pending_agent' ? args.agentSessionKey : undefined;
+    const lastPass = previous?.passUp;
+    if (args.passUp && (history.at(-1)?.kind === 'passed_up' || !lastPass ||
+        args.passUp.reason !== lastPass.reason || requestNote(args.passUp.by, 128) !== lastPass.by)) {
+      history = passHistory(history, args.passUp, target ?? 'human');
+    }
+    if (target && (previous?.state !== 'pending_agent' || previous.agentSessionKey !== target || history.at(-1)?.kind === 'passed_up')) {
+      const transfer = previous?.state === 'pending_agent' && previous.agentSessionKey && history.at(-1)?.kind !== 'passed_up';
+      history = appendHistory(history, {
+        kind: transfer ? 'transferred' : 'assigned',
+        at: args.waitingSince,
+        by: transfer ? previous.agentSessionKey : args.sessionKey,
+        to: target,
+        ...(transfer ? { reason: 'role_handover' } : {}),
+      });
+    }
     const remindedJson = args.remindedAt ? JSON.stringify([...args.remindedAt]) : null;
     const executedJson = args.executedSteps ? JSON.stringify(mergeStepKeys([], args.executedSteps)) : null;
     this.q.upsertOpen.run(
@@ -1018,8 +1071,9 @@ export class RequestWaitStore {
       args.appointmentId ?? null,
       args.appointedBy ?? null,
       args.agentDeadlineAt ?? null,
-      args.passUp?.note ?? null,
-      args.passUp?.reason ?? null,
+      requestNote(args.passUp?.note) ?? null,
+      requestNote(args.passUp?.reason, 128) ?? null,
+      JSON.stringify(history),
       args.kind ?? null,
       args.title ?? null,
       executedJson,
@@ -1033,6 +1087,15 @@ export class RequestWaitStore {
    */
   setPendingAgentGrant(args: SetPendingAgentGrantArgs): void {
     const now = args.updatedAt ?? this.now();
+    const previous = this.get(args.sessionKey, args.turnKey, args.requestId);
+    if (previous && !ACTIVE_STATES.has(previous.state)) return;
+    let history = previous?.history ?? openedHistory(args.sessionKey, args.openedAt);
+    const last = history.at(-1);
+    if (last?.kind === 'assigned' && last.to === requestNote(args.agentSessionKey, 128)) {
+      if (args.assignment) last.reason = args.assignment;
+    } else if (last?.kind !== 'transferred' || last.to !== requestNote(args.agentSessionKey, 128)) {
+      history = appendHistory(history, { kind: 'assigned', at: now, by: args.sessionKey, to: args.agentSessionKey, reason: args.assignment });
+    }
     this.q.setPendingAgentGrant.run(
       args.sessionKey,
       args.turnKey,
@@ -1052,6 +1115,7 @@ export class RequestWaitStore {
       args.dispatchId ?? null,
       args.kind ?? null,
       args.title ?? null,
+      JSON.stringify(history),
       now,
     );
   }
@@ -1063,10 +1127,19 @@ export class RequestWaitStore {
     requestId: string,
     passUp?: { note?: string; reason?: string },
   ): boolean {
+    const now = this.now();
+    const reason = requestNote(passUp?.reason, 128);
+    const note = requestNote(passUp?.note);
+    const pending = reason && this.findActiveGrant(sessionKey, requestId, turnKey);
+    const history = pending && reason
+      ? passHistory(pending.history, { at: now, by: pending.agentSessionKey ?? 'agent', reason, note })
+      : undefined;
     const res = this.q.clearAgentReview.run(
-      passUp?.note ?? null,
-      passUp?.reason ?? null,
-      this.now(),
+      history ? JSON.stringify(history) : null,
+      reason ?? null,
+      note ?? null,
+      reason ?? null,
+      now,
       sessionKey,
       turnKey,
       requestId,
@@ -1498,8 +1571,12 @@ export class RequestWaitStore {
 
   markSettled(args: MarkRequestSettledArgs): void {
     const now = args.updatedAt ?? this.now();
+    const previous = this.get(args.sessionKey, args.turnKey, args.requestId);
+    if (previous && !ACTIVE_STATES.has(previous.state)) return;
+    const history = JSON.stringify(finalHistory(previous?.history ?? openedHistory(args.sessionKey, args.openedAt ?? args.settledAt), args));
     const res = this.q.markSettled.run(
       args.state,
+      history,
       args.settledAt,
       args.settledReason ?? null,
       args.kind ?? null,
@@ -1522,6 +1599,7 @@ export class RequestWaitStore {
         args.settledReason ?? null,
         args.kind ?? null,
         args.title ?? null,
+        history,
         now,
       );
     }
@@ -1530,7 +1608,12 @@ export class RequestWaitStore {
   markExpiredParked(args: MarkRequestExpiredParkedArgs): void {
     const now = args.updatedAt ?? this.now();
     const settledReason = args.settledReason ?? 'expired_parked';
+    const previous = this.get(args.sessionKey, args.turnKey, args.requestId);
+    if (previous && !ACTIVE_STATES.has(previous.state)) return;
+    const history = JSON.stringify(finalHistory(previous?.history ?? openedHistory(args.sessionKey, args.openedAt ?? args.settledAt),
+      { state: 'expired_parked', settledAt: args.settledAt, settledReason }));
     const res = this.q.markExpiredParked.run(
+      history,
       args.resumeHint,
       args.settledAt,
       settledReason,
@@ -1554,6 +1637,7 @@ export class RequestWaitStore {
         settledReason,
         args.kind ?? null,
         args.title ?? null,
+        history,
         now,
       );
     }
@@ -1585,6 +1669,7 @@ export class RequestWaitStore {
         turnKey: update.turnKey,
         requestId: update.requestId,
         state: update.state,
+        ...update.outcome,
         settledAt: update.settledAt ?? this.now(),
         ...(update.settledReason !== undefined ? { settledReason: update.settledReason } : {}),
         kind: update.kind,
@@ -1624,6 +1709,15 @@ export class RequestWaitStore {
     return row ? rowToRecord(row) : undefined;
   }
 
+  /** Match the provider's original key. A timestamp alone is never an identity. */
+  settledHistory(lookup: RequestHistoryLookup): RequestHistory | undefined {
+    const rows = this.q.settledByOpening.all(lookup.openedAt) as unknown as StoredWaitRow[];
+    const found = rows.filter((row) => lookup.matches({
+      sessionKey: row.session_key, requestId: row.request_id, turnId: parseTurnId(row.turn_key),
+    }));
+    return found.length === 1 ? rowToRecord(found[0]!).history : undefined;
+  }
+
   getActive(sessionKey: string, requestId: string): RequestWaitRecord | undefined {
     const row = this.q.getActive.get(sessionKey, requestId) as StoredWaitRow | undefined;
     return row ? rowToRecord(row) : undefined;
@@ -1635,6 +1729,7 @@ export class RequestWaitStore {
     if (!rec) return undefined;
     return {
       state: rec.state,
+      history: rec.history,
       openedAt: rec.openedAt,
       waitingSince: rec.waitingSince,
       reminderStage: rec.reminderStage,
