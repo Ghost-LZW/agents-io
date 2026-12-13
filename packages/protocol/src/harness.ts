@@ -609,6 +609,8 @@ export interface HarnessSessionStarted {
 }
 
 export interface HarnessSession {
+  /** A live session may be the only source for cut item bodies, such as ACP tool results. */
+  readItemFull?(itemId: string): NativeItemFull | undefined;
   /** Control only the specified live task. Independent of interrupting an entire turn. */
   activity?(q: import('./activity-control.js').ActivityControl): Promise<import('./activity-control.js').ActivityReply>;
   /** Native session/thread id once known; the host persists it for resume. */

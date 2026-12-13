@@ -939,6 +939,8 @@ describe('CredentialProxy & validateCredentialsConfig #CP-1', () => {
 
     const innerSession: HarnessSession = {
       nativeId: () => 'native-1',
+      readItemFull: (id) => ({ found: true, result: 'lines for ' + id }),
+      activity: async (q) => q.itemId === 'child' ? { state: 'gone' } : { state: 'unsupported' },
       startTurn: async () => {},
       steer: async () => 'steered',
       interrupt: async () => {},
@@ -952,6 +954,8 @@ describe('CredentialProxy & validateCredentialsConfig #CP-1', () => {
     };
 
     const wrapped = wrapSessionWithCredProxy(innerSession, proxy, ownAdapter);
+    expect(wrapped.readItemFull?.('child')).toEqual({ found: true, result: 'lines for child' });
+    expect(await wrapped.activity?.({ itemId: 'child', action: 'inspect' })).toEqual({ state: 'gone' });
     const collected: HarnessEvent[] = [];
     const drainPromise = (async () => {
       for await (const ev of wrapped.events) {

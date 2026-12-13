@@ -1,5 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import type { Body, ItemSummary } from '@agents-io/protocol';
+import { commandExecution, type Body, type ItemSummary } from '@agents-io/protocol';
+import type { ToolCallContent } from '@agentclientprotocol/sdk';
+import type { AcpToolCallView } from './flavors.js';
+import { AcpItemBodies } from './item-bodies.js';
+import { normalizeCall, normalizeOutput, obj, str } from './dialects.js';
+import { clip, inputSummary, itemTypeOf, resultText } from './map.js';
 
 const record = (v: unknown) => (v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : undefined);
 const word = (v: unknown) => typeof v === 'string' ? v.trim().slice(0, 200) : '';
@@ -9,7 +14,7 @@ type Detail = Extract<NonNullable<ItemSummary['detail']>, { kind: 'subagent' }>;
 type Child = {
   itemId: string; turnId?: string; label: string; run: Run; at: number; tokens?: number;
   message?: { who: 'user_message' | 'agent_message'; text: string; clipped: boolean; progress?: number };
-  tools: Map<string, string>; uses: number; error?: string; output?: string; parentId?: string;
+  provider:string; agent:string; tools: Map<string, ItemSummary>; finished:Set<string>; uses: number; error?: string; output?: string; parentId?: string;
 };
 type Sink = (body: Body, itemId: string, turnId?: string, parentItemId?: string) => void;
 
@@ -19,7 +24,7 @@ type Sink = (body: Body, itemId: string, turnId?: string, parentItemId?: string)
 export class ChildActivity {
   private readonly children = new Map<string, Child>();
   private readonly launches = new Map<string, { itemId: string; turnId: string; detail: Detail }>();
-  constructor(private readonly sink: Sink) {}
+  constructor(private readonly sink: Sink, private bodies = new AcpItemBodies()) {}
 
   reset(): void {
     this.children.clear();
@@ -51,20 +56,25 @@ export class ChildActivity {
     const resumed = !prev || (prev.run !== 'running' && run === 'running');
     const child: Child = resumed
       ? { itemId: launch?.itemId ?? prev?.itemId ?? provider + '-child-' + agent, turnId: turnId ?? launch?.turnId,
-          label: prev?.label ?? launch?.detail.description ?? '', run, at: Date.now(), tools: new Map(), uses: 0 }
+          label: prev?.label ?? launch?.detail.description ?? '', run, at: Date.now(), provider, agent, tools: new Map(), finished:new Set(), uses: 0 }
       : prev;
     const label = word(data.label ?? data.title) || child.label;
-    if (typeof data.output === 'string') child.output = data.output.slice(-32_000);
+    const changed = typeof data.output === 'string' && data.output !== child.output;
+    if (typeof data.output === 'string') child.output = data.output;
     const parent = id(data.parentSessionId);
     if (parent && parent !== root && parent !== agent) child.parentId = parent;
     const tokens = typeof data.tokens === 'number' && Number.isSafeInteger(data.tokens) && data.tokens >= 0 ? data.tokens : child.tokens;
-    const error = run === 'failed' ? word(record(data.error)?.message ?? data.error) : undefined;
-    if (!resumed && run === child.run && label === child.label && tokens === child.tokens && error === child.error) return;
+    const error = run === 'failed' ? str(record(data.error)?.message ?? data.error) : undefined;
+    if (!resumed && !changed && run === child.run && label === child.label && tokens === child.tokens && error === child.error) return;
     if (!resumed && child.run !== 'running' && child.run !== run) return;
     Object.assign(child, { label, run, tokens, error });
     if (run !== 'running') this.finish(child);
     this.children.set(agent, child);
     this.publish(agent, child);
+    if (run !== 'running') {
+      if (child.output) child.output = clip(child.output, 2000);
+      if (child.error) child.error = clip(child.error, 2000);
+    }
     // Retain completed identities briefly to pair status-before-result races.
     if (this.children.size > 256) {
       for (const [key, value] of this.children) if (value.run !== 'running') { this.children.delete(key); break; }
@@ -125,8 +135,9 @@ export class ChildActivity {
     if (!text) return;
     if (child.message && child.message.who !== who) this.flush(child);
     const m = child.message ??= { who, text: '', clipped: false };
-    if (m.text.length + text.length > 32_000) m.clipped = true;
-    m.text = (m.text + text).slice(-32_000);
+    const limit = 4 * 1024 * 1024;
+    if (m.text.length + text.length > limit) m.clipped = true;
+    m.text = (m.text + text).slice(-limit);
     if (who !== 'agent_message') return;
     child.output = m.text;
     const now = Date.now();
@@ -141,29 +152,43 @@ export class ChildActivity {
     if (!m?.text.trim()) return;
     const itemId = 'child-message-' + randomUUID();
     const user = m.who === 'user_message';
-    const item: ItemSummary = { itemId, type: m.who, status: 'completed', title: user ? 'User' : 'Assistant',
-      ...(user ? { inputSummary: (m.clipped ? '…' : '') + m.text } :
-        { result: { preview: m.text, isError: false, truncated: m.clipped } }) };
+    const text = m.clipped ? '…' + m.text : m.text;
+    const item = this.bodies.describe({ itemId, type: m.who, status: 'completed', title: user ? 'User' : 'Assistant' },
+      user ? text : undefined, user ? undefined : text);
     this.sink({ t: 'item.completed', item }, itemId, child.turnId, child.itemId);
   }
   private tool(child: Child, u: Record<string, unknown>): void {
     if (child.run !== 'running' || (u.sessionUpdate !== 'tool_call' && u.sessionUpdate !== 'tool_call_update')) return;
     this.flush(child);
     const raw = id(u.toolCallId);
-    const key = raw.includes(':') ? raw.slice(raw.indexOf(':') + 1) : raw;
-    if (!key) return;
+    const key = raw.startsWith(child.agent + ':') ? raw.slice(child.agent.length + 1) : raw;
+    if (!key || child.finished.has(key)) return;
     const old = child.tools.get(key);
-    const text = word(u.title) || word(u.name) || old;
+    const text = word(u.title) || word(u.name) || old?.title;
     const ended = u.status === 'completed' || u.status === 'failed';
-    if (!text || (ended ? !old : text === old)) return;
-    if (ended) child.tools.delete(key);
-    else {
-      if (!old) child.uses++;
-      child.tools.set(key, text);
-    }
-    const itemId = (child.itemId + ':' + key).slice(0, 512);
-    const item: ItemSummary = { itemId, type: u.kind === 'execute' ? 'command' : 'tool', title: text,
-      status: ended ? (u.status === 'failed' ? 'failed' : 'completed') : 'running' };
+    if (!text || (!ended && old?.title === text && u.rawInput === undefined)) return;
+    if (!old) child.uses++;
+    const itemId = old?.itemId ?? (child.itemId + ':' + key).slice(0, 512);
+    const agy = child.provider === 'agy';
+    const call:AcpToolCallView = { toolCallId:key, title:text, name:str(u.name),
+      kind:str(u.kind) ?? (old?.type === 'command' ? 'execute' : undefined),
+      rawInput:agy ? agyFields(u.rawInput) : u.rawInput, meta:obj(u._meta) };
+    normalizeCall(child.provider,call);
+    const content = Array.isArray(u.content) ? u.content.filter(c=>c && (c.type==='content' ? c.content : c.type==='diff' && typeof c.path==='string')) as ToolCallContent[] : [];
+    const value = resultText(content,undefined);
+    const rawOutput = agy ? agyOutput(u.rawOutput) : normalizeOutput(child.provider,call,u.rawOutput,value);
+    const output = value ?? resultText(undefined,str(obj(rawOutput)?.stdout) ?? rawOutput);
+    const command = call.kind === 'execute' ? commandExecution(agy ? u.rawOutput : rawOutput) : undefined;
+    const args = call.rawInput ?? (old && this.bodies.read(itemId)?.input);
+    const summary = inputSummary(args) ?? old?.inputSummary;
+    const item = this.bodies.describe({ itemId, type: itemTypeOf(call,undefined,false), title: text,
+      status: ended ? (u.status === 'failed' ? 'failed' : 'completed') : 'running',
+      ...(summary ? {inputSummary:summary} : {}), ...(command ? {execution:command} : {}) },args,output);
+    if (ended) {
+      child.tools.delete(key);
+      child.finished.add(key);
+      if (child.finished.size > 1024) child.finished.delete(child.finished.values().next().value!);
+    } else child.tools.set(key,item);
     if (!old || ended) this.sink({ t: ended ? 'item.completed' : 'item.started', item }, itemId, child.turnId, child.itemId);
     this.sink({
       t: 'item.progress', itemId: child.itemId, text, elapsedMs: Math.max(0, Date.now() - child.at), steps: child.uses,
@@ -174,7 +199,7 @@ export class ChildActivity {
     const stats = { toolUses: child.uses, ...(child.tokens !== undefined ? { tokens: child.tokens } : {}),
       ...(child.run === 'running' ? {} : { durationMs: Math.max(0, Date.now() - child.at) }) };
     return { ...this.launches.get(agentId)?.detail, kind: 'subagent', agentId, background: true, run: child.run, stats,
-      ...(child.label ? { description: child.label } : {}), ...(child.error || child.output ? { report: { text: child.error || child.output! } } : {}) };
+      ...(child.label ? { description: child.label } : {}), ...(child.error || child.output ? { report: { text: clip(child.error || child.output!,2000) } } : {}) };
   }
 
   private publish(agent: string, child: Child): void {
@@ -183,7 +208,11 @@ export class ChildActivity {
       status: child.run === 'failed' || child.run === 'killed' ? 'failed' : 'completed',
       detail: this.detail(agent, child),
     };
-    this.sink({ t: 'item.completed', item }, item.itemId, child.turnId, child.parentId ? this.children.get(child.parentId)?.itemId : undefined);
+    const body = this.bodies.read(item.itemId);
+    const described = child.run !== 'running' && (child.error || child.output)
+      ? this.bodies.finish(item, child.error || child.output!)
+      : this.bodies.describe(item, body?.input);
+    this.sink({ t: 'item.completed', item:described }, item.itemId, child.turnId, child.parentId ? this.children.get(child.parentId)?.itemId : undefined);
   }
 }
 

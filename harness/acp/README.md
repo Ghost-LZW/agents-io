@@ -95,6 +95,12 @@ requests injection only while a prompt is active. It can queue an explicit refus
 An uncertain response stays unconfirmed. Kiro v3 confirms text injection with a
 matching message ID. fx supports text steering when it advertises the feature.
 The setup client negotiates terminal sign-in separately from command execution.
+
+The live session retains recent tool bodies in memory for paged `session.item.full`
+reads (256 items, 16 MiB total). This also covers loaded history and nested commands.
+For fx, a send receipt can precede the actual subagent report. The report updates
+the launch item even when it arrives during a later prompt. Earlier inline fx
+responses and tool errors are decoded separately.
 `grok` understands x.ai background and child notifications and question requests.
 `cursor` maps grouped questions to the native option IDs and reports plans.
 `qwen-code` decodes its question form in a permission frame. These go to the human,

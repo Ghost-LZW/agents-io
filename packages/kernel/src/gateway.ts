@@ -11686,6 +11686,11 @@ ${a.summary}` }],
       ok: true as const,
       value: { sessionKey: q.sessionKey, itemId: q.itemId, part: q.part ?? 'result', available: false, reason, text: '', offset: 0, total: 0, bytes: 0 },
     });
+    const live = this.lanes.get(q.sessionKey)?.readItemFull(q.itemId);
+    if (live?.found) {
+      const part = itemFullPart(live, q.part);
+      return { ok: true, value: pageItemFull({ sessionKey: q.sessionKey, itemId: q.itemId, part }, live[part], q.offset, q.maxChars) };
+    }
     if (auth.machine === LOCAL_MACHINE && auth.kind && auth.nativeId) {
       const hit = await this.readLocalAdapterItemFull(auth.kind, auth.nativeId, { itemId: q.itemId, ...(auth.cwd ? { cwd: auth.cwd } : {}) });
       if (hit?.found) {

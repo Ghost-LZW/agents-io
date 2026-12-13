@@ -22,7 +22,7 @@ const source = [
   "if(method==='session/new')return send({id,result:{sessionId:'s',models:{currentModelId:'m',availableModels:[{modelId:'m',name:'Model'}]}}});",
   "if(method==='session/load'){ for(const [type,text] of [['user','previous question'],['agent','previous answer']])send({method:'session/update',params:{sessionId:params.sessionId,update:{sessionUpdate:type+'_message_chunk',content:{type:'text',text}}}});return send({id,result:{}}); }",
   "if(method==='session/list')return send({id,result:{sessions:[{sessionId:'saved',cwd:params.cwd,title:'Earlier work'}]}});",
-  "if(method==='session/prompt'){fs.appendFileSync(flag,version);return send({id,result:{stopReason:'end_turn'}})}",
+  "if(method==='session/prompt'){fs.appendFileSync(flag,version);send({method:'session/update',params:{sessionId:params.sessionId,update:{sessionUpdate:'tool_call',toolCallId:'same',name:'bash',title:'bash',rawInput:{command:'echo test'},status:'completed',content:[{type:'content',content:{type:'text',text:version+'中'.repeat(4300)}}]}}});return send({id,result:{stopReason:'end_turn'}})}",
   "send({id,result:{}}); });",
   "if(auth==='terminal')console.log('Enter code');",
 ].join('\n');
@@ -115,6 +115,16 @@ describe('ACP registry on an executor', () => {
       await one('one');
       await two('two');
       expect(readFileSync(flag, 'utf8')).toBe('OKab');
+      // Old and new adapters have identical native session and item IDs. Read by binding
+      // after removal from the catalog. Only the selected instance serves its response.
+      for (const [slot, found] of [['a', true], ['b', true], ['p', false]] as const) {
+        const qid = 'q' + (++q);
+        host.send({ t: 'q', qid, op: 'session.item.full', args: {
+          bid: bid(slot), itemId: 'same', part: 'result', maxChars: 201,
+        } });
+        const answer = await host.waitFor(() => host.link.frames.find(f => f.t === 'qr' && f.qid === qid));
+        expect(answer.value).toMatchObject(found ? { available: true, text: slot + '中'.repeat(200), next: 201, bytes: 12901 } : { available: false });
+      }
       expect((await loadConfig(s.configPath, process.env, { stateDir: s.stateDir })).instances.has(name)).toBe(false);
     } finally {
       await executor.stop();

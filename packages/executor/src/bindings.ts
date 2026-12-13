@@ -4610,7 +4610,12 @@ export class HostRuntime {
     const part = args.part === 'result' || args.part === 'input' || args.part === 'text' ? args.part : undefined;
     const sessionKey = typeof args.sessionKey === 'string' ? args.sessionKey : '';
     let found: NativeItemFull | undefined;
-    if (kind && nativeId) {
+    const active = binding && !binding.ended && this.live.get(binding.bid);
+    if (binding && active && (!nativeId || binding.nativeId === nativeId)) {
+      const served = this.retained.get(binding.bid) ?? this.servers.get(active.instance);
+      found = served?.server.sessionOf(binding.bid)?.readItemFull?.(itemId);
+    }
+    if (!found?.found && kind && nativeId) {
       const t = this.itemTranscript(nativeId, kind, cwd);
       if (t) found = await readObservedItemFull(t.kind, t.path, { itemId, nativeId, ...(cwd ? { cwd } : {}) }).catch(() => undefined);
       if (!found?.found) {

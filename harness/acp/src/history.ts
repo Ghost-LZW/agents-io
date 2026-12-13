@@ -4,7 +4,9 @@ import type { SessionNotification, ToolCallContent } from '@agentclientprotocol/
 import type { AcpToolCallView } from './flavors.js';
 import type { AcpLink } from './session.js';
 import { normalizeCall } from './dialects.js';
-import { detailOf, inputSummary, itemStatus, itemTypeOf, resultOf } from './map.js';
+import { detailOf, inputSummary, itemStatus, itemTypeOf, resultText } from './map.js';
+import { AcpItemBodies } from './item-bodies.js';
+import { FxDelegations } from './fx-delegations.js';
 
 type Chunk = ({ role: 'user' } | { role: 'agent' }) & { text: string; id?: string };
 type Tool = { role: 'tool'; view: AcpToolCallView; locations?: { path: string }[]; content?: ToolCallContent[]; result?: unknown; status?: string };
@@ -86,7 +88,8 @@ export class AcpHistory {
     tool.result = u.rawOutput ?? tool.result;
   }
 
-  *events(session: string, flavor: AcpLink['flavor']): Generator<HarnessEvent> {
+  *events(session: string, flavor: AcpLink['flavor'], bodies = new AcpItemBodies()): Generator<HarnessEvent> {
+    const fx = new FxDelegations(bodies);
     const now = Date.now();
     for (const turn of this.turns) {
       const turnId = 'o:acp:' + hash(session + ':' + turn.ordinal);
@@ -112,8 +115,11 @@ export class AcpHistory {
           const status = itemStatus(p.status);
           item = { itemId, type: itemTypeOf(v, tool, sub), title: v.title ?? v.name ?? v.toolCallId,
             status: status === 'running' ? 'skipped' : status, ...(tool ? { tool } : {}),
-            inputSummary: inputSummary(v.rawInput, p.locations), ...(detail ? { detail } : {}),
-            result: resultOf(p.content, p.result, status === 'failed') };
+            inputSummary: inputSummary(v.rawInput, p.locations), ...(detail ? { detail } : {}) };
+          const output = resultText(p.content, p.result);
+          item = flavor.name === 'fx' && sub && output
+            ? fx.complete(item, v.rawInput, output)
+            : bodies.describe(item, v.rawInput, output);
         }
         yield { ...base, level: 'detail', itemId, body: { t: 'item.completed', item } };
       }

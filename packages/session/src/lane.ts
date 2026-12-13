@@ -2790,7 +2790,10 @@ export class Lane {
     }
   }
 
-  /** `hooks.pinned`: the turn a first attempt resolved acts as `turnId` (null: as if none ran); else `hooks.resolved` hears the one resolved now. */
+  readItemFull(itemId: string) {
+    if (!this.closed && !this.detached) return this.session?.readItemFull?.(itemId);
+  }
+
   async activity(q: ActivityControl): Promise<ActivityReply> {
     const session = this.session;
     if (this.closed || this.detached || !session) return { state: 'gone' };
@@ -2798,6 +2801,7 @@ export class Lane {
     return session.activity(q);
   }
 
+  /** `hooks.pinned`: the turn a first attempt resolved acts as `turnId` (null: as if none ran); else `hooks.resolved` hears the one resolved now. */
   private async interrupt(origin: Origin, turnId: string | undefined, cancelQueue: boolean, hooks?: CommandHooks): Promise<CommandResult> {
     const pinned = turnId === undefined ? hooks?.pinned : undefined;
     const t = pinned === null ? undefined : this.turn;

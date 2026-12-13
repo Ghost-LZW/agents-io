@@ -1,6 +1,8 @@
 // ACP can finish a tool call before the process it started exits. Keep the native job
 // and launch identities together, including for events delivered between two prompts.
 import type { ItemSummary } from '@agents-io/protocol';
+import { AcpItemBodies } from './item-bodies.js';
+import { clip } from './map.js';
 import { isOpenCode, natural, obj, str, type Fields } from './dialects.js';
 
 type Execution = NonNullable<ItemSummary['execution']>;
@@ -32,7 +34,7 @@ function change(data: Fields, action?: 'start' | 'end' | 'stop'): Change | undef
 
 export class BackgroundJobs {
   private jobs = new Map<string, Job>();
-  constructor(private readonly emit: (item: ItemSummary, turnId?: string) => void) {}
+  constructor(private readonly emit: (item: ItemSummary, turnId?: string) => void, private bodies = new AcpItemBodies()) {}
   reset(): void { this.jobs.clear(); }
 
   target(itemId: string, turnId?: string) {
@@ -94,10 +96,11 @@ export class BackgroundJobs {
     if (next.exitCode !== undefined) execution.exitCode = next.exitCode;
     if (next.durationMs !== undefined) execution.durationMs = next.durationMs;
     const bad = next.run === 'failed' || next.run === 'killed';
-    const item: ItemSummary = { ...source, itemId, type: 'command', title: source?.title ?? 'Command',
+    const body = this.bodies.read(itemId);
+    const command = body?.input ?? next.command ?? source?.inputSummary;
+    const item = this.bodies.describe({ ...source, itemId, type: 'command', title: source?.title ?? 'Command',
       status: bad ? 'failed' : 'completed', execution,
-      ...(next.command ? { inputSummary: next.command.slice(0, 2000) } : {}),
-      ...(next.output ? { result: { preview: next.output.slice(-2000), truncated: next.output.length > 2000, isError: bad } } : {}) };
+      ...(command ? {inputSummary:clip(command)} : {}) }, command, next.output ?? body?.result);
     const bound = old?.turnId ?? turnId;
     this.jobs.set(next.id, { item, turnId: bound, launch: old?.launch ?? {} });
     if (!launch && (!old || old.item.execution?.run !== next.run || old.item.result?.preview !== item.result?.preview)) this.emit(item, bound);

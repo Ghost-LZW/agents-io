@@ -26,12 +26,15 @@ import {
   permissionOutcome,
   renderPrompt,
   resultOf,
+  resultText,
   riskOf,
   turnOutcome,
   type PromptSupport,
 } from './map.js';
 import { AsyncQueue } from './queue.js';
 import { AcpHistory } from './history.js';
+import { AcpItemBodies } from './item-bodies.js';
+import { FxDelegations } from './fx-delegations.js';
 import { cancelled, readQuestion, type AgentQuestion } from './questions.js';
 import { acpChoices, acpChoiceValue, type AcpChoice } from './choices.js';
 import { SteeringReceipts, type SteeringMode } from './steering.js';
@@ -214,13 +217,18 @@ export class AcpSession implements HarnessSession {
   private closed = false;
   private readonly memo = new PrefaceMemo();
   private readonly controls = new ActivityControls();
+  private readonly bodies = new AcpItemBodies();
+  private readonly fx = new FxDelegations(this.bodies);
+
+  readItemFull(itemId: string) { return this.bodies.read(itemId); }
+
   private readonly routes = new Map<string, Promise<boolean>>();
   private readonly jobs = new BackgroundJobs((item, turnId) => {
     this.emit({ t: 'item.completed', item }, { itemId: item.itemId, turnId });
-  });
+  }, this.bodies);
   private readonly children = new ChildActivity((body, itemId, turnId, parentItemId) => {
     this.emit(body, { itemId, ...(turnId ? { turnId } : {}), ...(parentItemId ? { parentItemId } : {}) });
-  });
+  }, this.bodies);
   /** Session modes: the one the agent is in, the one it opened in (`bypass` without a mode goes back to it), and what it offers (ids, and as offered). */
   private mode: { current?: string; base?: string; available: string[]; offered: AcpMode[] } = { available: [], offered: [] };
   private choices: AcpChoice[] = [];
@@ -246,7 +254,7 @@ export class AcpSession implements HarnessSession {
 
   /** The adapter opened this session again as a new ACP session: its id from now on. */
   rebind(sessionId: string): void {
-    if (this.id !== sessionId) { this.children.reset(); this.jobs.reset(); }
+    if (this.id !== sessionId) { this.children.reset(); this.jobs.reset(); this.bodies.clear(); this.fx.reset(); }
     this.id = sessionId;
   }
 
@@ -286,7 +294,7 @@ export class AcpSession implements HarnessSession {
       const history = this.history;
       this.history = undefined;
       if (history.truncated) this.notice('continuity', 'Some older messages did not fit in the imported history.');
-      for (const event of history.events(this.sessionId, this.link.flavor)) this.queue.push(event);
+      for (const event of history.events(this.sessionId, this.link.flavor, this.bodies)) this.queue.push(event);
     }
   }
 
@@ -683,6 +691,8 @@ export class AcpSession implements HarnessSession {
   async close(reason: string): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.bodies.clear();
+    this.fx.reset();
     this.wake?.();
     // A prompt the agent has not answered (a stale one, or the running turn's, cancelled below) outlives
     // the session: the adapter keeps it, so that the id is not loaded again while it runs.
@@ -706,6 +716,8 @@ export class AcpSession implements HarnessSession {
       this.finish(t, 'ambiguous', { code: 'agent_exited', retryable: false, message: reason });
     }
     this.closed = true;
+    this.bodies.clear();
+    this.fx.reset();
     this.wake?.();
     this.queue.close();
   }
@@ -851,6 +863,13 @@ export class AcpSession implements HarnessSession {
         return;
       }
     }
+    if (this.link.flavor.name === 'fx' && n.sessionId === this.sessionId && u.sessionUpdate === 'tool_call_update' &&
+        typeof u.toolCallId === 'string' && !this.turn?.items.has(u.toolCallId)) {
+      const text = resultText(u.content, u.rawOutput);
+      if (text && this.fx.update(u.toolCallId, text, (item, turnId) => {
+        this.emit({ t: 'item.completed', item }, { itemId: item.itemId, turnId });
+      })) return;
+    }
     if (this.stale) return this.native(u);
     if (this.link.flavor.name === 'agy') {
       if ((u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update') && this.children.routeTool(u)) return;
@@ -951,6 +970,8 @@ export class AcpSession implements HarnessSession {
     };
     const isCompaction = this.link.flavor.compaction(v);
     if (first) {
+      if (this.link.flavor.name === 'fx') this.fx.forget(id);
+      s.item = this.bodies.describe(s.item, v.rawInput);
       this.emit({ t: 'item.started', item: { ...s.item, status: 'running' } }, at);
       if (isCompaction) this.emit({ t: 'session.compacted', scope: 'context', status: 'running', compactionId: `compaction:${id}` }, { turnId: t.turnId });
     }
@@ -965,9 +986,9 @@ export class AcpSession implements HarnessSession {
       if (!first && r) this.emit({ t: 'item.progress', itemId: id, text: r.preview.split('\n').at(-1) ?? '' }, at);
       return;
     }
-    const content = resultOf(u.content, undefined, status === 'failed');
-    const raw = agy ? agyOutput(u.rawOutput) : normalizeOutput(this.link.flavor.name, v, u.rawOutput, content?.preview);
-    const result = content ?? resultOf(undefined, str(obj(raw)?.stdout) ?? raw, status === 'failed');
+    const content = resultText(u.content, undefined);
+    const raw = agy ? agyOutput(u.rawOutput) : normalizeOutput(this.link.flavor.name, v, u.rawOutput, content);
+    const output = content ?? resultText(undefined, str(obj(raw)?.stdout) ?? raw);
     const diffContent = files.length ? u.content : s.pendingContent;
     const completeDetail = sub && !workflow && s.item.detail?.kind === 'subagent'
       ? this.children.attach(s.item.detail, u.rawOutput, id, t.turnId)
@@ -976,8 +997,11 @@ export class AcpSession implements HarnessSession {
     if (execution) s.item.execution = execution;
     const doneFiles = status === 'completed' ? (files.length ? files : (s.pendingDiff ?? [])) : [];
     t.items.delete(id);
-    const completed = this.jobs.tool(this.link.flavor.name, { ...s.item, status,
-      ...(result ? { result } : {}), ...(completeDetail ? { detail: completeDetail } : {}) }, u.rawOutput, t.turnId);
+    const item = { ...s.item, status, ...(completeDetail ? { detail: completeDetail } : {}) };
+    const described = this.link.flavor.name === 'fx' && sub && output
+      ? this.fx.complete(item, v.rawInput, output, t.turnId)
+      : this.bodies.describe(item, v.rawInput, output);
+    const completed = this.jobs.tool(this.link.flavor.name, described, u.rawOutput, t.turnId);
     this.emit({ t: 'item.completed', item: completed }, at);
     if (status === 'completed' && s.item.type === 'file_change' && this.itemDiffListeners.size > 0) {
       const patches = extractAcpFilePatches(v.kind, diffContent);
@@ -1013,7 +1037,7 @@ export class AcpSession implements HarnessSession {
           scope: 'context',
           status: status === 'failed' ? 'failed' : 'completed',
           compactionId: `compaction:${id}`,
-          ...(status === 'failed' && result?.preview ? { error: result.preview.slice(0, 300) } : {}),
+          ...(status === 'failed' && completed.result?.preview ? { error: completed.result.preview.slice(0, 300) } : {}),
         },
         { turnId: t.turnId },
       );

@@ -87,12 +87,13 @@ export function normalizeCall(provider: string, call: AcpToolCallView): void {
     if (/^(search|grep|glob|find|search_file_content|codesearch|codebase_search|file_search)$/.test(name)) call.kind = 'search';
     if (/^(webfetch|web_fetch|websearch|web_search|google_web_search|fetch_url)$/.test(name)) call.kind = 'fetch';
   }
-  const input = obj(call.rawInput);
+  const wrapped = obj(call.rawInput);
+  const input = provider === 'fx' ? obj(wrapped?.request) ?? wrapped : wrapped;
   if (!input) return;
   const command = input.command ?? input.cmd ?? input.commandLine ?? input.shell_command ?? input.Command;
   const path = text(input.path, input.file_path, input.filePath, input.target_file, input.absolute_path, input.relative_workspace_path, input.filename, input.file);
   const role = text(input.role, input.subagentType, input.subagent_type, input.agent, input.agent_type);
-  const description = text(input.description, input.task, input.goal, input.title);
+  const description = text(input.description, input.task, input.goal, input.title, provider === 'fx' ? input.message : undefined);
   call.rawInput = {
     ...input, ...(command !== undefined ? { command } : {}), ...(path ? { path } : {}),
     ...(role ? { role } : {}), ...(description ? { description } : {}),

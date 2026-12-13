@@ -295,7 +295,7 @@ export function turnOutcome(stop: StopReason | string | null | undefined): { sta
 // ---- items --------------------------------------------------------------------
 
 const PREVIEW = 2000;
-const clip = (s: string, n = 200) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
+export const clip = (s: string, n = 200) => s.length > n ? s.slice(0, n - (/^[\uDC00-\uDFFF]$/.test(s[n - 1]!) ? 2 : 1)) + '…' : s;
 
 /** The item type of a tool call (`ItemSummary.type`), by its kind; an MCP tool or a subagent as the flavor says. */
 export function itemTypeOf(call: AcpToolCallView, tool: { server: string; name: string } | undefined, subagent: boolean): ItemSummary['type'] {
@@ -317,23 +317,32 @@ export function itemTypeOf(call: AcpToolCallView, tool: { server: string; name: 
 
 /** What a tool call's input was, in a line (the command, the path, else its JSON). */
 export function inputSummary(raw: unknown, locations?: readonly { path: string }[] | null): string | undefined {
+  const value = inputText(raw, locations);
+  return value ? clip(value) : undefined;
+}
+
+export function inputText(raw: unknown, locations?: readonly { path: string }[] | null): string | undefined {
   if (raw && typeof raw === 'object') {
     const r = raw as Record<string, unknown>;
     for (const k of ['command', 'cmd', 'path', 'file_path', 'url', 'query', 'pattern']) {
       const v = r[k];
-      if (typeof v === 'string' && v) return clip(v);
-      if (Array.isArray(v) && v.every((x) => typeof x === 'string')) return clip(v.join(' '));
+      if (typeof v === 'string' && v) return v;
+      if (Array.isArray(v) && v.every((x) => typeof x === 'string')) return v.join(' ');
     }
     const s = JSON.stringify(raw);
-    if (s && s !== '{}') return clip(s);
+    if (s && s !== '{}') return s;
   }
-  if (typeof raw === 'string' && raw) return clip(raw);
-  if (locations?.[0]?.path) return clip(locations[0].path);
+  if (typeof raw === 'string' && raw) return raw;
+  if (locations?.[0]?.path) return locations[0].path;
   return undefined;
 }
 
 /** A tool call's output as an item result: the text of its content, else its raw output. */
 export function resultOf(content: readonly ToolCallContent[] | null | undefined, rawOutput: unknown, isError: boolean): ItemSummary['result'] {
+  return resultPreview(resultText(content, rawOutput), isError);
+}
+
+export function resultText(content: readonly ToolCallContent[] | null | undefined, rawOutput: unknown): string | undefined {
   const texts = (content ?? []).flatMap((c) => {
     if (c.type === 'content' && c.content.type === 'text') return [c.content.text];
     if (c.type === 'diff') return [`${c.path}`];
@@ -341,9 +350,13 @@ export function resultOf(content: readonly ToolCallContent[] | null | undefined,
   });
   let s = texts.length ? texts.join('\n') : undefined;
   if (s === undefined && rawOutput !== undefined && rawOutput !== null) s = typeof rawOutput === 'string' ? rawOutput : JSON.stringify(rawOutput);
+  return s;
+}
+
+export function resultPreview(s: string | undefined, isError: boolean): ItemSummary['result'] {
   if (s === undefined) return undefined;
   const truncated = s.length > PREVIEW;
-  return { preview: truncated ? '…' + s.slice(-PREVIEW) : s, truncated, isError };
+  return { preview: truncated ? '…' + s.slice(-PREVIEW).replace(/^[\uDC00-\uDFFF]/, '') : s, truncated, isError };
 }
 
 /** The files a tool call's diffs change, with added and removed line counts (`diff.updated`). */

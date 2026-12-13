@@ -1788,6 +1788,8 @@ export function wrapSessionWithCredProxy(
     get started() {
       return inner.started;
     },
+    ...(inner.readItemFull ? { readItemFull: (id: string) => inner.readItemFull!(id) } : {}),
+    ...(inner.activity ? { activity: (q: Parameters<NonNullable<HarnessSession['activity']>>[0]) => inner.activity!(q) } : {}),
     ...(inner.workerPid ? { workerPid: () => inner.workerPid!() } : {}),
     async startTurn(turnId: string, inputs: InputRecord[], run?: RunSpec): Promise<void> {
       proxy.setTurn(turnId, run?.profile ?? resolvedDefaultProfile);
