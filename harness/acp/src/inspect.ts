@@ -20,7 +20,7 @@ export interface AcpInspection {
   features: string[];
 }
 export interface AcpAuthHooks {
-  url(url: string, signal: AbortSignal): Promise<boolean>;
+  url(url: string, signal: AbortSignal, message?: string): Promise<boolean>;
   terminal(args: string[], env: Record<string, string>, replaceAcp?: boolean): Promise<void>;
 }
 

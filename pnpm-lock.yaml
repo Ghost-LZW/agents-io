@@ -416,6 +416,9 @@ importers:
       '@xterm/headless':
         specifier: 6.0.0
         version: 6.0.0
+      undici:
+        specifier: 7.25.0
+        version: 7.25.0
       ws:
         specifier: ^8.22.0
         version: 8.22.0

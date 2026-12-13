@@ -15,6 +15,7 @@ export const PROGRAMS = {
   droid: ['droid'],
   hermes: ['hermes'],
   kiro: ['kiro-cli', 'kiro-cli-chat'],
+  muse: ['muse'],
   kilo: ['kilo', 'kilocode'],
   goose: ['goose'],
   cline: ['cline'],
@@ -49,6 +50,14 @@ export function terminalKind(program: string, args: readonly string[]): NativeKi
   const name = basename(program).replace(/\.exe$/i, '');
   const kind = executable.get(name) ?? scripts.find(([pattern]) => pattern.test(program))?.[1];
   if (!kind || commands.test(args[0] ?? '') || args.some((a) => nonInteractive.test(a) || (kind !== 'opencode' && a === '-p'))) return;
+  if (
+    kind === 'kiro' &&
+    (/^(agent|whoami|profile|settings|diagnostic|issue|crew|powers|quit|update|integrations|translate)$/.test(args[0] ?? '') ||
+      args.includes('--no-interactive') ||
+      args.includes('-l'))
+  )
+    return;
+  if (kind === 'muse' && /^(trace|model-profile|skills|voice|sandbox|schema|session-message|sessions|usage)$/.test(args[0] ?? '')) return;
   if (kind === 'grok' && args[0] === 'agent' && args.includes('stdio')) return;
   if ((kind === 'gemini' || kind === 'qwen-code') && args.some((a) => /^--prompt(?:=|$)/.test(a))) return;
   if ((kind === 'pi' || kind === 'omp') && args.includes('--mode') && (args.includes('rpc') || args.includes('json'))) return;
@@ -66,7 +75,8 @@ export function nativeHint(command: string, kind: NativeKind): string | undefine
       flag === '--resume' ||
       (flag === '-s' && (kind === 'opencode' || kind === 'kimi')) ||
       (flag === '-r' && (kind === 'gemini' || kind === 'qwen-code')) ||
-      (flag === 'resume' && (kind === 'grok' || kind === 'cursor'))
+      (flag === '--resume-id' && kind === 'kiro') ||
+      (flag === 'resume' && (kind === 'grok' || kind === 'cursor' || kind === 'muse'))
     ) {
       const id = inline ?? args[i + 1];
       if (id && /^[\w-]{6,128}$/.test(id) && !['latest', 'continue', 'previous'].includes(id)) return id;

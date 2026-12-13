@@ -28,6 +28,7 @@ const profiles: Record<string, Profile> = {
   kimi: { label: 'Kimi CLI', agent: /^kimi(?:-cli|-code)?$/, spawn: ['task', 'agent', 'createsubagent'] },
   codex: { label: 'Codex', agent: /^codex(?:-cli)?$/, asking: ['on-request', 'workspace-write'], spawn: ['spawn_agent', 'spawnagent'] },
   fx: { label: 'fx', agent: /^(?:vercel-)?fx$/, asking: ['ask'], spawn: ['subagent'] },
+  muse: { label: 'Muse Code', agent: /^muse(?:-code)?$/, asking: ['onRequest', 'promptUnmatched'], spawn: ['spawn_agent', 'delegate_agent'] },
   kiro: { label: 'Kiro CLI', agent: /^kiro(?:-cli)?(?:-agent)?$/, spawn: ['usesubagent', 'invoke_subagent'] },
   cline: { label: 'Cline', agent: /^cline(?:-cli)?$/, spawn: ['new_task', 'usesubagent'] },
   'qwen-code': { label: 'Qwen Code', agent: /^qwen(?:-code|-cli)?$/, compact: 'compress', spawn: ['task', 'delegate_to_agent'] },

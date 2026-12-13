@@ -353,7 +353,7 @@ export class AcpHarness implements HarnessAdapter {
         const s = params?.sessionId ? sessions.get(params.sessionId) : undefined;
         if (s) return s.elicitation(params, signal);
         const link = webLink(obj(params)?.url);
-        if (this.o.login && link) return this.o.login.url(link, signal).then(accepted => ({ action: accepted ? 'accept' : 'decline' }));
+        if (this.o.login && link) return this.o.login.url(link, signal, str(obj(params)?.message)?.slice(0, 4096)).then(accepted => ({ action: accepted ? 'accept' : 'decline' }));
         return { action: 'decline' };
       })
       .onNotification('elicitation/complete', identity, () => undefined);

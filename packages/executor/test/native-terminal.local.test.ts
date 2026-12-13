@@ -130,6 +130,7 @@ describe('native terminal evidence', () => {
       ['omp', 'omp'],
       ['droid', 'droid'],
       ['kiro-cli chat', 'kiro'],
+      ['muse resume last012', 'muse'],
       ['kilo', 'kilo'],
       ['goose session', 'goose'],
       ['amp', 'amp'],
@@ -147,11 +148,18 @@ describe('native terminal evidence', () => {
       'grok agent stdio',
       'pi --mode rpc',
       'kimi login',
+      'kiro-cli chat --no-interactive',
+      'kiro-cli chat --list-sessions',
+      'muse sessions',
+      'muse acp',
+      'muse exec hi',
       'amp --help',
       'opencode run foo',
     ]) {
       expect(harnessOf(command), command).toBeUndefined();
     }
+    expect(argvSessionId('muse resume aaa_bbb', 'muse')).toBe('aaa_bbb');
+    expect(argvSessionId('kiro-cli chat --resume-id=sess_aaa_bbb', 'kiro')).toBe('sess_aaa_bbb');
     expect(argvSessionId('opencode --session=ses_abc123', 'opencode')).toBe(session);
   });
 
@@ -318,6 +326,111 @@ describe('native history projection and receipts', () => {
     expect(resumed.events.some((e) => e.body.t === 'turn.started')).toBe(false);
     expect(resumed.events.at(-1)?.body).toMatchObject({ t: 'turn.completed' });
     expect(observe('gemini', doc, resumed.position()).events).toEqual([]);
+  });
+
+  it('binds Kiro v2/v3 by the matching manifest, keeps tools and omits task sessions, compaction and reasoning', () => {
+    const home = temp();
+    const id = 'bbe35d10-fd4c-4c21-a7a9-e6605c40ded3';
+    const root = join(home, '.kiro', 'sessions');
+    const dir = join(root, 'workspace', 'sess_' + id);
+    mkdirSync(dir, { recursive: true });
+    const manifest = { id: 'sess_' + id, workspacePaths: [home] };
+    const messages = [
+      { type: 'session_start' },
+      { type: 'user', content: 'What changed?' },
+      { type: 'assistant', operationType: 'Reasoning', content: 'private' },
+      { type: 'assistant', operationType: 'Say', content: 'Two files' },
+      { type: 'assistant', operationType: 'Summary', content: 'private' },
+    ];
+    writeFileSync(join(dir, 'messages.jsonl'), messages.map((payload, i) => JSON.stringify({ id: 'm' + i, payload })).join('\n') + '\n');
+    const find = () => new NativeCatalog(home, { KIRO_HOME: join(home, '.kiro') }).find('kiro', manifest.id);
+    for (const fields of [{ parentSessionId: id }, { id }]) {
+      writeFileSync(join(dir, 'session.json'), JSON.stringify({ ...manifest, ...fields }));
+      expect(find()).toBeUndefined();
+    }
+    writeFileSync(join(dir, 'session.json'), JSON.stringify(manifest));
+    const v3 = find()!;
+    expect(v3.cwd).toBe(home);
+    const v3Events = observe('kiro', v3.path).events;
+    expect(JSON.stringify(v3Events)).not.toContain('private');
+    expect(v3Events.filter((e) => e.body.t === 'text.snapshot' && e.body.final).map((e) => e.body)).toMatchObject([{ text: 'Two files' }]);
+    const legacy = join(root, 'cli', id);
+    mkdirSync(dirname(legacy));
+    writeFileSync(legacy + '.json', JSON.stringify({ session_id: id, cwd: home }));
+    const toolUseId = 'task_v2';
+    const chat = [
+      { kind: 'Prompt', data: { meta: { timestamp: t }, content: [{ kind: 'text', data: 'Legacy' }] } },
+      { kind: 'AssistantMessage', data: { content: [{ kind: 'toolUse', data: { toolUseId, name: 'execute_bash', input: { command: 'pwd' } } }] } },
+      { kind: 'ToolResults', data: { content: [{ kind: 'toolResult', data: { toolUseId, content: [{ kind: 'text', data: '/work' }] } }] } },
+      { kind: 'AssistantMessage', data: { content: [{ kind: 'text', data: 'Done' }] } },
+    ];
+    writeFileSync(legacy + '.jsonl', chat.map((v) => JSON.stringify(v)).join('\n') + '\n');
+    const v2 = new NativeCatalog(home, {}).find('kiro', id)!;
+    expect(v2.cwd).toBe(home);
+    const events = observe('kiro', v2.path).events;
+    expect(events.find((e) => e.body.t === 'item.completed' && e.body.item.type === 'command')?.body).toMatchObject({
+      item: { inputSummary: 'pwd', result: { preview: '/work' }, status: 'completed' },
+    });
+    expect(events.filter((e) => e.body.t === 'turn.completed')).toHaveLength(1);
+  });
+
+  it('distinguishes the Muse workspace dialog, empty hint, busy state and multiline draft from previous answers', () => {
+    const modal =
+      'Do you trust this workspace?\nWorkspace: /home/test\n\nSettings will load\nReview the project\n⟩ 1  Trust and continue\n  2  Quit\n\nUse Up/Down or 1/2, then Enter. Esc quits.';
+    const box = (text: string, busy = '') =>
+      [
+        modal,
+        '❯ previous',
+        '◆ reply',
+        busy,
+        '── Voice input (⌥ + v to start) ─────────',
+        '❯ ' + text,
+        '────────────────────',
+        '  echo · ~/demo · Auto-review',
+      ].join('\n');
+    expect(readScreen('muse', modal)).toEqual({ kind: 'dialog' });
+    expect(readScreen('muse', box('Type @ to search and insert workspace file paths'))).toEqual({ kind: 'idle', box: '' });
+    expect(readScreen('muse', box('第一行\n  第二行'))).toEqual({ kind: 'idle', box: '第一行\n第二行' });
+    expect(typeableBox('muse', box('', 'esc to interrupt'))).toBeUndefined();
+    expect(typeableBox('muse', box('draft') + '\nChoose a command\n  More commands\n  Help')).toBeUndefined();
+  });
+
+  it('pairs Muse accepted intents with runs across polls, keeping identical requests distinct and ignoring internal tasks', () => {
+    const home = temp();
+    const file = join(home, 'store/muse/sessions/2026/10/13/chat/session.jsonl');
+    mkdirSync(dirname(file), { recursive: true });
+    let sequence = 0;
+    const record = (payload_type: string, payload: object) =>
+      JSON.stringify({ id: 'id' + sequence, stream: { id: 'chat' }, recorded_at: (first + sequence++) * 1000, payload_type, payload });
+    const write = (line: string) => appendFileSync(file, line + '\n');
+    const accept = (id: string) => write(record('runtime.user_intent.accepted', { intent_id: id, refill_blocks: [{ kind: 'text', text: 'again' }] }));
+    const run = (id: string, event: object) => record('runtime.session', { kind: 'run', run_id: id, event });
+    write(record('runtime.session.metadata', { record: { workspace_root: home, build: { semver: '1.4.28' } } }));
+    const row = new NativeCatalog(home, { XDG_DATA_HOME: join(home, 'store') }).find('muse', 'chat');
+    expect(row).toMatchObject({ birthSec: first / 1000, version: '1.4.28', cwd: home });
+    accept('a');
+    const log = observe('muse', file);
+    for (const id of ['a', 'b']) {
+      if (id === 'b') accept(id);
+      write(run(id, { kind: 'started', prompt: 'again' }));
+      write(record('runtime.session', { kind: 'task', event: { kind: 'started', prompt: 'private' } }));
+      write(run(id, { kind: 'model_completed', usage: { input_tokens: 10, output_tokens: 8, reasoning_tokens: 2, cached_tokens: 1 } }));
+      const answer = run(id, { kind: 'assistant_message_committed', text: 'reply ' + id });
+      write(JSON.stringify({ children: [{ record_json: answer }] }));
+      write(run(id, { kind: 'terminal', terminal: id === 'a' ? 'completed' : 'cancelled' }));
+      log.drain();
+    }
+    expect(JSON.stringify(log.events)).not.toContain('private');
+    expect(log.events.filter((e) => e.body.t === 'turn.started')).toHaveLength(2);
+    expect(log.events.filter((e) => e.body.t === 'turn.completed').map((e) => e.body)).toMatchObject([
+      { status: 'completed', usage: { input_tokens: 10, output_tokens: 8, reasoning_tokens: 2, cache_read_input_tokens: 1 } },
+      { status: 'interrupted' },
+    ]);
+    expect(log.events.filter((e) => e.body.t === 'text.snapshot' && e.body.final).map((e) => e.body)).toMatchObject([
+      { text: 'reply a' },
+      { text: 'reply b' },
+    ]);
+    expect(observe('muse', file, log.position()).events).toHaveLength(0);
   });
 
   it('selects each provider’s native store and envelope and ignores a transcript symlink outside that store', () => {

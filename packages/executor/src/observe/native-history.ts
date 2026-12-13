@@ -59,6 +59,13 @@ export function when(v: unknown) {
   return n > 0 && Number.isSafeInteger(n) ? n : 0;
 }
 
+export const museTime = (v: unknown) => when(typeof v === 'number' && v >= 1e14 ? Math.trunc(v / 1000) : v);
+/** A retained frame holds serialized child records in their original sequence. */
+export function museFrames(row: Record<string, any>): Record<string, any>[] {
+  if (!Array.isArray(row.children)) return [row];
+  return row.children.flatMap((c) => parsed(c?.record_json) ?? []);
+}
+
 export type NativeFile = BindCandidate & {
   cwd?: string;
   version?: string;
@@ -188,6 +195,29 @@ type Source = { file: string; id?: string; cwd?: string; meta?: string; started?
 function* sources(root: string, kind: NativeKind): Generator<Source> {
   if (kind === 'pi' || kind === 'omp' || kind === 'droid') {
     for (const dir of [root, ...directories(root)]) for (const file of files(dir, /\.jsonl$/)) yield { file };
+  } else if (kind === 'kiro') {
+    // V2 puts a transcript next to its manifest. V3 nests the pair one level
+    // below the workspace hash. Task directories are not independent sessions.
+    const legacy = join(root, 'cli');
+    for (const file of files(legacy, /^[\da-f-]{36}\.jsonl$/i)) {
+      const id = basename(file, '.jsonl');
+      yield { file, id, meta: join(legacy, id + '.json') };
+    }
+    for (const project of directories(root)) {
+      if (project === legacy || basename(project).startsWith('.')) continue;
+      for (const dir of directories(project)) {
+        const id = basename(dir);
+        if (/^sess_[\da-f-]{36}$/i.test(id)) yield { file: join(dir, 'messages.jsonl'), id, meta: join(dir, 'session.json') };
+      }
+    }
+  } else if (kind === 'muse') {
+    for (const year of directories(root).filter((p) => /^\d{4}$/.test(basename(p))))
+      for (const month of directories(year).filter((p) => /^\d{2}$/.test(basename(p))))
+        for (const day of directories(month).filter((p) => /^\d{2}$/.test(basename(p))))
+          for (const dir of directories(day)) {
+            const id = basename(dir);
+            if (validSession(id)) yield { file: join(dir, 'session.jsonl'), id };
+          }
   } else if (kind === 'copilot') {
     for (const dir of directories(root)) yield { file: join(dir, 'events.jsonl'), id: basename(dir) };
   } else if (kind === 'gemini' || kind === 'qwen-code') {
@@ -249,6 +279,12 @@ export function nativeRoots(kind: NativeKind, home: string, env: NodeJS.ProcessE
       return [join(home, '.qwen', 'tmp')];
     case 'cursor':
       return [join(home, '.cursor', 'projects')];
+    case 'kiro': {
+      const base = join(home, '.kiro');
+      return [...new Set([join(env.KIRO_HOME || base, 'sessions'), join(base, 'sessions')])];
+    }
+    case 'muse':
+      return [join(env.XDG_DATA_HOME || join(home, '.local', 'share'), 'muse', 'sessions')];
     case 'copilot':
       return [join(env.COPILOT_HOME || join(home, '.copilot'), 'session-state')];
     case 'grok': {
@@ -266,9 +302,41 @@ function describe(kind: NativeKind, source: Source, path: string, birth: number,
   const raw = head(path);
   const first = parsed(raw.split('\n', 1)[0]) ?? {};
   const meta = source.meta ? parsed(head(source.meta)) : undefined;
+  if (kind === 'kiro') {
+    const v3 = basename(path) === 'messages.jsonl';
+    if (!meta || meta.parentSessionId || meta.parent_session_id || (v3 ? meta.id : meta.session_id) !== source.id) return;
+    const start = when(meta.createdAt ?? meta.created_at);
+    if (start) birth = start;
+  }
+  if (kind === 'muse') {
+    // Ignore arbitrary nested sessionId fields on tool calls and linked child runs.
+    const records = raw.split('\n').flatMap((line) => {
+      const row = parsed(line);
+      return row ? museFrames(row) : [];
+    });
+    const header = records.find((r) => r.payload_type === 'runtime.session.metadata');
+    if (!header || (header.stream?.id && header.stream.id !== source.id)) return;
+    const info = header.payload?.record;
+    const cwd = info?.workspace_root;
+    const version = info?.build?.semver;
+    return {
+      path,
+      nativeId: source.id!,
+      birthSec: (museTime(header.recorded_at) || birth) / 1000,
+      mtimeSec: updated / 1000,
+      ...(typeof cwd === 'string' && isAbsolute(cwd) ? { cwd: resolve(cwd) } : {}),
+      ...(typeof version === 'string' ? { version: version.slice(0, 64) } : {}),
+    };
+  }
   const header = first.type === 'session' || first.type === 'session_start' || first.type === 'session.start';
   const sessionId =
-    first.sessionId ?? first.session_id ?? first.data?.sessionId ?? (header ? first.id : undefined) ?? /"sessionId"\s*:\s*"([\w-]{1,128})"/.exec(raw)?.[1];
+    kind === 'kiro'
+      ? source.id
+      : (first.sessionId ??
+        first.session_id ??
+        first.data?.sessionId ??
+        (header ? first.id : undefined) ??
+        /"sessionId"\s*:\s*"([\w-]{1,128})"/.exec(raw)?.[1]);
   const id = source.id ?? sessionId ?? (kind === 'droid' ? basename(path, '.jsonl') : undefined);
   if (
     !validSession(id) ||
@@ -340,6 +408,7 @@ export class NativeCatalog {
 
   private files(roots: string[], kind: NativeKind) {
     const rows: NativeFile[] = [];
+    const seen = new Set<string>();
     const recent: { path: string; source: Source; mtime: number; birth: number; size: number }[] = [];
     for (const base of roots) {
       const root = local(base);
@@ -349,7 +418,8 @@ export class NativeCatalog {
           const st = statSync(source.file, { throwIfNoEntry: false });
           if (!st?.isFile() || st.size === 0) continue;
           const path = local(source.file);
-          if (!path || !contained(root, path)) continue;
+          if (!path || !contained(root, path) || seen.has(path)) continue;
+          seen.add(path);
           recent.push({ source, path, mtime: st.mtimeMs, birth: st.birthtimeMs, size: st.size });
         } catch {
           /* rotated during enumeration */

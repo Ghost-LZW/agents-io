@@ -7,7 +7,7 @@ import { ensurePrivateDir, readPrivateFile, writePrivateFile, type ProbeResult }
 import type { ExecutorConfig, Instance } from './config.js';
 import { resolveCwd } from './open-args.js';
 import { Login } from './acp-account.js';
-import { catalogRow, installTool, parseRegistry, registryPlatform, registryUrl, SetupError, type RegistryAgent, type Tool } from './acp-tools.js';
+import { catalogRow, installTool, parseRegistry, registryPlatform, registryUrl, withRegistryRequest, SetupError, type RegistryAgent, type Tool } from './acp-tools.js';
 
 type Fields = Record<string, unknown>;
 interface Saved {
@@ -64,7 +64,7 @@ export class AcpRegistry {
   private catalog?: { at: number; agents: RegistryAgent[] };
   private fetching?: Promise<RegistryAgent[]>;
   constructor(private root: string, private instances: Map<string, Instance>,
-    private make: (name: string, entry: Fields) => Promise<Instance>, private env: NodeJS.ProcessEnv, private request: typeof fetch = fetch) {}
+    private make: (name: string, entry: Fields) => Promise<Instance>, private env: NodeJS.ProcessEnv, private request?: typeof fetch) {}
 
   private file(name: string) {
     if (!valid(name)) throw new SetupError('Invalid instance name.');
@@ -130,15 +130,15 @@ export class AcpRegistry {
       } catch { /* fetch a fresh copy */ }
     }
     if (!refresh && this.catalog && Date.now() - this.catalog.at < 60 * 60_000) return this.catalog.agents;
-    this.fetching ??= (async () => {
-      const r = await this.request(registryUrl, { signal: AbortSignal.timeout(30_000) });
+    this.fetching ??= withRegistryRequest(this.env, this.request, async f => {
+      const r = await f(registryUrl, { signal: AbortSignal.timeout(30_000) });
       if (!r.ok) throw new SetupError('ACP registry HTTP ' + r.status);
       const agents = parseRegistry(await r.json());
       this.catalog = { at: Date.now(), agents };
       ensurePrivateDir(this.root);
       writePrivateFile(join(this.root, 'registry.json'), JSON.stringify(this.catalog));
       return agents;
-    })().finally(() => { this.fetching = undefined; });
+    }).finally(() => { this.fetching = undefined; });
     try { return await this.fetching; } catch {
       if (this.catalog) return this.catalog.agents;
       throw new SetupError('Cannot reach the ACP registry on this machine.');

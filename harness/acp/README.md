@@ -106,6 +106,8 @@ responses and tool errors are decoded separately.
 `qwen-code` decodes its question form in a permission frame. These go to the human,
 including on a turn where tool approval is automatic.
 
+`muse` recognizes Muse Code’s `onRequest` and `promptUnmatched` modes. Its device sign-in prompt accompanies the browser link until sign-in finishes.
+
 `gemini`, `copilot`, `kimi`, `kiro`, `droid`, `goose`, `devin`, `cline`, `codebuddy`,
 `hermes`, `auggie`, `dsh`, `omp`, `pi` and `qoder-cn` provide identity and tool mappings.
 See `src/dialects.ts` for the recognized provider metadata, modes, command receipts and

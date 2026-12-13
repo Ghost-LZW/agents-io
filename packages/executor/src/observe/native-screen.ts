@@ -81,7 +81,27 @@ function framed(kind: NativeKind, lines: string[], muted: (i: number) => boolean
   return { kind: 'idle', box: placeholder && muted(start + 1) ? '' : text };
 }
 
+function muse(lines: string[]): PaneScreen {
+  const bottom = lines.slice(-18).join('\n');
+  if (/Do you trust this workspace\?/i.test(bottom) && /Trust and continue/.test(bottom) && /Esc quits\.?$/.test(bottom)) return { kind: 'dialog' };
+  const rule = lines.findLastIndex((row) => /^─{8,}$/.test(row));
+  if (rule < 2 || rule < lines.length - 4 || rule === lines.length - 1) return unknown;
+  const footer = lines.slice(rule + 1).join(' ');
+  if (!/ · .+ · \S/.test(footer)) return unknown;
+  const top = lines.slice(0, rule).findLastIndex((row) => /^── (?:Voice input|Voice unavailable)\b.*─{4,}$/.test(row) || /^─{8,}$/.test(row));
+  if (top < 0 || top + 1 >= rule || !/^❯(?: |$)/.test(lines[top + 1]!)) return unknown;
+  if (interrupt.test(footer + ' ' + lines.slice(Math.max(0, top - 2), top).join(' '))) return busy;
+  const box = lines
+    .slice(top + 1, rule)
+    .map((row, i) => row.replace(i ? /^ {1,2}/ : /^❯ ?/, ''))
+    .join('\n')
+    .trim();
+  // This hint also appears undecorated in NO_COLOR. Keep every other draft verbatim.
+  return { kind: 'idle', box: box === 'Type @ to search and insert workspace file paths' ? '' : box };
+}
+
 export function nativeScreen(kind: NativeKind, lines: string[], muted: (i: number) => boolean): PaneScreen {
+  if (kind === 'muse') return muse(lines);
   const bottom = lines.slice(-6).join(' ');
   if (choose.test(bottom)) return asks.test(lines.slice(-16).join(' ')) ? { kind: 'dialog' } : { kind: 'dialog', nav: true };
   if (kind === 'opencode' || kind === 'kilo') return openCode(lines, muted);

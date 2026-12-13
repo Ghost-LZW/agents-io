@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { parsed, validSession, when } from './native-history.js';
+import { museFrames, museTime, parsed, validSession, when } from './native-history.js';
 import type { NativeKind } from './native-kind.js';
 
 type Row = Record<string, any>;
@@ -57,8 +57,8 @@ export function nativeInput(v: Row) {
 const tokenFields: Record<string, string[]> = {
   input_tokens: ['input', 'inputTokens', 'prompt_tokens', 'input_tokens', 'promptTokenCount'],
   output_tokens: ['output', 'outputTokens', 'completion_tokens', 'output_tokens', 'candidatesTokenCount'],
-  cache_read_input_tokens: ['cacheRead', 'cached', 'cache_read_input_tokens', 'cachedContentTokenCount'],
-  reasoning_tokens: ['reasoning', 'thoughts', 'thoughtsTokenCount'],
+  cache_read_input_tokens: ['cacheRead', 'cached', 'cached_tokens', 'cache_read_input_tokens', 'cachedContentTokenCount'],
+  reasoning_tokens: ['reasoning', 'reasoning_tokens', 'thoughts', 'thoughtsTokenCount'],
 };
 function usage(v: Row) {
   const counts: Record<string, number> = {};
@@ -234,7 +234,101 @@ export function toolOf(row: Row, key: string, ts: number, result = false): Nativ
   };
 }
 
+// Kiro V3 records private reasoning and compaction summaries as assistant entries
+// alongside visible replies. Only Say belongs to the conversation.
+function kiroRecords(v: Row, key: string, ts: number): NativeRecord[] {
+  const p = objectOf(v.payload);
+  if (p.type === 'user' || (p.type === 'assistant' && p.operationType === 'Say')) {
+    const text = visible(p.content);
+    if (!text.trim()) return [];
+    if (p.type === 'user') return [{ key, k: 'user', ts, text }];
+    return [
+      { key, k: 'text', ts, text },
+      { key: key + ':finish', k: 'finish', ts, status: 'completed' },
+    ];
+  }
+  // V2 writes content as {kind, data} blocks with timestamps in seconds.
+  const role = v.kind;
+  if (!['Prompt', 'AssistantMessage', 'ToolResults'].includes(role)) return [];
+  const stamp = v.data?.meta?.timestamp;
+  ts = when(typeof stamp === 'number' && stamp < 1e11 ? Math.trunc(stamp * 1000) : stamp) || ts;
+  const blocks = listOf(v.data?.content);
+  const plain = (parts: Row[]) =>
+    parts
+      .filter((b) => b.kind === 'text')
+      .map((b) => stringOf(b.data))
+      .filter(Boolean)
+      .join('\n');
+  const rows: NativeRecord[] = [];
+  const text = plain(blocks);
+  if (text.trim() && role !== 'ToolResults') rows.push({ key, k: role === 'Prompt' ? 'user' : 'text', ts, text });
+  for (const [i, part] of blocks.entries()) {
+    const result = part.kind === 'toolResult';
+    if (result ? role !== 'ToolResults' : role !== 'AssistantMessage' || part.kind !== 'toolUse') continue;
+    const data = objectOf(part.data);
+    const callId = data.toolUseId ?? data.tool_use_id ?? data.id;
+    if (!validSession(callId)) continue;
+    const status = result && data.status === 'error' ? 'failed' : result ? 'completed' : 'running';
+    rows.push(
+      toolOf(
+        { callId, status, name: data.name, input: data.input, ...(result ? { output: plain(listOf(data.content)) } : {}) },
+        key + ':call:' + i,
+        ts,
+        result,
+      ),
+    );
+  }
+  if (role === 'AssistantMessage' && text.trim() && !blocks.some((b) => b.kind === 'toolUse')) {
+    rows.push({ key: key + ':finish', k: 'finish', ts, status: 'completed' });
+  }
+  return rows;
+}
+
 export class RecordDecoder {
+  private museIntent?: { id: string; text: string; ts: number };
+
+  private muse(v: Row, fallback: string, defaultTs: number): NativeRecord[] {
+    const ts = museTime(v.recorded_at) || defaultTs;
+    const key = stringOf(v.id) || fallback;
+    const p = objectOf(v.payload);
+    if (v.payload_type === 'runtime.user_intent.accepted') {
+      if ((p.semantic_kind?.kind && p.semantic_kind.kind !== 'chat') || (p.surface && p.surface !== 'main')) return [];
+      const textOf = (blocks: unknown) => visible(listOf(blocks).filter((b) => !b.kind || b.kind === 'text'));
+      const text =
+        textOf(p.refill_blocks) ||
+        listOf(p.model_messages)
+          .filter((m) => !m.role || m.role === 'user')
+          .map((m) => textOf(m.content))
+          .find(Boolean);
+      if (!text?.trim()) return [];
+      this.museIntent = { id: stringOf(p.intent_id), text, ts };
+      return [{ key, ts, k: 'user', text }];
+    }
+    if (v.payload_type !== 'runtime.session' || (p.kind && p.kind !== 'run') || p.task_id) return [];
+    const e = objectOf(p.event);
+    if (e.kind === 'started') {
+      // An intent and the run it starts represent one user message. Repeated
+      // identical intents are distinct. Earlier journals did not always have ids.
+      const prev = this.museIntent;
+      this.museIntent = undefined;
+      const text = stringOf(e.prompt);
+      const paired = prev && (prev.id && p.run_id ? prev.id === p.run_id : prev.text === text && Math.abs(ts - prev.ts) < 60_000);
+      return !paired && text.trim() ? [{ key, ts, k: 'user', text }] : [];
+    }
+    if (e.kind === 'assistant_message_committed' && stringOf(e.text).trim()) return [{ key, ts, k: 'text', text: e.text }];
+    if (e.kind === 'model_completed') {
+      const model = stringOf(e.model);
+      const counts = usage(objectOf(e.usage));
+      return [{ key, ts, k: 'usage', ...(counts ? { usage: counts } : {}), ...(model && model.length < 200 ? { model } : {}) }];
+    }
+    if (e.kind === 'terminal') {
+      const status = statusOf(e.terminal);
+      this.museIntent = undefined;
+      if (status !== 'running') return [{ key, ts, k: 'finish', status, ...(status === 'failed' ? { text: errorOf(e.reason) } : {}) }];
+    }
+    return [];
+  }
+
   private kimi: string[] = [];
   private kimiKey?: string;
 
@@ -248,6 +342,9 @@ export class RecordDecoder {
     const ts = when(v.timestamp ?? v.time?.created ?? v.createdAt ?? v.created_at ?? v.ts) || defaultTs;
     const rows: NativeRecord[] = [];
     const add = (k: NativeRecord['k'], fields: Partial<NativeRecord>, part = '') => rows.push({ k, ts, key: key + ':' + k + part, ...fields });
+
+    if (kind === 'muse') return museFrames(v).flatMap((r, i) => this.muse(r, fallback + ':' + i, defaultTs));
+    if (kind === 'kiro') return kiroRecords(v, key, ts);
 
     if (kind === 'gemini' && type === 'info' && /^Request cancel(?:l)?ed\.?$/i.test(stringOf(v.content).trim())) {
       add('finish', { status: 'interrupted' });

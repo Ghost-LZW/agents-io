@@ -2,7 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import type { AcpAuthHooks } from '@agents-io/harness-acp';
 import { SetupError } from './acp-tools.js';
 
-type Interaction = { type: 'browser'; url: string } | { type: 'terminal'; output: string; keys: true };
+type Interaction = { type: 'browser'; url: string; message?: string; opened?: true } | { type: 'terminal'; output: string; keys: true };
 const terminalKeys: Record<string, string> = {
   up: '\x1b[A', down: '\x1b[B', right: '\x1b[C', left: '\x1b[D', tab: '\t',
   enter: '\r', escape: '\x1b', space: ' ', backspace: '\x7f',
@@ -18,14 +18,16 @@ export class Login implements AcpAuthHooks {
   cancelled = false;
   constructor(private program: string, private args: string[], private cwd: string, private env: NodeJS.ProcessEnv) {}
 
-  url(url: string, signal: AbortSignal): Promise<boolean> {
+  url(url: string, signal: AbortSignal, message?: string): Promise<boolean> {
     if (signal.aborted || this.cancelled) return Promise.resolve(false);
     this.finish?.(false);
-    this.interaction = { type: 'browser', url };
+    this.interaction = { type: 'browser', url, ...(message ? { message } : {}) };
     return new Promise(resolve => {
       const abort = () => this.finish?.(false);
       this.finish = yes => {
-        this.interaction = undefined;
+        // The user may need the code again after switching to the browser. Keep
+        // the challenge in this live operation until authentication settles.
+        this.interaction = yes && message ? { type: 'browser', url, message, opened: true } : undefined;
         this.finish = undefined;
         signal.removeEventListener('abort', abort);
         resolve(yes);

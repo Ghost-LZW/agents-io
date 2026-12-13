@@ -445,12 +445,14 @@ harness 也可以是另一个进程里、任何语言写的程序：守护进程
 
 - `installed` 返回该机实例和正在处理的操作。`catalog` 查询 [ACP Registry](https://agentclientprotocol.com/get-started/registry)，
   兼容性按执行机的系统和架构计算。`install` 接受目录的 `id` 和可选的实例 `name`。二进制包有校验值时先验证 SHA-256。
+  目录和二进制下载读取执行器的 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 和 `NO_PROXY`（含小写形式），不改变其他连接的网络设置。
   npm 和 uv 包安装到独立目录。`local` 接受 `name`、`command`、`args` 和可选的 `displayName`，参数逐项原样传递。
 - `probe` 会启动独立进程并创建空会话，读取模型、模式、推理强度和登录方式，不发送提示。
   `login` 接受 `methodId`。`environment` 接受 `env`，字符串表示设置，空值 null 表示移除。
   执行机把配置保存在执行器状态目录下的 `acp/installed`，权限 0600。列表只返回变量名。
 - 操作返回 `pending` 时用 `status {operation}` 读取进度。发起端用 `reply` 回应浏览器登录或终端提示，用 `cancel` 中止登录。
   同一个执行器连接的其他 host 不能接手登录。登录交互只留在发起 host 的操作内存里。
+  浏览器登录的 `message` 可能含设备码。打开链接后返回 `opened: true`，提示保留到本次操作结束。
 - `sessions {name, cwd, cursor?}` 列出支持历史查询的工具在该目录中的原生会话。用 `import {name, operation, nativeId}`
   选择返回页中的一项。支持 `acp.history` 的执行器在导入时就加载原生会话，最多保留最近 60 轮、2 MiB 的回放。
   普通重连不再复制回放。旧执行器保留收到第一次输入时才恢复原生会话的方式。
@@ -1996,13 +1998,15 @@ A scoped client key operates under strict default-deny. A key issued with no sco
 
 An observed entry is live when the process is present. An unbound entry can show its terminal and working directory before a conversation exists. Adoption requires the conversation identity and transcript. Installing an ACP server, logging in, running a CLI and adopting a session are separate operations.
 
-The executor recognizes interactive OpenCode, Gemini CLI, Qwen Code, Grok, Cursor Agent, Kimi, Copilot, Pi, OMP, Droid, Hermes, Kiro, Kilo, Goose, Cline, CodeBuddy, Qoder, Auggie, Devin and Amp. Each has its own `observe-<kind>` executor instance. Explicit `observe.harnesses` still selects the providers. Print jobs, service processes, ACP adapters and an unqualified `agent` executable do not count as interactive clients.
+The executor recognizes interactive OpenCode, Gemini CLI, Qwen Code, Grok, Cursor Agent, Kimi, Copilot, Pi, OMP, Droid, Hermes, Kiro, Muse Code, Kilo, Goose, Cline, CodeBuddy, Qoder, Auggie, Devin and Amp. Each has its own `observe-<kind>` executor instance. Explicit `observe.harnesses` still selects the providers. Print jobs, service processes, ACP adapters and an unqualified `agent` executable do not count as interactive clients.
 
-Native histories include OpenCode SQLite v1 and v2, Gemini and Qwen chat files, Grok summaries and agent-host transcripts, Cursor project transcripts, Kimi wire logs, Copilot session events, Pi and OMP session logs and Droid session logs. The reader uses the executor's configured home. It matches a session id or an unambiguous conversation in the same working directory. Each SQLite conversation has an independent claim and checkpoint. History scanning is bounded to recent files and records. A missing transcript or unknown format leaves a process visible without inventing a chat. A pane requires a recognized composer for input. Unknown dialogs stay in the terminal.
+Native histories include OpenCode SQLite v1 and v2, Gemini and Qwen chat files, Grok summaries and agent-host transcripts, Cursor project transcripts, Kimi wire logs, Copilot session events, Pi and OMP session logs, Droid sessions, Kiro V2 and V3 and Muse Code. The reader uses the executor's configured home. It matches a session id or an unambiguous conversation in the same working directory. Each SQLite conversation has an independent claim and checkpoint. History scanning is bounded to recent files and records. A missing transcript or unknown format leaves a process visible without inventing a chat. A pane requires a recognized composer for input. Unknown dialogs stay in the terminal.
 
 Native history providers share the item ids of the live parser with `session.item.full`, `session.item.diff` and `session.diff.file`. The executor resolves them only in the session's own transcript or its directly linked OpenCode or Gemini children. A late receipt can be read by the original command or subagent id. It carries no output across turns. The on-demand reader reconstructs the command, prompt and visible result from typed fields. An edit needs a recorded success and a recorded patch, before/after strings or written content. File scope and redaction follow the existing diff rules. It never guesses the previous contents from today's working tree.
 
 The reader examines the most recent 512 MiB of JSONL, individual records or JSON documents up to 64 MiB, or up to 2048 OpenCode messages within a 64 MiB window, with a separate budget for directly linked children. Paging follows the same item limits as other harnesses. An expired, pruned or unmatched source has no detail. `aio exec observe --follow` uses the same live parser and cursor rules.
+
+Kiro pairs V2 transcripts with adjacent manifests and V3 messages with the matching session directory, excluding child manifests, reasoning and summaries. `--resume-id` binds a Kiro conversation explicitly. Muse Code matches `muse resume` and reads the dated journal under the XDG data directory. It pairs a user intent with its run, uses committed replies and terminal events, and recognizes the idle composer. ACP mode negotiation and interactive terminal input have separate capabilities.
 
 OpenCode v2 supports native subagent conversations, background command and agent outcomes, shell approval, single and multiple choice, grouped questions and custom answers in recognized herdr panes. The executor follows task ids through the job table and the later notification, even when another model turn starts in between. Stop checks the current turn and the visible confirmation before a second Escape. A prompt rolled back by the terminal is interrupted and may remain as an editable draft.
 

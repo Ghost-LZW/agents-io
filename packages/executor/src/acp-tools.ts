@@ -11,6 +11,23 @@ import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 
 const run = promisify(execFile);
+
+/** Use the executor's network settings for catalog and package bytes. A local dispatcher
+ * keeps the proxy out of the daemon's own links and unrelated harness requests. */
+export async function withRegistryRequest<T>(env: NodeJS.ProcessEnv, request: typeof fetch | undefined, use: (f: typeof fetch) => Promise<T>): Promise<T> {
+  if (request) return use(request);
+  const all = env.all_proxy || env.ALL_PROXY || '';
+  const httpProxy = env.http_proxy || env.HTTP_PROXY || all;
+  const httpsProxy = env.https_proxy || env.HTTPS_PROXY || httpProxy;
+  if (!httpProxy && !httpsProxy) return use(fetch);
+  const { EnvHttpProxyAgent } = await import('undici');
+  const dispatcher = new EnvHttpProxyAgent({ httpProxy, httpsProxy, noProxy: env.no_proxy ?? env.NO_PROXY ?? '' });
+  try {
+    return await use((input, init) => fetch(input, { ...init, dispatcher } as RequestInit));
+  } finally {
+    await dispatcher.destroy().catch(() => {});
+  }
+}
 export const registryUrl = 'https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json';
 export const registryPlatform = (os: string = process.platform, arch: string = process.arch) =>
   (os === 'win32' ? 'windows' : os) + '-' + (arch === 'arm64' ? 'aarch64' : arch === 'x64' ? 'x86_64' : arch);
@@ -139,7 +156,7 @@ async function stagePackage(kind: 'npx' | 'uvx', spec: Package, stage: string, e
   return path;
 }
 
-export async function installTool(root: string, agent: RegistryAgent, env: NodeJS.ProcessEnv, request: typeof fetch = fetch): Promise<Tool> {
+export async function installTool(root: string, agent: RegistryAgent, env: NodeJS.ProcessEnv, request?: typeof fetch): Promise<Tool> {
   const s = source(agent);
   if (!s) throw new SetupError('No package for ' + registryPlatform() + '.');
   const parent = local(root, agent.id);
@@ -153,7 +170,7 @@ export async function installTool(root: string, agent: RegistryAgent, env: NodeJ
   const signal = AbortSignal.timeout(10 * 60_000);
   try {
     const pi = s.kind === 'npx' && agent.id === 'pi-acp' && /^pi-acp@/.test(s.spec.package) && !s.spec.env?.PI_ACP_PI_COMMAND && await needsPi(env);
-    const command = s.kind === 'binary' ? await stageBinary(s.spec, stage, request, signal)
+    const command = s.kind === 'binary' ? await withRegistryRequest(env, request, f => stageBinary(s.spec, stage, f, signal))
       : await stagePackage(s.kind, s.spec, stage, env, signal, pi);
     const toolEnv = { ...s.spec.env };
     if (pi) {

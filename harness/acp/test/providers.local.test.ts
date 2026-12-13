@@ -122,9 +122,11 @@ describe('provider wire dialects', () => {
   });
 
   it('uses native model IDs and command metadata, never model names as provider identity', () => {
-    for (const name of ['gemini-cli','grok-build','opencode','cursor-agent','kimi-cli','kiro-cli','qwen-code','github-copilot','droid','goose','hermes','omp','cline','devin','dsh','codebuddy','auggie','qoder-cn','pi']) {
+    for (const name of ['gemini-cli','grok-build','opencode','cursor-agent','kimi-cli','kiro-cli','muse','muse-code','qwen-code','github-copilot','droid','goose','hermes','omp','cline','devin','dsh','codebuddy','auggie','qoder-cn','pi']) {
       expect(flavorFor({ name }).name).not.toBe('generic');
     }
+    const muse = flavorFor({ name: 'muse' });
+    expect(muse.restrictedMode?.(['allowAll', 'promptUnmatched', 'onRequest', 'denyUnmatched'].map(id => ({ id })))).toBe('onRequest');
     expect(flavorFor({ name: 'example-gemini-model' }).name).toBe('generic');
     expect(acpChoices({ models: { availableModels: [{ modelId: 'x', name: 'X' }] } })[0]?.options[0]?.value).toBe('x');
     const call = { toolCallId: 'cmd', meta: { 'x.ai/tool': { name: 'Bash' } } };

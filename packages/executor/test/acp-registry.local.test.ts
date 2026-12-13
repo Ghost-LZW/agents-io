@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { describe, expect, it } from 'vitest';
 import { execCid } from '@agents-io/protocol';
 import { loadConfig } from '../src/config.js';
-import { catalogRow, installTool, parseRegistry, registryPlatform } from '../src/acp-tools.js';
+import { catalogRow, installTool, parseRegistry, registryPlatform, withRegistryRequest } from '../src/acp-tools.js';
 import { FakeHost, bid, input, quietLog, setup, startExecutor, tmp } from './helpers.js';
 
 const source = [
@@ -49,14 +50,16 @@ describe('ACP registry on an executor', () => {
       let r = await ask(action, params);
       for (let i = 0; i < 200 && r.pending; i++) {
         await delay(15);
-        if (r.interaction) {
-          if (r.interaction.type === 'browser') expect(r.interaction.url).toBe('https://example.invalid/sign-in');
+        if (r.interaction && !r.interaction.opened) {
+          if (r.interaction.type === 'browser') expect(r.interaction).toMatchObject({ url: 'https://example.invalid/sign-in', message: 'Visit' });
           else if (!r.interaction.output.includes('Enter code')) { r = await ask('status', { operation: r.operation }); continue; }
-          await ask('reply', { operation: r.operation, text: 'synthetic-reply' });
+          const reply = await ask('reply', { operation: r.operation, text: 'synthetic-reply' });
+          if (r.interaction.type === 'browser') expect(reply.interaction).toMatchObject({ message: 'Visit', opened: true });
         }
         r = await ask('status', { operation: r.operation });
       }
       expect(r.pending).toBe(false);
+      expect(r.interaction).toBeUndefined();
       expect(r.error).toBeUndefined();
       return r;
     }
@@ -132,6 +135,35 @@ describe('ACP registry on an executor', () => {
       rmSync(s.base, { recursive: true, force: true });
     }
   }, 25_000);
+
+  it('uses only the executor proxy for registry downloads and honors NO_PROXY without changing global fetch', async () => {
+    const root = tmp();
+    const globalFetch = globalThis.fetch;
+    const tunnels: string[] = [];
+    const server = createServer((_, res) => res.end('catalog'));
+    server.on('connect', (req, socket) => {
+      tunnels.push(req.url!);
+      socket.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('no local proxy');
+      const url = 'http://127.0.0.1:' + address.port;
+      const env = { ALL_PROXY: url, NO_PROXY: '127.0.0.1' };
+      const spec = { archive: 'https://package.invalid/agent', cmd: './agent', args: ['acp'] };
+      const [agent] = parseRegistry({ agents: [{ id: 'test', name: 'Test', version: '2', distribution: { binary: { [registryPlatform()]: spec } } }] });
+      await expect(installTool(root, agent!, env)).rejects.toThrow();
+      expect(tunnels).toEqual(['package.invalid:443']);
+      expect(await withRegistryRequest(env, undefined, async f => (await f(url)).text())).toBe('catalog');
+      expect(tunnels).toHaveLength(1);
+      expect(globalThis.fetch).toBe(globalFetch);
+    } finally {
+      server.closeAllConnections();
+      server.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 
   it('selects this platform, checks the archive before activation, and rejects escaping paths', async () => {
     const root = tmp();
