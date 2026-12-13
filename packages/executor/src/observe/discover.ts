@@ -7,6 +7,8 @@ import { authoritativeConversationId, canonicalHarnessKind, type ExecObservedChi
 import { appThreads, recordedAppServer, type AppTarget } from '../codex-app.js';
 import { base32 } from '../ids.js';
 import { transcriptKinds, transcriptLocator, type TranscriptLocator } from '../transcripts.js';
+import { NativeCatalog, validSession } from './native-history.js';
+import { terminalKind, nativeKind, nativeHint, type NativeKind } from './native-kind.js';
 import { Binder, WINDOW_SEC, type BindCandidate, type BindChoice, type BindFiles, type BindProc, type Binding, type LaunchedPane, type ObservedKind } from './bind.js';
 import { HerdrClient, type HerdrExec, type HerdrMatch } from './herdr.js';
 import { hookReporter, pruneHookRecords, readHookRecords, type HookRecord } from './hook-records.js';
@@ -210,7 +212,7 @@ function scriptOf(argv: string[]): string | undefined {
   return undefined;
 }
 
-/** `'claude-code'`, `'codex'`, or `'agy'` when the process is a terminal harness (never `codex app-server` or `agy acp`). */
+/** The interactive agent UI, excluding auxiliary servers and non-interactive runners. */
 export function harnessOf(command: string): ObservedKind | undefined {
   const argv = command.split(/\s+/);
   const prog = programOf(command);
@@ -225,8 +227,9 @@ export function harnessOf(command: string): ObservedKind | undefined {
       const idx = argv.indexOf(s);
       return AGY_NON_INTERACTIVE.has(argv[idx + 1] ?? '') ? undefined : 'agy';
     }
+    return s ? terminalKind(s, argv.slice(argv.indexOf(s) + 1)) : undefined;
   }
-  return undefined;
+  return terminalKind(argv[0] ?? '', argv.slice(1));
 }
 
 /** A `codex app-server` process: the server a Codex TUI of 0.174+ talks to (`--managed-daemon`), which holds the rollouts. */
@@ -368,6 +371,7 @@ const BAD_VALUE = /^-|[/*?[]/;
 
 /** The session id argv names (`--resume X`, `-r X`, `--session-id X`, `=X` forms; `agy --conversation X`; or Codex `resume [flags] <id>` subcommand). */
 export function argvSessionId(command: string, kind: ObservedKind = 'claude-code'): string | undefined {
+  if (nativeKind(kind)) return nativeHint(command, kind);
   const argv = command.split(/\s+/);
   if (kind === 'agy') {
     let start = 1;
@@ -554,7 +558,7 @@ export interface ObservedEntry {
   /** Stable while the process lives: `d_` + base32 of a hash of its owner key. */
   ref: string;
   /** The observe instance that adopts it (`open.harness`). */
-  harness: 'observe-claude' | 'observe-codex' | 'observe-agy';
+  harness: 'observe-claude' | 'observe-codex' | 'observe-agy' | `observe-${NativeKind}`;
   kind: ObservedKind;
   /** Canonical harness kind (`claude-code`, `codex`, `agy`). */
   harnessKind?: string;
@@ -633,6 +637,7 @@ export interface ObservedLocal {
   path?: string;
   cwd?: string;
   /** Its herdr pane, when herdr answered and one matched (its status only when herdr detected the agent there). */
+  nativeSteer?: true;
   herdr?: HerdrMatch;
 }
 
@@ -670,6 +675,8 @@ export interface DiscoverOptions {
   procStartTicks?: (pid: number) => string | undefined;
   uid?: number;
   home?: string;
+  nativeEnv?: NodeJS.ProcessEnv;
+  kinds?: readonly ObservedKind[];
   /** Sessions whose cwd is outside these are not listed (the executor's `cwdRoots`). Default `/`. */
   cwdRoots?: readonly string[];
   /** `claude-code:<nativeId>` of sessions agents-io runs itself (its own driven bindings). */
@@ -766,8 +773,11 @@ export class Discovery {
     return this.holders.get(`${kind}:${nativeId}`) ?? [];
   }
 
+  private readonly native: NativeCatalog;
+
   constructor(private readonly o: DiscoverOptions = {}) {
     this.home = o.home ?? homedir();
+    this.native = new NativeCatalog(o.nativeEnv?.HOME || this.home, o.nativeEnv ?? (o.home ? {} : process.env));
     this.dirs = [...(o.claudeConfigDirs ?? defaultClaudeConfigDirs(process.env, this.home))];
     if (o.codexHomes) this.resolvedCodexDirs = [...o.codexHomes];
     if (o.agyHomes) this.resolvedAgyDirs = [...o.agyHomes];
@@ -827,6 +837,11 @@ export class Discovery {
    * while the executor was down: its rest is drained, §3.4). Subagent transcripts are never returned.
    */
   findTranscript(nativeId: string, kind?: ObservedKind): string | undefined {
+    if (kind && nativeKind(kind)) {
+      const found = this.native.find(kind, nativeId);
+      if (found && (!found.cwd || this.inRoots(found.cwd, realOrSelf(found.cwd)))) return found.path;
+      return;
+    }
     if (!SESSION_ID.test(nativeId)) return undefined;
     this.locate ??= transcriptLocator({ claudeConfigDirs: this.dirs, codexHomes: this.getCodexDirs(), agyHomes: this.getAgyDirs() }, {});
     for (const k of kind ? [kind] : transcriptKinds()) {
@@ -960,7 +975,11 @@ export class Discovery {
     const branchBFallbacks = new Set<BindProc>();
     const meta = new Map<string, { row: PsRow; where: Where; reg?: ClaudeRegistry; dir?: string; openPath?: string; herdr?: HerdrMatch; herdrSilent?: boolean; herdrStale?: true }>();
     // The terminal agents, and for those in a herdr pane, herdr's word on which pane (§3.2 step 2a).
-    const agents = rows.filter((row) => row.tty !== null && harnessOf(row.command) !== undefined).map((row) => ({ row, anc: ancestry(row, byPid) }));
+    const agents = rows.filter((row) => {
+      if (row.tty === null) return false;
+      const kind = harnessOf(row.command);
+      return !!kind && (!nativeKind(kind) || !this.o.kinds || this.o.kinds.includes(kind));
+    }).map((row) => ({ row, anc: ancestry(row, byPid) }));
     const inHerdr = agents.filter((a) => !a.anc.parentSame && !a.anc.agentsIo && a.anc.where.mux === 'herdr').map((a) => a.row.pid);
     const herdrAnswer = inHerdr.length && this.herdr ? await this.herdr.scan(inHerdr, (pid) => chainOf(pid, byPid)) : undefined;
     // A copy: the panes kept from herdr's last word below are this scan's, never written into herdr's answer.
@@ -1093,7 +1112,7 @@ export class Discovery {
     // The working directory of a process its hook names a session for, where nothing else says it (no pane, no registry):
     // the cwdRoots boundary holds for it as for every other.
     const hookCwdPids = agents
-      .filter(({ row, anc }) => !anc.parentSame && !anc.agentsIo && harnessOf(row.command) !== 'codex' && hooks.byOwner.has(`pid:${row.pid}:${row.startSec}`) && !herdr?.byPid.get(row.pid)?.cwd)
+      .filter(({ row, anc }) => !anc.parentSame && !anc.agentsIo && harnessOf(row.command) !== 'codex' && (nativeKind(harnessOf(row.command)) || hooks.byOwner.has(`pid:${row.pid}:${row.startSec}`)) && !herdr?.byPid.get(row.pid)?.cwd)
       .map(({ row }) => row.pid);
     const hookCwd = hookCwdPids.length ? (await this.readCodexOpenFilesBatchWithStatus(hookCwdPids)).map : new Map<number, OpenProcessFiles>();
     const applyHookCwd = (p: BindProc, pid: number) => {
@@ -1149,7 +1168,21 @@ export class Discovery {
         ownHooks.find((r) => r.harness === k && (k !== 'agy' || !this.detectAgySubagent({ kind: 'id', value: r.session }, now)))?.session;
       const prevBound = this.binder.bound.get(owner);
       let openPath: string | undefined;
-      if (kind === 'claude-code') {
+      if (nativeKind(kind)) {
+        if (pane?.cwd) {
+          p.cwd = pane.cwd;
+          try { p.cwdReal = realpathSync(p.cwd); } catch {}
+        }
+        applyHookCwd(p, row.pid);
+        if (herdrId || hint) {
+          p.explicitId = herdrId ?? hint;
+          if (!p.cwd) {
+            const file = this.native.find(kind, p.explicitId!);
+            if (file?.cwd) { p.cwd = file.cwd; p.cwdReal = realOrSelf(file.cwd); }
+          }
+        }
+        p.note = 'Terminal running. Waiting for a matching ' + kind + ' transcript.';
+      } else if (kind === 'claude-code') {
         const regSub = reg?.sessionId ? this.detectClaudeSubagent(reg.sessionId, undefined, undefined, found?.dir) : undefined;
         const paneSub = !regSub && pane?.session ? this.detectClaudeSubagent(undefined, pane.session, undefined, found?.dir) : undefined;
         const hintSub = !regSub && !paneSub && hint ? this.detectClaudeSubagent(undefined, undefined, hint, found?.dir) : undefined;
@@ -1598,7 +1631,13 @@ export class Discovery {
       const status = m.reg?.status;
       const registryState: ObservedEntry['state'] = status === 'busy' || status === 'shell' ? 'running' : status === 'idle' ? 'idle' : 'unknown';
       // herdr's state first (§3.1); a pane herdr has not detected an agent in has none.
-      const state = (m.herdr?.detected ? herdrState(m.herdr.status) : undefined) ?? registryState;
+      const native = b.bound && nativeKind(p.kind) ? this.native.find(p.kind, b.nativeId, p) : undefined;
+      const paneState = m.herdr?.detected ? herdrState(m.herdr.status) : undefined;
+      const state = paneState && paneState !== 'unknown' ? paneState : native?.state ?? registryState;
+      for (const child of native?.children ?? []) {
+        detectedChildren.push({ kind: p.kind, child: { ...child, parent: native!.nativeId, kind: 'subagent',
+          state: child.state === 'exited' ? 'completed' : child.state } });
+      }
       const silent = m.herdrSilent ? (herdr?.answered && !herdr.incomplete ? 'herdr does not show its pane' : 'herdr did not answer') : undefined;
       // A Codex pane herdr reports no session id for, while a Codex home lacks herdr's hook: say how to get one (its own id ends the guess).
       const hook = !b.bound && p.kind === 'codex' && m.herdr && !m.herdr.session && !m.herdrStale ? this.codexHookHint(now) : undefined;
@@ -1607,7 +1646,7 @@ export class Discovery {
       const conversationId = b.bound ? authoritativeConversationId(b.nativeId) : undefined;
       const entry: ObservedEntry = {
         ref: refOf(p.owner),
-        harness: p.kind === 'codex' ? 'observe-codex' : p.kind === 'agy' ? 'observe-agy' : 'observe-claude',
+        harness: p.kind === 'claude-code' ? 'observe-claude' : `observe-${p.kind}`,
         kind: p.kind,
         harnessKind,
         ...(b.nativeId !== undefined ? { nativeId: b.nativeId } : {}),
@@ -1621,12 +1660,13 @@ export class Discovery {
         input: this.o.input === 'pane' && m.herdr ? 'pane' : 'none',
         ...(note ? { note } : {}),
         ...(m.herdrStale ? { herdrStale: true as const } : {}),
+        ...(native?.version ? { version: native.version } : {}),
         ...(m.reg?.version ? { version: m.reg.version.slice(0, 64) } : {}),
         ...(m.reg?.entrypoint ? { client: m.reg.entrypoint.slice(0, 64) } : {}),
         ...(!b.bound && b.candidates?.length ? { candidates: b.candidates.map((c) => ({ ...c })) } : {}),
       };
       const origin = m.dir && entry.bound && m.reg?.sessionId === entry.nativeId ? claudeOrigin(m.dir, m.row.command) : undefined;
-      list.push({ entry, pid: m.row.pid, startSec: p.startSec, owner: p.owner, ...(origin ? { claudeOrigin: origin } : {}), ...(p.blocked !== undefined ? { blocked: true } : {}), ...(p.evidenceUnavailable === true ? { evidenceUnavailable: true } : {}), ...(b.bound && b.path ? { path: b.path } : {}), ...(p.cwd ? { cwd: p.cwd } : {}), ...(m.herdr ? { herdr: m.herdr } : {}) });
+      list.push({ entry, ...(native?.steer ? { nativeSteer: true as const } : {}), pid: m.row.pid, startSec: p.startSec, owner: p.owner, ...(origin ? { claudeOrigin: origin } : {}), ...(p.blocked !== undefined ? { blocked: true } : {}), ...(p.evidenceUnavailable === true ? { evidenceUnavailable: true } : {}), ...(b.bound && b.path ? { path: b.path } : {}), ...(p.cwd ? { cwd: p.cwd } : {}), ...(m.herdr ? { herdr: m.herdr } : {}) });
     }
     // A recorded server must match this listener in the same process snapshot (addDesktop).
     // Avoid probing Codex home directories and sockets on every scan of a terminal-only machine.
@@ -1852,6 +1892,7 @@ export class Discovery {
 
   /** herdr's `agent_session`: an id, or a transcript path under one of the config dirs (its file name is the id). Rejects subagents. */
   private herdrSessionId(s: { kind: 'id' | 'path'; value: string; agent?: string }, kind: ObservedKind = 'claude-code'): string | undefined {
+    if (nativeKind(kind)) return s.kind === 'id' && (!s.agent || s.agent === kind || terminalKind(s.agent, []) === kind) && validSession(s.value) ? s.value : undefined;
     if (kind === 'agy' && s.agent && s.agent !== 'agy') return undefined;
     if (kind === 'codex' && s.agent && s.agent !== 'codex') return undefined;
     if (s.kind === 'id') {
@@ -2329,6 +2370,11 @@ export class Discovery {
     };
     return {
       find: (p, id) => {
+        if (nativeKind(p.kind)) {
+          const file = this.native.find(p.kind, id, p);
+          if (file && (file.cwd || p.cwd) && (!file.cwd || this.inRoots(file.cwd, realOrSelf(file.cwd)))) return file.path;
+          return;
+        }
         if (!SESSION_ID.test(id)) return undefined;
         if (p.kind === 'codex') {
           const held = meta.get(p.owner)?.openPath;
@@ -2355,9 +2401,10 @@ export class Discovery {
         }
         return undefined;
       },
-      exists: (path) => existsSync(path),
+      exists: (path) => this.native.exists(path) ?? existsSync(path),
       candidates: (p) => {
         const out: BindCandidate[] = [];
+        if (nativeKind(p.kind)) return this.native.candidates(p.kind, p).filter(f => !f.cwd || this.inRoots(f.cwd, realOrSelf(f.cwd)));
         if (p.kind === 'agy') return out;
         if (p.kind === 'codex') {
           const cwds = new Set([p.cwd, p.cwdReal].filter((c): c is string => !!c));

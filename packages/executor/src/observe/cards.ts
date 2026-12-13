@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { questionAnswer, questionCard } from '@agents-io/harness-codex';
+import { answerOpenCode, openCodeMenu, type OpenCodeForm } from './opencode-forms.js';
 import { answerInEditor, confirmsNote, hasQuestionEditor, showsQuestions, type PaneQuestion } from './codex-questions.js';
 import type { Decision, HarnessEvent } from '@agents-io/protocol';
 import { shortenHome } from '../query.js';
@@ -7,6 +8,7 @@ import type { InputPane, PaneKey } from './pane.js';
 import {
   extractUnrecognizedPrompt,
   isFeedbackPrompt,
+  openCodeInterruptArmed,
   promptQuestion,
   readMenu,
   readScreen,
@@ -61,6 +63,7 @@ export interface PaneCardsOptions {
   /** Which terminal UI's screen grammar to read (default `'claude-code'`). */
   kind?: ScreenKind;
   questions?: () => Map<string, PaneQuestion> | undefined;
+  form?: () => OpenCodeForm | undefined;
   /** The pane now; undefined: no read and no key now. */
   pane: () => InputPane | undefined;
   /** Journal a key (fsync) under its command's cid before it is pressed; throws: not pressed. Absent: nothing is ever pressed. */
@@ -98,7 +101,7 @@ const HELD_WHY: Record<MenuHeld, 'kept_beyond_session' | 'free_text' | 'permissi
   mode: 'permission_mode',
 };
 
-export const harnessLabel = (kind: ScreenKind): string => (kind === 'codex' ? 'Codex' : kind === 'agy' ? 'Antigravity' : 'Claude Code');
+export const harnessLabel = (kind: ScreenKind): string => (kind === 'codex' ? 'Codex' : kind === 'agy' ? 'Antigravity' : kind === 'claude-code' ? 'Claude Code' : kind === 'opencode' ? 'OpenCode' : kind);
 
 const heldNote = (why: MenuHeld, kind: ScreenKind): string => {
   const name = harnessLabel(kind);
@@ -124,6 +127,8 @@ export function cardBody(
   opts?: { cwd?: string; startup?: boolean },
 ): Extract<HarnessEvent['body'], { t: 'request.opened' }> {
   const name = harnessLabel(kind);
+  if (menu.form) return { t: 'request.opened', requestId, kind: 'question',
+    title: (name + ' · ' + menu.title).slice(0,500), risk:{}, questions:menu.form.questions, allowedDecisions:['answer','deny'], allowAlways:false, defaultDeny:false };
   const permission = menu.kind === 'permission';
   const offered = menu.options.filter((o) => !o.held);
   const roles = permission ? ORDER.filter((r) => offered.some((o) => o.role === r)) : [];
@@ -498,7 +503,7 @@ export class PaneCards {
           return;
         }
         this.feedback = false;
-        const menu = readMenu(this.kind, raw, { cwd: this.o.cwd?.() });
+        const menu = this.kind === 'opencode' ? openCodeMenu(raw, this.o.form?.()) : readMenu(this.kind, raw, { cwd: this.o.cwd?.() });
         if (menu) {
           this.unrecognized = undefined;
           this.question = undefined;
@@ -658,6 +663,25 @@ export class PaneCards {
     const mark = 'mark' in c ? c.mark : undefined;
     let pressed = 0;
     try {
+      const form = this.o.form?.();
+      if (this.kind === 'opencode' && form && form.fp === c.fp) {
+        const pane = this.o.pane();
+        const key = this.o.key;
+        if (!pane || !key) throw this.stale(c, 'OpenCode', 0, 'the pane changed');
+        try {
+          await answerOpenCode({ pane, form, decision,
+            valid: () => !this.closed && this.o.form?.()?.fp === c.fp && this.o.turn() === c.turnId &&
+              (mark === undefined || mark === this.o.mark?.()),
+            journal: k => { key(cid, k); pressed++; },
+            settleMs: this.pace.keySettleMs ?? 800, pollMs: this.pace.keyPollMs ?? 40 });
+        } catch (error) {
+          throw this.stale(c, pane.where(), pressed, error instanceof Error ? error.message : 'the form changed');
+        }
+        this.open = undefined;
+        this.restored = undefined;
+        this.quiet = { fp: c.fp, until: Date.now() + this.pace.quietMs };
+        return;
+      }
       let prevCursor: number | undefined;
       let expect: number | undefined;
       let target: number | 'escape' | undefined;
@@ -702,7 +726,8 @@ export class PaneCards {
             throw this.stale(c, where, pressed, e instanceof Error ? e.message.replace(/; nothing was pressed$/, '') : String(e), 'decision_unavailable');
           }
         }
-        const key: PaneKey = target === 'escape' ? 'escape' : menu.cursor === target ? 'enter' : menu.cursor < target ? 'down' : 'up';
+        const key: PaneKey = target === 'escape' ? 'escape' : menu.cursor === target ? 'enter' :
+          menu.horizontal ? ((target - menu.cursor + menu.options.length) % menu.options.length === 1 ? 'right' : 'left') : menu.cursor < target ? 'down' : 'up';
         if (key === 'enter' && note) {
           this.o.key(cid, 'paste');
           pressed += 1;
@@ -728,7 +753,7 @@ export class PaneCards {
           return;
         }
         prevCursor = menu.cursor;
-        expect = key === 'down' ? menu.cursor + 1 : menu.cursor - 1;
+        expect = menu.horizontal && typeof target === 'number' ? target : key === 'down' ? menu.cursor + 1 : menu.cursor - 1;
       }
       throw this.stale(c, this.o.pane()?.where() ?? 'its terminal', pressed, 'the cursor did not reach the option');
     } finally {
@@ -755,6 +780,7 @@ export class PaneCards {
    */
   async interrupt(cid: string): Promise<boolean> {
     const pane = this.o.pane();
+    const before = this.o.turn();
     if (!pane || !this.o.key || this.closed || this.answering) return false;
     if (!(await pane.holds()) || this.closed) return false;
     const raw = await pane.read(SCREEN_LINES);
@@ -763,8 +789,24 @@ export class PaneCards {
     const card = this.open ?? this.restored;
     const onCard = menu !== undefined && card?.fp === menu.fp && menu.promptClass !== 'login' && menu.allowDeny !== false;
     if (!onCard && readScreen(this.kind, raw).kind !== 'working') return false;
+    if (this.kind === 'opencode' && (!before || before !== this.o.turn())) return false;
     this.o.key(cid, 'escape');
-    await pane.key('escape');
+    const sent = await pane.key('escape');
+    // OpenCode asks for a second Escape. Confirm only that exact prompt in the same
+    // pane/turn. A new turn, dialog, timeout or an already-armed interrupt ends here.
+    if (this.kind === 'opencode' && sent && !openCodeInterruptArmed(raw)) {
+      const until = Date.now() + 640;
+      while (Date.now() < until && !this.closed && !this.answering && this.o.turn() === before) {
+        await new Promise(resolve => setTimeout(resolve, 45));
+        const screen = await pane.read(SCREEN_LINES);
+        if (!screen || readScreen('opencode', screen).kind !== 'working') break;
+        if (!openCodeInterruptArmed(screen)) continue;
+        if (!(await pane.holds()) || this.closed || this.answering || this.o.turn() !== before || Date.now() >= until) break;
+        this.o.key(cid, 'escape');
+        await pane.key('escape');
+        break;
+      }
+    }
     this.quiet = { ...(menu ? { fp: menu.fp } : {}), until: Date.now() + this.pace.quietMs };
     this.next = 0;
     return true;

@@ -18,6 +18,11 @@ import { declaredPaneCaps, paneDriverForScreen, type PaneTerminalCaps } from '..
 import { fileKeyOf, isDesktopOwner, ownersMatch, type ClaudeOrigin, type ObservedLocal } from './discover.js';
 import type { ObservedKind } from './bind.js';
 import { PaneCards, type CardsPace, type OpenCard } from './cards.js';
+import { nativeInputLine, NativeParser } from './parse-native.js';
+import { nativeKey, NativeTail, type NativePosition } from './native-tail.js';
+import type { NativeRecord } from './native-records.js';
+import { databasePath } from './native-history.js';
+import { nativeKind } from './native-kind.js';
 import { TYPES_WHILE_WORKING } from './screen.js';
 import { attachDirOf, attachmentStager, ensureAttachDir, PaneInput, STAGED_KINDS, type AttachmentStore, type InputPace, type InputRes, type InputState, type InputStep, type StageAttachmentFn } from './input.js';
 import type { Observer } from './observer.js';
@@ -100,6 +105,8 @@ export interface ObsCursor {
   n: number;
   /** Key of the transcript line at `turnStart` (guards reopen across in-place rewrites/checkpoints). */
   turnKey?: string;
+  /** Last materialized native row and in-flight task ids (digests only). */
+  position?: NativePosition;
   /** The terminal process (`pid:<pid>:<start>`) or the desktop's home and conversation key. */
   owner?: string;
   /** The choiceless request open then (herdr's `blocked`): a reopen resolves it once herdr says otherwise. */
@@ -145,6 +152,13 @@ export const isInputOption = (v: unknown): v is InputOption => !!v && typeof v =
 export const isObsCursor = (v: unknown): v is ObsCursor => {
   const c = v as ObsCursor | null;
   if (!c || typeof c !== 'object' || typeof c.nativeId !== 'string' || typeof c.fileKey !== 'string' || !Number.isSafeInteger(c.turnStart) || !Number.isSafeInteger(c.n)) return false;
+  if (c.position !== undefined && (!c.position || typeof c.position !== 'object' ||
+      !Number.isSafeInteger(c.position.count) || c.position.count < 0 ||
+      c.position.ts !== undefined && !Number.isSafeInteger(c.position.ts) ||
+      c.position.offset !== undefined && (!Number.isSafeInteger(c.position.offset) || c.position.offset < 0) ||
+      c.position.at !== undefined && typeof c.position.at !== 'string' ||
+      c.position.trail !== undefined && (!Array.isArray(c.position.trail) || c.position.trail.some(k => typeof k !== 'string')) ||
+      c.position.live !== undefined && (!Array.isArray(c.position.live) || c.position.live.some(k => typeof k !== 'string')))) return false;
   if (c.turnKey !== undefined && typeof c.turnKey !== 'string') return false;
   if (c.owner !== undefined && typeof c.owner !== 'string') return false;
   const pin = c.claudePin;
@@ -555,7 +569,8 @@ export class ObserveSession implements HarnessSession {
   private path: string;
   private fileKey: string;
   private parser: TranscriptParser;
-  private tail: JsonlTail | undefined;
+  private tail: JsonlTail | NativeTail | undefined;
+  private rowSkip: number | undefined;
   private target: ObservedLocal | undefined;
   /** When the list `target` (and herdr's status in it) was last looked up from began to be read. */
   private listedFrom: number | undefined;
@@ -629,11 +644,12 @@ export class ObserveSession implements HarnessSession {
     // Attachments are staged as for a pane-hosted session (one input path): into this binding's directory.
     const stage = this.stage = attachmentStager(o.attachments?.store, () => (o.attachments ? ensureAttachDir(o.attachments.dir) : undefined));
     // Its model, effort and plan mode change as its terminal UI's own slash commands (one input path with a pane session).
-    const controls = paneDriverForScreen(interactiveKind).controlCommands;
+    const controls = nativeKind(interactiveKind) ? undefined : paneDriverForScreen(interactiveKind).controlCommands;
     if (port)
       this.input = new PaneInput({
         kind: interactiveKind,
-        inputLine: interactiveKind === 'agy' ? agyInputLine : interactiveKind === 'codex' ? codexInputLine : claudeInputLine,
+        ...(interactiveKind === 'opencode' ? { nativeTurn: () => this.target?.nativeSteer ? this.parser.turnId : undefined } : {}),
+        inputLine: nativeKind(interactiveKind) ? nativeInputLine : interactiveKind === 'agy' ? agyInputLine : interactiveKind === 'codex' ? codexInputLine : claudeInputLine,
         rolloutOffset: () => this.tail?.receiptOffset(),
         pane: () => this.inputPane(),
         step: (s) => port.step(s),
@@ -649,8 +665,9 @@ export class ObserveSession implements HarnessSession {
       });
     // A person's terminal runs what that person chose: taken as it is; a model or effort chosen from here after is typed, the first one too.
     this.input?.followed(o.run);
-    if (port)
+    if (port && (!nativeKind(interactiveKind) || interactiveKind === 'opencode'))
       this.cards = new PaneCards({
+        form: () => interactiveKind === 'opencode' && this.parser instanceof NativeParser ? this.parser.form : undefined,
         questions: () => this.parser instanceof CodexTranscriptParser ? this.parser.asyncQueue : undefined,
         kind: interactiveKind,
         pane: () => (this.takesCards() ? this.inputPane() : undefined),
@@ -697,7 +714,7 @@ export class ObserveSession implements HarnessSession {
 
   /** Cards and stop here: keys journaled, and a host that takes them (`InputOption.cards`). */
   private takesCards(): boolean {
-    return this.o.input?.key !== undefined && this.o.input.cards?.() === true;
+    return (!nativeKind(this.o.kind) || this.o.kind === 'opencode') && this.o.input?.key !== undefined && this.o.input.cards?.() === true;
   }
 
   /** The herdr pane typed input goes into now: only while this terminal agent is bound to `this.native` and herdr answers for it. */
@@ -1015,6 +1032,7 @@ export class ObserveSession implements HarnessSession {
   }
 
   private keyOf(value: unknown): string | undefined {
+    if (nativeKind(this.o.kind)) return nativeKey(value as NativeRecord);
     if (this.o.kind === 'codex') return codexKey(value);
     if (this.o.kind === 'agy') return agyKey(value);
     return claudeKey(value);
@@ -1022,7 +1040,9 @@ export class ObserveSession implements HarnessSession {
 
   /** An event with the cursor it came from (§4.6); one at or below a reopen's cursor is dropped. */
   private out(e: HarnessEvent, cursor: { turnStart: number; n: number; turnKey?: string }): void {
-    this.subagents.saw(e);
+    if (!nativeKind(this.o.kind)) this.subagents.saw(e);
+    const position = this.tail instanceof NativeTail ? this.tail.position(this.rowSkip !== undefined) : undefined;
+    if (this.rowSkip !== undefined && this.rowSkip > 0) { this.rowSkip--; return; }
     if (this.skipTo) {
       if (cursor.turnStart === this.skipTo.turnStart && cursor.n <= this.skipTo.n) return;
       this.skipTo = undefined;
@@ -1038,6 +1058,7 @@ export class ObserveSession implements HarnessSession {
       turnStart: cursor.turnStart,
       n: cursor.n,
       ...(cursor.turnKey ? { turnKey: cursor.turnKey } : {}),
+      ...(position ? { position } : {}),
       ...(owner ? { owner } : {}),
       ...(this.watch.blocked ? { blocked: { requestId: this.watch.blocked.requestId, ...(this.watch.blocked.turnId ? { turnId: this.watch.blocked.turnId } : {}) } } : {}),
       ...(this.cards?.card ? { card: this.cards.card } : {}),
@@ -1060,6 +1081,7 @@ export class ObserveSession implements HarnessSession {
 
   /** Events of one transcript line: the cursor restarts at a line read between turns and at the line that opens a turn. */
   private line(l: TailLine): void {
+    if (this.tail instanceof NativeTail) this.rowSkip = this.tail.begin(l.value as NativeRecord, l.offset);
     const prevOpen = this.parser.turnOpen;
     const prevTurnId = this.parser.turnId;
     const lineKey = this.keyOf(l.value);
@@ -1110,6 +1132,7 @@ export class ObserveSession implements HarnessSession {
       this.pendingTurnStart = { offset: l.offset, ...(lineKey ? { key: lineKey } : {}) };
     }
     emitModelIfChanged();
+    this.rowSkip = undefined;
   }
 
   /**
@@ -1132,6 +1155,7 @@ export class ObserveSession implements HarnessSession {
   private newParser(): TranscriptParser {
     const cwd = this.target?.cwd;
     const put = this.o.putBlob ? { putBlob: this.o.putBlob } : {};
+    if (nativeKind(this.o.kind)) return new NativeParser(this.fileKey);
     if (this.o.kind === 'codex') return new CodexTranscriptParser({ fileKey: this.fileKey, ...(cwd ? { cwd } : {}), ...put });
     if (this.o.kind === 'agy') return new AgyTranscriptParser({ fileKey: this.fileKey, ...(cwd ? { cwd } : {}), ...put });
     return new ClaudeTranscriptParser({ fileKey: this.fileKey, ...(cwd ? { cwd } : {}), peerSessionOf: (pid) => this.claudeSessionOfPid(pid), ...put });
@@ -1169,8 +1193,8 @@ export class ObserveSession implements HarnessSession {
 
   private declarationNow(): ObserveDeclaration {
     const input = this.input !== undefined && (this.target?.codexApp !== undefined || this.inputPane() !== undefined);
-    const typeAhead = TYPES_WHILE_WORKING[this.o.kind] && (this.o.kind !== 'codex' || (this.parser instanceof CodexTranscriptParser && this.target?.entry.sessionKind !== 'subagent'));
-    return declarationOf(this.target, input, input && this.cards !== undefined && this.takesCards(), this.o.attachments?.store.available === true, typeAhead, paneDriverForScreen(this.o.kind).terminalCaps());
+    const typeAhead = TYPES_WHILE_WORKING[this.o.kind] && (this.o.kind !== 'opencode' || this.target?.nativeSteer === true) && (this.o.kind !== 'codex' || (this.parser instanceof CodexTranscriptParser && this.target?.entry.sessionKind !== 'subagent'));
+    return declarationOf(this.target, input, input && this.cards !== undefined && this.takesCards(), this.o.attachments?.store.available === true, typeAhead, nativeKind(this.o.kind) ? undefined : paneDriverForScreen(this.o.kind).terminalCaps());
   }
 
   private bound(): HarnessEvent {
@@ -1186,6 +1210,18 @@ export class ObserveSession implements HarnessSession {
 
   private open(): void {
     const c = this.o.cursor;
+    if (nativeKind(this.o.kind)) {
+      const tail = this.tail = new NativeTail(this.o.kind, this.path);
+      const prior = c?.nativeId === this.native && c.fileKey === this.fileKey ? c.position : undefined;
+      const start = this.turnStart = tail.open(this.o.historyTurns ?? DEFAULT_HISTORY_TURNS, prior, r => this.parser.prime(r));
+      this.n = 0;
+      this.reportedModel = this.parser.modelId;
+      if (!prior) {
+        this.out(this.bound(), { turnStart: start, n: 0 });
+        if (this.reportedModel) this.out(this.ready(this.reportedModel), { turnStart: start, n: 0 });
+      }
+      return;
+    }
     if (c && c.nativeId === this.native && c.fileKey === this.fileKey) {
       // Reopen (§4.6): verify/relocate `turnStart` (handles in-place rewrites around checkpoints while down),
       // prime cross-turn state before it, and drop events at or below the cursor when exact.
@@ -1283,7 +1319,7 @@ export class ObserveSession implements HarnessSession {
   private rewatch(): void {
     this.watcher?.close();
     try {
-      this.watcher = watch(this.path, { persistent: false }, () => this.wake?.());
+      this.watcher = watch(this.o.kind === 'opencode' ? databasePath(this.path) + '-wal' : this.path, { persistent: false }, () => this.wake?.());
     } catch {
       this.watcher = undefined;
     }

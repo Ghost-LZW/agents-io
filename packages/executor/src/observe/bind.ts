@@ -22,7 +22,9 @@
  * had, and a conversation another process had is not a candidate again.
  */
 
-export type ObservedKind = 'claude-code' | 'codex' | 'agy';
+import { NATIVE_KINDS, nativeKind, type NativeKind } from './native-kind.js';
+
+export type ObservedKind = 'claude-code' | 'codex' | 'agy' | NativeKind;
 
 /** One process discovery lists this round. `owner` is stable while the process lives (`pid:<pid>:<start>`). */
 export interface BindProc {
@@ -111,7 +113,7 @@ export interface BinderState {
 
 /** The most retired paths a saved state keeps (the latest ones); claims of live owners are always kept. */
 export const MAX_RETIRED = 4096;
-const KINDS = new Set<string>(['claude-code', 'codex', 'agy']);
+const KINDS = new Set<string>(['claude-code', 'codex', 'agy', ...NATIVE_KINDS]);
 const strs = (v: unknown): string[] | undefined => (Array.isArray(v) && v.every((x) => typeof x === 'string') ? (v as string[]) : undefined);
 
 const key = (kind: ObservedKind, id: string) => `${kind}:${id}`;
@@ -291,7 +293,7 @@ export class Binder {
     // (unbound, or bound by a guess that may still move): nobody else live could have written these, and the one written last
     // is its conversation now, the rule sticky binding (2) already follows once it is bound.
     const others = procs.some((q) => q !== p && q.kind === p.kind && !hidden.has(q.owner) && same(q) && this.bound.get(q.owner)?.explicit !== true);
-    if (!others) {
+    if (!others && (!nativeKind(p.kind) || fits.length === 1)) {
       const byLast = [...fits].sort((a, b) => b.mtimeSec - a.mtimeSec || b.birthSec - a.birthSec);
       const top = byLast[0]!;
       const next = byLast[1];
@@ -314,7 +316,7 @@ export class Binder {
       // still `p`'s active conversation (later files belonged to other processes).
       const bornWith = fits.filter((x) => x.birthSec >= p.startSec && x.birthSec <= p.startSec + WINDOW_SEC);
       const sole = bornWith.length === 1 ? bornWith[0]! : undefined;
-      const proved = sole !== undefined && fits.every((o) => o === sole || (sole.mtimeSec > o.mtimeSec && sole.mtimeSec > o.birthSec));
+      const proved = !nativeKind(p.kind) && sole !== undefined && fits.every((o) => o === sole || (sole.mtimeSec > o.mtimeSec && sole.mtimeSec > o.birthSec));
       if (!proved) {
         const settle = isCodex
           ? sole !== undefined

@@ -252,6 +252,7 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
     // One herdr client for tabs and for typed input (its own timeouts, outside the observe scan's budget).
     const herdr = new PaneHerdr({ ...(config.pane?.herdrPath ? { path: config.pane.herdrPath } : {}), ...(o.pane?.exec ? { exec: o.pane.exec } : {}) });
     observer = addObserveInstances(config, {
+      env,
       excluded: driven,
       launched,
       log: o.log,

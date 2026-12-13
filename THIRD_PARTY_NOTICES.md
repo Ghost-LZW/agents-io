@@ -2,7 +2,7 @@
 
 ## Orca
 
-ACP dialects, wire examples and event normalization in harness/acp are based in part on [Orca](https://github.com/stablyai/orca/tree/8be040abdd882bc7f56ff72f34b4031d5e5a3a93/src/main/acp/acp-dialects).
+ACP dialects, wire examples and event normalization in harness/acp are based in part on [Orca](https://github.com/stablyai/orca/tree/8be040abdd882bc7f56ff72f34b4031d5e5a3a93/src/main/acp/acp-dialects). Native terminal discovery and transcript parsing in packages/executor/src/observe also reference Orca's [AI Vault scanners](https://github.com/stablyai/orca/tree/8be040abdd882bc7f56ff72f34b4031d5e5a3a93/src/main/ai-vault/scanners).
 
 MIT License
 

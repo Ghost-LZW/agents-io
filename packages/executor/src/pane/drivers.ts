@@ -20,6 +20,7 @@ import { AgyTranscriptParser, agyInputLine, agyKey, agyOpensTurn } from '../obse
 import { ClaudeTranscriptParser, claudeInputLine, claudeOpensTurn, type ClaudeInputLine } from '../observe/parse-claude.js';
 import { CodexTranscriptParser, codexInputLine, codexKey, codexOpensTurn } from '../observe/parse-codex.js';
 import type { ObservedKind } from '../observe/bind.js';
+import type { NativeKind } from '../observe/native-kind.js';
 import type { ScreenKind } from '../observe/screen.js';
 import { CLAUDE_SKIP_PREFIXES, claudeKey } from '../observe/tail.js';
 import { acpPaneCommand, claudePaneCommand, codexPaneCommand, resolveAcpFlavor, type PaneCommand, type PaneCommandArgs } from './command.js';
@@ -460,7 +461,7 @@ export function paneDriverFor(kind: string): PaneDriver | undefined {
 }
 
 /** The driver of a terminal UI by its screen grammar (an observed terminal's kind): `agy` is the terminal `acp` one. */
-export function paneDriverForScreen(kind: ScreenKind): PaneDriver {
+export function paneDriverForScreen(kind: Exclude<ScreenKind, NativeKind>): PaneDriver {
   return kind === 'agy' ? acpDriver : kind === 'codex' ? codexDriver : claudeDriver;
 }
 

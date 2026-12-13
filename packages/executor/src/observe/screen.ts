@@ -14,7 +14,11 @@ import path from 'node:path';
  * only the verdict (input guard) or the structured menu (cards).
  */
 
-export type ScreenKind = 'claude-code' | 'agy' | 'codex';
+import { nativeKind, type NativeKind, NATIVE_KINDS } from './native-kind.js';
+import { openCodeMenu, type OpenCodeForm } from './opencode-forms.js';
+import { nativeScreen, openCode } from './native-screen.js';
+
+export type ScreenKind = 'claude-code' | 'agy' | 'codex' | NativeKind;
 
 /**
  * `dialog.nav`: the harness's own navigation, opened by the person (a picker, an overlay, a side pane
@@ -159,6 +163,11 @@ function tailLines(text: string, count = SCREEN_LINES): { raw: string[]; lines: 
   return { raw, lines };
 }
 
+export function openCodeInterruptArmed(text: string) {
+  const footer = tailLines(text, 3).lines.at(-1);
+  return !!footer && /\besc again to interrupt\b/i.test(footer) && /\b(?:ctrl\+p commands|shift\+tab agents)\b/i.test(footer);
+}
+
 /** Whether the bottom of an agy screen shows the non-request CLI feedback survey. */
 export function isFeedbackPrompt(kind: ScreenKind, text: string): boolean {
   if (kind !== 'agy') return false;
@@ -170,6 +179,10 @@ export function isFeedbackPrompt(kind: ScreenKind, text: string): boolean {
 
 /** The screen's verdict for any supported harness kind. */
 export function readScreen(kind: ScreenKind, text: string): PaneScreen {
+  if (nativeKind(kind)) {
+    const { raw, lines } = tailLines(text);
+    return nativeScreen(kind, lines, i => !unmuted((raw[i] ?? '').replace(/\x1b\[38;2;128;128;128m/g, '\x1b[90m'), true).replace(/[│┃❯›>]/g, '').trim());
+  }
   if (kind === 'agy') return readAgyScreen(text);
   if (kind === 'codex') return readCodexScreen(text);
   return readClaudeScreen(text);
@@ -218,7 +231,10 @@ export function readClaudeScreen(text: string): ClaudeScreen {
  * - `agy`: Enter uses the live Queued Messages setting. Only promote our own queued preview
  *   when the TUI offers Alt+M. A USER_INPUT transcript record is the receipt in either mode.
  */
-export const TYPES_WHILE_WORKING: Readonly<Record<ScreenKind, boolean>> = { 'claude-code': true, codex: true, agy: true };
+export const TYPES_WHILE_WORKING: Readonly<Record<ScreenKind, boolean>> = {
+  ...Object.fromEntries(NATIVE_KINDS.map(k => [k, false])) as Record<NativeKind, boolean>,
+  'claude-code': true, codex: true, agy: true, opencode: true,
+};
 
 /**
  * The input box a message can be typed into now, as an idle verdict (its text, or a dim suggestion):
@@ -231,6 +247,10 @@ export function typeableBox(kind: ScreenKind, text: string): Extract<PaneScreen,
   if (sc.kind === 'idle') return sc;
   if (sc.kind !== 'working' || !TYPES_WHILE_WORKING[kind]) return undefined;
   const { raw, lines } = tailLines(text);
+  if (kind === 'opencode') {
+    const box = openCode(lines, () => false, true);
+    return box.kind === 'idle' ? box : undefined;
+  }
   if (kind === 'codex') {
     if (sideMain(raw, lines) !== undefined) return undefined;
     const composer = findCodexBox(raw, lines);
@@ -529,6 +549,8 @@ export interface MenuOption {
 }
 
 export interface PaneMenu {
+  horizontal?: true;
+  form?: OpenCodeForm;
   kind: 'permission' | 'question';
   codexWriteIn?: number;
   target?: 'file' | 'command' | 'url' | 'tool';
@@ -648,7 +670,7 @@ interface ScreenGrammar {
   computeDenyKey: (ctx: { permission: boolean; trust: boolean; explicitDenyFallback: boolean; rest: string[]; options: MenuOption[] }) => 'escape' | 'option';
 }
 
-const GRAMMARS: Record<ScreenKind, ScreenGrammar> = {
+const GRAMMARS: Record<Exclude<ScreenKind, NativeKind>, ScreenGrammar> = {
   'claude-code': {
     kind: 'claude-code',
     optionRe: /^(\s*)(❯\s*)?(\d)[.)]\s+(\S.*?)\s*$/,
@@ -840,6 +862,8 @@ function detectPromptClass(
 
 /** The menu at the bottom of the screen for `kind`, when there surely is one; else undefined. */
 export function readMenu(kind: ScreenKind, text: string, opts?: ReadMenuOptions): PaneMenu | undefined {
+  if (kind === 'opencode') return openCodeMenu(text);
+  if (nativeKind(kind)) return;
   if (kind === 'agy') return readAgyMenu(text, opts);
   if (kind === 'codex') return readCodexMenu(text, opts);
   return readClaudeMenu(text, opts);
@@ -1074,6 +1098,7 @@ function readNumberedMenu(raw: string[], lines: string[], grammar: ScreenGrammar
 
 /** Unnumbered arrow-key list across all 3 harnesses (checkmark offset, fenced preview blocks, theme/bypass/api-key/trust). */
 function readUnnumberedMenu(raw: string[], lines: string[], kind: ScreenKind): PaneMenu | undefined {
+  if (nativeKind(kind)) return;
   const isConfirmFooter = (l: string): boolean =>
     kind === 'agy'
       ? AGY_CONFIRM_FOOTER.test(l)

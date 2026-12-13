@@ -4636,7 +4636,8 @@ export class HostRuntime {
     const offset = typeof args.offset === 'number' ? args.offset : undefined;
     const limit = typeof args.limit === 'number' ? args.limit : undefined;
     const base = { sessionKey, itemId };
-    const t = kind && nativeId ? this.transcripts(nativeId, kind) : undefined;
+    const opencode = kind === 'opencode' && nativeId ? this.observer?.discovery.findTranscript(nativeId, 'opencode') : undefined;
+    const t = opencode ? { path: opencode, kind: 'opencode' as const } : kind && nativeId ? this.transcripts(nativeId, kind) : undefined;
     if (!t) return { ok: true, value: pageItemChildren(base, { found: false, items: [] }, offset, limit) };
     const found = await readItemChildren(t.kind, t.path, itemId, (id, k) => this.transcripts(id, k)?.path, undefined, args.includeMessages === true).catch(() => ({ found: false, items: [] }));
     return { ok: true, value: pageItemChildren(base, found, offset, limit) };

@@ -6,6 +6,11 @@ import { isCallItem, type HarnessEvent, type ItemDetail, type ItemSummary, type 
 import { workflowEntries, workflowState, type WorkflowAgent } from './workflows.js';
 import type { ObservedKind } from './bind.js';
 import { fileKeyOf } from './discover.js';
+import { NativeParser } from './parse-native.js';
+import { openCodeRows } from './native-opencode.js';
+import { dbSession } from './native-history.js';
+import { digest } from './native-records.js';
+import { nativeKind } from './native-kind.js';
 import { AgyTranscriptParser } from './parse-agy.js';
 import { ClaudeTranscriptParser } from './parse-claude.js';
 import { CodexTranscriptParser } from './parse-codex.js';
@@ -324,6 +329,33 @@ export async function readItemChildren(
   agentId?: string,
   includeMessages = false,
 ): Promise<NativeItemChildren> {
+  if (kind === 'opencode') {
+    const session = dbSession(transcript);
+    if (!session) return { found: false, items: [] };
+    const key = fileKeyOf(session, transcript);
+    // Resolve the call only through the bound parent's jobs and direct children.
+    const matches = (call: string) => itemId === 'n:' + key + ':' + digest(':' + call);
+    const { rows } = openCodeRows(transcript, 0, matches);
+    const parser = new NativeParser(key);
+    const children = new Map<string, ItemSummary>();
+    let words: string | undefined;
+    let running: boolean | undefined;
+    for (const r of rows) {
+      if (r.source && !matches(r.source)) continue;
+      if (!r.source && (!r.call || !matches(r.call))) continue;
+      if (!r.source) running = r.status === 'running';
+      else for (const e of parser.line(r)) {
+        if (e.parentItemId !== itemId || (e.body.t !== 'item.completed' && e.body.t !== 'item.started')) continue;
+        const item = e.body.item;
+        if (item.type === 'agent_message') words = item.result?.preview;
+        if (!includeMessages && (item.type === 'user_message' || item.type === 'agent_message')) continue;
+        children.set(item.itemId, item);
+      }
+    }
+    return { found: running !== undefined, items: [...children.values()].flatMap(partsOf),
+      ...(running !== undefined ? { running } : {}), ...(words ? { words } : {}) };
+  }
+  if (nativeKind(kind)) return { found: false, items: [] };
   if (kind === 'claude-code') {
     const byAgent = itemId.startsWith('subagent:') ? claudeAgentById(transcript, itemId.slice('subagent:'.length)) : undefined;
     const rec = byAgent ?? claudeAgentByCall(transcript, itemId) ?? (agentId ? claudeAgentById(transcript, agentId) : undefined);

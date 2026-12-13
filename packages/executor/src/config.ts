@@ -1,3 +1,5 @@
+import { nativeRoots } from './observe/native-history.js';
+import { NATIVE_KINDS, PROGRAMS, type NativeKind } from './observe/native-kind.js';
 import { accessSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
@@ -86,7 +88,7 @@ export const ExecutorConfigSchema = Type.Object(
           /** Default true: observe instances appear in the inventory and the observed list is sent. */
           enabled: Type.Optional(Type.Boolean()),
           /** Default: every observable kind that is installed (on PATH) or has a config dir here. */
-          harnesses: Type.Optional(Type.Array(Type.Union([Type.Literal('claude-code'), Type.Literal('codex'), Type.Literal('agy')]))),
+          harnesses: Type.Optional(Type.Array(Type.Union([Type.Literal('claude-code'), Type.Literal('codex'), Type.Literal('agy'), ...NATIVE_KINDS.map(k => Type.Literal(k))]))),
           /** Default: `$CLAUDE_CONFIG_DIR`, `~/.claude`, `~/.config/claude`, those that exist. */
           claudeConfigDirs: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
           /** Default: `$CODEX_HOME`, `~/.codex`, `~/.config/codex`, those that exist. */
@@ -300,7 +302,7 @@ export interface PaneSettings {
 
 /** The `observe` section resolved (observe-only §2.2). */
 export interface ObserveSettings {
-  kinds: ('claude-code' | 'codex' | 'agy')[];
+  kinds: ('claude-code' | 'codex' | 'agy' | NativeKind)[];
   /** Absent: the defaults (`defaultClaudeConfigDirs`). */
   claudeConfigDirs?: string[];
   /** Absent: the defaults (`defaultCodexHomes`). */
@@ -535,8 +537,8 @@ export function paneSettings(file: ExecutorConfigFile, path: (p: string) => stri
 }
 
 /**
- * The `observe` section with its defaults: on, for Claude Code when `claude` is on PATH or one of
- * its config dirs exists here (nothing to configure for the usual layouts, §8.4).
+ * By default, observe interactive CLIs with an executable on PATH or a local store.
+ * An explicit list continues to select exactly the requested providers (§8.4).
  */
 export function observeSettings(file: ExecutorConfigFile, env: Readonly<Record<string, string | undefined>>, path: (p: string) => string): ObserveSettings | undefined {
   const o = file.observe ?? {};
@@ -550,7 +552,11 @@ export function observeSettings(file: ExecutorConfigFile, env: Readonly<Record<s
       : kind === 'codex'
         ? findOnPath('codex', env.PATH) !== undefined || (codexDirs ?? [env.CODEX_HOME, join(homedir(), '.codex'), join(homedir(), '.config', 'codex')]).some((d) => !!d && existsSync(d))
         : findOnPath('agy', env.PATH) !== undefined || (agyDirs ?? [env.ANTIGRAVITY_CLI_CONFIG_DIR, join(homedir(), '.gemini', 'antigravity-cli'), join(homedir(), '.config', 'antigravity-cli')]).some((d) => !!d && existsSync(d));
-  const kinds = o.harnesses ?? (['claude-code', 'codex', 'agy'] as const).filter(installed);
+  const kinds = o.harnesses ?? [
+    ...(['claude-code', 'codex', 'agy'] as const).filter(installed),
+    ...NATIVE_KINDS.filter(kind => PROGRAMS[kind].some(name => findOnPath(name, env.PATH) !== undefined) ||
+      nativeRoots(kind, env.HOME || homedir(), env).some(f => existsSync(f))),
+  ];
   if (!kinds.length) return undefined;
   return {
     kinds: [...kinds],

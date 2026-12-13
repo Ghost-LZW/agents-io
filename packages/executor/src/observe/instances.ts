@@ -1,3 +1,4 @@
+import { NATIVE_KINDS } from './native-kind.js';
 import { Type } from '@sinclair/typebox';
 import type { HarnessModule } from '@agents-io/protocol';
 import type { ExecutorConfig, Instance, ObserveSettings } from '../config.js';
@@ -17,7 +18,10 @@ import { ObserveHarness, type ObservePace } from './session.js';
  * a kind a config names: a configured instance named `observe-…` is skipped at load.
  */
 
-export const OBSERVE_INSTANCE: Record<ObserveSettings['kinds'][number], string> = { 'claude-code': 'observe-claude', codex: 'observe-codex', agy: 'observe-agy' };
+export const OBSERVE_INSTANCE: Record<ObserveSettings['kinds'][number], string> = {
+  'claude-code': 'observe-claude', codex: 'observe-codex', agy: 'observe-agy',
+  ...Object.fromEntries(NATIVE_KINDS.map(k => [k, 'observe-' + k])) as Record<typeof NATIVE_KINDS[number], string>,
+};
 
 /** Never built from a config entry: its adapter comes from `observeInstance`. */
 const observeModule: HarnessModule<undefined> = {
@@ -73,6 +77,7 @@ export function addObserveInstances(
   cfg: ExecutorConfig,
   o: {
     ps?: DiscoverOptions['ps'];
+    env?: NodeJS.ProcessEnv;
     excluded?: () => Iterable<string>;
     launched?: () => Iterable<LaunchedPane>;
     scanMs?: number;
@@ -96,6 +101,8 @@ export function addObserveInstances(
   if (!s) return undefined;
   const herdr = o.herdr && s.herdr !== 'off' && s.input === 'pane' ? o.herdr : undefined;
   const observer = new Observer({
+    kinds: s.kinds,
+    ...(o.env ? { nativeEnv: o.env } : {}),
     ...(s.claudeConfigDirs ? { claudeConfigDirs: s.claudeConfigDirs } : {}),
     ...(s.codexHomes ? { codexHomes: s.codexHomes } : {}),
     ...(s.agyHomes ? { agyHomes: s.agyHomes } : {}),
