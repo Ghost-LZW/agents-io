@@ -1382,18 +1382,24 @@ export class Lane {
     });
   }
 
+  private paneSteerBlock(turn: ActiveTurn, input: InputRecord): QueuedWhy | undefined {
+    const sender = input.origin;
+    if (turn.foreignConsumed || !turn.owner || turn.owner !== principalId(input) || !turn.inputs.every(({ origin }) =>
+      origin.principal?.id === turn.owner && origin.kind === sender.kind && origin.via === sender.via
+      && origin.adapter === sender.adapter && isDeepStrictEqual(origin.by, sender.by))) return 'not_owner';
+    if (paneCommand(input) || turn.inputs.some(paneCommand)) return 'command';
+    if (turn.inputs.some(({ inputId }) => !turn.consumed.has(inputId))) return 'starting';
+    return undefined;
+  }
+
   private canPromote(turn: ActiveTurn, input: InputRecord, selected?: Queued): boolean {
     const snapshot = this.o.hub.snapshot(this.sessionKey);
     if (selected && (!this.queue.includes(selected) || !snapshot.queued.includes(input.inputId) || snapshot.steering?.includes(input.inputId))) return false;
     const observe = this.observeDeclaration();
     if (observe?.input === 'pane') {
       if (!this.typesAhead() || !this.harnessOpen() || !observe.pane || observe.starting || observe.sessionKind || observe.fidelity !== 'transcript') return false;
-      if (!turn.run || turn.foreignConsumed || !turn.owner || turn.owner !== principalId(input) || snapshot.turn?.owner !== turn.owner) return false;
-      const sender = input.origin;
-      if (paneCommand(input) || !turn.inputs.every(({ origin, inputId }) => turn.consumed.has(inputId)
-        && origin.principal?.id === turn.owner && origin.kind === sender.kind && origin.via === sender.via
-        && origin.adapter === sender.adapter && isDeepStrictEqual(origin.by, sender.by))) return false;
-      if (turn.inputs.some(paneCommand) || (!selected && !this.queue.every(entry => entry.input.waitForTurn && !paneCommand(entry.input)))) return false;
+      if (!turn.run || this.paneSteerBlock(turn, input) || snapshot.turn?.owner !== turn.owner) return false;
+      if (!selected && !this.queue.every(entry => entry.input.waitForTurn && !paneCommand(entry.input))) return false;
     } else if (!selected || typeof this.session?.steerQueued !== 'function') return false;
     return !this.closed && !this.detached && !this.requests.size && !this.blockedHold && !this.ahead && !this.aheadHeld
       && !turn.starting && !turn.interruptRequested && turn.stopBy === undefined && !turn.parkReason && !turn.unstarted && !turn.adopted
@@ -2385,7 +2391,8 @@ export class Lane {
       const av = this.availabilityOf(this.adapter);
       if (!this.session || this.detached || (av && av.state() === 'away')) return 'away';
       if (t.starting || t.interruptRequested) return 'starting';
-      return hint === 'profile' ? 'profile' : 'other';
+      if (hint === 'other') return this.paneSteerBlock(t, input) ?? (this.requests.size ? 'blocked' : 'other');
+      return hint === 'profile' || hint === 'turn_changed' ? hint : 'other';
     }
     const o = this.observeDeclaration();
     // A terminal whose kind takes nothing typed while it works (Codex, agy), or a harness that takes nothing mid-turn.

@@ -234,6 +234,37 @@ async function workingCodex() {
 }
 
 describe('Send now into a working Codex pane #IN-11', () => {
+  it.each(['direct timer', 'pane timer', 'local continuation', 'other workspace', 'same sender'])('distinguishes %s from a missing receipt after a system notice', async shape => {
+    const harness = new AwayPaneHarness();
+    const { lane, hub, events } = setup({ harness, observable: true });
+    const observe = { ...decl(true), origin: 'pane', pane: { mux: 'herdr', id: 'w1:p9' } };
+    hub.append('s1', draft({ t: 'session.bound', nativeId: 'm_x/resumed', observe }));
+    const web = { ...origin('local:owner'), via: 'xm-hub:hub', adapter: 'xm-hub', by: { tenant: 'home', user: 'owner', workspace: 'one', via: 'sso' } };
+    const local = { ...origin('local:owner'), via: 'local:local:s1', adapter: 'local' };
+    const first = shape === 'direct timer' ? { ...origin('system:timer', ['system'], 'system'), via: 'timer:sample', adapter: 'timer' }
+      : shape === 'other workspace' ? { ...web, by: { ...web.by, workspace: 'two' } } : shape === 'same sender' ? web : local;
+    const send = (record: InputRecord, mode: 'steer' | 'queue') => lane.command({ type: 'input', sessionKey: 's1', input: record, mode });
+    await send({ ...input('start', { id: 'first' }), origin: first, ...(shape.endsWith('timer') ? { source: { kind: 'timer' as const } } : {}) }, 'queue');
+    const session = harness.session!;
+    const turnId = session.starts[0]!.turnId;
+    const message = { ...input('follow up', { id: 'web' }), origin: web };
+    if (shape === 'same sender') {
+      await send(message, 'steer');
+      expect(admitted(events(), 'web')).toMatchObject({ queuedWhy: 'starting' });
+      expect(await lane.steerQueued('web', async () => true)).toBe('queued');
+    }
+    session.push({ t: 'input.consumed', turnId, inputIds: ['first'] }, { turnId });
+    session.push({ t: 'notice', code: 'other', message: 'Background update' }, { turnId });
+    await until(() => bodies(events(), 'notice').length > 0);
+    if (shape !== 'same sender') await send(message, 'steer');
+    expect(await lane.steerQueued('web', async () => true)).toBe(shape === 'same sender' ? 'steered' : 'queued');
+    if (shape !== 'same sender') {
+      expect(session.starts).toHaveLength(1);
+      expect(lane.queued()).toEqual(['web']);
+      expect(admitted(events(), 'web')).toMatchObject({ queuedWhy: 'not_owner' });
+    }
+  });
+
   it('dispatches just the selection once, removes it before receipt and accepts a late receipt', async () => {
     const { lane, hub, session, promote, withdraw, restore, events, running, selected } = await workingCodex();
     expect(await Promise.all([promote(), promote(), withdraw()])).toEqual(['steered', 'not_queued', []]);

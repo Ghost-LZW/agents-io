@@ -21,6 +21,7 @@ import { readMenu } from '../src/observe/screen.js';
 import { launchAutoPolicy, PANE_OPTION, PaneHarness, paneWhere, type PaneDeps } from '../src/pane/session.js';
 import { paneDriverFor } from '../src/pane/drivers.js';
 import type { Instance } from '../src/config.js';
+import { ManualHarness, input as ownerInput, setup as setupLane, until } from '../../session/test/helpers.js';
 
 /*
  * Agents in herdr tabs, step 1a (docs/design/session-placement §5.2, §5.3, §5.5; PL-9): the
@@ -317,6 +318,94 @@ const turn = (n: number, turnId: string, text: string) => ({ cid: execCid.startT
 const bodies = (host: FakeHost) => host.evs(B).map((e: ExecEv) => e.e.body);
 
 describe('open with pane, through aio-exec run #PL-9', () => {
+  it.each([false, true])('promotes a held owner message through a busy Codex binding and waits for the matching rollout receipt (resume=%s) #IN-11', async resume => {
+    const home = tmp('pane-steer-');
+    const executable = join(home, 'codex');
+    writeFileSync(executable, '#!/bin/sh\necho codex-cli 0.174.0\n', { mode: 0o755 });
+    const nativeId = randomUUID();
+    const directory = join(home, 'sessions', '2026', '12', '11');
+    mkdirSync(directory, { recursive: true });
+    const rollout = join(directory, `rollout-2026-12-11T00-00-00-${nativeId}.jsonl`);
+    const append = (payload: object, type = 'event_msg') => appendFileSync(rollout, JSON.stringify({ timestamp: new Date().toISOString(), type, payload }) + '\n');
+    const receipt = (id: string, text: string) => append({ type: 'item_completed', turn_id: 'active', item: { type: 'UserMessage', id, content: [{ type: 'text', text }] } });
+    const { host, app, herdr } = await start({
+      config: { harnesses: { codex: { use: 'codex', executable, home } } },
+      herdr: { agents: () => existsSync(rollout) ? [{ pane_id: 'w1:p2', agent: 'codex', agent_status: 'working', agent_session: { kind: 'path', value: rollout, agent: 'codex' } }] : [] },
+      stub: (launch, state) => {
+        state.screen = pane => `• Working (3s • esc to interrupt)\n› ${state.boxes[pane] ?? 'Ask Codex to do anything'}\n  sample-model · ~/workspace`;
+        if (!resume) append({ id: nativeId, cwd: launch.cwd, originator: 'codex_cli_rs', cli_version: '0.174.0' }, 'session_meta');
+        append({ type: 'task_started', turn_id: 'active', turn_attribution: { turn_trigger: 'user' } });
+        receipt('original', launch.argv.at(-1)!);
+        append({ type: 'function_call', call_id: 'tool', name: 'exec_command', arguments: JSON.stringify({ cmd: 'echo test' }) }, 'response_item');
+      },
+    });
+    if (resume) {
+      append({ id: nativeId, cwd: realpathSync(app), originator: 'codex_cli_rs', cli_version: '0.174.0' }, 'session_meta');
+      append({ type: 'task_started', turn_id: 'past' });
+      append({ type: 'item_completed', turn_id: 'past', item: { type: 'UserMessage', id: 'past-user', content: [{ type: 'text', text: 'earlier' }] } });
+      append({ type: 'task_complete', turn_id: 'past', last_agent_message: 'done' });
+    }
+    expect(await host.cmd({ ...paneOpen(1, 1), harness: 'codex', run: { ...run, model: '' }, cwd: app, ...(resume ? { resume: nativeId } : {}) })).toMatchObject({ ok: true });
+    const harness = new ManualHarness();
+    const open = harness.open.bind(harness);
+    let sequence = 1;
+    harness.open = async args => {
+      const session = await open(args);
+      session.startTurn = async (turnId, inputs) => {
+        expect(await host.cmd({ ...turn(++sequence, turnId, ''), inputs })).toMatchObject({ ok: true });
+      };
+      return session;
+    };
+    const { lane, events } = setupLane({ harness, observable: true });
+    let cursor = 0;
+    const relay = () => {
+      for (const frame of host.evs(B).slice(cursor)) {
+        harness.session!.q.push(frame.e as HarnessEvent);
+        cursor++;
+      }
+    };
+    const sender = { ...ownerInput('owner', { principal: 'local:owner' }).origin, via: 'xm-hub:hub', adapter: 'xm-hub', by: { tenant: 'home', workspace: 'one', user: 'owner', via: 'sso' } };
+    const send = (text: string, held = false) => lane.command({ type: 'input', sessionKey: 's1', mode: 'queue', input: { ...ownerInput(text, { id: text }), origin: sender, ...(held ? { waitForTurn: true } : {}) } });
+    await send('original');
+    const consumed = () => events().filter(event => event.body.t === 'input.consumed').map(event => event.body);
+    await until(() => { relay(); return consumed().length === 1; });
+    if (resume) expect(herdr.starts[0]!.argv).toContain(nativeId);
+    const running = lane.activeTurn()!.turnId;
+    if (resume) {
+      const notice = ownerInput('update', { id: 'update' });
+      notice.origin = { kind: 'system', principal: sender.principal, evidence: 'device_only', via: 'listen', adapter: 'listen' };
+      notice.source = { kind: 'inbox_wake', hop: 1 };
+      notice.channelContext = { channel: 'listen' };
+      expect(await lane.command({ type: 'input', sessionKey: 's1', mode: 'queue', input: notice })).toMatchObject({ disposition: 'steer' });
+      await until(() => herdr.keys.length === 1);
+      await send('selected', true);
+      expect(await lane.steerQueued('selected', async () => true)).toBe('queued');
+      expect(sequence).toBe(3);
+      receipt('notice', herdr.boxes['w1:p2']!);
+      delete herdr.boxes['w1:p2'];
+      await until(() => { relay(); return consumed().length === 2 && bodies(host).some(body => body.t === 'turn.completed'); });
+      expect(consumed()[1]).toEqual({ t: 'input.consumed', inputIds: ['update'], turnId: running });
+      expect(lane.queued()).toEqual(['selected']);
+    } else {
+      await send('selected', true);
+      expect(herdr.keys).toEqual([]);
+    }
+    expect(await lane.steerQueued('selected', async () => true)).toBe('steered');
+    const submitted = resume ? 2 : 1;
+    await until(() => herdr.keys.length === submitted);
+    expect(herdr.keys).toEqual(Array(submitted).fill({ pane: 'w1:p2', keys: ['enter'] }));
+    expect(consumed()).toHaveLength(submitted);
+    expect(herdr.boxes['w1:p2']).toBe('selected');
+    receipt('followup', herdr.boxes['w1:p2']!);
+    await until(() => { relay(); return consumed().length === submitted + 1; });
+    expect(consumed().at(-1)).toEqual({ t: 'input.consumed', inputIds: ['selected'], turnId: running });
+    expect(lane.activeTurn()?.turnId).toBe(running);
+    expect(events().some(event => event.body.t === 'turn.completed')).toBe(false);
+    append({ type: 'item_completed', turn_id: 'active', item: { type: 'CommandExecution', id: 'tool', command: 'echo test', status: 'completed', exit_code: 0, aggregated_output: 'test' } });
+    await until(() => { relay(); return events().some(event => event.body.t === 'item.completed' && event.body.item.type === 'command'); });
+    expect(lane.activeTurn()?.turnId).toBe(running);
+  });
+
   it('opens one new tab in the checked directory, waits for its shell, then the first turn launches Claude Code there on the executor uuid and the model, with the executor environment; it binds and becomes ready; its first turn is the host turn (consumed once); a second input is typed into the pane #OV-4', async () => {
     const t = await start();
     const hello = await t.host.hello();
