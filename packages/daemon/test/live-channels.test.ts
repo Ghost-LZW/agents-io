@@ -48,7 +48,7 @@ describe('console.liveChannels', () => {
     const r3 = await put({ ...(await doc()).config, channels: [] });
     expect(r3.channels!.stopped).toEqual([{ type: 'bridge', account: 'b1' }]);
     expect(status().map((c) => c.id)).toEqual(['fake']);
-  });
+  }, 20_000); // Three real child starts and two stops; the stop check alone has a 5s deadline.
 
   it('with another change pending, channels still apply live and the answer says restart; undoing it says live #CF-2', async () => {
     const { doc, put, status } = await live();
