@@ -184,6 +184,7 @@ export interface KernelListenDeps {
    */
   onSelfWakeLimit?(target: string, count: number, pausedTimers: number, trippedAt: number): number;
   /** Called strictly post-commit whenever a durable follow-up timer transitions state (`timers.wake`). */
+  onItemDirty?(id: string): void;
   onTimerChange?(ev: ListenTimerChange): void;
   /** Feature `dispatches` (EX-9): called when a new `session.ask` request is enqueued. */
   onAskDispatched?(info: {
@@ -279,6 +280,7 @@ export class KernelListen {
         : {}),
       onTimerFired: (item, timer) => this.handleTimerFired(item, timer),
       onSelfWakeLimit: (target, count, pausedCount, trippedAt) => this.handleSelfWakeLimit(target, count, pausedCount, trippedAt),
+      ...(d.onItemDirty ? { onItemDirty: d.onItemDirty } : {}),
       ...(d.onTimerChange ? { onTimerChange: (ev) => d.onTimerChange!(ev) } : {}),
       onListenerEnded: (listener) => this.handleListenerEnded(listener),
       onError: (err, ctx) => d.log('warn', `listen ${ctx}: ${(err as Error).message}`),

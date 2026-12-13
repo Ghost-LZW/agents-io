@@ -161,6 +161,8 @@ export interface ListenManagerOptions {
    * no pull in progress or within `pullGraceMs`) and does not hold its items for a pull (`setHold`). Absent: never.
    */
   mayWake?: (target: string, item: ListenItem) => boolean;
+  /** Invalidate an item by id. Read it after the outer transaction commits. */
+  onItemDirty?: (id: string) => void;
   /**
    * Deliver addressed items to a session that does not listen as its input (a turn, framed as from whom), batched and
    * serialized per target like push delivery. `markDelivered` commits `listen_items.state = 'delivered'` inside the
@@ -1019,10 +1021,16 @@ export class ListenManager {
         if (raw.kind === 'request' && parseRuleMeta(raw.meta_json)?.standing === 'answer') continue;
         const dup = raw.client_id !== null && raw.client_id !== undefined && this.q.iByDedup!.get(to, raw.from_id, raw.client_id) !== undefined;
         if (raw.from_id === to || dup || o.dropFrom?.includes(raw.from_id)) {
-          if (Number(this.q.iDropPending!.run(raw.id).changes ?? 0) > 0) dropped++;
+          if (Number(this.q.iDropPending!.run(raw.id).changes ?? 0) > 0) {
+            this.noteItem(raw.id);
+            dropped++;
+          }
           continue;
         }
-        if (Number(this.q.iRetarget!.run(to, raw.id).changes ?? 0) > 0) items++;
+        if (Number(this.q.iRetarget!.run(to, raw.id).changes ?? 0) > 0) {
+          this.noteItem(raw.id);
+          items++;
+        }
       }
       if (!o.listeners) return;
       const theirs = this.listenersForTarget(to).filter((l) => l.state === 'active' || l.state === 'stale');
@@ -1336,6 +1344,14 @@ export class ListenManager {
     return { ok: true };
   }
 
+  private noteItem(id: string): void {
+    try {
+      this.o.onItemDirty?.(id);
+    } catch (err) {
+      this.o.onError?.(err, `itemChanged:${id}`);
+    }
+  }
+
   enqueue(input: EnqueueItemInput): EnqueueItemResult {
     this.sweepExpired();
     const target = input.target.trim();
@@ -1406,6 +1422,7 @@ export class ListenManager {
           const oldest = this.q.iOldestNotice!.get(target) as { id: string } | undefined;
           if (!oldest) break;
           this.q.iDrop!.run(oldest.id);
+          this.noteItem(oldest.id);
         }
       }
       if (!input.skipRateCheck) {
@@ -1443,6 +1460,7 @@ export class ListenManager {
     }
 
     const item = toItem(this.q.iById!.get(id) as RawItem);
+    if (item.kind === 'tell' || item.kind === 'ask') this.noteItem(id);
     const pendingCount = this.pendingCount(target);
 
     // Kick push delivery FIRST (claims into `inFlightItems` synchronously before any await)
@@ -1497,6 +1515,7 @@ export class ListenManager {
           const oldest = this.q.iOldestNotice!.get(target) as { id: string } | undefined;
           if (!oldest) break;
           this.q.iDrop!.run(oldest.id);
+          this.noteItem(oldest.id);
         }
       }
       this.q.iInsert!.run(
@@ -1543,7 +1562,9 @@ export class ListenManager {
   /** Drop a pending listen item if it has not been delivered or claimed in-flight. */
   dropPendingItem(itemId: string): boolean {
     if (this.inFlightItems.has(itemId)) return false;
-    return Number(this.q.iDropPending!.run(itemId).changes ?? 0) > 0;
+    const dropped = Number(this.q.iDropPending!.run(itemId).changes ?? 0) > 0;
+    if (dropped) this.noteItem(itemId);
+    return dropped;
   }
 
   pendingCount(target: string): number {
@@ -1588,6 +1609,7 @@ export class ListenManager {
         }
         const res = this.q.iMarkDelivered!.run(at, id);
         if (Number(res.changes) > 0) {
+          this.noteItem(id);
           changed += Number(res.changes);
           if (timerId !== undefined) {
             this.q.tMarkDelivered!.run(at, timerId);
@@ -1701,6 +1723,7 @@ export class ListenManager {
         }
       }
     });
+    for (const item of claimed) this.noteItem(item.id);
     this.emitClaimedTimers(claimed, now);
     return { items: [...unread, ...claimed], remaining: this.pendingCount(target) };
   }
@@ -1741,7 +1764,10 @@ export class ListenManager {
       if (claimed) item = { ...item, state: 'delivered', deliveredAt: now };
       else this.q.iMarkRead!.run(now, id);
     });
-    if (claimed) this.emitClaimedTimers([item!], now);
+    if (claimed) {
+      this.noteItem(id);
+      this.emitClaimedTimers([item!], now);
+    }
     return item;
   }
 
@@ -2366,6 +2392,7 @@ export class ListenManager {
             const oldest = this.q.iOldestNotice!.get(r.target) as { id: string } | undefined;
             if (!oldest) break;
             this.q.iDrop!.run(oldest.id);
+            this.noteItem(oldest.id);
             count--;
           }
           this.q.iInsert!.run(

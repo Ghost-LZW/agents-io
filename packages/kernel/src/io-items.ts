@@ -525,6 +525,7 @@ export class IoItemStore {
   private readonly retentionMs: number;
   private readonly listeners = new Set<(item: IoItemRecord) => void>();
   private writeCount = 0;
+  private readonly dirtyListenIds = new Set<string>();
 
   private readonly q: {
     getOutcome: StatementSync;
@@ -670,6 +671,26 @@ export class IoItemStore {
         // best effort
       }
     }
+  }
+
+  /** Listen's change hook can run inside a nested savepoint. Only collect ids there. Read
+   * committed rows in batches afterwards, never a body and never one table scan per item. */
+  noteListenChange(id: string): void {
+    if (!this.listeners.size) return;
+    const pending = this.dirtyListenIds.size > 0;
+    this.dirtyListenIds.add(id);
+    if (pending) return;
+    queueMicrotask(() => {
+      const ids = [...this.dirtyListenIds];
+      this.dirtyListenIds.clear();
+      if (!this.listeners.size || !this.d.listenDb.isOpen) return;
+      for (let i = 0; i < ids.length; i += 256) {
+        const batch = ids.slice(i, i + 256);
+        const stream = this.createListenItemsStream(0, Number.MAX_SAFE_INTEGER, undefined, batch.length, batch);
+        stream.nextChunk();
+        for (const item of stream.buffer) this.emit(item);
+      }
+    });
   }
 
   /** Record or merge a durable routing outcome in `io_item_outcomes` (e.g. notices, run ends, schedule firings). */
@@ -1025,7 +1046,8 @@ export class IoItemStore {
     return stream;
   }
 
-  private createListenItemsStream(since: number, until: number, initialCursor: Cursor | undefined, chunkSize: number, original?: string): SourceStream {
+  private createListenItemsStream(since: number, until: number, initialCursor: Cursor | undefined, chunkSize: number, lookup?: string | readonly string[]): SourceStream {
+    const original = typeof lookup === 'string';
     if (!hasTable(this.d.listenDb, 'listen_items')) {
       return { name: 'listen_items', exhausted: true, buffer: [], nextChunk: () => {} };
     }
@@ -1034,7 +1056,7 @@ export class IoItemStore {
     const stmt = this.d.listenDb.prepare(`
       SELECT id, target, kind, from_id, summary, body IS NOT NULL AS has_body, ${original ? 'body,' : ''} child, event, request_id, created_at, delivered_at, state
       FROM listen_items
-      WHERE ${original ? 'id = ? AND' : ''} kind IN ('tell', 'ask') AND created_at >= ? AND (
+      WHERE ${original ? 'id = ? AND' : lookup ? 'id IN (SELECT value FROM json_each(?)) AND' : ''} kind IN ('tell', 'ask') AND created_at >= ? AND (
         (? = 0 AND created_at <= ?)
         OR (? = 1 AND created_at < ?)
         OR (? = 2 AND (created_at < ? OR (created_at = ? AND id < ?)))
@@ -1050,7 +1072,7 @@ export class IoItemStore {
       nextChunk: () => {
         const mode = curRawId !== undefined ? 2 : strictBefore ? 1 : 0;
         const rows = stmt.all(
-          ...(original ? [original] : []),
+          ...(original ? [lookup] : lookup ? [JSON.stringify(lookup)] : []),
           since,
           mode,
           curAt,

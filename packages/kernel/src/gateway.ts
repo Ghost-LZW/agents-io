@@ -1982,6 +1982,7 @@ export class Gateway {
     // Wake/listen/tell/ask/timers live next to waits in the same SQLite DB so state survives restarts.
     const rl = o.reachListen;
     this.listen = new KernelListen({
+      onItemDirty: (id) => this.ioItems?.noteListenChange(id),
       ...(log instanceof SqliteSessionLog ? { db: log.db } : {}),
       onRestoreFailure: (f) => this.recordRestoreFailure(f),
       hub: this.hub,

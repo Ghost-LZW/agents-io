@@ -641,3 +641,36 @@ it('inspects a single original by ledger id without draining its recipient or in
   expect((await c.itemsList({ originalId })).items[0]?.body).toBe(text);
   expect(w.gw.listen.manager.pendingCount(target)).toBe(0);
 });
+
+it('streams committed metadata once per id on send, transfer and collection without leaking a body', async () => {
+  const w = await startWorld();
+  const c = await w.connect();
+  const target = 's:recipient';
+  const next = 's:next-recipient';
+  await c.input(target, 'hello');
+  await c.input(next, 'hello');
+  await c.listenHold({ target, hold: true });
+  await c.listenHold({ target: next, hold: true });
+  const changes: unknown[] = [];
+  const other: unknown[] = [];
+  const off = w.gw.ioItems.onChange(w.gw.localOrigin(''), (event) => {
+    if (event.kind === 'tell') changes.push(event);
+  });
+  const stopOther = w.gw.ioItems.onChange(sessionAgentOrigin('s:other'), (event) => other.push(event));
+  const sent = await c.tell({ target, line: 'status', from: 's:worker', body: 'full text', clientId: 'progress-1' });
+  const id = `li:${sent.itemId}`;
+  await c.tell({ target, line: 'status', from: 's:worker', body: 'full text', clientId: 'progress-1' });
+  expect(changes).toMatchObject([{ id, sessionKey: target, hasBody: true, destinations: [{ outcome: 'queued' }] }]);
+  w.gw.listen.manager.retarget(target, next, { kick: false });
+  await Promise.resolve();
+  expect(changes.at(-1)).toMatchObject({ id, sessionKey: next });
+  await c.listenNext({ target: next, once: true, kinds: ['tell'] });
+  expect(changes.at(-1)).toMatchObject({ id, sessionKey: next, destinations: [{ outcome: 'delivered' }] });
+  expect(changes).toHaveLength(3);
+  expect(JSON.stringify(changes)).not.toContain('full text');
+  expect(other).toEqual([]);
+  off();
+  stopOther();
+  await c.tell({ target, line: 'after unsubscribe' });
+  expect(changes).toHaveLength(3);
+});
