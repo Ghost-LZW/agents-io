@@ -17,6 +17,7 @@ import type { PaneHerdr } from '../pane/herdr.js';
 import { declaredPaneCaps, paneDriverForScreen, type PaneTerminalCaps } from '../pane/drivers.js';
 import { fileKeyOf, isDesktopOwner, ownersMatch, type ClaudeOrigin, type ObservedLocal } from './discover.js';
 import type { ObservedKind } from './bind.js';
+import type { QuestionCursor } from './codex-questions.js';
 import { PaneCards, type CardsPace, type OpenCard } from './cards.js';
 import { nativeInputLine, NativeParser } from './parse-native.js';
 import { nativeKey, NativeTail, type NativePosition } from './native-tail.js';
@@ -113,6 +114,8 @@ export interface ObsCursor {
   blocked?: { requestId: string; turnId?: string };
   /** The menu card open then (increment 5): a reopen keeps it while the same menu shows, else resolves it. */
   card?: OpenCard;
+  /** Codex async cards, including resolution state needed to replay transcript event counts. */
+  questions?: QuestionCursor[];
   /** The model last reported via `session.ready`: a reopen whose transcript has another (or an older cursor without one) reports it once. */
   model?: string;
   /** The directory the terminal agent runs in (absolute): where its conversation starts again after it exits (decision 68). */
@@ -167,6 +170,19 @@ export const isObsCursor = (v: unknown): v is ObsCursor => {
       (pin.viaProvider !== undefined && pin.viaProvider !== true))) return false;
   const b = c.blocked;
   if (b !== undefined && !(!!b && typeof b === 'object' && typeof b.requestId === 'string' && (b.turnId === undefined || typeof b.turnId === 'string'))) return false;
+  if (c.questions !== undefined) {
+    if (!Array.isArray(c.questions)) return false;
+    const prefixes = [`m:${c.fileKey}:question:`, `m:${c.nativeId}:question:`];
+    const fingerprints = new Set<string>();
+    const requests = new Set<string>();
+    for (const q of c.questions) {
+      if (!q || typeof q.fp !== 'string' || !/^[a-f0-9]{64}$/.test(q.fp) || fingerprints.has(q.fp)) return false;
+      if (typeof q.requestId !== 'string' || requests.has(q.requestId) || !['pending', 'screen', 'transcript'].includes(q.state)) return false;
+      if (!prefixes.some(prefix => q.requestId.startsWith(prefix) && /^[a-f0-9]{16}$/.test(q.requestId.slice(prefix.length)))) return false;
+      fingerprints.add(q.fp);
+      requests.add(q.requestId);
+    }
+  }
   const k = c.card;
   if (c.model !== undefined && typeof c.model !== 'string') return false;
   if (c.cwd !== undefined && typeof c.cwd !== 'string') return false;
@@ -668,6 +684,7 @@ export class ObserveSession implements HarnessSession {
     if (port && (!nativeKind(interactiveKind) || interactiveKind === 'opencode' || interactiveKind === 'gemini'))
       this.cards = new PaneCards({
         form: () => (interactiveKind === 'opencode' || interactiveKind === 'gemini') && this.parser instanceof NativeParser ? this.parser.form : undefined,
+        drainQuestions: () => this.drain(),
         questions: () => this.parser instanceof CodexTranscriptParser ? this.parser.asyncQueue : undefined,
         kind: interactiveKind,
         pane: () => (this.takesCards() ? this.inputPane() : undefined),
@@ -1052,7 +1069,9 @@ export class ObserveSession implements HarnessSession {
     const owner = this.target?.owner ?? this.awaiting?.owner ?? (isDesktopOwner(priorOwner) ? priorOwner : undefined);
     const place = this.placeNow();
     const prior = e.native as Record<string, unknown> | undefined;
+    const questions = this.parser instanceof CodexTranscriptParser ? this.parser.questionCursor() : undefined;
     const obs: ObsCursor = {
+      ...(questions?.length ? { questions } : {}),
       nativeId: this.native,
       fileKey: this.fileKey,
       turnStart: cursor.turnStart,
@@ -1223,6 +1242,9 @@ export class ObserveSession implements HarnessSession {
       return;
     }
     if (c && c.nativeId === this.native && c.fileKey === this.fileKey) {
+      if (this.parser instanceof CodexTranscriptParser && (!c.owner || !this.target || ownersMatch(c.owner, this.target.owner))) {
+        this.parser.restoreQuestions(c.questions);
+      }
       // Reopen (§4.6): verify/relocate `turnStart` (handles in-place rewrites around checkpoints while down),
       // prime cross-turn state before it, and drop events at or below the cursor when exact.
       const skipPrefixes = this.o.kind === 'claude-code' ? CLAUDE_SKIP_PREFIXES : [];
@@ -1301,7 +1323,9 @@ export class ObserveSession implements HarnessSession {
             start = findOpening(this.path, this.openingOptions(2)).start;
           } catch {}
         }
+        const questions = this.parser instanceof CodexTranscriptParser ? this.parser.questionCursor() : undefined;
         this.parser = this.newParser();
+        if (this.parser instanceof CodexTranscriptParser) this.parser.restoreQuestions(questions);
         this.pendingTurnStart = undefined;
         this.prime(start);
         this.reportedModel = this.parser.modelId;
@@ -1311,6 +1335,11 @@ export class ObserveSession implements HarnessSession {
       for (const l of r.lines) this.line(l);
       if (!r.lines.length) {
         this.replaying = false;
+        const missing = this.parser instanceof CodexTranscriptParser ? this.parser.finishQuestionReplay() : undefined;
+        if (missing) {
+          this.skipTo = undefined;
+          this.cards?.reconcileQuestions(missing);
+        }
         return;
       }
     }

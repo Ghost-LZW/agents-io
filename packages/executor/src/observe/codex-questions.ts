@@ -4,7 +4,17 @@ import type { AsyncQuestion } from '@agents-io/harness-codex';
 import type { InputPane, PaneKey } from './pane.js';
 import { SCREEN_LINES, type PaneMenu } from './screen.js';
 
+/** Only the digest and random request id go into the executor journal. */
+export interface QuestionCursor {
+  fp: string;
+  requestId: string;
+  state: 'pending' | 'screen' | 'transcript';
+}
+
 export interface PaneQuestion extends AsyncQuestion {
+  fp: string;
+  /** Reproduce the transcript resolution on replay so the turn event count stays exact. */
+  transcriptResolution?: boolean;
   requestId?: string;
   done?: boolean;
 }
@@ -33,7 +43,7 @@ function editor(raw: string, queue: PaneQuestion[], draft?: string) {
   const body = raw.slice(0, footer.index).trimEnd();
   const progress = [...body.matchAll(/^\s*(\d+) of (\d+)\s*$/gm)].at(-1);
   const index = queue.length === 1 ? 0 : Number(progress?.[1]) - 1;
-  if (queue.length > 1 && Number(progress?.[2]) !== queue.length) return;
+  if ((progress || queue.length > 1) && Number(progress?.[2]) !== queue.length) return;
   const question = queue[index];
   if (!question) return;
   const labels = question.options;

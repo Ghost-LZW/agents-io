@@ -26,7 +26,7 @@ import type { Instance, PaneSettings } from '../config.js';
 import { randomId } from '../ids.js';
 import { expandHome } from '../paths.js';
 import { shortenHome } from '../query.js';
-import { fileKeyOf, procStat } from '../observe/discover.js';
+import { fileKeyOf, ownersMatch, procStat } from '../observe/discover.js';
 import { answerLaunchPrompt, harnessLabel, PaneCards, textNamesDir, type CardsPace } from '../observe/cards.js';
 import {
   attachDirOf,
@@ -773,6 +773,7 @@ export class PaneSession implements HarnessSession {
       },
     });
     this.cards = new PaneCards({
+      drainQuestions: () => this.drain(),
       questions: () => this.parser instanceof CodexTranscriptParser ? this.parser.asyncQueue : undefined,
       kind: this.kind,
       pane: () => (this.takesCards() ? paneHandle() : undefined),
@@ -1284,7 +1285,9 @@ export class PaneSession implements HarnessSession {
     }
     if (this.fileKey === undefined || this.uuid === undefined) return this.track(e);
     const prior = e.native as Record<string, unknown> | undefined;
+    const questions = this.parser instanceof CodexTranscriptParser ? this.parser.questionCursor() : undefined;
     const obs: ObsCursor = {
+      ...(questions?.length ? { questions } : {}),
       nativeId: this.uuid,
       fileKey: this.fileKey,
       turnStart: cursor.turnStart,
@@ -1445,6 +1448,9 @@ export class PaneSession implements HarnessSession {
     const c = this.followed?.cursor;
     let from: number;
     if (this.followed && c && c.nativeId === this.uuid && c.fileKey === fileKey) {
+      if (this.parser instanceof CodexTranscriptParser && (!c.owner || (this.owner && ownersMatch(c.owner, this.owner)))) {
+        this.parser.restoreQuestions(c.questions);
+      }
       const resolved = resolveReopenStart(path, c.turnStart, c.turnKey, reader.keyOf, reader.skipPrefixes);
       if (resolved) {
         from = resolved.start;
@@ -1815,6 +1821,9 @@ export class PaneSession implements HarnessSession {
         const fileKey = fileKeyOf(this.uuid!, this.tail.path);
         const nextReader = this.driver.createTranscriptReader({ fileKey, cwd: this.realCwd });
         this.reader = nextReader;
+        if (nextReader.parser instanceof CodexTranscriptParser && this.parser instanceof CodexTranscriptParser) {
+          nextReader.parser.restoreQuestions(this.parser.questionCursor());
+        }
         this.parser = nextReader.parser;
         this.pendingTurnStart = undefined;
         primeClaude(this.parser, this.tail.path, start, nextReader.skipPrefixes);
@@ -1828,6 +1837,11 @@ export class PaneSession implements HarnessSession {
       for (const l of r.lines) this.line(l);
       if (!r.lines.length) {
         this.replaying = false;
+        const missing = this.parser instanceof CodexTranscriptParser ? this.parser.finishQuestionReplay() : undefined;
+        if (missing) {
+          this.skipTo = undefined;
+          this.cards.reconcileQuestions(missing);
+        }
         return;
       }
     }

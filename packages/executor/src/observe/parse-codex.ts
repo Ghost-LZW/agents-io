@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isAbsolute, relative } from 'node:path';
 import { asyncQuestions, codexAgentUpdates, codexExecution, CODEX_POLICY_ERRORS, codexOutputBlock, codexSandboxed } from '@agents-io/harness-codex';
-import type { PaneQuestion } from './codex-questions.js';
+import type { PaneQuestion, QuestionCursor } from './codex-questions.js';
 import {
   blockedNotice,
   clipCompactionSummary,
@@ -557,9 +557,51 @@ export class CodexTranscriptParser {
   private readonly finishedTurns = new Set<string>();
   readonly asyncQueue = new Map<string, PaneQuestion>();
 
-  private addQuestions(callId: string, questions: unknown): void {
+  private restoring?: Map<string, QuestionCursor>;
+  private completedQuestions: QuestionCursor[] = [];
+
+  /** Seed before reading any lines. A reply or turn end can arrive before the first screen poll. */
+  restoreQuestions(entries: QuestionCursor[] | undefined): void {
+    if (entries?.length) this.restoring = new Map(entries.map(q => [q.fp, q]));
+  }
+
+  questionCursor(): QuestionCursor[] {
+    const entries = [...(this.restoring?.values() ?? []), ...this.completedQuestions];
+    for (const q of this.asyncQueue.values()) {
+      if (q.requestId) entries.push({
+        fp: q.fp, requestId: q.requestId,
+        state: q.transcriptResolution ? 'transcript' : q.done ? 'screen' : 'pending',
+      });
+    }
+    return entries;
+  }
+
+  /** A rewrite can remove a call or its reply. Neither can make a retired id answerable again. */
+  finishQuestionReplay(): string[] | undefined {
+    if (!this.restoring) return;
+    const missing = [...this.restoring.values()].filter(q => q.state === 'pending').map(q => q.requestId);
+    this.restoring = undefined;
+    for (const q of this.asyncQueue.values()) if (q.transcriptResolution) q.done = true;
+    return missing;
+  }
+
+  private addQuestions(callId: string, questions: unknown, stableId = true): void {
     for (const question of asyncQuestions(callId, questions)) {
-      if (!this.asyncQueue.has(question.id)) this.asyncQueue.set(question.id, question);
+      // id is the structured (tool, call id, question index). Bind the exact prompt and ordered
+      // options too: a changed rollout must never inherit permission to answer the old request.
+      const fp = createHash('sha256').update(JSON.stringify([
+        this.o.fileKey, this.turnId, question.id, question.title, question.options,
+      ])).digest('hex');
+      const prior = this.asyncQueue.get(question.id);
+      if (prior?.fp === fp) continue;
+      if (prior?.requestId && !prior.done) this.emit({ t: 'request.resolved', requestId: prior.requestId, decision: null, by: { kind: 'harness' } });
+      // A parser-generated fallback item number alone cannot identify a call across rewrites.
+      const restored = stableId && this.turnId ? this.restoring?.get(fp) : undefined;
+      if (restored) this.restoring?.delete(fp);
+      this.asyncQueue.set(question.id, {
+        ...question, fp,
+        ...(restored ? { requestId: restored.requestId, done: restored.state === 'screen', transcriptResolution: restored.state === 'transcript' } : {}),
+      });
     }
   }
   private turn: CodexTurn | undefined;
@@ -644,6 +686,7 @@ export class CodexTranscriptParser {
   }
 
   line(value: unknown): HarnessEvent[] {
+    this.completedQuestions = [];
     this.out = [];
     const v = value as Line | null;
     if (!v || typeof v !== 'object') return this.out;
@@ -838,6 +881,7 @@ export class CodexTranscriptParser {
             const question = this.asyncQueue.get(id);
             if (!question) return true;
             if (question.requestId) this.rememberReply(id);
+            if (!question.done) question.transcriptResolution = true;
             if (question.requestId && !question.done) this.emit({
               t: 'request.resolved', requestId: question.requestId, decision: { kind: 'answer', answers: { answer: entry.answer } },
               by: { kind: 'human', where: 'terminal' },
@@ -939,7 +983,7 @@ export class CodexTranscriptParser {
         this.activeCompaction = undefined;
         const turn = this.ensureTurn(ord, 'harness', rawTurnId);
         if (item.questions?.length) {
-          this.addQuestions(itemId, item.questions);
+          this.addQuestions(itemId, item.questions, typeof item.id === 'string' && !!item.id.trim());
           return;
         }
         const text = extractAgentText(item);
@@ -1423,6 +1467,12 @@ export class CodexTranscriptParser {
 
   private complete(status: 'completed' | 'interrupted' | 'failed' | 'ambiguous', error?: { code: string; retryable: boolean; message?: string }, durationMs?: number): void {
     for (const question of this.asyncQueue.values()) {
+      if (question.requestId) {
+        // Completion still carries this turn's cursor. Replay must produce the same number of
+        // events, including one resolution per unanswered card, until the next line.
+        this.completedQuestions.push({ fp: question.fp, requestId: question.requestId,
+          state: question.done && !question.transcriptResolution ? 'screen' : 'transcript' });
+      }
       if (question.requestId && !question.done) this.emit({ t: 'request.resolved', requestId: question.requestId, decision: null, by: { kind: 'harness' } });
     }
     this.asyncQueue.clear();

@@ -243,12 +243,19 @@ export interface ObsRecordCursor {
   blocked?: { requestId: string; turnId?: string };
   /** The menu card open then (observe-only §6): a reopen that finds the same menu keeps it, else resolves it. */
   card?: { requestId: string; fp: string; turnId?: string };
+  questions?: import('./observe/codex-questions.js').QuestionCursor[];
   /** The model last reported via `session.ready` (`observe/session.ts` `ObsCursor`). */
   model?: string;
   /** Where the terminal agent ran: its directory and herdr pane (`observe/session.ts` `ObsCursor`). */
   cwd?: string;
   pane?: { server: string; id: string; terminal?: string };
 }
+
+function protectCardKeys(protectedCids: Set<string>, obs: ObsRecordCursor | undefined): void {
+  if (obs?.card?.requestId) protectedCids.add(`r:${obs.card.requestId}`);
+  for (const q of obs?.questions ?? []) if (q.state === 'pending') protectedCids.add(`r:${q.requestId}`);
+}
+
 export type ResRecord = Extract<JournalRecord, { k: 'res' }>;
 
 /** What the journal knows of one turn. `intent`: journaled, no answer yet. */
@@ -1246,9 +1253,8 @@ export class Journal {
     const keptResultKeys = new Set<string>();
     const bindingPlans: BindingCompactionPlan[] = [];
     const protectedCardCids = new Set<string>();
-    for (const obs of this.obsCursors.values()) {
-      if (obs.card?.requestId) protectedCardCids.add(`r:${obs.card.requestId}`);
-    }
+    for (const obs of this.obsCursors.values()) protectCardKeys(protectedCardCids, obs);
+    for (const b of this.bindings.values()) protectCardKeys(protectedCardCids, b.obs);
 
     for (const b of this.bindings.values()) {
       const idx = this.indexes.get(b)!;
@@ -1282,12 +1288,11 @@ export class Journal {
         }
       }
 
-      const bindingCardCid = b.obs?.card?.requestId ? `r:${b.obs.card.requestId}` : undefined;
       let keptKeyed: string[] | undefined;
       if (b.keyed.size > 0) {
         keptKeyed = [];
         for (const cid of b.keyed) {
-          if (!compactedResSet!.has(cid) || cid === bindingCardCid || protectedCardCids.has(cid)) {
+          if (!compactedResSet!.has(cid) || protectedCardCids.has(cid)) {
             keptKeyed.push(cid);
           }
         }
@@ -1388,21 +1393,19 @@ export class Journal {
     fsyncDir(this.dir);
 
     const protectedCardCids = new Set<string>();
-    for (const obs of this.obsCursors.values()) {
-      if (obs.card?.requestId) protectedCardCids.add(`r:${obs.card.requestId}`);
-    }
+    for (const obs of this.obsCursors.values()) protectCardKeys(protectedCardCids, obs);
+    for (const b of this.bindings.values()) protectCardKeys(protectedCardCids, b.obs);
 
     for (const bp of plan.bindings) {
       const b = this.bindings.get(bp.bid);
       if (!b) continue;
       const idx = this.indexes.get(b)!;
       b.floorN = Math.max(b.floorN, bp.snapshotFloorN);
-      const bindingCardCid = b.obs?.card?.requestId ? `r:${b.obs.card.requestId}` : undefined;
       for (const cid of bp.compactedResCids) {
         const cur = b.results.get(cid);
         if (cur && cur.n <= bp.snapshotFloorN) {
           b.results.delete(cid);
-          if (cid !== bindingCardCid && !protectedCardCids.has(cid)) {
+          if (!protectedCardCids.has(cid)) {
             b.keyed.delete(cid);
           }
         }

@@ -712,6 +712,7 @@ describe('journal compaction, O(1) indexing, and async scanner', () => {
         turnStart: 1,
         n: 1,
         card: { requestId: 'req_card_1', fp: 'fp_1', turnId: 't_1' },
+        questions: [{ requestId: 'req_async', fp: 'a'.repeat(64), state: 'pending' }],
       },
     });
     j.append({ k: 'key', bid: B1, cid: 'r:req_card_1', key: 'enter' });
@@ -719,22 +720,27 @@ describe('journal compaction, O(1) indexing, and async scanner', () => {
     // Also a separate non-card keyed command at n=2 that SHOULD be pruned after rack
     j.append({ k: 'key', bid: B1, cid: 'i:turn_other', key: 'escape' });
     j.append({ k: 'res', bid: B1, cid: 'i:turn_other', n: 2, ok: true, value: { state: 'interrupting' } });
+    j.append({ k: 'key', bid: B1, cid: 'r:req_async', key: 'enter' });
+    j.append({ k: 'res', bid: B1, cid: 'r:req_async', n: 3, ok: true, value: { state: 'applied' } });
 
     j.append({ k: 'ack', bid: B1, x: 1 });
-    j.append({ k: 'rack', bid: B1, n: 2 });
+    j.append({ k: 'rack', bid: B1, n: 3 });
     j.compact();
 
     const bLive = j.bindings.get(B1)!;
-    expect(bLive.floorN).toBe(2);
+    expect(bLive.floorN).toBe(3);
     expect(bLive.results.has('r:req_card_1')).toBe(false);
     expect(bLive.keyed.has('r:req_card_1')).toBe(true);
+    expect(bLive.keyed.has('r:req_async')).toBe(true);
     expect(bLive.keyed.has('i:turn_other')).toBe(false);
     j.close();
 
     const reopened = Journal.open(dir);
     const bRe = reopened.bindings.get(B1)!;
-    expect(bRe.floorN).toBe(2);
+    expect(bRe.floorN).toBe(3);
     expect(bRe.keyed.has('r:req_card_1')).toBe(true);
+    expect(bRe.keyed.has('r:req_async')).toBe(true);
+    expect(bRe.obs?.questions?.[0]?.requestId).toBe('req_async');
     expect(bRe.keyed.has('i:turn_other')).toBe(false);
     reopened.close();
   });

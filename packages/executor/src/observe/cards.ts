@@ -65,6 +65,8 @@ export interface PaneCardsOptions {
   /** Which terminal UI's screen grammar to read (default `'claude-code'`). */
   kind?: ScreenKind;
   questions?: () => Map<string, PaneQuestion> | undefined;
+  /** Catch up on replies and replacement calls before each editor action. */
+  drainQuestions?: () => void;
   form?: () => PaneForm | undefined;
   /** The pane now; undefined: no read and no key now. */
   pane: () => InputPane | undefined;
@@ -495,6 +497,15 @@ export class PaneCards {
           }
           return;
         }
+        // A delayed editor redraw after a reply (or a changed queue) must not become an
+        // unrelated generic menu with its own answer path.
+        if (this.kind === 'codex' && this.o.questions?.()?.size && hasQuestionEditor(raw)) {
+          this.feedback = this.dialogUnrecognized = false;
+          this.asksNothing = !queue.length;
+          this.question = this.unrecognized = undefined;
+          this.seen(undefined, watch, pane.where());
+          return;
+        }
         if (isFeedbackPrompt(this.kind, raw)) {
           this.feedback = true;
           this.unrecognized = undefined;
@@ -520,7 +531,7 @@ export class PaneCards {
               for (const question of queue) {
                 if (!question.requestId) continue;
                 question.done = true;
-                this.resolve({ requestId: question.requestId, fp: question.id, turnId: this.o.turn() });
+                this.resolve({ requestId: question.requestId, turnId: this.o.turn() });
               }
             }
           }
@@ -593,7 +604,7 @@ export class PaneCards {
     ]);
   }
 
-  private resolve(c: OpenCard): void {
+  private resolve(c: Pick<OpenCard, 'requestId' | 'turnId'>): void {
     this.o.emit([{ ts: Date.now(), ...(c.turnId !== undefined ? { turnId: c.turnId } : {}), level: 'detail', audience: 'status', durability: 'durable', body: { t: 'request.resolved', requestId: c.requestId, decision: null, by: { kind: 'harness', where: 'terminal' } } } as HarnessEvent]);
   }
 
@@ -610,6 +621,17 @@ export class PaneCards {
     this.asksNothing = false;
     this.readOnce = false;
     if (c) this.resolve(c);
+  }
+
+  /** A missing call or a key journaled before a crash revokes the old answer target. */
+  reconcileQuestions(missing: string[]): void {
+    for (const question of this.pending()) {
+      if (question.requestId && this.o.keyed?.(`r:${question.requestId}`)) {
+        missing.push(question.requestId);
+        delete question.requestId;
+      }
+    }
+    for (const requestId of missing) this.resolve({ requestId, turnId: this.o.turn() });
   }
 
   private pending(): PaneQuestion[] {
@@ -629,12 +651,13 @@ export class PaneCards {
       const pane = this.o.pane();
       const turn = this.o.turn();
       const journal = this.o.key;
-      if (this.answering || !pane || !journal) throw coded('stale_request', 'Codex question editor is unavailable');
+      if (this.answering || !pane || !journal || this.o.keyed?.(`r:${requestId}`)) throw coded('stale_request', 'Codex question editor is unavailable');
       this.answering = true;
       try {
         await answerInEditor({
           pane, queue, question, answer: questionAnswer(decision),
           current: () => {
+            this.o.drainQuestions?.();
             const current = this.pending();
             return !this.closed && turn === this.o.turn() && current.length === queue.length && current.every((entry, index) => entry === queue[index]);
           },
@@ -642,9 +665,10 @@ export class PaneCards {
         });
         question.done = true;
       } catch (error) {
-        if (!question.done) {
-          delete question.requestId;
-          this.stale({ requestId, fp: question.id, ...(turn ? { turnId: turn } : {}) }, pane.where(), 0, 'the Codex question changed or could not be answered');
+        const stillOpen = this.pending().find(entry => entry.requestId === requestId);
+        if (stillOpen) {
+          delete stillOpen.requestId;
+          this.stale({ requestId, fp: stillOpen.fp, ...(turn ? { turnId: turn } : {}) }, pane.where(), 0, 'the Codex question changed or could not be answered');
         }
         throw error;
       } finally {
