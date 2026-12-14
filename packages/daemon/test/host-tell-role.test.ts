@@ -38,11 +38,22 @@ describe('role addressing from the host CLI and a client #SI-12', () => {
     expect(JSON.parse(json.out)).toMatchObject({ role: 'homelab', to: 's:lead', itemId: expect.any(String) });
     expect(items(w, 's:lead').map((i) => [i.fromId, i.summary])).toEqual(expect.arrayContaining([['s:worker', 'with from'], expect.arrayContaining(['no from']), expect.arrayContaining(['as json'])]));
     // A role nobody holds: a tell is held (exit 0), an ask is unknown_recipient (65), also with --from.
-    expect(await cli(['tell', 'role:nobody', 'later', '--from', 's:worker', ...sock])).toMatchObject({ code: 0 });
+    const held = await cli(['tell', 'role:nobody', 'later', '--from', 's:worker', ...sock]);
+    expect(held.code).toBe(0);
+    expect(held.out).toMatch(/^queued li_\w+ \(1 queued\)\n$/);
+    expect(held.err).toMatch(/No live session holds this role\. Notice held for the next holder\..*aio role list/);
     expect(items(w, 'role:nobody').map((i) => i.summary)).toEqual(['later']);
-    const ask = await cli(['ask', 'role:nobody', 'ready?', '--from', 's:worker', ...sock]);
-    expect(ask).toMatchObject({ code: 65 });
-    expect(ask.out).toMatch(/no live session holds the role "nobody"/);
+    const args = ['ask', 'role:nobody', 'ready?', '--from', 's:worker', ...sock];
+    const ask = await cli(args);
+    expect(ask.code).toBe(65);
+    expect(ask.out).toMatch(/^unknown_recipient ask_\w+\n$/);
+    expect(ask.err).toMatch(/No live session holds this role\. Request not delivered\..*aio role list/);
+    const rejected = await cli([...args, '--json']);
+    expect(rejected).toMatchObject({ code: 65, err: '' });
+    expect(JSON.parse(rejected.out)).toMatchObject({
+      delivery: 'unknown_recipient', role: 'nobody', reason: expect.stringMatching(/no live session holds the role "nobody"/),
+    });
+    expect(items(w, 'role:nobody').map((i) => i.summary)).toEqual(['later']);
   });
 
   it('aio ask role:<label> from the host CLI reaches the holder (with a waiter), with and without --from', async () => {
