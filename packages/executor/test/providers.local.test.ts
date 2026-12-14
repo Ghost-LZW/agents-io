@@ -9,7 +9,7 @@ import { codexHarnessModule } from '@agents-io/harness-codex';
 import type { Instance } from '../src/config.js';
 import { withProvider } from '../src/open-args.js';
 import { claudePaneCommand, codexPaneCommand } from '../src/pane/command.js';
-import { askProvider, claudeKeychainService, claudeUsageOf, findCandidates, findProviders, providerLaunch, ProviderService } from '../src/providers.js';
+import { askProvider, modelsFromBody, claudeKeychainService, claudeUsageOf, findCandidates, findProviders, providerLaunch, ProviderService } from '../src/providers.js';
 import { parseToml } from '../src/toml.js';
 
 /*
@@ -55,6 +55,41 @@ function fakeHome(): string {
 }
 
 const ctxOf = (home: string, env: Record<string, string> = {}) => ({ home, env: { HOME: home, PATH: process.env.PATH ?? '', ...env }, schemas: { 'claude-code': claudeCodeHarnessModule.settings } });
+
+describe('provider effort menus', () => {
+  it('keeps each visible Codex model’s options, default and order across pages even if usage is unavailable', async () => {
+    const home = fakeHome();
+    const exe = join(home, 'codex');
+    writeFileSync(exe, `#!${process.execPath}
+const rl = require('node:readline').createInterface({ input: process.stdin });
+rl.on('line', line => {
+  const {method, id, params} = JSON.parse(line);
+  if (!id) return;
+  if (method === 'account/rateLimits/read') return console.log(JSON.stringify({id, error:{message:'no usage'}}));
+  const result = method !== 'model/list' ? {} : !params.cursor ? {
+    data:[
+      {model:'current', isDefault:true, defaultReasoningEffort:'medium', supportedReasoningEfforts:[{reasoningEffort:'medium'},{reasoningEffort:'ultra'},{reasoningEffort:'persistent'}]},
+      {model:'hidden', hidden:true}
+    ], nextCursor:'next'
+  } : {
+    data:[{model:'other', supportedReasoningEfforts:['low','high','high',{},'future',''], defaultReasoningEffort:'bad'}],
+    nextCursor:'next'
+  };
+  console.log(JSON.stringify({id, result}));
+});
+`, { mode: 0o755 });
+    const p = findProviders(ctxOf(home, { PATH: home })).find(x => x.report.id === 'codex:~/.codex')!;
+    expect((await askProvider(p)).models?.ids).toEqual([
+      { id: 'current', isDefault: true, defaultEffort: 'medium', efforts: ['medium', 'ultra', 'persistent'] },
+      { id: 'other', efforts: ['low', 'high', 'future'] },
+    ]);
+  });
+
+  it('also accepts gateway effort metadata without inventing options for older endpoints', () => {
+    expect(modelsFromBody(JSON.stringify({ data: [{id:'lite'}, {id:'large', supported_reasoning_efforts:[{reasoning_effort:'max'},'ultra'], default_reasoning_effort:'max'}] })))
+      .toEqual([{id:'lite'}, {id:'large', efforts:['max','ultra'], defaultEffort:'max'}]);
+  });
+});
 
 describe('findProviders', () => {
   it('finds each home with its settings files, the launchers that use them, and how each reaches models', () => {

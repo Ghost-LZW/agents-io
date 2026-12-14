@@ -698,6 +698,26 @@ export function modelLimitsOf(m: Record<string, unknown>, official = false): { m
   return { ...(maxInputTokens !== undefined ? { maxInputTokens } : {}), ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}), ...(declared ? { contextWindow: maxInputTokens } : {}) };
 }
 
+/** Keep the server's vocabulary. A new effort may be available on only one model. */
+function modelMenu(m: Record<string, unknown>): Pick<ProviderModel, 'efforts' | 'defaultEffort' | 'isDefault'> {
+  const level = (v: unknown) => {
+    const s = str(v);
+    return s && s.length <= 64 && !/[\x00-\x1f\x7f]/.test(s) ? s : undefined;
+  };
+  const raw = m.supportedReasoningEfforts ?? m.supported_reasoning_efforts ?? m.supported_reasoning_levels;
+  const levels = new Set<string>();
+  if (Array.isArray(raw)) for (const option of raw) {
+    const v = level(isObject(option) ? option.reasoningEffort ?? option.reasoning_effort ?? option.effort : option);
+    if (v) levels.add(v);
+  }
+  const d = level(m.defaultReasoningEffort ?? m.default_reasoning_effort ?? m.default_reasoning_level);
+  return {
+    ...(levels.size ? { efforts: [...levels] } : {}),
+    ...(d && (!levels.size || levels.has(d)) ? { defaultEffort: d } : {}),
+    ...(m.isDefault === true || m.is_default === true ? { isDefault: true } : {}),
+  };
+}
+
 /** A listing's models; `official`: the harness's own endpoint, whose limits are the models' own. */
 export function modelsFromBody(body: string | undefined, official = false): ProviderModel[] | undefined {
   try {
@@ -711,7 +731,7 @@ export function modelsFromBody(body: string | undefined, official = false): Prov
         const id = str(m.id) ?? str(m.name) ?? str(m.slug);
         if (!id) continue;
         const name = str(m.display_name) ?? str(m.displayName);
-        out.push({ id, ...(name && name !== id ? { name } : {}), ...modelLimitsOf(m, official) });
+        out.push({ id, ...(name && name !== id ? { name } : {}), ...modelLimitsOf(m, official), ...modelMenu(m) });
       }
     }
     return out.slice(0, 500);
@@ -1056,10 +1076,18 @@ async function codexAppServer(p: FoundProvider): Promise<{ account?: Record<stri
       finish();
     });
     child.on('close', finish);
-    child.stdout!.on('data', (d: Buffer) => {
-      buf += d.toString('utf8');
+    child.stdin!.on('error', finish);
+    const rows: unknown[] = [];
+    const cursors = new Set<string>();
+    const answered = new Set<number>();
+    let pageId = 4;
+    const listPage = (cursor?: string) => send({ jsonrpc: '2.0', id: pageId, method: 'model/list', params: {
+      limit: 100, ...(cursor ? { cursor } : {}), ...(p.report.modelProvider ? { modelProvider: p.report.modelProvider } : {}),
+    } });
+    child.stdout!.setEncoding('utf8').on('data', (d: string) => {
+      buf += d;
       let nl: number;
-      while ((nl = buf.indexOf('\n')) >= 0) {
+      while (!done && (nl = buf.indexOf('\n')) >= 0) {
         const line = buf.slice(0, nl);
         buf = buf.slice(nl + 1);
         let m: { id?: number; result?: Record<string, unknown>; error?: { message?: string } };
@@ -1070,9 +1098,19 @@ async function codexAppServer(p: FoundProvider): Promise<{ account?: Record<stri
         }
         if (m.id === 2) got.account = m.result;
         if (m.id === 3) got.limits = m.result;
-        if (m.id === 4) got.models = Array.isArray(m.result?.data) ? (m.result!.data as unknown[]) : [];
+        if (m.id === pageId) {
+          const data = m.result?.data;
+          if (Array.isArray(data)) rows.push(...data.slice(0, 500 - rows.length));
+          const cursor = str(m.result?.nextCursor);
+          if (cursor && !cursors.has(cursor) && cursors.size < 500 && rows.length < 500) {
+            cursors.add(cursor);
+            pageId++;
+            listPage(cursor);
+          } else if (Array.isArray(data) || rows.length) got.models = rows;
+        }
         if (m.error && m.id !== undefined && m.id > 1) got.error ??= m.error.message;
-        if (got.account !== undefined && got.limits !== undefined && got.models !== undefined) finish();
+        if (m.id === 2 || m.id === 3 || m.id === pageId) answered.add(m.id);
+        if (answered.has(2) && answered.has(3) && answered.has(pageId)) finish();
       }
     });
     const send = (o: unknown) => child.stdin!.write(`${JSON.stringify(o)}\n`);
@@ -1080,7 +1118,7 @@ async function codexAppServer(p: FoundProvider): Promise<{ account?: Record<stri
     send({ jsonrpc: '2.0', method: 'initialized' });
     send({ jsonrpc: '2.0', id: 2, method: 'account/read', params: {} });
     send({ jsonrpc: '2.0', id: 3, method: 'account/rateLimits/read' });
-    send({ jsonrpc: '2.0', id: 4, method: 'model/list', params: {} });
+    listPage();
   });
 }
 
@@ -1090,12 +1128,13 @@ async function askCodex(p: FoundProvider): Promise<{ models: ProviderModels; acc
   const r = p.report;
   const c = p.codex!;
   if (r.access === 'subscription') {
-    // One app-server per home and listing (a home's profiles share its sign-in).
-    let q = codexServed.get(p.homeAbs);
+    // Profiles share a sign-in, but different model providers can have different effort menus.
+    const key = JSON.stringify([p.homeAbs, r.modelProvider]);
+    let q = codexServed.get(key);
     if (!q) {
       q = codexAppServer(p);
-      codexServed.set(p.homeAbs, q);
-      void q.finally(() => setTimeout(() => codexServed.delete(p.homeAbs), 1000));
+      codexServed.set(key, q);
+      void q.finally(() => setTimeout(() => codexServed.delete(key), 1000));
     }
     const a = await q;
     const acct = isObject(a.account?.account) ? (a.account!.account as Record<string, unknown>) : undefined;
@@ -1113,7 +1152,7 @@ async function askCodex(p: FoundProvider): Promise<{ models: ProviderModels; acc
       if (!isObject(m) || m.hidden === true) return [];
       const id = str(m.model) ?? str(m.id);
       const name = str(m.displayName);
-      return id ? [{ id, ...(name && name !== id ? { name } : {}) }] : [];
+      return id ? [{ id, ...(name && name !== id ? { name } : {}), ...modelMenu(m) }] : [];
     });
     return { models: a.models ? { state: 'ok', ids, via: 'codex app-server model/list', at: Date.now() } : failed(a.error ?? 'codex app-server listed no models'), account };
   }

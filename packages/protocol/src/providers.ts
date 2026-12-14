@@ -60,6 +60,11 @@ export interface ProviderAccount {
 export interface ProviderModel {
   id: string;
   name?: string;
+  /** This particular model's menu, in the order the harness returned it. Absent when not reported. */
+  efforts?: string[];
+  defaultEffort?: string;
+  /** Selected by the harness when the provider has no explicit model. */
+  isDefault?: boolean;
   /** What the harness's own menu says of it (Claude Code's `/model`). */
   description?: string;
   /** The model an alias resolves to there, when the menu says (`opus` → `claude-opus-…`). */
