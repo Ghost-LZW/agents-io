@@ -230,3 +230,64 @@ it('rejects an ignored database write and keeps the plain ack path intact', asyn
   expect(plain.code, plain.err).toBe(0);
   expect(JSON.parse(plain.out)).toEqual({ consumer, acked: 1 });
 });
+
+it('shows a file-only original and distinguishes empty content from a missing source', async () => {
+  const w = await daemon({ raw });
+  const h = await w.host();
+  await w.chat.inject({ id: 'attachment', content: [
+    { type: 'file', name: '记录 1.pdf', mime: 'application/pdf', ref: 'blob:private' },
+  ] });
+  await w.chat.inject({ id: 'empty', content: [] });
+  await w.chat.inject({ id: 'plain', content: [
+    { type: 'text', text: ' first\n' }, { type: 'text', text: '' }, { type: 'text', text: 'last ' },
+  ] });
+  await until(() => w.gw.hostQueue.head() === 3);
+  for (const [index, body] of ['[file] 记录 1.pdf', '', ' first\n\n\nlast '].entries()) {
+    const originalId = 'in:' + w.gw.hostQueue.get(index + 1)!.input.inputId;
+    expect((await h.itemsList({ originalId })).items).toMatchObject([{ hasBody: true, body }]);
+  }
+  expect(w.chat.sent).toEqual([]);
+});
+
+it('pages mixed originals in source order with redaction and no private block metadata', async () => {
+  const w = await daemon({ raw });
+  const h = await w.host();
+  // The page boundary falls inside the credential in the quoted text.
+  const prefix = '文'.repeat(49132);
+  await w.chat.inject({ id: 'mixed', content: [
+    { type: 'text', text: prefix },
+    { type: 'quote', text: 'Bearer private-value\nquoted', declared: 'owner', fromMessageId: 'private-id' },
+    { type: 'image', name: 'diagram.png', ref: 'sha256:private', mime: 'image/png' },
+    { type: 'audio', name: 'talk.wav', ref: 'private-audio', mime: 'audio/wav' },
+    { type: 'transcript', speaker: 'private-name', text: 'spoken token=private', startMs: 0, endMs: 1, stable: true },
+    { type: 'ref', title: 'Notes', uri: 'https://example.invalid/private' },
+    { type: 'event', name: 'doc.changed', data: { hidden: 'private-data' } },
+    { type: 'image', ref: 'private-image', mime: 'image/png' },
+    { type: 'file', name: 'private-file', ref: 'private-file', mime: 'text/plain' },
+    { type: 'file', name: '../private/path', ref: 'blob:private', mime: 'text/plain' },
+    { type: 'ref', title: 'https://example.invalid/hidden', uri: 'urn:private' },
+    { type: 'event', name: 'Bearer private-value', data: {} },
+    { type: 'text', text: 'end' },
+  ] });
+  await until(() => w.gw.hostQueue.head() === 1);
+  const { inputId } = await h.inboundReceipt(consumer, 1, [personal]);
+  const originalId = 'in:' + inputId;
+  const first = (await h.itemsList({ originalId })).items[0]!;
+  expect(first.bodyNext).toBe(49152);
+  const second = (await h.itemsList({ originalId, bodyOffset: first.bodyNext })).items[0]!;
+  expect(second.bodyNext).toBeUndefined();
+  expect(first.body! + second.body).toBe([
+    prefix, '[quote] Bearer [redacted]\nquoted', '[image] diagram.png', '[audio] talk.wav',
+    '[transcript] spoken token=[redacted]', '[ref] Notes', '[event] doc.changed',
+    '[image]', '[file]', '[file]', '[ref]', '[event]', 'end',
+  ].join('\n'));
+  expect((await h.itemsList()).items[0]).not.toHaveProperty('body');
+  expect(w.gw.hostQueue.cursor(consumer)).toBe(0);
+  await h.itemsList({ originalId });
+  await ack(w);
+  w.gw.hostQueue.db.exec('UPDATE host_inbound SET at = 0');
+  expect(w.gw.hostQueue.prune()).toBe(1);
+  const late = (await h.itemsList({ originalId, bodyOffset: first.bodyNext })).items[0]!;
+  expect(late).not.toHaveProperty('body');
+  expect(late).not.toHaveProperty('bodyNext');
+});

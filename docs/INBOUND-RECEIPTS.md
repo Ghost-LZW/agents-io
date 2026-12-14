@@ -76,7 +76,13 @@ or a `li:` original. Session callers get no routing data and receive
 `forbidden` for the personal filter or inbound originals.
 
 Use `{originalId:"in:<inputId>"}` for one item. When `hasBody:true`, the
-redacted envelope text is in `body`. Repeat the query with `bodyOffset`
+owner receives a redacted text projection in `body`. Blocks appear in order,
+separated by newlines. Text is preserved, quotes and transcripts are labeled,
+and media, references and events appear as markers with safe names or titles
+when available. The reader omits pointers, declared identities and event data
+and never fetches media. An empty block list yields an empty string.
+
+Repeat the query with `bodyOffset`
 set to the returned `bodyNext` until omitted (up to 49152 UTF-16 units per
 page). Invalid offsets get `bad_request`. The CLI joins pages with
 `aio items --original in:<inputId> --json`. Reads never claim the input.

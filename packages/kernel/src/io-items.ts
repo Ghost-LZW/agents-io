@@ -2,6 +2,7 @@ import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import {
   IO_ITEM_KINDS,
   ROUTING_LIMIT,
+  type ContentBlock,
   type InboundItem,
   type InboundRoutingRecord,
   ITEMS_LIMIT_DEFAULT,
@@ -539,6 +540,30 @@ function matchesSessionFilter(item: IoItemRecord, sessionKey: string): boolean {
 // in JSON. Leave room for the receipt and the transport envelope even in that case.
 const ORIGINAL_PAGE_CHARS = 48 * 1024;
 
+// Check the original label before any formatting could disguise a URI or credential.
+// Allow international filenames, but no paths, controls or marker delimiters.
+function originalMarker(kind: string, label?: string, pointer?: string): string {
+  if (!label || label.length > 80 || (pointer && label.includes(pointer)) ||
+      !/^[\p{L}\p{N}][\p{L}\p{M}\p{N} ._()-]*$/u.test(label) || redactLine(label) !== label) {
+    return `[${kind}]`;
+  }
+  return `[${kind}] ${label}`;
+}
+
+function originalBlock(block: ContentBlock): string {
+  switch (block.type) {
+    case 'text': return block.text;
+    case 'quote':
+    case 'transcript': return `[${block.type}] ${block.text}`;
+    case 'image':
+    case 'file':
+    case 'audio': return originalMarker(block.type, block.name, block.ref);
+    case 'ref': return originalMarker(block.type, block.title, block.uri);
+    case 'event': return originalMarker(block.type, block.name);
+    default: return '[unsupported]';
+  }
+}
+
 function splitsPair(text: string, offset: number): boolean {
   const before = text.charCodeAt(offset - 1);
   const after = text.charCodeAt(offset);
@@ -1006,7 +1031,7 @@ export class IoItemStore {
       if (!row) return false;
       const source = JSON.parse(row.json as string) as InboundItem;
       if (source.input.inputId !== item.inputId) return false;
-      text = redactLine(source.envelope.content.flatMap(b => b.type === 'text' ? [b.text] : []).join('\n'));
+      text = redactLine(source.envelope.content.map(originalBlock).join('\n'));
     } else {
       const sent = id.startsWith('li:sent_');
       // Read as bytes so SQLite TEXT containing U+0000 survives the JS binding.
