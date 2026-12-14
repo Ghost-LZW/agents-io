@@ -94,6 +94,18 @@ async function service(home: string, inst: Instance, answer: unknown = DECLARED)
 }
 
 describe('a provider keeps each model limits, and a window only where it is declared', () => {
+  it("uses AsterGate's input-specific source for the bare Neon ID at launch and in the meter", async () => {
+    const home = gatewayHome('gemini-4-neon');
+    const svc = await service(home, instance(), { data: [
+      { id: 'anthropic-compat/gemini-4-neon', max_input_tokens: 1048576, max_input_tokens_source: 'operator' },
+      { id: 'small', max_input_tokens: 128000, max_input_tokens_source: 'documented' },
+      { id: 'compat', max_input_tokens: 200000, max_input_tokens_source: 'default', token_limits_source: 'documented' },
+    ] });
+    const provider = svc.forLaunch('claude-code', 'claude', undefined)!;
+    expect(provider.models?.ids?.map(m => m.contextWindow)).toEqual([1048576, 128000, undefined]);
+    expect(withClaudeWindow({ kind: 'claude-code', provider, run: run() }).env).toEqual({ CLAUDE_CODE_MAX_CONTEXT_TOKENS: '1048576' });
+    expect(sessionProviderWindow([{ ...provider.found.report, models: provider.models }], { kind: 'claude-code', model: 'gemini-4-neon', instance: 'claude' })).toBe(1048576);
+  });
   it("keeps a gateway's limits as said; a default is no window", () => {
     expect(modelsFromBody(JSON.stringify(RECORDED))).toEqual([
       { id: 'anthropic-compat/gw-model-large', name: 'gw-model-large', maxInputTokens: 200000, maxOutputTokens: 64000 },

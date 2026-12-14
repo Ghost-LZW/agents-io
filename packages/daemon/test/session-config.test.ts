@@ -49,6 +49,24 @@ async function frame(c: { exchange(f: Record<string, unknown>): Promise<ClientRe
 }
 
 describe('session.config', () => {
+  it('sets and clears the Claude gateway window as one session variable, including on resume #PL-4', async () => {
+    const w = await daemon({ raw: raw(), script: script() });
+    const c = await w.client();
+    await c.input('s', 'first');
+    await settled(w, 's');
+    const set = (opId: string, contextWindow: number | null) => frame(c, { type: 'session.config.set', opId, sessionKey: 's', contextWindow });
+    expect((await set('limit', 524288)).value).toMatchObject({ window: { override: 524288, applies: 'resume' } });
+    expect((await frame(c, { type: 'session.config', sessionKey: 's' })).value).toMatchObject({ window: { override: 524288 } });
+    await c.input('s', 'second');
+    await until(() => runs(w, 's').length === 2);
+    expect(w.harness.sessions.at(-1)?.startedRuns.at(-1)?.env).toEqual({ CLAUDE_CODE_MAX_CONTEXT_TOKENS: '524288' });
+    await settled(w, 's');
+    expect((await set('auto', null)).value).not.toHaveProperty('window.override');
+    await c.input('s', 'third');
+    await until(() => runs(w, 's').length === 3);
+    expect(w.harness.sessions.at(-1)?.startedRuns.at(-1)?.env).toBeUndefined();
+  });
+
   it('says what the next turn runs (harness, model id, effort, mode, preset, the presets) and how a change applies; client.features lists session.config #PL-4', async () => {
     const w = await daemon({ raw: raw(), script: script() });
     const c = await w.client();

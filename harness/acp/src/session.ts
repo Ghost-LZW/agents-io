@@ -36,6 +36,7 @@ import { AcpHistory } from './history.js';
 import { AcpItemBodies } from './item-bodies.js';
 import { FxDelegations } from './fx-delegations.js';
 import { cancelled, readQuestion, type AgentQuestion } from './questions.js';
+import { agyDefaults, agySelection, offersEffort } from './agy-options.js';
 import { acpChoices, acpChoiceValue, type AcpChoice } from './choices.js';
 import { SteeringReceipts, type SteeringMode } from './steering.js';
 import { BackgroundJobs } from './background.js';
@@ -232,6 +233,7 @@ export class AcpSession implements HarnessSession {
   /** Session modes: the one the agent is in, the one it opened in (`bypass` without a mode goes back to it), and what it offers (ids, and as offered). */
   private mode: { current?: string; base?: string; available: string[]; offered: AcpMode[] } = { available: [], offered: [] };
   private choices: AcpChoice[] = [];
+  private explicitAgyEffort = false;
   private missing = new Set<string>();
   started?: HarnessSessionStarted;
   private history?: AcpHistory;
@@ -265,6 +267,7 @@ export class AcpSession implements HarnessSession {
   /** What `session/new` or `session/load` answered: the session's modes and config options. */
   setup(o: { modes?: SessionModeState | null; configOptions?: SessionConfigOption[] | null }): void {
     this.choices = acpChoices(o);
+    this.explicitAgyEffort = false;
     if (o.modes && this.choices.some(c => c.kind === 'mode'))
       this.mode = {
         current: o.modes.currentModeId,
@@ -542,10 +545,21 @@ export class AcpSession implements HarnessSession {
       else await this.link.request('session/set_mode', { sessionId: this.sessionId, modeId: want });
       this.mode.current = want;
     }
+    const agy = this.link.flavor.name === 'agy';
+    const selection = agy ? agySelection(this.choices, run) : run;
     for (const kind of ['model', 'effort'] as const) {
-      const requested = run[kind];
-      if (!requested) continue;
+      // Selecting the model can replace the entire menu, including the effort option.
       const option = this.choices.find(c => c.kind === kind);
+      let requested = selection[kind];
+      if (agy && kind === 'effort') {
+        if (!requested && this.explicitAgyEffort && option) {
+          const model = this.choices.find(c => c.kind === 'model')?.current;
+          const level = model && agyDefaults(model)?.effort;
+          if (level && option.options.some(o => o.value === level)) requested = level;
+        }
+        this.explicitAgyEffort = !!selection.effort;
+      }
+      if (!requested) continue;
       const value = option && acpChoiceValue(this.link.flavor.name, option, requested);
       if (value && option) await this.select(option, value);
       else if (!this.missing.has(kind + ':' + requested)) {
@@ -562,7 +576,7 @@ export class AcpSession implements HarnessSession {
       available: mode.options.map(o => o.value), offered: mode.options.map(o => ({ id: o.value, name: o.label })),
     };
     this.link.learned({ ...(this.mode.available.length ? { modes: this.mode.available } : {}),
-      effort: this.choices.some(c => c.kind === 'effort') });
+      effort: offersEffort(this.link.flavor.name, this.choices) });
   }
 
   private configure(options: unknown): void {
@@ -840,6 +854,16 @@ export class AcpSession implements HarnessSession {
     }
     if (!u || typeof u !== 'object' || this.closed || obj(n._meta)?.isReplay === true || obj(u._meta)?.isReplay === true) return;
     if (!this.stale && this.activityNotification(u, this.turn?.turnId)) return;
+    // ACP sends the same usage_update on model changes between turns (including agy).
+    // A replay or a child must never replace the active session's meter.
+    if (!this.stale && n.sessionId === this.sessionId && u.sessionUpdate === 'usage_update') {
+      const used = natural(u.used);
+      const limit = natural(u.size);
+      if (used !== undefined && limit) this.emit(
+        { t: 'usage', usage: {}, context: { used, limit, limitSource: 'harness', updatedAt: Date.now() } },
+        { ...(this.turn ? { turnId: this.turn.turnId } : {}), level: 'debug', audience: 'internal' },
+      );
+    }
     const total = natural(obj(n._meta)?.totalTokens);
     if (this.turn && this.link.flavor.name === 'grok' && total) this.turn.usage = { ...obj(this.turn.usage), used: total };
     switch (u.sessionUpdate) {

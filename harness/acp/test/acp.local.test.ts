@@ -200,6 +200,7 @@ describe('the acp harness kind', () => {
     await s.startTurn('t3', [input('in-3', 'usage')], plain);
     await ev.until(completed('t3'));
     expect(ev.of('turn.completed').at(-1)).toMatchObject({ usage: { used: 1200, size: 200000, cost: { amount: 0.01, currency: 'USD' } } });
+    expect(ev.of('usage').at(-1)).toMatchObject({ context: { used: 1200, limit: 200000, limitSource: 'harness' } });
     await s.close('done');
   });
 

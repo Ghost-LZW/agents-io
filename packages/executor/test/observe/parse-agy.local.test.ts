@@ -412,6 +412,13 @@ describe('Antigravity CLI (agy) passive transcript parser (observe-only §15)', 
     const winUsage = withWindow.find((e) => e.body.t === 'usage')!.body as { context?: { used: number; limit?: number; limitSource?: string } };
     expect(winUsage.context).toMatchObject({ used: 10600, limit: 1048576, limitSource: 'harness' });
 
+    const native = parseLines([
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 'Size' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-neon',
+        usage: { input_tokens: 75724, context_window_size: 1048576 }, content: 'Done.' },
+    ]);
+    expect(native.find(e => e.body.t === 'usage')?.body).toMatchObject({ context: { used: 75724, limit: 1048576, limitSource: 'harness' } });
+
     // Explicit bracketed model-id marker (e.g. `[1m]`) populates limit with limitSource: 'model'.
     const withMarker = parseLines([
       { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\nCheck marker\n</USER_REQUEST>' },

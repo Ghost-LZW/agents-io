@@ -181,6 +181,9 @@ export function withProvider(
     return { ok: true, value: { instance, args: plan.args } };
   }
   const env = Object.fromEntries(Object.entries(l.env).filter((e): e is [string, string] => e[1] !== undefined));
+  // A shared ACP process already runs under its own home's environment. Don't
+  // pass it as a per-session variable (which ACP has to report as ignored).
+  if (kind === 'agy' && env.ANTIGRAVITY_CLI_CONFIG_DIR === inst.env?.ANTIGRAVITY_CLI_CONFIG_DIR) delete env.ANTIGRAVITY_CLI_CONFIG_DIR;
   let fileSettings: Record<string, unknown> = {};
   if (l.settingsFile) {
     try {

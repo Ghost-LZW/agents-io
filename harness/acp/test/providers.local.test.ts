@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { AcpHarness, acpChoices, flavorFor } from '../src/index.js';
 import { normalizeCall, normalizeOutput, promptFailure } from '../src/dialects.js';
 import { methodsFrom, signInCommand } from '../src/inspect.js';
+import { agySelection } from '../src/agy-options.js';
 import { readQuestion } from '../src/questions.js';
 import { completed, events, input, openArgs, run } from './acp-helpers.js';
 
@@ -73,6 +74,76 @@ async function open(provider: string) {
 }
 
 describe('provider wire dialects', () => {
+  it('resolves agy display labels and full variants only against offered legacy models', () => {
+    const old = acpChoices({ models: { availableModels: [
+      { modelId: 'gemini-4-neon-xhigh', name: 'Gemini 4 Neon (XHigh)' },
+      { modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
+    ] } });
+    expect(agySelection(old, { model: 'Gemini 4 Neon (XHigh)', effort: 'high' })).toEqual({ model: 'gemini-4-neon-high' });
+    expect(agySelection(old, { model: 'gemini-4-neon' })).toEqual({ model: 'gemini-4-neon-high' });
+    expect(agySelection(old, { model: 'gemini-4-neon', effort: 'xhigh' })).toEqual({ model: 'gemini-4-neon-xhigh' });
+    expect(agySelection(old, { model: 'new-id' })).toEqual({ model: 'new-id' });
+  });
+
+  it('re-reads agy thought_level on model change, resets overrides, and accepts only live parent usage between turns', async () => {
+    const agy = `
+      const lines = require('node:readline').createInterface({ input: process.stdin });
+      const send = o => console.log(JSON.stringify({jsonrpc:'2.0',...o}));
+      let model='gemini-4-neon', effort='high', writes=[];
+      const options = ids => ids.map(value => ({value,name:value}));
+      const choices = () => [
+        {type:'select',id:'model',currentValue:model,options:[
+          {value:'gemini-4-neon',name:'Gemini 4 Neon'},...options(['gemini-4-carbon','gemini-pro-orchestrator'])]},
+        ...(model === 'gemini-pro-orchestrator' ? [] : [{type:'select',id:'thought_level',currentValue:effort,
+          options:options(model === 'gemini-4-neon' ? ['high','xhigh'] : ['low','medium','high'])}])
+      ];
+      lines.on('line', line => {
+        const {id,method,params}=JSON.parse(line);
+        if(id === undefined) return;
+        const reply=result => send({id,result});
+        if(method === 'initialize') return reply({protocolVersion:1,agentInfo:{name:'agy',version:'1'},agentCapabilities:{}});
+        if(method === 'session/new') return reply({sessionId:'s',configOptions:choices()});
+        if(method === 'session/set_config_option') {
+          writes.push([params.configId,params.value]);
+          if(params.configId==='model') { model=params.value; effort='high'; }
+          else effort=params.value;
+          return reply({configOptions:choices()});
+        }
+        if(method === 'session/prompt') {
+          const push=(sessionId,update)=>send({method:'session/update',params:{sessionId,update}});
+          push('s',{sessionUpdate:'agent_message_chunk',content:{type:'text',text:JSON.stringify(writes.splice(0))}});
+          reply({stopReason:'end_turn'});
+          const meter={sessionUpdate:'usage_update',size:1048576,used:75724};
+          setTimeout(()=>{
+            push('s',{...meter,used:9,_meta:{isReplay:true}});
+            push('other',{...meter,used:11});
+            push('s',meter);
+          },10);
+          return;
+        }
+        reply({});
+      });
+    `;
+    const h = new AcpHarness({ command: process.execPath, args: ['-e', agy], flavor: 'agy' });
+    launched.push(h);
+    const session = await h.open(openArgs());
+    const ev = events(session);
+    const change = async (key: string, model: string, effort?: string) => {
+      await session.startTurn(key, [input(key, 'go')], { ...run, model, effort });
+      await ev.until(completed(key));
+      return JSON.parse(ev.of('text.snapshot').at(-1)!.text);
+    };
+    expect(await change('one', 'Gemini 4 Neon (XHigh)')).toEqual([['thought_level', 'xhigh']]);
+    await ev.until(e => e.body.t === 'usage' && e.body.context?.used === 75724);
+    expect(ev.of('usage')).toMatchObject([{ context: { used: 75724, limit: 1048576, limitSource: 'harness' } }]);
+    expect(await change('two', 'gemini-4-carbon')).toEqual([['model', 'gemini-4-carbon'], ['thought_level', 'medium']]);
+    expect(await change('three', 'gemini-4-carbon', 'low')).toEqual([['thought_level', 'low']]);
+    expect(await change('four', 'gemini-4-carbon')).toEqual([['thought_level', 'medium']]);
+    expect(await change('five', 'gemini-pro-orchestrator')).toEqual([['model', 'gemini-pro-orchestrator']]);
+    expect((await h.probe()).caps.switchEffortMidSession).toBe(true);
+    expect(await change('six', 'gemini-4-neon-xhigh')).toEqual([['model', 'gemini-4-neon'], ['thought_level', 'xhigh']]);
+  });
+
   it('uses Amp execution selection for fresh chats only, separately from permissions', async () => {
     const amp = `
       const lines = require('node:readline').createInterface({input: process.stdin});

@@ -22,6 +22,7 @@ import {
 } from '@agents-io/protocol';
 import { claudeCodeHarnessModule } from '@agents-io/harness-claude-code';
 import { codexHarnessModule } from '@agents-io/harness-codex';
+import { agyCommand, agyMenu } from './agy-models.js';
 import { resolveExecutableWithEnv } from './shell-path.js';
 import { parseToml } from './toml.js';
 
@@ -99,6 +100,8 @@ export interface FoundProvider {
   doc: Record<string, unknown>;
   /** The environment the harness gets (the executor's, the instance's, the file's own `env`). */
   env: Record<string, string>;
+  /** Antigravity CLI command of the configured ACP instance. */
+  agyBin?: string;
   /** Codex: the provider's table, and its auth file. */
   codex?: { name: string; table: Record<string, unknown>; auth: Record<string, unknown> };
   /** The added paths (absolute, as kept) that name it. */
@@ -464,8 +467,32 @@ export function findProviders(ctx: ProviderContext = {}): FoundProvider[] {
 
   // ---- agy ----
   {
-    const dir = join(home, '.gemini', 'antigravity-cli');
-    if (isDir(dir)) {
+    const own = join(home, '.gemini', 'antigravity-cli');
+    const started = abs(str(baseEnv.ANTIGRAVITY_CLI_CONFIG_DIR) ?? own);
+    const homes = insts.flatMap((i) => {
+      const bin = i.kind === 'acp' ? agyCommand(i.launch) : undefined;
+      if (!bin) return [];
+      const dir = abs(str(i.env?.ANTIGRAVITY_CLI_CONFIG_DIR) ?? started);
+      return [{ dir, bin, instance: i }];
+    });
+    let first: string | undefined;
+    for (const h of [...homes, { dir: started, bin: 'agy', instance: undefined }, { dir: own, bin: 'agy', instance: undefined }]) {
+      const { dir, instance } = h;
+      if (!instance && !isDir(dir)) continue;
+      const via = instance ? 'instance' : dir === own ? 'home' : 'env';
+      const usedBy = instance ? `instance:${instance.name}` : undefined;
+      const id = `agy:${shown(dir)}`;
+      first ??= id;
+      const existing = byId.get(id);
+      if (existing) {
+        push(existing, via, usedBy);
+        continue;
+      }
+      const runEnv: Record<string, string> = { ...baseEnv };
+      for (const [k, v] of Object.entries(instance?.env ?? {})) {
+        if (v === undefined) delete runEnv[k];
+        else runEnv[k] = v;
+      }
       const fileAbs = join(dir, 'settings.json');
       const r = existsSync(fileAbs) ? readJson(fileAbs) : ({ ok: true, value: {}, mtime: undefined } as const);
       const doc = r.ok && isObject(r.value) ? r.value : {};
@@ -473,7 +500,7 @@ export function findProviders(ctx: ProviderContext = {}): FoundProvider[] {
       const signedIn = existsSync(join(dir, 'antigravity-oauth-token'));
       const p: FoundProvider = {
         report: {
-          id: `agy:${shown(dir)}`,
+          id,
           kind: 'agy',
           home: shown(dir),
           ...(existsSync(fileAbs) ? { file: shown(fileAbs) } : {}),
@@ -490,13 +517,14 @@ export function findProviders(ctx: ProviderContext = {}): FoundProvider[] {
         },
         homeAbs: dir,
         ...(existsSync(fileAbs) ? { fileAbs } : {}),
-        defaultHome: true,
+        defaultHome: dir === own,
         doc,
-        env: { ...baseEnv },
+        agyBin: h.bin,
+        env: { ...runEnv, ANTIGRAVITY_CLI_CONFIG_DIR: dir },
       };
-      push(p, 'home');
-      markDefault(p.report.id);
+      push(p, via, usedBy);
     }
+    markDefault(first);
   }
   for (const m of launchers) {
     if (m.kind === 'claude-code') continue;
@@ -683,7 +711,7 @@ const DECLARED_SOURCES = new Set(['documented', 'operator', 'declared']);
  * `context_window`, `max_model_len` (vLLM), `input_token_limit` (Gemini), `max_output_tokens`,
  * `max_completion_tokens`, …), and `contextWindow`, the window it declares, only when it says the
  * value is declared and not a default: the official endpoint's (`official`), or an entry whose
- * `token_limits_source` is `documented` or `operator` (a gateway such as AsterGate gives 200k for
+ * `max_input_tokens_source` or `token_limits_source` is `documented` or `operator` (a gateway such as AsterGate gives 200k for
  * any model it has no entry for: a compatibility default, never the model's window). Nothing guessed
  * from the name.
  */
@@ -693,7 +721,9 @@ export function modelLimitsOf(m: Record<string, unknown>, official = false): { m
   const first = (...vs: unknown[]) => vs.map(tokens).find((x) => x !== undefined);
   const maxInputTokens = first(m.max_input_tokens, m.maxInputTokens, m.context_window, m.contextWindow, m.context_length, m.max_context_length, m.max_model_len, m.input_token_limit, m.inputTokenLimit, limits.max_input_tokens, limits.context_window, top.context_length);
   const maxOutputTokens = first(m.max_tokens, m.max_output_tokens, m.maxOutputTokens, m.max_completion_tokens, m.output_token_limit, m.outputTokenLimit, limits.max_output_tokens, limits.max_tokens, top.max_completion_tokens);
-  const source = str(m.token_limits_source)?.toLowerCase();
+  // AsterGate names the source of the input limit separately. Its per-field "default"
+  // also wins over an older, generic declaration about the pair of limits.
+  const source = (str(m.max_input_tokens_source) ?? str(m.token_limits_source))?.toLowerCase();
   const declared = maxInputTokens !== undefined && (source !== undefined ? DECLARED_SOURCES.has(source) : official);
   return { ...(maxInputTokens !== undefined ? { maxInputTokens } : {}), ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}), ...(declared ? { contextWindow: maxInputTokens } : {}) };
 }
@@ -1295,12 +1325,38 @@ async function runCodexAuth(a: CodexAuthCommand, p: FoundProvider): Promise<{ ke
   });
 }
 
+interface ProviderAnswer {
+  models: ProviderModels;
+  account?: ProviderAccount;
+  selection?: { model: string; effort?: string };
+}
+
+async function askAgy(p: FoundProvider): Promise<ProviderAnswer> {
+  const exe = await resolveExecutableWithEnv(p.agyBin ?? 'agy', { env: p.env });
+  if (!exe) return { models: failed('agy is not on this machine') };
+  const env = { ...p.env, ...(exe.envPath ? { PATH: exe.envPath } : {}) };
+  return new Promise((done) => {
+    execFile(exe.path, ['models'], { env, cwd: tmpdir(), timeout: REQUEST_MS, killSignal: 'SIGKILL', maxBuffer: 256 * 1024, encoding: 'utf8' }, (err, stdout) => {
+      // A diagnostic can include authentication details. Only return parsed menu rows.
+      if (err) return done({ models: failed(err.killed ? 'agy models timed out' : 'agy models failed') });
+      const { ids, effort } = agyMenu(stdout, p.report.model);
+      if (!ids.length) return done({ models: failed('agy models returned no model IDs') });
+      const model = ids.find(m => m.isDefault)?.id;
+      done({
+        models: { state: 'ok', ids, via: 'agy models', at: Date.now() },
+        ...(model ? { selection: { model, ...(effort ? { effort } : {}) } } : {}),
+      });
+    }).stdin?.end();
+  });
+}
+
 /** A provider's models and (a subscription's) plan and usage, asked here now. */
-export async function askProvider(p: FoundProvider): Promise<{ models: ProviderModels; account?: ProviderAccount }> {
+export async function askProvider(p: FoundProvider): Promise<ProviderAnswer> {
   try {
     if (p.report.broken) return { models: failed(p.report.broken) };
     if (p.report.kind === 'claude-code') return await askClaude(p);
     if (p.report.kind === 'codex') return await askCodex(p);
+    if (p.report.kind === 'agy') return await askAgy(p);
     return { models: { state: 'none', message: `${p.report.kind} lists its models only inside a session`, at: Date.now() } };
   } catch (e) {
     return { models: failed((e as Error).message) };
@@ -1586,7 +1642,7 @@ const PROVIDER_FILES: Readonly<Record<string, readonly string[]>> = {
 
 interface Asked {
   at: number;
-  value?: { models: ProviderModels; account?: ProviderAccount };
+  value?: ProviderAnswer;
   running?: Promise<void>;
 }
 
@@ -1644,12 +1700,15 @@ export class ProviderService {
       this.asked.set(key, entry);
       waits.push(entry.running);
     }
-    if (waits.length) await Promise.race([Promise.all(waits), new Promise((r) => setTimeout(r, o.refresh ? 8_500 : LIST_WAIT_MS))]);
+    // Some agy versions spend several seconds loading their first model list. Don't
+    // freeze an empty report in the host cache, or delay a warm menu on a refresh.
+    const coldAgy = found.some(p => p.report.kind === 'agy' && !this.asked.get(this.keyOf(p))?.value);
+    if (waits.length) await Promise.race([Promise.all(waits), new Promise((r) => setTimeout(r, o.refresh || coldAgy ? 8_500 : LIST_WAIT_MS).unref())]);
     return {
       at: Date.now(),
       providers: found.map((p) => {
         const v = this.asked.get(this.keyOf(p))?.value;
-        return { ...p.report, ...(v?.models ? { models: v.models } : {}), ...(v?.account ? { account: v.account } : {}) };
+        return { ...p.report, ...v?.selection, ...(v?.models ? { models: v.models } : {}), ...(v?.account ? { account: v.account } : {}) };
       }),
     };
   }
@@ -1670,7 +1729,7 @@ export class ProviderService {
         return 0;
       }
     });
-    return JSON.stringify([r.id, times, r.access, r.keyFrom ?? null, r.baseUrl ?? null, r.broken ?? null]);
+    return JSON.stringify([r.id, times, p.agyBin, r.access, r.keyFrom ?? null, r.baseUrl ?? null, r.broken ?? null]);
   }
 
   /**
@@ -1763,6 +1822,7 @@ export function providerLaunch(id: string, ctx: ProviderContext): { kind: string
     const config: Record<string, string> = p.report.profile ? { profile: p.report.profile } : p.report.id.includes('#') ? { model_provider: p.codex!.name } : {};
     return { kind: k, launch: { env: { CODEX_HOME: p.defaultHome ? undefined : p.homeAbs }, launch: { codexHome: p.defaultHome ? undefined : p.homeAbs }, ...(Object.keys(config).length ? { config } : {}) } };
   }
+  if (k === 'agy') return { kind: k, launch: { env: { ANTIGRAVITY_CLI_CONFIG_DIR: p.defaultHome ? undefined : p.homeAbs }, launch: {} } };
   return { kind: k, launch: { env: {}, launch: {} } };
 }
 

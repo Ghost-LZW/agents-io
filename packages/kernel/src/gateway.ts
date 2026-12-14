@@ -778,6 +778,14 @@ export interface GatewayHealthProbe {
 /** A frame's answer; a refusal may say what the refused value was and what there is instead (`detail`, the client wire only). */
 export type Outcome = { ok: true; value: unknown } | { ok: false; code: string; message: string; retryable?: boolean; detail?: Record<string, unknown> };
 
+const CLAUDE_WINDOW = 'CLAUDE_CODE_MAX_CONTEXT_TOKENS';
+
+function windowTokens(value: unknown): number | undefined {
+  if (typeof value !== 'string' || !/^\d+$/.test(value.trim())) return undefined;
+  const tokens = Number(value);
+  return Number.isSafeInteger(tokens) && tokens > 0 ? tokens : undefined;
+}
+
 /**
  * What is set for one session's future turns (`KernelContext.runConfig.set`: the owner-commands
  * module's `/preset`, `/model`, `/effort`, `/plan`, `/bypass`), kept in the records (flag
@@ -911,6 +919,13 @@ function runPlacement(o: RunOverride, presetGiven: boolean, presetProfile?: stri
 /** What is set for a session after a change (`KernelRunOverrides`: a value sets, `null` clears, absent stays); the chosen name goes with what it chose. */
 function mergeRunOverride(cur: RunOverride, o: KernelRunOverrides): RunOverride {
   const next = { ...cur };
+  if (o.contextWindow !== undefined) {
+    const env = { ...cur.env };
+    if (o.contextWindow === null) delete env[CLAUDE_WINDOW];
+    else env[CLAUDE_WINDOW] = String(o.contextWindow);
+    if (Object.keys(env).length) next.env = env;
+    else delete next.env;
+  }
   // A preset or model set without a name clears the name.
   if (o.named !== undefined) o.named === null ? delete next.named : (next.named = o.named);
   else if (o.preset !== undefined || o.model !== undefined) delete next.named;
@@ -9003,6 +9018,7 @@ ${a.summary}` }],
           : 'it is read only'
       : undefined;
     const requestedChange =
+      o.contextWindow !== undefined ||
       modelChanged ||
       effortChanged ||
       (o.mode !== undefined && o.mode !== (before?.mode ?? 'default')) ||
@@ -9171,7 +9187,16 @@ ${a.summary}` }],
     const chosen = runPlacement(o, set !== undefined, set?.preset.profile);
     const caps = this.sessionCaps(key) ?? this.runCapsOf(key, run.harness);
     const why = caps?.modelSwitch === 'none' ? this.modelSwitchWhy(key, caps, run.kind) : undefined;
+    const row = this.index.get(key);
+    const place = this.placement(key);
+    const window = run.kind === 'claude-code' ? {
+      override: windowTokens(o.env?.[CLAUDE_WINDOW]),
+      inherited: windowTokens(o.defaults?.env?.[CLAUDE_WINDOW]),
+      provider: this.providerContextWindow(key, row, place, run.model),
+      applies: row?.observe || this.placeRecord(key)?.pane ? 'launch' as const : 'resume' as const,
+    } : undefined;
     return {
+      ...(window ? { window } : {}),
       model: chosen.modelName ?? run.model ?? null,
       ...(chosen.modelSource !== undefined ? { modelSource: chosen.modelSource } : {}),
       ...(chosen.profile !== undefined ? { profile: chosen.profile } : {}),
@@ -9244,7 +9269,7 @@ ${a.summary}` }],
     if (this.stopped) return fail('stopped', 'daemon is stopping');
     if (key.startsWith('run:')) return refusal('unsupported', `${key} is a task run's session; its run is set by run.start`, { sessionKey: key });
     const ops: ('set_model' | 'set_effort')[] = [];
-    if (set.model !== undefined || set.mode !== undefined || set.newContext !== undefined) ops.push('set_model');
+    if (set.model !== undefined || set.mode !== undefined || set.newContext !== undefined || set.contextWindow !== undefined) ops.push('set_model');
     if (set.effort !== undefined) ops.push('set_effort');
     // Who holds the session, for a non-owner's call only (the owner needs none; the scan reads the log).
     const owners = this.ownerPrincipals();
@@ -9311,6 +9336,15 @@ ${a.summary}` }],
     }
     if (set.effort !== undefined) o.effort = set.effort;
     if (set.mode !== undefined) o.mode = set.mode;
+    if (set.contextWindow !== undefined) {
+      // Identical scope to setting this variable at session.create. Never accept arbitrary env here.
+      if (!owner || clientKeyIdOfOrigin(origin) !== undefined) return refusal('launch_not_allowed', 'only the owner sets a session window', { fields: ['contextWindow'] });
+      const n = set.contextWindow;
+      if (n !== null && (!Number.isSafeInteger(n) || n < 1 || n > 100_000_000)) return refusal('invalid_frame', 'contextWindow must be a positive integer up to 100000000 or null');
+      const next = this.sessionRun(key, mergeRunOverride(this.runOverride(key), o));
+      if (next.kind !== 'claude-code') return refusal('unsupported', 'this harness does not accept a Claude Code context window');
+      o.contextWindow = n;
+    }
     const cfgClientId = clientKeyIdOfOrigin(origin);
     if (cfgClientId !== undefined) {
       const ckBounds = this.clientKeys.getById(cfgClientId)?.bounds;
@@ -13482,7 +13516,7 @@ ${a.summary}` }],
   /** The providers a machine reported, asked now when none were (within `ms`, else none). */
   private async providersOf(machine: string, ms: number): Promise<MachineProvider[] | undefined> {
     const seen = this.seenProviders(machine);
-    if (seen && Date.now() - seen.at < 10 * 60_000) return seen.providers;
+    if (seen && !seen.providers.some(p => p.kind === 'agy' && !p.models) && Date.now() - seen.at < 5 * 60_000) return seen.providers;
     if (!(this.execFeaturesOf(machine) ?? []).includes(EXEC_FEATURES.providers)) return seen?.providers;
     const asked = this.readProviders({ machine }).then((r) => (r.ok ? ((r.value as { providers: MachineProvider[] }).providers) : undefined));
     return Promise.race([asked, new Promise<undefined>((res) => setTimeout(() => res(undefined), ms).unref?.())]).then((v) => v ?? seen?.providers);
@@ -18933,9 +18967,17 @@ ${a.summary}` }],
     if (!found) return found;
     // The window the session's provider declares for its model (decision 84, `ProviderModel.contextWindow`, never a
     // gateway's default) is where its endpoint refuses: a bigger one from a marker (`[1m]`) or the harness's belief is not.
+    // The agy menu has measured defaults. Its live ACP meter is more specific.
+    if (found.limitSource === 'harness' && (placement?.harness?.kind ?? row?.kind) === 'acp') return found;
     const fromProvider = this.providerContextWindow(sessionKey, row, placement);
-    if (fromProvider !== undefined && (found.limit === undefined || fromProvider < found.limit)) return { ...found, limit: fromProvider, limitSource: 'model' };
-    return found;
+    const selected = fromProvider !== undefined && (found.limit === undefined || fromProvider < found.limit)
+      ? { ...found, limit: fromProvider, limitSource: 'model' as const } : found;
+    if ((placement?.harness?.kind ?? row?.kind) === 'claude-code') {
+      const o = this.runOverride(sessionKey);
+      const budget = windowTokens(o.env?.[CLAUDE_WINDOW] ?? o.defaults?.env?.[CLAUDE_WINDOW]);
+      if (budget !== undefined && (selected.limit === undefined || budget < selected.limit)) return { ...selected, limit: budget, limitSource: 'config' };
+    }
+    return selected;
   }
 
   private readonly providersWarmAt = new Map<string, number>();
@@ -18945,10 +18987,10 @@ ${a.summary}` }],
    * reported last (asked, at most once a minute, when none were): its run's provider, else the one its
    * instance starts with, else its kind's default there. Undefined when unknown.
    */
-  private providerContextWindow(sessionKey: string, row: IndexRow | undefined, placement: Placement | undefined): number | undefined {
+  private providerContextWindow(sessionKey: string, row: IndexRow | undefined, placement: Placement | undefined, requested?: string): number | undefined {
     const machine = placement?.machine ?? row?.machine ?? LOCAL_MACHINE;
     const rawKind = placement?.harness?.kind ?? row?.kind;
-    const model = placement?.modelId ?? row?.modelId ?? placement?.model;
+    const model = requested ?? placement?.modelId ?? row?.modelId ?? placement?.model;
     if (!rawKind || !model) return undefined;
     const seen = this.seenProviders(machine);
     if (!seen) {
@@ -18963,6 +19005,7 @@ ${a.summary}` }],
     const target = instance !== undefined ? (parsePlacedInstance(instance)?.target ?? instance) : undefined;
     const provider = this.runOverride(sessionKey).provider;
     const kind = this.harnessRegistry.get(rawKind)?.defaults?.providerKind ?? rawKind;
+    if (rawKind === 'acp' && !provider && !seen.providers.some(p => p.kind === kind && p.usedBy?.includes('instance:' + target))) return undefined;
     return sessionProviderWindow(seen.providers, { kind, model, ...(provider !== undefined ? { provider } : {}), ...(target !== undefined ? { instance: target } : {}) });
   }
 
@@ -19336,7 +19379,7 @@ ${a.summary}` }],
     // Feature `providers` (decision 84): the machine's providers as its executor's current run reported them.
     let seen = this.seenProviders(machine);
     // Never heard yet: asked now, a listing waiting at most a few seconds for them (the list of a machine without them reads as empty); else refreshed in the background.
-    if (!seen && m.state !== 'away') {
+    if ((!seen || seen.providers.some(p => p.kind === 'agy' && !p.models)) && m.state !== 'away') {
       await this.providersOf(machine, PROVIDERS_FIRST_WAIT_MS).catch(() => undefined);
       seen = this.seenProviders(machine);
     } else if (seen && Date.now() - seen.at > 5 * 60_000 && m.state !== 'away') void this.providersOf(machine, 0).catch(() => undefined);

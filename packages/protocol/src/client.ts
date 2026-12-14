@@ -430,6 +430,8 @@ export type ModelsQuery = Static<typeof ModelsQuery>;
  * native session of that kind (else `model_other_harness`).
  */
 const SessionConfigSetFields = {
+  /** This session's Claude Code gateway window. Null restores the inherited value. */
+  contextWindow: Type.Optional(Type.Union([Type.Integer({ minimum: 1, maximum: 100_000_000 }), Type.Null()])),
   model: Type.Optional(Type.Union([Type.String({ minLength: 1, maxLength: 256 }), Type.Null()])),
   effort: Type.Optional(Type.Union([Type.String({ minLength: 1, maxLength: 64 }), Type.Null()])),
   mode: Type.Optional(Type.Union([Type.Literal('default'), Type.Literal('plan')])),
@@ -2345,6 +2347,13 @@ export type RunConfigApplies = Static<typeof RunConfigApplies>;
  */
 export const SessionConfig = Type.Object(
   {
+    /** Model/provider limit and independent per-session budget. A running terminal reads its environment at launch. */
+    window: Type.Optional(Type.Object({
+      override: Type.Optional(Type.Integer({ minimum: 1 })),
+      inherited: Type.Optional(Type.Integer({ minimum: 1 })),
+      provider: Type.Optional(Type.Integer({ minimum: 1 })),
+      applies: Type.Union([Type.Literal('launch'), Type.Literal('resume')]),
+    })),
     model: Type.Union([Type.String(), Type.Null()]),
     modelSource: Type.Optional(Type.String()),
     profile: Type.Optional(Type.String()),

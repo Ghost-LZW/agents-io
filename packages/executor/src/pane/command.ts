@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { realpathSync, statSync } from 'node:fs';
-import { basename } from 'node:path';
+import { agyCommand } from '../agy-models.js';
 import { claudeRoleVariable, defaultProfile, isEffort, permissionModeFor, settingsOverlay, type ClaudeProfile } from '@agents-io/harness-claude-code';
 import { DEFAULT_PROFILES, FALLBACK_PROFILE, tomlValue, type CodexProfile } from '@agents-io/harness-codex';
 import { nestSettings, runAliasEnv, runEnvValues, type RunSpec } from '@agents-io/protocol';
@@ -338,13 +338,7 @@ const AGY_MODES = new Set(['accept-edits', 'auto', 'plan']);
 
 /** Resolve the interactive terminal flavor of an ACP instance (`'agy'` or undefined). */
 export function resolveAcpFlavor(inst: Instance): 'agy' | undefined {
-  const launch = (inst.launch ?? {}) as { flavor?: string; command?: string };
-  if (launch.flavor === 'agy') return 'agy';
-  if (launch.flavor !== undefined) return undefined;
-  const cmd = launch.command;
-  if (!cmd) return undefined;
-  const base = basename(cmd).replace(/\.[cm]?js$/i, '');
-  return base === 'agy' || base === 'antigravity-cli' ? 'agy' : undefined;
+  return agyCommand(inst.launch) ? 'agy' : undefined;
 }
 
 /** The launch of an ACP (`agy` flavor) instance in a pane; throws `pane_start_failed` when binary is missing. */

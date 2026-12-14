@@ -1682,6 +1682,18 @@
           "minLength": 1,
           "type": "string"
         },
+        "contextWindow": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "maximum": 100000000,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "model": {
           "anyOf": [
             {

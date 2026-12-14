@@ -320,6 +320,30 @@ export function agyOffersSendNow(screen: string, message: string): boolean {
   return prefix.length > 0 && prefix !== preview && sent.startsWith(prefix);
 }
 
+/**
+ * agy opens a completion list even for a fully typed /model command. Enter
+ * commits the highlighted row, which can be a variant of the exact base ID.
+ * Use only after a confirmed paste into an empty, idle box. This screen is
+ * still navigation for every other purpose, including starting a delivery.
+ */
+export function agyModelCompletion(screen: string, command: string): boolean {
+  const wanted = /^\/model ([a-zA-Z0-9_.:/+-]+)$/.exec(command)?.[1];
+  if (!wanted) return false;
+  const { lines } = tailLines(screen);
+  const box = findBox(lines);
+  if (!box || box.text !== command) return false;
+  const below = lines.slice(box.end + 1);
+  const end = below.findIndex(row => AGY_COMPLETION_FOOTER.test(row) && /\benter\s+Select\b/i.test(row));
+  if (end < 1 || below.some(row => AGY_PROMPT_QUESTION.test(row) || /\benter\s+Confirm\b/i.test(row))) return false;
+  const selected = below.slice(0, end).filter(row => /^\s*>\s+/.test(row));
+  if (selected.length !== 1) return false;
+  const row = selected[0]!.trimEnd();
+  const value = /\s(\S+)$/.exec(row)?.[1];
+  if (value === wanted) return true;
+  const level = /\s\((low|medium|high|xhigh|max)\)\s+\S+$/i.exec(row)?.[1]?.toLowerCase();
+  return !!level && value === wanted + '-' + level;
+}
+
 /** The screen's verdict (Antigravity CLI, `agy`). */
 export function readAgyScreen(text: string): PaneScreen {
   const { raw, lines } = tailLines(text);

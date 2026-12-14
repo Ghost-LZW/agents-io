@@ -7,7 +7,7 @@ import { nativeKind } from './native-kind.js';
 import { claudeInputLine, type ClaudeInputLine } from './parse-claude.js';
 import { codexDigest as messageDigest, codexInputLine, codexOpensTurn, CodexReceipts } from './parse-codex.js';
 import type { InputPane } from './pane.js';
-import { agyOffersSendNow, boxHolds, CODEX_PASTE_LINES, exactTallCodexPaste, isCollapsed, isFeedbackPrompt, readScreen, SCREEN_LINES, typeableBox, TYPES_WHILE_WORKING, type PaneScreen, type ScreenKind } from './screen.js';
+import { agyModelCompletion, agyOffersSendNow, boxHolds, CODEX_PASTE_LINES, exactTallCodexPaste, isCollapsed, isFeedbackPrompt, readScreen, SCREEN_LINES, typeableBox, TYPES_WHILE_WORKING, type PaneScreen, type ScreenKind } from './screen.js';
 
 /*
  * Typed input into a terminal agent's pane (docs/design/observe-only §5.3, §5.4, increment 4; herdr
@@ -746,12 +746,16 @@ export class PaneInput {
     const cmds = this.o.controls;
     const asked = (this.asked ??= { ...(run.model ? { model: run.model } : {}), ...(run.effort ? { effort: run.effort } : {}) });
     asked.mode ??= this.terminalMode === 'plan' ? 'plan' : 'default';
-    if (run.model && run.model !== asked.model) {
+    // agy's /model also selects that model's own default effort. Reapply even the
+    // same explicit level after switching, and reselect the base ID to clear it.
+    const resetAgy = this.kind === 'agy' && asked.effort !== undefined && !run.effort;
+    if (run.model && (run.model !== asked.model || resetAgy)) {
       if (cmds?.modelCommand) {
         if (!CONTROL_VALUE_RE.test(run.model)) throw coded('input_unavailable', `invalid model name ${JSON.stringify(run.model)} for terminal command`);
         await this.runControl(cmds.modelCommand(run.model));
       }
       asked.model = run.model;
+      if (this.kind === 'agy') delete asked.effort;
     }
     if (run.effort && run.effort !== asked.effort) {
       if (cmds?.effortCommand) {
@@ -810,8 +814,8 @@ export class PaneInput {
     await sleep(delayFor(cmd, this.pace));
     closedNow();
     const raw = await pane.read(SCREEN_LINES);
-    const sc = raw !== undefined ? readScreen(this.kind, raw) : ({ kind: 'unknown' } as const);
-    if (!pasted || sc.kind !== 'idle' || !holdsOurs(sc, cmd) || !(await pane.holds())) {
+    const box = raw !== undefined ? this.commandBox(raw, cmd) : undefined;
+    if (!pasted || !box || !holdsOurs(box, cmd) || !(await pane.holds())) {
       this.staleFp = fingerprint(cmd);
       throw coded('agent_blocked', `${pane.where()}: control command ${cmd} was not confirmed in the input box`);
     }
@@ -858,11 +862,18 @@ export class PaneInput {
     return (await this.checkScreen(pane, { interactive: false }))?.why;
   }
 
+  private commandBox(raw: string, command?: string): Extract<PaneScreen, { kind: 'idle' }> | undefined {
+    const sc = readScreen(this.kind, raw);
+    if (sc.kind === 'idle') return sc;
+    if (this.kind === 'agy' && sc.kind === 'dialog' && sc.nav && command && agyModelCompletion(raw, command))
+      return { kind: 'idle', box: command };
+    return undefined;
+  }
+
   /** The box `d`'s text may be in and entered from: the idle box; for a message, also a working one where its terminal takes that (IN-11). */
   private boxOf(raw: string, d: Delivery): Extract<PaneScreen, { kind: 'idle' }> | undefined {
     if (d.slash === undefined && (!this.codex || d.steer)) return typeableBox(this.kind, raw);
-    const sc = readScreen(this.kind, raw);
-    return sc.kind === 'idle' ? sc : undefined;
+    return this.commandBox(raw, d.slash ? d.text : undefined);
   }
 
   /** Steps 5 and 7 (the receipt, step 6, comes from `lineEvents`). */

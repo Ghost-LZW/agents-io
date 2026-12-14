@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { classifyRequestRisk } from '@agents-io/protocol';
 import {
+  agyModelCompletion,
   boxHolds,
   extractUnrecognizedPrompt,
   isCollapsed,
@@ -174,6 +175,29 @@ describe('menus as cards: reading the screen (observe-only §6) #OV-5', () => {
       expect(m.preview).toContain('date >> when.txt');
     }
     expect(readClaudeMenu(at('ansi'))!.fp).toBe(readClaudeMenu(at('plain'))!.fp);
+  });
+
+  it('confirms only the highlighted agy /model completion for the exact pasted command, while keeping navigation closed to other input', () => {
+    const rule = '─'.repeat(68);
+    const command = '/model gemini-4-carbon';
+    const on = '> Gemini 4 Carbon (Medium)   gemini-4-carbon-medium';
+    const footer = '↑/↓ Navigate · enter Select · tab Complete';
+    const screen = [rule, '> ' + command, rule, on, '  Gemini 4 Carbon (High)   gemini-4-carbon-high', '', footer, 'esc to cancel  auto · Gemini 4 Neon · high'].join('\n');
+    expect(readAgyScreen(screen)).toEqual({ kind: 'dialog', nav: true });
+    expect(agyModelCompletion(screen, command)).toBe(true);
+    const fixed = '/model gemini-pro-orchestrator';
+    expect(agyModelCompletion(screen.replace(command, fixed).replace(on, '> Orchestrator (Carbon)  gemini-pro-orchestrator'), fixed)).toBe(true);
+    for (const bad of [
+      screen.replace(on, '> Gemini 4 Carbon (High)   gemini-4-carbon-medium'),
+      screen.replace(on, '> Gemini 4 Carbon (Low)   gemini-4-carbon-low-extra'),
+      screen.replace(on, '> Gemini 4 Neon (High)   gemini-4-neon-high'),
+      screen.replace(on, '> Gemini 4 Carbon (High)   gemini-4-car...'),
+      screen.replace('  Gemini', '> Gemini'),
+      screen.replace(command, command + ' draft'),
+      screen.replace(footer, '↑/↓ Navigate · enter Confirm'), screen.replace(footer, 'Run this command?\n' + footer),
+    ]) expect(agyModelCompletion(bad, command)).toBe(false);
+    expect(agyModelCompletion(screen, '/model gemini-4')).toBe(false);
+    expect(agyModelCompletion(screen, '/effort high')).toBe(false);
   });
 
   it('Antigravity (agy) screens: trust prompt, File access, Create file, Run command, Question, feedback survey never surfaced, and ANSI 38;5;8 placeholder #OV-4 #OV-5 #OV-10', () => {

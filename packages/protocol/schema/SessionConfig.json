@@ -16,6 +16,38 @@
     "machine"
   ],
   "properties": {
+    "window": {
+      "type": "object",
+      "required": [
+        "applies"
+      ],
+      "properties": {
+        "override": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "inherited": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "provider": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "applies": {
+          "anyOf": [
+            {
+              "const": "launch",
+              "type": "string"
+            },
+            {
+              "const": "resume",
+              "type": "string"
+            }
+          ]
+        }
+      }
+    },
     "model": {
       "anyOf": [
         {

@@ -833,6 +833,8 @@ export interface KernelSessionRun {
  * whose inputs are all the owner's.
  */
 export interface KernelRunOverrides {
+  /** A Claude Code gateway's explicit window for this session. */
+  contextWindow?: number | null;
   /** A preset the module providing named run defaults gives (`ModuleManifest.runDefaults`; another throws). */
   preset?: string | null;
   model?: string | null;

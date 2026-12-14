@@ -1313,6 +1313,8 @@ export class AgyTranscriptParser {
       'context_window',
       'model_context_window',
       'contextWindow',
+      'context_window_size',
+      'contextWindowSize',
       'modelContextWindow',
       'max_context_tokens',
       'maxContextTokens',

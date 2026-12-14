@@ -14,6 +14,7 @@ import {
   type SessionNotification,
 } from '@agentclientprotocol/sdk';
 import { ACP_FLAVORS, flavorFor, withDefaults, type AcpCommand, type AcpFlavor } from './flavors.js';
+import { offersEffort } from './agy-options.js';
 import { acpChoices } from './choices.js';
 import { methodsFrom, webLink, signInCommand, type AcpAuthHooks, type AcpInspection } from './inspect.js';
 import { extensionCapabilities, obj, str, promptFailure } from './dialects.js';
@@ -496,7 +497,7 @@ export class AcpHarness implements HarnessAdapter {
       }
       this.seen = {
         modes: info.choices.find(c => c.kind === 'mode')?.options.map(o => o.value),
-        effort: info.choices.some(c => c.kind === 'effort'),
+        effort: offersEffort(this.flavor.name, info.choices),
         commands: info.commands,
       };
       if (caps.sessionCapabilities?.close)

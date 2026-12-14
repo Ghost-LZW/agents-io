@@ -79,7 +79,7 @@ export interface ProviderModel {
   maxOutputTokens?: number;
   /**
    * The window the endpoint declares for it: `maxInputTokens` when the endpoint says it is the
-   * model's own (the harness's official endpoint; an entry whose `token_limits_source` is
+   * model's own (the harness's official endpoint; an entry whose `max_input_tokens_source` or `token_limits_source` is
    * `documented` or `operator`), never a default. What the launch, the context meter and a client's
    * check of a `[1m]` marker go by.
    */
@@ -510,5 +510,11 @@ export function sessionProviderWindow(providers: readonly MachineProvider[] | un
     (s.provider !== undefined ? ofKind.find((x) => x.id === s.provider) : undefined) ??
     (s.instance !== undefined ? ofKind.find((x) => x.usedBy?.includes(`instance:${s.instance}`)) : undefined) ??
     ofKind.find((x) => x.default);
+  if (p?.kind === 'agy') {
+    // agy transcripts can contain a legacy slug or display label instead of the ACP base ID.
+    const raw = s.model.toLowerCase();
+    return p.models?.ids?.find(m => raw === m.id || m.name?.toLowerCase() === raw ||
+      m.efforts?.some(e => raw === m.id + '-' + e || (m.name && raw === m.name.toLowerCase() + ' (' + e + ')')))?.contextWindow;
+  }
   return providerWindowOf(p?.models, s.model);
 }
