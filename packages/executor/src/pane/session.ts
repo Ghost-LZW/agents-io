@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { CodexTranscriptParser } from '../observe/parse-codex.js';
+import { CodexTranscriptParser, codexLaunchDigest } from '../observe/parse-codex.js';
 import { existsSync, lstatSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import {
@@ -609,7 +609,7 @@ export class PaneSession implements HarnessSession {
   private pid: number | undefined;
   private startSec: number | undefined;
   /** Only for a newly launched UI with no native id yet. Never applied to an explicit resume. */
-  private firstLaunch?: { sinceMs: number; prompt?: string };
+  private firstLaunch?: { sinceMs: number; promptDigest?: string };
   private command: PaneCommand | undefined;
   /** Its private settings overlay (a resolved model's settings file): the terminal UI reads it at its start and again later; removed when this session ends. */
   private settingsFile: string | undefined;
@@ -840,7 +840,8 @@ export class PaneSession implements HarnessSession {
   }
 
   private async refreshProof(): Promise<{ nativeId?: string; status?: 'busy' | 'idle'; transcriptPath?: string } | undefined> {
-    if (this.pid === undefined) return undefined;
+    // A gone process with no recorded id can no longer prove what a reused pane now advertises.
+    if (this.pid === undefined || (this.followed?.gone && !this.uuid && this.kind === 'codex')) return undefined;
     const proof = await this.driver.proveProcess({
       pid: this.pid,
       ...(this.startSec !== undefined ? { startSec: this.startSec } : {}),
@@ -1089,7 +1090,8 @@ export class PaneSession implements HarnessSession {
     // The shell's start time (step 1c): with its pid, how a restarted executor knows the same process again.
     const startSec = (await (d.proc ?? defaultProc)(shellPid))?.startSec;
     this.startSec = startSec;
-    this.firstLaunch = uuid === undefined && this.kind === 'codex' ? { sinceMs: Date.now(), prompt } : undefined;
+    this.firstLaunch = uuid === undefined && this.kind === 'codex'
+      ? { sinceMs: Date.now(), ...(prompt ? { promptDigest: codexLaunchDigest(prompt) } : {}) } : undefined;
     // The pid the launcher and then the terminal UI keep (the shell's): with the uuid, how the observe scan knows it (§5.2 step 4).
     opt.hooks.launch({ ...(uuid !== undefined ? { uuid } : {}), server: server.name, pane: tab.pane, ...(tab.terminal ? { terminal: tab.terminal } : {}), pid: shellPid, ...(startSec !== undefined ? { start: startSec } : {}), ...(resume !== undefined ? { resume: true as const } : {}), launchId }, turnId !== undefined && resume !== undefined ? execCid.startTurn(turnId) : undefined);
     this.uuid = uuid;

@@ -19,7 +19,7 @@ import {
 } from '../observe/discover.js';
 import { AgyTranscriptParser, agyInputLine, agyKey, agyOpensTurn } from '../observe/parse-agy.js';
 import { ClaudeTranscriptParser, claudeInputLine, claudeOpensTurn, type ClaudeInputLine } from '../observe/parse-claude.js';
-import { CodexTranscriptParser, codexInputLine, codexKey, codexOpensTurn } from '../observe/parse-codex.js';
+import { CodexTranscriptParser, codexInputLine, codexLaunchReceipt, codexKey, codexOpensTurn } from '../observe/parse-codex.js';
 import type { ObservedKind } from '../observe/bind.js';
 import type { NativeKind } from '../observe/native-kind.js';
 import type { ScreenKind } from '../observe/screen.js';
@@ -102,7 +102,7 @@ export interface PaneDriver {
     pid: number;
     startSec?: number;
     knownNativeId?: string;
-    firstLaunch?: { sinceMs: number; prompt?: string };
+    firstLaunch?: { sinceMs: number; promptDigest?: string };
     dirs: readonly string[];
     inst: Instance;
     herdr?: PaneHerdr;
@@ -278,16 +278,14 @@ function codexCandidate(path: string, sinceMs?: number): string | undefined {
 }
 
 /** Check the first real input, not its prefix. Concurrent jobs often share a long preamble and cwd. */
-async function matchesLaunchPrompt(path: string, prompt: string): Promise<boolean> {
+async function matchesLaunchPrompt(path: string, digest: string): Promise<boolean> {
   const stream = createReadStream(path, { encoding: 'utf8' });
   const lines = createInterface({ input: stream, crlfDelay: Infinity });
-  const normalized = (s: string) => s.trim().replace(/\r\n?/g, '\n');
   try {
     for await (const line of lines) {
       if (!line.trim()) continue;
-      const input = codexInputLine(JSON.parse(line));
-      if (input?.k === 'prompt') return normalized(input.text) === normalized(prompt);
-      if (input?.k === 'command') return normalized(prompt).split(/\s/, 1)[0] === '/' + input.name;
+      const receipt = codexLaunchReceipt(JSON.parse(line));
+      if (receipt !== undefined) return receipt === digest;
     }
   } catch {
     // The first record may still be in flight. Retry on the next probe.
@@ -354,7 +352,7 @@ const codexDriver: PaneDriver = {
     }
     // A process-owned descriptor beats an inconsistent pane report. Without
     // one, a new prompted launch must match its own input before replay begins.
-    if (reported && (!firstLaunch?.prompt || (reported.transcriptPath && await matchesLaunchPrompt(reported.transcriptPath, firstLaunch.prompt)))) {
+    if (reported && (!firstLaunch?.promptDigest || (reported.transcriptPath && await matchesLaunchPrompt(reported.transcriptPath, firstLaunch.promptDigest)))) {
       return reported;
     }
     if (firstLaunch) return undefined;

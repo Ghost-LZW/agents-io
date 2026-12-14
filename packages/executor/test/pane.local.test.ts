@@ -20,6 +20,7 @@ import { fakeHerdr, flag, writeRegistry, writeTurn, type FakeHerdrState, type St
 import type { PaneHerdrExec as FakeHerdrExec } from '../src/pane/herdr.js';
 import { readMenu } from '../src/observe/screen.js';
 import { launchAutoPolicy, PANE_OPTION, PaneHarness, paneWhere, type PaneDeps } from '../src/pane/session.js';
+import { codexLaunchDigest, codexLaunchReceipt } from '../src/observe/parse-codex.js';
 import { paneDriverFor } from '../src/pane/drivers.js';
 import type { Instance } from '../src/config.js';
 import { ManualHarness, input as ownerInput, setup as setupLane, until } from '../../session/test/helpers.js';
@@ -323,6 +324,15 @@ const turn = (n: number, turnId: string, text: string) => ({ cid: execCid.startT
 const bodies = (host: FakeHost) => host.evs(B).map((e: ExecEv) => e.e.body);
 
 describe('open with pane, through aio-exec run #PL-9', () => {
+  it('matches complete launch text including command arguments when Codex changes context wrappers', () => {
+    const digest = (message: string) => codexLaunchReceipt({ type: 'event_msg', payload: { type: 'user_message', message } });
+    expect(digest('one\r\ntwo')).toBe(codexLaunchDigest('<environment_context>cwd</environment_context>\none\ntwo\n'));
+    expect(digest('<in-app-browser-context>tab</in-app-browser-context>hi')).toBe(codexLaunchDigest('hi'));
+    expect(digest('/goal task-1')).toBe(codexLaunchDigest('/goal task-1'));
+    expect(digest('/goal task-2')).not.toBe(codexLaunchDigest('/goal task-1'));
+    expect(digest('<task-notification>result</task-notification>')).toBe(codexLaunchDigest('<task-notification>result</task-notification>'));
+  });
+
   it.each(['path', 'id'] as const)('ignores stale and concurrent Codex receipts at first launch (pane reports %s) #PL-9', async kind => {
     const home = tmp('pane-fresh-');
     const executable = join(home, 'codex');

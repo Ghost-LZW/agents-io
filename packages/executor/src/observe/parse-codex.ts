@@ -162,6 +162,27 @@ const SLASH_CMD = /^(\/[A-Za-z0-9][\w:.-]*)(?:\s|$)/;
 
 export const codexDigest = (text: string): string => createHash('sha256').update(text.replace(/\r\n?/g, '\n').trim()).digest('hex');
 
+// Codex may attach browser and runtime context to a first prompt, or omit it from
+// the recorded input. Preserve arguments of slash commands and notification-only inputs.
+export function codexLaunchDigest(text: string): string {
+  const plain = text.replace(BROWSER_CTX, '').replace(CODEX_STRIP_BLOCKS, '').trim();
+  return codexDigest(plain || text);
+}
+
+export function codexLaunchReceipt(value: unknown): string | undefined {
+  const event = value as Line | undefined;
+  if (event?.type !== 'event_msg') return;
+  const p = event.payload;
+  const item = p?.type === 'item_completed' && p.item?.type === 'UserMessage' ? p.item :
+    p?.type === 'user_message' ? p : undefined;
+  if (!item) return;
+  const input = codexInputLine(value);
+  if (input?.k === 'prompt') return codexDigest(input.text);
+  const raw = item.message ?? item.text ?? (Array.isArray(item.content)
+    ? item.content.map((p: Line) => p?.text).filter((s: unknown) => typeof s === 'string').join('\n') : undefined);
+  if (typeof raw === 'string' && raw.trim() && !CODEX_NOISE_RE.test(raw.trim())) return codexLaunchDigest(raw);
+}
+
 export class CodexReceipts {
   private task: { id: string; previous: string | undefined; startedAt: number; phase: 'pending' | 'open' | 'closed' } | undefined;
   private readonly seen = new Set<string>();
