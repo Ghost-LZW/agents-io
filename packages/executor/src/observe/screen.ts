@@ -85,6 +85,10 @@ const CODEX_WORKING = /(?:\besc to interrupt\b|\btab to queue\b)/i;
 const CODEX_QUEUE_TIP = /\bTip:\s+Press\s+tab to queue\b/gi;
 const CODEX_STATUS = /^\s{1,4}\S.*·\s*(?:~\/?|\/|\.\.?\/|\d+%\s*(?:left|context))/i;
 const CODEX_FOOTER = /(?:\?\s+for shortcuts|←\s*for agents|\bf2\s+to view\b|\b\d+%\s*context left\b)/i;
+// While steering, Codex replaces the shortcut hints with Tab and keeps the goal's
+// status right-aligned on the same row. Match the whole row, never a menu or text after it.
+const CODEX_QUEUE_FOOTER =
+  /^\s*tab to queue(?: message)?(?:\s+(?:(?:Pursuing goal|Goal (?:achieved|unmet))(?: \(\d+[dhms](?: \d+[dhms]){0,3}\))?|Goal (?:paused|stalled|hit usage limits) \(\/goal resume\)|Goal abandoned))?\s*$/i;
 const CODEX_PLACEHOLDER = /^(?:Ask Codex to do anything|Ask a follow-up question|Explain this codebase|Improve documentation in @\S+|Summarize recent commits|Find and fix a bug in @\S+|Write tests for @\S+|Implement \{feature\})$/i;
 const CODEX_DIALOG_FOOTER =
   /(?:Press enter to (?:confirm|continue|select|submit)|\b(?:enter|return)\s+(?:to\s+)?(?:continue|select|confirm|submit(?:\s+answer)?)\b|\btab to add notes\b|\besc\s+(?:to\s+)?(?:cancel|skip|back|go back|close|exit|dismiss)\b|\bq\s+to\s+(?:quit|close)\b|↑\/↓\s*(?:to\s+)?(?:navigate|scroll|move|select)|\bspace\s+to\s+toggle\b)/i;
@@ -270,7 +274,7 @@ export function typeableBox(kind: ScreenKind, text: string): Extract<PaneScreen,
     const nearby = lines.slice(Math.max(0, start - 12));
     if (nearby.some(row => CODEX_DIALOG_FOOTER.test(row) || CODEX_OVERLAY.test(row) || CODEX_PROMPT_TITLE.test(row.trim()) || CODEX_MENU_LINE.test(row.trim()))) return undefined;
     const footer = lines.slice(end).filter(row => row.trim() && !RULE.test(row));
-    if (footer.some(row => row.includes('│') || !(CODEX_STATUS.test(row) || CODEX_FOOTER.test(row) || /^\s*tab to queue(?: message)?\s*$/i.test(row)))) return undefined;
+    if (footer.some(row => row.includes('│') || !(CODEX_STATUS.test(row) || CODEX_FOOTER.test(row) || CODEX_QUEUE_FOOTER.test(row)))) return undefined;
     if (!lines.slice(Math.max(0, start - 12), start).some(row => /\besc to interrupt\b/i.test(row)) && !footer.some(row => /\btab to queue\b/i.test(row))) return undefined;
     const verdict = idleVerdict(raw.slice(start, end), composer.text, CODEX_PROMPT, '›', CODEX_PLACEHOLDER, false, codexBoxText);
     return verdict.kind === 'idle' ? verdict : undefined;
@@ -438,7 +442,8 @@ function findCodexBox(raw: string[], lines: string[], limit = SCREEN_LINES): { s
         ruleAt = i;
         continue;
       }
-      if (CODEX_STATUS.test(lines[i]!) || CODEX_FOOTER.test(lines[i]!)) {
+      const queueOnly = (shaded || ruleAt >= 0) && i === lines.length - 1 && CODEX_QUEUE_FOOTER.test(lines[i]!);
+      if (CODEX_STATUS.test(lines[i]!) || CODEX_FOOTER.test(lines[i]!) || queueOnly) {
         end = i;
         break;
       }

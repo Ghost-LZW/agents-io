@@ -126,6 +126,40 @@ describe('Codex working composer #IN-11', () => {
       return test;
     };
 
+    it.each(['Pursuing goal (7s)', 'Goal achieved (6h 36m)', 'Goal unmet (2m 1s)', 'Goal paused (/goal resume)', 'Goal stalled (/goal resume)', 'Goal hit usage limits (/goal resume)', 'Goal abandoned'])('submits once when Tab shares a row with %s', async goal => {
+      const test = fixture();
+      const text = '现在立即发送消息。';
+      const bar = '  \x1b[1mtab\x1b[0m to queue message' + ' '.repeat(142) + '\x1b[38;5;5m' + goal + '\x1b[0m';
+      const shade = (s: string) => '\x1b[48;2;65;69;76m' + s.padEnd(210) + '\x1b[0m';
+      const frame = (value: string, hints: string) => [spinner, shade(''), shade('› ' + value), shade(''), footer, hints].join('\n');
+      test.state.screen = frame('', '  ← for agents · ? for shortcuts       ' + goal + ' · ⚠ 1 warning · f2 to view');
+      await test.start(text);
+      test.state.screen = frame(text, bar);
+      await vi.advanceTimersByTimeAsync(5);
+      expect(test.steps.map(s => s.step)).toEqual(['intent', 'pasted', 'entered']);
+      expect(test.consumed()).toEqual([]);
+      test.line(prompt(text, 'receipt'));
+      await vi.advanceTimersByTimeAsync(9000);
+      expect(test.enter).toHaveBeenCalledTimes(1);
+      expect(test.paste).toHaveBeenCalledTimes(1);
+      expect(test.consumed()).toHaveLength(1);
+    });
+
+    it.each(['Goal achieved (6h)  Press enter to confirm', 'Pursuing goal (1m)  unknown', 'Goal paused (/goal resume) │ other', 'Goal unknown'])('does not submit under unrecognised queue text: %s', async tail => {
+      const test = fixture();
+      await test.start('example');
+      test.state.screen = composer('example') + '          ' + tail;
+      await vi.advanceTimersByTimeAsync(5);
+      expect(test.enter).not.toHaveBeenCalled();
+    });
+
+    it('recognises a delimited composer when Tab is the only visible hint', () => {
+      const rule = '─'.repeat(60);
+      const frame = [spinner, rule, '› new input', rule, '  tab to queue message'].join('\n');
+      expect(typeableBox('codex', frame)?.box).toBe('new input');
+      expect(typeableBox('codex', frame.replaceAll(rule, ''))).toBeUndefined();
+    });
+
     it.each(['check this', '> first\n> second\ncheck this'])('waits for the rollout, not the queue banner: %s', async text => {
       const test = await submit(text);
       await vi.advanceTimersByTimeAsync(12_000);
