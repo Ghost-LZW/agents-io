@@ -1150,7 +1150,7 @@ it.each([
   'valid', 'owner', 'missing', 'mismatch', 'nested', 'intervening', 'other engine', 'injected', 'failed',
   'reissue', 'role', 'legacy', 'wrong cursor', 'generation', 'downgrade', 'event', 'no marker', 'foreign job',
   'other client', 'foreign', 'boundary', 'new input', 'steer during launch', 'reuse', 'process', 'missing history', 'trimmed',
-  'owner session', 'independent',
+  'owner session', 'independent', 'missing flavor', 'wrong target kind', 'wrong placement kind',
 ])('scoped AGY dispatcher access through a continuation (%s) #CK-3', async mode => {
   const native = '11111111-2222-3333-4444-555555555555';
   const task = native + '/task-99';
@@ -1166,21 +1166,23 @@ it.each([
   link.connect(hello());
   const machine = host.machine('box-a')!;
   const target = 'agy-cli';
+  const placementKind = mode === 'wrong placement kind' ? 'codex' : 'acp';
+  const instance: { target: string; kind: string; flavor?: string } = { target, kind: placementKind, flavor: mode === 'other engine' ? 'other' : 'agy' };
   let x = 0;
   let feed!: (value: unknown) => void;
   const box: ModuleManifest = {
     id: 'agy-box', kind: 'feature',
     setup: () => ({
       placement: {
-        machines: () => [{ name: 'box-a', machineId, state: 'ready', self: false, kinds: ['acp'], features: ['query', 'pane'],
-          instances: [{ target, kind: 'acp', flavor: mode === 'other engine' ? 'other' : 'agy' }], defaultCwd: '~', observed: [] }],
+        machines: () => [{ name: 'box-a', machineId, state: 'ready', self: false, kinds: [instance.kind], features: ['query', 'pane'],
+          instances: [instance], defaultCwd: '~', observed: [] }],
         query: async (_, op) => op === 'session.item.full'
           ? { available: true, text: 'Final answer in full' }
-          : { cwd: '~/work', target, kind: 'acp', pane: { state: 'ready', server: 'default' } },
+          : { cwd: '~/work', target, kind: placementKind, pane: { state: 'ready', server: 'default' } },
         adapterFor: () => ({
           id: '@box-a/' + target, dispatch: 'durable',
           probe: () => new FakeHarness().probe(),
-          placeOf: () => ({ machine: 'box-a', machineId, target, kind: 'acp', flavor: 'agy' }),
+          placeOf: () => ({ machine: 'box-a', machineId, target, kind: placementKind, flavor: 'agy' }),
           open: async args => {
             const { bid } = host.pin(args.sessionKey, '@box-a/' + target, machine);
             const esid = 'e_' + 'c'.repeat(26);
@@ -1266,6 +1268,10 @@ it.each([
   client.ws.on('message', msg => seen.push(msg.toString()));
   const forbidden = { ok: false, error: { code: 'forbidden' } };
   expect(await client.ask(subscribe)).toMatchObject(mode === 'owner session' ? forbidden : { ok: true });
+  // Vary the live inventory independently of the recorded placement.
+  if (mode === 'missing flavor') delete instance.flavor;
+  if (mode === 'wrong target kind') instance.kind = 'codex';
+  if (mode === 'wrong placement kind') instance.kind = 'acp';
   // Append the role record alone. The interactive setter also dispatches an owner input.
   if (mode === 'role') w.gw.hub.append(sessionKey, { ts: Date.now(), level: 'detail', audience: 'status', durability: 'durable',
     body: { t: 'session.role', role: 'reviewer', by: 'me' } });

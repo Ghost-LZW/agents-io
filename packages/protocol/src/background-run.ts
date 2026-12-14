@@ -36,6 +36,7 @@ export interface AgyContinuation {
   end: string;
   receipt: string;
   nativeId: string;
+  matchesTarget(placementKind: string | undefined, target: { kind: string; flavor?: string } | undefined): boolean;
   current(): boolean;
 }
 export const agyContinuations = new WeakMap<HarnessEvent, AgyContinuation>();

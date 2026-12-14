@@ -763,6 +763,7 @@ export class RemoteSession implements HarnessSession, BindingSession {
       turnId: prior.e.turnId, itemId: wake.itemId, jobId: wake.jobId,
       launch: execSrc(jid, ev.bid, prior.task.launchX), end: execSrc(jid, ev.bid, prior.task.endX),
       receipt: execSrc(jid, ev.bid, prior.x),
+      matchesTarget: (placementKind, target) => placementKind === 'acp' && target?.kind === 'acp' && target.flavor === 'agy',
       current: () => !this.ended && this.route.nativeId === native && !!this.workflowFence(ev, jid),
     });
   }
