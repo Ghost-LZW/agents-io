@@ -1149,7 +1149,7 @@ describe('scoped client keys (CK-1..CK-4)', () => {
 it.each([
   'valid', 'owner', 'missing', 'mismatch', 'nested', 'intervening', 'other engine', 'injected', 'failed',
   'reissue', 'role', 'legacy', 'wrong cursor', 'generation', 'downgrade', 'event', 'no marker', 'foreign job',
-  'other client', 'foreign', 'boundary', 'new input', 'reuse', 'process', 'missing history', 'trimmed',
+  'other client', 'foreign', 'boundary', 'new input', 'steer during launch', 'reuse', 'process', 'missing history', 'trimmed',
   'owner session', 'independent',
 ])('scoped AGY dispatcher access through a continuation (%s) #CK-3', async mode => {
   const native = '11111111-2222-3333-4444-555555555555';
@@ -1225,6 +1225,7 @@ it.each([
               feed({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'start' });
               feed({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command', args: { command_line: 'echo test' } }] });
               feed({ step_index: 2, type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: ' + task });
+              if (mode === 'steer during launch') return;
               feed({ step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Interim answer' });
             };
             return session;
@@ -1251,6 +1252,12 @@ it.each([
   expect(created).toMatchObject({ ok: true, value: { hosting: 'pane', paneStart: { state: 'started' } } });
   const { sessionKey } = created.value as { sessionKey: string };
   const rows = () => w.gw.hub.log.read(sessionKey, 0);
+  if (mode === 'steer during launch') {
+    await until(() => rows().some(r => r.body.t === 'input.consumed'));
+    w.gw.hub.append(sessionKey, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable',
+      body: { t: 'input.admitted', disposition: 'steer', inputId: 'extra' } });
+    feed({ step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Interim answer' });
+  }
   await until(() => rows().some(r => r.body.t === 'turn.completed'));
   const subscribe = { type: 'command', command: { type: 'subscribe', sessionKey, tier: 'full' } };
   const history = { type: 'session.history', sessionKey };

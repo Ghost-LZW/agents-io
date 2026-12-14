@@ -369,7 +369,9 @@ export function foldSnapshot(s: SessionSnapshot, e: SessionEvent): void {
         inputIds: [...b.inputIds],
         replyRoute: b.replyRoute,
         ...(b.run ? { run: b.run } : {}),
-        ...(b.owner !== undefined ? { owner: b.owner } : {}),
+        // Inputless harness turns can name the scoped holder in history.
+        // Reopening a pane must not restore that attribution as control authority.
+        ...(b.owner !== undefined && !(b.initiator === 'harness' && !b.inputIds.length) ? { owner: b.owner } : {}),
         deliveries: [],
         ...(b.checked !== undefined ? { checked: b.checked } : {}),
       };

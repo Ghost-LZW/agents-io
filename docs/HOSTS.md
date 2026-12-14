@@ -2034,7 +2034,7 @@ For a host-launched herdr pane with ACP flavor `agy`, `agy.wake` links a verifie
 
 When AGY clips the result inside a completion notice, the executor checks the adjacent full transcript locally. The final MiB must contain a unique complete line matching the native step, metadata, both visible ends, hidden byte count and single system envelope. Missing or ambiguous evidence leaves the continuation unattributed. The hidden text stays on the executor.
 
-The host checks the live binding, process, generation, journal and complete session log at attribution. Only the current scoped client that created and exclusively holds the session and dispatched that command can appear as `owner`. The first turn remains complete. The new turn keeps `initiator: "harness"`, empty inputs, its own run policy and a null reply route. A receipt alone, an older peer, a session with a role or an independent turn supplies no such attribution.
+The host checks the live binding, process, generation, journal and complete session log at attribution. Only the current scoped client that created and exclusively holds the session and dispatched that command can appear as `owner`. The first turn remains complete. The new turn keeps `initiator: "harness"`, empty inputs, its own run policy and a null reply route. The attribution stays in history only. Even after adoption it grants no active turn control. A receipt alone, an older peer, a session with a role or an independent turn supplies no such attribution.
 
 ### 4.52 A terminal that takes input while it works gets a message at once (INVARIANTS IN-11)
 

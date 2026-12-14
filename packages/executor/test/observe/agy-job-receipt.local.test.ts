@@ -203,17 +203,19 @@ it('verifies a clipped SYSTEM_MESSAGE against its unique full sibling without em
   }
 });
 
-it.each(['gap', 'source', 'silent input', 'rewrite', 'duplicate', 'legacy', 'truncated', 'prime', 'end', 'injected prompt', 'prior gap', 'multiple messages'])(
+it.each(['gap', 'source', 'silent input', 'rewrite', 'replayed prompt', 'replayed receipt', 'duplicate', 'legacy', 'truncated', 'prime', 'end', 'injected prompt', 'prior gap', 'multiple messages'])(
   'breaks AGY continuation proof on %s', mode => {
     const parser = new AgyTranscriptParser({ fileKey: 'abcdefgh' });
     records.forEach((r, i) => {
+      if (mode === 'replayed prompt' && !i) return parser.replayLine(r);
       if (mode === 'prior gap' && i === 3) parser.line({ type: 'UNKNOWN' });
       parser.line(mode === 'injected prompt' && !i ? { ...r, source: 'SYSTEM' } : r);
     });
     const completion = mode === 'legacy' ? { ...notice, content: `[Message] taskId=${taskId} message=Task id "${taskId}" finished.` }
       : mode === 'multiple messages' ? { ...notice, content: notice.content.replace('Duration:', '[Message] sender=another\nDuration:') }
       : mode === 'truncated' ? { ...notice, truncated_fields: ['content'] } : notice;
-    parser.line(completion);
+    if (mode === 'replayed receipt') parser.replayLine(completion);
+    else parser.line(completion);
     if (mode === 'duplicate') parser.line(notice);
     if (mode === 'silent input') parser.line({ type: 'USER_INPUT', step_index: 5, content: '<EPHEMERAL_MESSAGE></EPHEMERAL_MESSAGE>' });
     if (mode === 'prime') parser.prime(notice);

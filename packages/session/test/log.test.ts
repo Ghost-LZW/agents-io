@@ -16,6 +16,20 @@ const impls: [string, () => SessionLog][] = [
 ];
 
 describe.each(impls)('%s log', (_name, make) => {
+  it('keeps a native continuation holder in history only, even after adoption #RS-2', () => {
+    const log = make();
+    const owner = 'client:dispatcher';
+    log.append('a', draft({ t: 'turn.started', initiator: 'harness', turnId: 'resume', inputIds: [], replyRoute: null, owner }));
+    expect(log.read('a', 0)[0]?.body).toMatchObject({ owner });
+    expect(log.snapshot('a').turn).not.toHaveProperty('owner');
+    log.append('a', draft({ t: 'turn.adopted', turnId: 'resume', inputIds: [] }));
+    expect(log.snapshot('a').turn).toMatchObject({ turnId: 'resume', replyRoute: null });
+    expect(log.snapshot('a').turn).not.toHaveProperty('owner');
+    log.append('b', draft({ t: 'turn.started', initiator: 'host', turnId: 'dispatch', inputIds: ['x'], replyRoute: null, owner }));
+    log.append('b', draft({ t: 'turn.adopted', turnId: 'dispatch', inputIds: ['x'] }));
+    expect(log.snapshot('b').turn).toMatchObject({ owner });
+  });
+
   it('assigns gapless per-session seq to durable events only #LN-1', () => {
     const log = make();
     const a1 = log.append('a', draft({ t: 'session.state', state: 'running' }));

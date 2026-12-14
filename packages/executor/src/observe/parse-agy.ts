@@ -843,6 +843,16 @@ export class AgyTranscriptParser {
     this.explicitStep = undefined;
   }
 
+  /** A replay can restore display state but cannot provide either side of a live wake. */
+  replayLine(value: unknown): HarnessEvent[] {
+    this.breakLineage();
+    try {
+      return this.line(value);
+    } finally {
+      this.breakLineage();
+    }
+  }
+
   line(value: unknown, transcriptPath?: string): HarnessEvent[] {
     // Consume even on a silent line (including an injected or duplicate input).
     const wake = this.wake;

@@ -22,6 +22,7 @@ export function matchesAgyLaunch(log: SessionLog, p: AgyContinuation, client: st
   if (!opening || opening.src !== undefined || opening.parentItemId !== undefined || opening.turnId !== p.turnId ||
       start?.t !== 'turn.started' || start.initiator !== 'host' || start.turnId !== p.turnId ||
       start.owner !== 'client:' + client || start.inputIds.length !== 1) return false;
+  // Any later admission (including a steer without input.consumed) invalidates this link.
   const input = rows.findLast(r => r.body.t === 'input.admitted');
   const admission = input?.body;
   if (!input || input.src !== undefined || input.seq >= opening.seq || admission?.t !== 'input.admitted' ||
