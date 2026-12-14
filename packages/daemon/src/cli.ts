@@ -7,7 +7,7 @@ import { constants as osConstants, homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { blankSessionArgument, retireAnswerLine, retireParkFields } from '@agents-io/protocol/lite';
+import { blankSessionArgument, retireAnswerLine, retireParkFields, unheldRoleNotice } from '@agents-io/protocol/lite';
 import type { HarnessSettingsSchema, ListenNextResult, MachineProvider, ProviderCandidate, SettingUse } from '@agents-io/protocol';
 import type { AppointedDecision, AppointedDecisionsListAnswer, AppointedDecisionsListQuery, Attention, BodyOf, ClientKeyBounds, ClientKeyScope, Decision, DeliveriesListAnswer, DeliveriesListQuery, DiffFilePatch, DispatchRecord, DispatchedQuery, FeedDelivery, ExplainResult, GitDiffScope, InputSource, IoEventKind, IoItemKind, IoRule, IoRuleCondition, IoRuleDraft, IoRuleKind, LetterKind, IoRuleStanding, IoRuleStep, IoRuleTarget, IoRuleTestSample, ItemsListAnswer, ItemsListQuery, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PaneStartupPolicy, PlacementMachine, RenderedMessage, ReplyRoute, RequestKind, RequestOverturnArgs, RequestOverturnResult, RequestRiskLevel, RequestsListAnswer, RouteExplanation, RulesListResult, RulesTestResult, RunEnded, RunStart, Preset, PresetsAnswer, RefTarget, SessionArchiveAnswer, SessionRetireAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView, SessionRenameAnswer, HostStatusAnswer, SessionRoleHandoverAnswer } from '@agents-io/protocol';
 // A command loads only what it uses: the static imports below are the light entries (`…/lite`: no
@@ -5319,8 +5319,10 @@ async function tellCmd(a: CliArgs): Promise<number> {
     });
     if (a.values.json) print(r);
     else {
-      const extra = r.reason === 'quiet' ? ' (quiet)' : r.channel ? ` via ${r.channel}` : r.queued !== undefined ? ` (${r.queued} queued)` : r.reason ? ` (${r.reason})` : '';
+      const notice = unheldRoleNotice('tell', r);
+      const extra = r.reason === 'quiet' ? ' (quiet)' : r.channel ? ` via ${r.channel}` : r.queued !== undefined ? ` (${r.queued} queued)` : !notice && r.reason ? ` (${r.reason})` : '';
       console.log(`${r.delivery}${r.itemId ? ` ${r.itemId}` : ''}${extra}`);
+      if (notice) console.error(notice);
     }
     return r.delivery === 'unknown_recipient' ? 65 : 0;
   } catch (e) {
@@ -5421,8 +5423,10 @@ async function askCmd(a: CliArgs): Promise<number> {
     });
     if (a.values.json) print(r);
     else {
-      const extra = r.channel ? ` via ${r.channel}` : r.queued !== undefined ? ` (${r.queued} queued)` : r.reason ? ` (${r.reason})` : '';
-      console.log(`${r.delivery} ${r.requestId}${extra}`);
+      const notice = unheldRoleNotice('ask', r);
+      const extra = r.channel ? ` via ${r.channel}` : r.queued !== undefined ? ` (${r.queued} queued)` : !notice && r.reason ? ` (${r.reason})` : '';
+      console.log(`${r.delivery}${r.requestId ? ` ${r.requestId}` : ''}${extra}`);
+      if (notice) console.error(notice);
     }
     return r.delivery === 'unknown_recipient' ? 65 : 0;
   } catch (e) {

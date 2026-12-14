@@ -625,3 +625,44 @@ describe('daemon connectReach routing, LocalClient.connectWithProof, and reach e
     }
   });
 });
+
+describe('host role delivery receipts #SI-12', () => {
+  it.each(['role:review', 'role:review@peer'])('prints one safe notice for an unheld %s', async target => {
+    const socket = join(makeTmpDir(), 'reach.sock');
+    const linked = target.includes('@');
+    const role = 'review\x1b[2J\n';
+    const reason = `peer wording: ${role}`;
+    const tell = { delivery: 'queued', role, reason, itemId: 'li_1', queued: 2 };
+    const ask = { delivery: 'unknown_recipient', role, reason, ...(linked ? {} : { requestId: 'ask_1' }) };
+    await startStubSocket(socket, type => ({ ok: true, value: type === 'session.tell' ? tell : ask }));
+    for (const [command, value, code, out, outcome] of [
+      ['tell', tell, 0, 'queued li_1 (2 queued)\n', 'Notice held for the next holder'],
+      ['ask', ask, 65, linked ? 'unknown_recipient\n' : 'unknown_recipient ask_1\n', 'Request not delivered'],
+    ] as const) {
+      const args = [command, '--socket', socket, target, 'message'];
+      if (command === 'tell') args.push('--urgent');
+      const err = `No live session holds this role. ${outcome}. Check the exact role name with aio role list on the target deployment.\n`;
+      expect(await cli(args, {})).toEqual({ code, out, err });
+      const json = await cli([...args, '--json'], {});
+      expect(json).toMatchObject({ code, err: '' });
+      expect(JSON.parse(json.out)).toEqual(value);
+    }
+  });
+
+  it('preserves ordinary queue, live holder and unknown target output', async () => {
+    const socket = join(makeTmpDir(), 'reach.sock');
+    let value: unknown;
+    await startStubSocket(socket, () => ({ ok: true, value }));
+    const live = { role: 'review', to: 's:holder@peer' };
+    for (const [command, receipt, code, out] of [
+      ['tell', { delivery: 'queued', queued: 2 }, 0, 'queued (2 queued)\n'],
+      ['tell', { delivery: 'queued', ...live, reason: 'quiet' }, 0, 'queued (quiet)\n'],
+      ['tell', { delivery: 'queued', ...live, reason: 'held_for_pull' }, 0, 'queued (held_for_pull)\n'],
+      ['ask', { delivery: 'unknown_recipient', ...live, reason: 'unknown target' }, 65, 'unknown_recipient (unknown target)\n'],
+      ['ask', { delivery: 'unknown_recipient', reason: 'unknown target' }, 65, 'unknown_recipient (unknown target)\n'],
+    ] as const) {
+      value = receipt;
+      expect(await cli([command, '--socket', socket, 'role:review@peer', 'message'], {})).toEqual({ code, out, err: '' });
+    }
+  });
+});

@@ -15,7 +15,7 @@ import { homedir, tmpdir, uptime } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import type { CallerWhoamiAnswer } from './client.js';
 import { ensurePrivateDir } from './keyfile.js';
-import type { AgentsListAnswer, ListenItem, ListenNextRequest, ListenSummaryResult, SessionChallengeResult } from './reach.js';
+import type { AgentsListAnswer, ListenItem, ListenNextRequest, ListenSummaryResult, SessionChallengeResult, SessionTellResult } from './reach.js';
 
 /*
  * The plain half of agent reach (reach.ts has the schemas): its constants and limits, the framing
@@ -23,6 +23,15 @@ import type { AgentsListAnswer, ListenItem, ListenNextRequest, ListenSummaryResu
  * CLI's lines. No TypeBox here, so a client that only reaches a session (`aio whoami`, `aio tell`,
  * …) starts without building the protocol's schemas (`@agents-io/protocol/lite`).
  */
+
+/** Local and linked role receipts name the holder in `to` when one exists.
+ * Only render fixed text here, since both the label and reason can come from a peer. */
+export function unheldRoleNotice(command: 'tell' | 'ask', r: Pick<SessionTellResult, 'role' | 'to' | 'delivery'>): string | undefined {
+  if (typeof r.role !== 'string' || !r.role.trim() || r.to !== undefined) return;
+  if (r.delivery !== (command === 'tell' ? 'queued' : 'unknown_recipient')) return;
+  const outcome = command === 'tell' ? 'Notice held for the next holder' : 'Request not delivered';
+  return `No live session holds this role. ${outcome}. Check the exact role name with aio role list on the target deployment.`;
+}
 
 /**
  * Each CLI prints a single event. Scope the claim to that wait before dequeueing, even on a

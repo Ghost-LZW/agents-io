@@ -25,6 +25,7 @@ import {
   itemsFrameLine,
   listenItemLines,
   listenSummaryLines,
+  unheldRoleNotice,
   waitReceiptQuery,
   maintenanceText,
   parseRuleDuration,
@@ -646,15 +647,6 @@ class ReachSocketClient {
 
 const print = (v: unknown) => process.stdout.write(JSON.stringify(v, null, 2) + '\n');
 
-// Local and linked hosts share this reason prefix. Never echo peer text to the terminal.
-function warnUnheldRole(command: 'tell' | 'ask', r: SessionTellResult | SessionAskResult): void {
-  if (typeof r.role !== 'string' || !r.role || r.to !== undefined) return;
-  if (typeof r.reason !== 'string' || !r.reason.startsWith('no live session holds the role ')) return;
-  if (r.delivery !== (command === 'tell' ? 'queued' : 'unknown_recipient')) return;
-  const outcome = command === 'tell' ? 'Notice held for the next holder' : 'Request not delivered';
-  process.stderr.write(`No live session holds this role. ${outcome}. Check the exact role name with aio role list on the target deployment.\n`);
-}
-
 async function pollListenNext(
   client: ReachSocketClient,
   o: {
@@ -1120,7 +1112,8 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
         if (jsonOut) print(r);
         else {
           process.stdout.write(`${r.delivery}${r.itemId ? ` ${r.itemId}` : ''}${r.reason === 'quiet' ? ' (quiet)' : ''}\n`);
-          warnUnheldRole('tell', r);
+          const notice = unheldRoleNotice('tell', r);
+          if (notice) process.stderr.write(notice + '\n');
         }
         return r.delivery === 'unknown_recipient' ? 65 : 0;
       }
@@ -1171,7 +1164,8 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
         if (jsonOut) print(r);
         else {
           process.stdout.write(`${r.delivery}${r.requestId ? ` ${r.requestId}` : ''}\n`);
-          warnUnheldRole('ask', r);
+          const notice = unheldRoleNotice('ask', r);
+          if (notice) process.stderr.write(notice + '\n');
         }
         return r.delivery === 'unknown_recipient' ? 65 : 0;
       }

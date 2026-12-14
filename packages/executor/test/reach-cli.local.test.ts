@@ -134,7 +134,7 @@ describe('executor reach-cli process proof, default socket, formatting, and exit
       ['tell', { delivery: 'queued', ...live, reason: 'quiet', itemId: 'li_2' }, 0, 'queued li_2 (quiet)\n'],
       ['tell', { delivery: 'queued', ...live, reason: 'held_for_pull' }, 0, 'queued\n'],
       ['tell', { delivery: 'queued', ...live, reason: 'no live session holds the role "review"' }, 0, 'queued\n'],
-      ['tell', { delivery: 'queued', role: 'review' }, 0, 'queued\n'],
+      ['tell', { delivery: 'queued', queued: 1 }, 0, 'queued\n'],
       ['tell', { delivery: 'queued' }, 0, 'queued\n'],
       ['tell', { delivery: 'unknown_recipient', reason: 'unknown target' }, 65, 'unknown_recipient\n'],
       ['ask', { delivery: 'queued', ...live, requestId: 'ask_2' }, 0, 'queued ask_2\n'],
@@ -143,8 +143,11 @@ describe('executor reach-cli process proof, default socket, formatting, and exit
       value = receipt;
       expect(await runReach([command, 'role:review@peer', 'private'], env)).toEqual({ code, out, err: '' });
     }
+    // A role receipt without a holder identifies the vacancy even without reason text.
+    value = { delivery: 'queued', role: 'review' };
+    expect((await runReach(['tell', 'role:review@peer', 'private'], env)).err).toContain('Notice held for the next holder');
     const role = '\x1b[2J\n' + 'x'.repeat(4096);
-    value = { delivery: 'queued', role, reason: `no live session holds the role "${role}": held until one is given it` };
+    value = { delivery: 'queued', role, reason: `changed peer wording ${role}` };
     expect((await runReach(['tell', 'role:review@peer', 'private'], env)).err).toMatch(/^[ -~]{1,160}\n$/);
   });
 
