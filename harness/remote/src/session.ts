@@ -118,6 +118,8 @@ export interface RemoteHarnessOptions {
 export class RemoteHarness implements HarnessAdapter {
   readonly id: string;
   readonly dispatch = 'durable' as const;
+  // Only the cursor-aware Codex screen issuer mints v2 and never restores a v1 id.
+  readonly screenQuestionMigration = { kind: 'codex', reason: 'superseded_codex_question' } as const;
   readonly sessionEnv = REMOTE_SESSION_ENV;
   readonly displayName: string;
   private readonly sessions = new Set<RemoteSession>();

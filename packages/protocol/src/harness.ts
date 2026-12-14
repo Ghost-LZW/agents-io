@@ -291,6 +291,11 @@ export interface HarnessAdapter {
    */
   placeOf?(sessionKey: string): HarnessPlace | undefined;
   /**
+   * The placed issuer whose cursor-backed v2 screen questions supersede matching legacy
+   * controls. The lane requires this exact placeOf kind and independent durable proof.
+   */
+  readonly screenQuestionMigration?: { readonly kind: string; readonly reason: string };
+  /**
    * The harness's own earlier sessions on this machine, from its own session files (feature
    * `sessions.past`, docs/design/session-placement §4.2): the ones in its config dir or home, newest
    * first (`PastCursor`'s order), at most `q.limit`, after `q.before`; `next` when more may follow

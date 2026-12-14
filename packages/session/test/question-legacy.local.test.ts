@@ -28,7 +28,10 @@ async function fixture(base = observer, kind = 'codex', overlap = false) {
     appointmentId: 'delegate-1', timeoutMs: 5000, kinds: ['question'], maxRisk: 'medium' };
   const start = () => {
     const harness = Object.assign(new ManualHarness(), {
-      adopts: true, dispatch: 'durable' as const, inner: { placeOf: () => ({ machine: 'synthetic', kind }) },
+      adopts: true, dispatch: 'durable' as const, inner: {
+        placeOf: () => ({ machine: 'synthetic', kind }),
+        screenQuestionMigration: { kind: 'codex', reason: 'superseded_codex_question' },
+      },
     });
     const lane = new Lane({ sessionKey, harness, hub, observable: true, policy: policy({ resolve: async b => b.requestId === id(21) || b.requestId === id(22, observer, 'v2:') ? appointed : human }),
       onRequestWaitState: update => { if (update.state === 'withdrawn') hub.afterCommit(() => withdrawn.push(update.requestId)); },

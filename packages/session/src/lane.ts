@@ -4520,24 +4520,26 @@ export class Lane {
 
   // Gateway wrappers (including InstanceHarness for placed sessions) forward dispatch
   // but keep placeOf on their inner adapter. Missing inventory cannot prove the kind.
-  private codexPlacement(): boolean {
+  private screenQuestionMigrationReason(): string | undefined {
     let adapter: HarnessAdapter | undefined = this.adapter;
     const seen = new Set<HarnessAdapter>();
     try {
       while (adapter && !seen.has(adapter)) {
-        if (adapter.placeOf) return adapter.placeOf(this.sessionKey)?.kind === 'codex';
+        if (adapter.placeOf) {
+          const migration = adapter.screenQuestionMigration;
+          if (!migration?.kind || adapter.placeOf(this.sessionKey)?.kind !== migration.kind) return;
+          return migration.reason;
+        }
         seen.add(adapter);
         adapter = (adapter as { inner?: HarnessAdapter }).inner;
       }
     } catch {
       // Placement lookup must never prevent the new question from opening.
     }
-    return false;
   }
 
-  // Only the cursor-aware Codex screen issuer mints v2. It never restores a v1 id.
   // The legacy log has no call/index, so never use this comparison between two v2s.
-  private supersededQuestions(e: HarnessEvent, live: PendingRequest): Set<string> | undefined {
+  private supersededQuestions(e: HarnessEvent, live: PendingRequest): { ids: Set<string>; reason: string } | undefined {
     const b = live.body;
     const base = /^(m:(?:[a-z2-7]{8}|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}):question:)v2:[a-f0-9]{16}$/.exec(b.requestId)?.[1];
     if (!base || this.closed || this.detached || !e.turnId?.trim() || live.turnId !== e.turnId || live.riskLevel !== 'low' ||
@@ -4554,7 +4556,9 @@ export class Lane {
         })) return;
     const snap = this.o.hub.snapshot(this.sessionKey);
     if ([this.turn, this.dangling, snap.turn].some(t => t && t.turnId !== e.turnId) ||
-        snap.pendingMeta?.[b.requestId] || !snap.pendingRequests.some(r => r.requestId.startsWith(base)) || !this.codexPlacement()) return;
+        snap.pendingMeta?.[b.requestId] || !snap.pendingRequests.some(r => r.requestId.startsWith(base))) return;
+    const reason = this.screenQuestionMigrationReason();
+    if (!reason) return;
     const log = this.o.hub.log;
     if (!log.transaction || !log.lookupRequest || !log.openSessionRequests ||
         log.lookupRequest({ sessionKey: this.sessionKey, requestId: b.requestId })) return;
@@ -4594,7 +4598,7 @@ export class Lane {
           !isDeepStrictEqual(opened.body, old)) continue;
       ids.add(requestId);
     }
-    return ids.size ? ids : undefined;
+    return ids.size ? { ids, reason } : undefined;
   }
 
   private async openRequest(e: HarnessEvent, b: BodyOf<'request.opened'>, gen: number): Promise<void> {
@@ -4933,7 +4937,7 @@ export class Lane {
       this.o.hub.batch(() => {
         this.o.hub.onRollback(() => this.dropPending(b.requestId, p));
         publish();
-        this.withdrawPending('superseded_codex_question', id => obsolete.has(id), undefined, true);
+        this.withdrawPending(obsolete.reason, id => obsolete.ids.has(id), undefined, true);
       });
     } else publish();
 
