@@ -137,6 +137,8 @@ export const ListenItem = Type.Object({
   summary: Type.String({ maxLength: LISTEN_LIMITS.lineMaxChars }),
   ...TellMetadata,
   body: Type.Optional(Type.String({ maxLength: LISTEN_LIMITS.ruleBodyMaxChars })),
+  /** Long reach bodies stay in the ledger. Use items.list with this exact originalId. */
+  bodyRef: Type.Optional(Type.String({ minLength: 4, maxLength: 128 })),
   child: Type.Optional(Type.String({ maxLength: 512 })),
   event: Type.Optional(Type.String({ maxLength: 64 })),
   requestId: Type.Optional(Type.String({ maxLength: 300 })),
@@ -208,7 +210,7 @@ export const SessionTellFields = {
   ...TellMetadata,
   target: Type.String({ minLength: 1, maxLength: 512 }),
   line: Type.String({ minLength: 1, maxLength: LISTEN_LIMITS.lineMaxChars }),
-  body: Type.Optional(Type.String({ maxLength: LISTEN_LIMITS.bodyMaxChars })),
+  body: Type.Optional(Type.String()),
   from: Type.Optional(Type.String({ minLength: 1, maxLength: 512 })),
   clientId: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
   hop: Type.Optional(Type.Integer({ minimum: 0, maximum: 64 })),
@@ -305,7 +307,7 @@ export type SessionRetireRequest = Static<typeof SessionRetireRequest>;
 export const SessionAskFields = {
   target: Type.String({ minLength: 1, maxLength: 512 }),
   line: Type.String({ minLength: 1, maxLength: LISTEN_LIMITS.lineMaxChars }),
-  body: Type.Optional(Type.String({ maxLength: LISTEN_LIMITS.bodyMaxChars })),
+  body: Type.Optional(Type.String()),
   from: Type.Optional(Type.String({ minLength: 1, maxLength: 512 })),
   clientId: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
   hop: Type.Optional(Type.Integer({ minimum: 0, maximum: 64 })),

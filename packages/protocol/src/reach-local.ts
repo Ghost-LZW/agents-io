@@ -64,7 +64,7 @@ export const LISTEN_LIMITS = {
   lineMaxChars: 240,
   /** Maximum length of an agent letter line to the owner (`aio tell owner`, §14.4). */
   letterLineMaxChars: 200,
-  /** Maximum length of an optional body. */
+  /** Maximum inline body in a delivery. The full message stays available by id. */
   bodyMaxChars: 4096,
   /** Maximum length of a bounded system IO rule prompt body in `listen_items`. */
   ruleBodyMaxChars: 16_384,
@@ -158,6 +158,7 @@ export function listenItemLines(items: readonly Pick<ListenItem, 'id' | 'kind' |
     lines.push(`${item.id}\t${tag}${flags}\t${item.from}\t${item.summary}`);
     if (item.requestId && (item.kind === 'ask' || item.kind === 'session')) lines.push(`  request ${cleanOneLine(item.requestId, 300)}`);
     if (item.kind === 'ask' && item.replyTo) lines.push(`  Answer with aio tell ${item.replyTo} "<answer>"`);
+    if (item.bodyRef && !item.body) lines.push(`  Read the full message with aio items --original ${item.bodyRef}`);
     if (!item.body) continue;
     for (const bl of item.body.split(/\r?\n/)) {
       // eslint-disable-next-line no-control-regex

@@ -159,6 +159,8 @@ export const IoItemRecord = Type.Object(
     hasBody: Type.Optional(Type.Boolean()),
     /** Only returned for a single authorized originalId lookup. Never part of a page or stream. */
     body: Type.Optional(Type.String()),
+    /** Next UTF-16 offset of this original, omitted at the end. Never on list rows. */
+    bodyNext: Type.Optional(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER })),
     from: IoItemFrom,
     rules: Type.Array(Type.String()),
     destinations: Type.Array(IoItemDestination),
@@ -174,6 +176,8 @@ export type IoItemRecord = Static<typeof IoItemRecord>;
 export const ItemsListQueryFields = {
   /** Non-consuming lookup of a tell, question or answer by its li: ledger id. */
   originalId: Type.Optional(Type.String({ minLength: 4, maxLength: 128 })),
+  /** Offset into one authorized original. Continue only with the same originalId. */
+  bodyOffset: Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER })),
   /** One agent question and its answer receipts in the caller's scope, across pages and dates. */
   askId: Type.Optional(Type.String({ pattern: '^ask_(?:[0-9a-f]{12}|[0-9a-f]{32})$' })),
   since: Type.Optional(Type.Integer({ minimum: 0 })),
