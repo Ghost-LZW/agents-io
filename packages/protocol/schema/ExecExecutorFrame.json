@@ -6358,6 +6358,18 @@
                     "message": {
                       "type": "string"
                     },
+                    "terminalHandoff": {
+                      "anyOf": [
+                        {
+                          "const": "taken",
+                          "type": "string"
+                        },
+                        {
+                          "const": "queued",
+                          "type": "string"
+                        }
+                      ]
+                    },
                     "blocked": {
                       "additionalProperties": true,
                       "type": "object",
@@ -6864,6 +6876,28 @@
             "endX": {
               "minimum": 1,
               "type": "integer"
+            }
+          }
+        },
+        "agyWake": {
+          "type": "object",
+          "required": [
+            "noticeStep",
+            "itemId",
+            "jobId"
+          ],
+          "properties": {
+            "noticeStep": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "itemId": {
+              "maxLength": 256,
+              "type": "string"
+            },
+            "jobId": {
+              "maxLength": 128,
+              "type": "string"
             }
           }
         },
@@ -11896,6 +11930,18 @@
                     },
                     "message": {
                       "type": "string"
+                    },
+                    "terminalHandoff": {
+                      "anyOf": [
+                        {
+                          "const": "taken",
+                          "type": "string"
+                        },
+                        {
+                          "const": "queued",
+                          "type": "string"
+                        }
+                      ]
                     },
                     "blocked": {
                       "additionalProperties": true,

@@ -21,7 +21,11 @@ import {
   ExecResume,
   ExecStartTurnCmd,
   ExecWelcome,
+  HarnessAdapterFrame,
+  HarnessEvent,
   PlacementMachine,
+  ServerFrame,
+  SessionEvent,
   check,
   errors,
   execCid,
@@ -105,6 +109,21 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
     const res = { t: 'res', cid: 't:turn_7a', ok: false, error: execError('cwd_missing', 'no such directory: ~/work/x') };
     for (const f of [hello, ev, res, { t: 'ping', ts: 2 }, { t: 'pong', ts: 2 }, { t: 'bye', reason: 'stale_host_epoch', seen: 43 }]) {
       expect(errors(ExecExecutorFrame, f)).toEqual([]);
+    }
+  });
+
+  it('validates optional terminal handoffs across executor, harness and session events #IN-11 #PR-1', () => {
+    const notice = { t: 'notice', code: 'other', message: 'Received' };
+    for (const [hint, valid] of [[undefined, true], ['taken', true], ['queued', true], ['sent', false]] as const) {
+      const body = hint === undefined ? notice : { ...notice, terminalHandoff: hint };
+      const e = { ts: 1, turnId: 'delivery', level: 'primary', audience: 'status', durability: 'durable', body };
+      const session = { v: 1, sessionKey: 's', generation: 1 };
+      const event = { ...session, ...e, seq: 1, harness: 'pane', visibility: 'participants' };
+      expect(check(HarnessEvent, e)).toBe(valid);
+      expect(check(ExecExecutorFrame, { t: 'ev', bid, esid, gen: 1, x: 1, e })).toBe(valid);
+      expect(check(HarnessAdapterFrame, { ...session, type: 'event', event: e })).toBe(valid);
+      expect(check(SessionEvent, event)).toBe(valid);
+      expect(check(ServerFrame, { v: 1, type: 'event', event })).toBe(valid);
     }
   });
 

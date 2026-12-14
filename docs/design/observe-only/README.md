@@ -835,8 +835,8 @@ input with the reason, which the sender sees.
 
 Edge, stated not hidden: if a background task starts a turn between steps 2 and 5, Claude queues the
 pasted text into that turn (`queued_command`). The receipt matches it there: the host turn ends
-`completed` with a `notice{code:"other"}` "taken into turn o:… already running in the terminal"; its
-answer is in that turn.
+`completed` with a `notice{code:"other", terminalHandoff:"taken"}` on the host turn ID. The answer
+belongs to the running turn.
 
 ### 5.4 At most once, and ambiguity
 
@@ -903,8 +903,8 @@ the matching queue preview once with Alt+M when offered. Its transcript confirms
 - step 2 accepts a working screen whose box shows, empty, with no menu, permission prompt or question
   on it (`typeableBox`) and herdr not `blocked`; a command (`/x`) still needs the idle box;
 - steps 5 and 7 check the same box before each Enter;
-- for Claude Code, step 6 also takes the `enqueue` line as the receipt for a message typed while it worked: the host
-  turn ends `completed` with the notice "queued in the terminal while it worked …";
+- for Claude Code, step 6 also accepts the `enqueue` line as a receipt for a message typed while it worked.
+  The host turn ends `completed` with a `notice{code:"other", terminalHandoff:"queued"}` on the host turn ID.
 - the executor takes the turn although another is open on the binding (no `busy`); the host never
   writes it as a turn of the log: the lane records it in the running turn (IN-11).
 

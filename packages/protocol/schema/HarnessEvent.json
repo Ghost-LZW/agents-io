@@ -4991,6 +4991,18 @@
             "message": {
               "type": "string"
             },
+            "terminalHandoff": {
+              "anyOf": [
+                {
+                  "const": "taken",
+                  "type": "string"
+                },
+                {
+                  "const": "queued",
+                  "type": "string"
+                }
+              ]
+            },
             "blocked": {
               "additionalProperties": true,
               "type": "object",

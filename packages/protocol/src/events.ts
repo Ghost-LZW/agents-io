@@ -1021,6 +1021,8 @@ export const Body = Type.Union([
       Type.Literal('other'),
     ]),
     message: Type.String(),
+    /** IN-11 (`other`): the running terminal turn took the input or the terminal queued it. Delivery only. */
+    terminalHandoff: Type.Optional(Type.Union([Type.Literal('taken'), Type.Literal('queued')])),
     /** With `code: "blocked"`: the block (`NoticeBlocked`). */
     blocked: Type.Optional(NoticeBlocked),
     /**

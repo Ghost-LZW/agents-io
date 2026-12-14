@@ -1,5 +1,5 @@
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import { restoreEach, waitActionId, type FeedNoticeBlock, type ReplyRoute, type RestoreFailure, type RestoreLog, type SessionEvent, type Wait, type WaitEvent, type WaitNotice, type WaitNoticeBlock, type WaitState, type Waiter } from '@agents-io/protocol';
+import { restoreEach, waitActionId, type BodyOf, type FeedNoticeBlock, type ReplyRoute, type RestoreFailure, type RestoreLog, type SessionEvent, type Wait, type WaitEvent, type WaitNotice, type WaitNoticeBlock, type WaitState, type Waiter } from '@agents-io/protocol';
 import type { OwnerFeedGroup } from './identity.js';
 import type { SessionLog } from './log.js';
 import { oneLine, waitNoticeLine } from './wait-line.js';
@@ -640,11 +640,11 @@ export type RegisterResult = { ok: true; wait: Wait; created: boolean } | { ok: 
 
 const isRunKey = (key: string) => key.startsWith('run:');
 
-/** IN-11: PaneInput.lineEvents records these delivery receipts as ordinary notices.
- * The named turn is native and may have no corresponding host id in this log. */
-function isPaneHandoff(message: string): boolean {
+/** IN-11: older executors and stored notices have only the original PaneInput.lineEvents wording. */
+function isPaneHandoff({ terminalHandoff, message }: BodyOf<'notice'>): boolean {
+  if (terminalHandoff !== undefined) return terminalHandoff === 'taken' || terminalHandoff === 'queued';
   return message === 'queued in the terminal while it worked: the agent takes it at its next step; its answer is there'
-    || /^taken into turn .+ in the terminal; its answer is there$/.test(message);
+    || /^taken into turn (?:o:\S+|already running) in the terminal; its answer is there$/.test(message);
 }
 
 export class WaitDispatcher {
@@ -1059,7 +1059,7 @@ export class WaitDispatcher {
             if (!covers(e.turnId)) break;
             // The receiving turn may predate this ask's cursor. The receipt on the
             // delivery turn alone tells us that its completion only confirms delivery.
-            if (w.ask && b.code === 'other' && isPaneHandoff(b.message)) mixed = true;
+            if (w.ask && b.code === 'other' && isPaneHandoff(b)) mixed = true;
             else lastNotice = b.message;
             break;
           }

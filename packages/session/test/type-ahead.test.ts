@@ -79,11 +79,13 @@ describe('a terminal that takes input while it works gets a message at once (IN-
     expect(lane.queued()).toEqual([]);
     // The terminal queued it, the executor says so under the message's own id: recorded as the running turn's.
     s.push({ t: 'input.consumed', inputIds: [i.inputId], turnId: ahead }, { turnId: ahead });
-    s.push({ t: 'notice', code: 'other', message: 'queued in the terminal while it worked: the agent takes it at its next step; its answer is there' }, { turnId: ahead });
+    const receipt = { t: 'notice', code: 'other', terminalHandoff: 'queued', message: 'queued in the terminal while it worked: the agent takes it at its next step; its answer is there' } as const;
+    s.push(receipt, { turnId: ahead });
     s.push({ t: 'turn.completed', turnId: ahead, status: 'completed' }, { turnId: ahead });
     await until(() => bodies(events(), 'notice').length >= 1);
     await sleep(30);
     expect(events().find((e) => e.body.t === 'input.consumed' && e.body.inputIds.includes(i.inputId))).toMatchObject({ turnId: running, body: { turnId: running } });
+    expect(events().find((e) => e.body.t === 'notice')).toMatchObject({ turnId: running, body: receipt });
     expect(bodies(events(), 'turn.completed')).toEqual([]);
     expect(bodies(events(), 'session.state').at(-1)).toMatchObject({ state: 'running' });
     // The next message goes in at once too; the running turn ends as it would.

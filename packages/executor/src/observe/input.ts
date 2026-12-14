@@ -1121,10 +1121,11 @@ export class PaneInput {
           // terminal's own queue while it worked (`enqueued`, IN-11): the host turn ends here.
           const running = d.steer?.turn ?? parsed.find(event => event.turnId !== undefined)?.turnId;
           const r: InputRes = { step: 'res', turnId: d.turnId, state: 'done' };
-          const said = il.k === 'enqueued' ? 'queued in the terminal while it worked: the agent takes it at its next step; its answer is there' : `taken into turn ${running ?? 'already running'} in the terminal; its answer is there`;
+          const terminalHandoff = il.k === 'enqueued' ? 'queued' : 'taken';
+          const said = terminalHandoff === 'queued' ? 'queued in the terminal while it worked: the agent takes it at its next step; its answer is there' : `taken into turn ${running ?? 'already running'} in the terminal; its answer is there`;
           after = [
             ev({ t: 'input.consumed', inputIds: d.inputIds, turnId: d.turnId }, d.turnId),
-            ev({ t: 'notice', code: 'other', message: said }, d.turnId),
+            ev({ t: 'notice', code: 'other', message: said, terminalHandoff }, d.turnId),
             withRes(ev({ t: 'turn.completed', turnId: d.turnId, status: 'completed' }, d.turnId), r),
           ];
         }

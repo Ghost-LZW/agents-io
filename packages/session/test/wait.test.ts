@@ -357,8 +357,39 @@ describe('input-scoped wait associations', () => {
     w.add({ t: 'input.consumed', turnId, inputIds }, { turnId });
   };
 
+  it.each(['taken', 'queued'] as const)('replays a %s receipt with new wording before the delivery turn ends #IN-11 #RF-16 #WN-2', (terminalHandoff) => {
+    const dir = mkdtempSync(join(tmpdir(), 'aio-wait-'));
+    dirs.push(dir);
+    const path = join(dir, 'log.sqlite');
+    const first = world({ path });
+    first.person('wt_ask', bound);
+    first.person('wt_owner', { child: 's', until: { inputId } });
+    admit(first);
+    take(first, 'delivery', inputId);
+    first.add({ t: 'notice', code: 'other', message: 'Accepted by the pane', terminalHandoff }, { turnId: 'delivery' });
+    first.waits.pumpChild('s');
+    first.log.close();
+
+    const next = world({ path });
+    next.add({ t: 'session.state', state: 'stalled' }, { turnId: 'delivery' });
+    next.waits.start();
+    next.add({ t: 'text.snapshot', final: true, text: 'unrelated output' }, { turnId: 'delivery', audience: 'answer' });
+    next.add({ t: 'turn.completed', turnId: 'delivery', status: 'completed' });
+    next.waits.pumpChild('s');
+    expect(next.feed()).toMatchObject([
+      { wait: 'wt_owner', event: 'needs_you', block: { message: 'Accepted by the pane' } },
+      { wait: 'wt_owner', final: true, block: { lastText: 'unrelated output' } },
+    ]);
+    expect(next.registry.get('wt_ask')?.state).toBe('active');
+    expect(next.waits.answerAsk('wt_ask', 's', 'explicit answer', 'reply:1')).toBe(true);
+    expect(next.feed({ wait: 'wt_ask' })).toMatchObject([{ block: { requestId, lastText: 'explicit answer' } }]);
+    next.waits.stop();
+    next.log.close();
+  });
+
   it.each([
     'taken into turn o:native-7 in the terminal; its answer is there',
+    'taken into turn already running in the terminal; its answer is there',
     'queued in the terminal while it worked: the agent takes it at its next step; its answer is there',
   ])('keeps both asks open across restart when the pane reports “%s” #IN-11 #RF-16 #WN-2', (message) => {
     const dir = mkdtempSync(join(tmpdir(), 'aio-wait-'));
@@ -455,6 +486,9 @@ describe('input-scoped wait associations', () => {
     w.add({ t: 'turn.adopted', turnId: 'A', inputIds: [inputId] });
     w.add({ t: 'input.consumed', turnId: 'A', inputIds: [inputId] });
     w.add({ t: 'notice', code: 'other', message: 'queued in the terminal log' }, { turnId: 'A' });
+    w.add({ t: 'notice', code: 'other', message: 'taken into turn o:native-7 later in the terminal; its answer is there' }, { turnId: 'A' });
+    w.add({ t: 'notice', code: 'other', message: 'Accepted by the pane', terminalHandoff: 'queued' }, { turnId: 'B' });
+    w.add({ t: 'notice', code: 'api_retry', message: 'Retrying', terminalHandoff: 'taken' }, { turnId: 'A' });
     w.add(question('followup'), { turnId: 'A' });
     w.waits.pumpChild('s');
     w.add({ t: 'text.snapshot', text: 'answer A', final: true }, { turnId: 'A', audience: 'answer' });

@@ -214,6 +214,7 @@ describe('typed input into a pane (observe-only §5.3) #OV-4', () => {
     expect(bodies(evs)[0]).toEqual({ t: 'turn.started', turnId: 'turn_1', inputIds: [], replyRoute: null, initiator: 'host', nativeTurnId: 'p-9' });
     expect(bodies(evs)).toContainEqual({ t: 'input.consumed', inputIds: ['in_1'], turnId: 'turn_1' });
     expect(evs.every((e) => e.turnId === 'turn_1')).toBe(true);
+    expect(evs.some((e) => 'terminalHandoff' in e.body)).toBe(false);
     expect(bodies(evs)).toContainEqual(expect.objectContaining({ t: 'text.snapshot', text: 'done', final: true }));
     expect(bodies(evs).at(-1)).toMatchObject({ t: 'turn.completed', turnId: 'turn_1', status: 'completed' });
     // The receipt's result rides on its line's last event (journaled right after it).
@@ -979,9 +980,10 @@ describe('a terminal that takes input while it works (observe-only §5.8) #IN-11
     t.line({ type: 'queue-operation', operation: 'enqueue', content: 'also check the docs', sessionId: 's', timestamp: '2026-12-10T10:00:00.000Z' });
     expect(bodies(t.out)).toEqual([
       { t: 'input.consumed', inputIds: ['in_2'], turnId: 'turn_2' },
-      { t: 'notice', code: 'other', message: expect.stringMatching(/queued in the terminal while it worked/) },
+      { t: 'notice', code: 'other', terminalHandoff: 'queued', message: 'queued in the terminal while it worked: the agent takes it at its next step; its answer is there' },
       { t: 'turn.completed', turnId: 'turn_2', status: 'completed' },
     ]);
+    expect(t.out[1]).toMatchObject({ turnId: 'turn_2', level: 'primary', audience: 'status', durability: 'durable' });
     await new Promise((r) => setTimeout(r, 300));
     expect(f.s.log.filter((l) => l === 'enter')).toHaveLength(1);
     expect(f.emitted).toEqual([]);
@@ -993,6 +995,10 @@ describe('a terminal that takes input while it works (observe-only §5.8) #IN-11
     const u = transcript(g.input);
     u.line({ type: 'attachment', isSidechain: false, attachment: { type: 'queued_command', prompt: 'and the changelog', commandMode: 'prompt', origin: { kind: 'human' } }, uuid: 'q-1', timestamp: '2026-12-10T10:00:00.000Z' });
     expect(bodies(u.out)).toContainEqual({ t: 'input.consumed', inputIds: ['in_3'], turnId: 'turn_3' });
+    expect(u.out.at(-2)).toMatchObject({
+      turnId: 'turn_3', level: 'primary', audience: 'status', durability: 'durable',
+      body: { t: 'notice', code: 'other', terminalHandoff: 'taken', message: 'taken into turn o:abcdefgh:q-1 in the terminal; its answer is there' },
+    });
     expect(bodies(u.out).at(-1)).toEqual({ t: 'turn.completed', turnId: 'turn_3', status: 'completed' });
     // A line of the terminal's queue is no receipt for a message typed while it was idle.
     const h = fake({ onEnter: () => (h.s.box = '') });
