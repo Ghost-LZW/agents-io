@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import type { BodyOf, Resolver } from '@agents-io/protocol';
-import { Hub, Lane, SqliteSessionLog } from '../src/index.js';
+import { type EventDraft, Hub, Lane, SqliteSessionLog } from '../src/index.js';
 import { ManualHarness, input, origin, policy, until } from './helpers.js';
 
 const human: Resolver = { kind: 'human', principals: ['fake:alice'], routes: [] };
@@ -16,14 +16,14 @@ const card = (requestId: string): BodyOf<'request.opened'> => ({
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const stop of cleanup.splice(0).reverse()) await stop(); });
 
-async function fixture(base = observer, kind = 'codex') {
+async function fixture(base = observer, kind = 'codex', overlap = false) {
   const log = new SqliteSessionLog();
   const hub = new Hub(log);
   cleanup.push(async () => log.close());
   const pending = () => hub.snapshot(sessionKey).pendingRequests.map(r => r.requestId);
   const events = () => log.read(sessionKey, 0);
   const withdrawn: string[] = [];
-  const observe = { input: 'pane', answers: 'screen', interrupt: 'keys', fidelity: 'transcript', ...(base === pane ? { origin: 'pane' } : {}) };
+  const observe = { input: 'pane', answers: 'screen', interrupt: 'keys', fidelity: 'transcript', ...(base === pane ? { origin: 'pane' } : {}) } as const;
   const appointed: Resolver = { kind: 'agent', sessionKey: 'delegate', appointedBy: 'fake:alice',
     appointmentId: 'delegate-1', timeoutMs: 5000, kinds: ['question'], maxRisk: 'medium' };
   const start = () => {
@@ -37,6 +37,8 @@ async function fixture(base = observer, kind = 'codex') {
     cleanup.push(stop);
     return { lane, harness, stop };
   };
+  const append = (turnId: string, body: EventDraft['body'], harness = 'manual') =>
+    hub.append(sessionKey, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', harness, turnId, body });
   const first = start();
   await first.lane.command({ type: 'input', sessionKey, mode: 'queue', input: input('go', { id: 'i' }) });
   await until(() => first.harness.session?.starts.length === 1);
@@ -45,16 +47,37 @@ async function fixture(base = observer, kind = 'codex') {
   const bound = { t: 'session.bound', nativeId: pane, observe } as const;
   s.push(bound);
   const old = [1, 2, 3, 4].map(n => id(n, base));
-  for (const key of old) s.push(card(key), { turnId });
+  if (overlap) {
+    for (let i = 0; i < 3; i++) s.push({ t: 'turn.adopted', turnId, inputIds: ['i'] }, { turnId });
+    await until(() => events().filter(e => e.body.t === 'turn.adopted').length === 3);
+    // Today's fold protects a running foreground turn. Seed the legacy idle projection
+    // so the separate delivery turns can take the foreground without closing A.
+    append(turnId, { t: 'session.state', state: 'idle' });
+    for (const other of ['B', 'C', 'D', 'E']) {
+      const inputIds = [`input-${other}`];
+      s.push({ t: 'turn.started', turnId: other, inputIds, replyRoute: null, initiator: 'host' }, { turnId: other });
+      s.push({ t: 'input.consumed', turnId: other, inputIds }, { turnId: other });
+      s.push({ t: 'notice', code: 'other', message: 'taken into turn o:terminal in the terminal; its answer is there' }, { turnId: other });
+      s.complete(other, []);
+    }
+    await until(() => log.turnStatus!(sessionKey, 'E')?.status === 'completed');
+    expect(hub.snapshot(sessionKey)).toMatchObject({ state: 'idle', turn: null });
+    for (const key of old) append(turnId, { ...card(key), resolver: human, riskLevel: 'low' });
+  } else {
+    for (const key of old) s.push(card(key), { turnId });
+  }
   await until(() => pending().length === 4);
   await first.stop();
   const next = start();
   await next.lane.open();
   const session = next.harness.session!;
   session.push(bound);
-  if (base === pane) session.push({ t: 'turn.adopted', turnId, nativeTurnId: 'native', inputIds: ['i'] }, { turnId });
-  await until(() => next.lane.activeTurn()?.turnId === turnId);
-  return { lane: next.lane, session, pending, events, withdrawn, old, turnId, log, live: id(5, base, 'v2:') };
+  if (overlap) expect(next.lane.activeTurn()).toBeUndefined();
+  else {
+    if (base === pane) session.push({ t: 'turn.adopted', turnId, nativeTurnId: 'native', inputIds: ['i'] }, { turnId });
+    await until(() => next.lane.activeTurn()?.turnId === turnId);
+  }
+  return { lane: next.lane, session, append, start, stop: next.stop, pending, events, withdrawn, old, turnId, log, live: id(5, base, 'v2:') };
 }
 
 it.each([observer, pane])('rebinds %s with a durable new card before withdrawing four obsolete controls', async base => {
@@ -144,5 +167,99 @@ it('requires a fresh human answer path and an explicit live turn', async () => {
   session.push(card('sentinel'), { turnId });
   await until(() => pending().includes('sentinel'));
   expect(pending()).toEqual([...old, ...[22, 23, 24, 25, 26].map(n => candidate(n).requestId), 'sentinel']);
+  expect(session.responses).toEqual([]);
+});
+
+it('recovers one actionable screen on idle remount after overlapping terminal handoffs', async () => {
+  const { lane, session, pending, events, log, append, withdrawn, old, turnId, live, stop, start } = await fixture(pane, 'codex', true);
+  const original = events().find(e => e.body.t === 'turn.started')!;
+  expect(log.turnStatus!(sessionKey, turnId)).toEqual({ turnId, openedSeq: original.seq, status: null, nativeTurnId: null });
+  expect(events().filter(e => e.body.t === 'turn.adopted')).toHaveLength(3);
+  log.transaction(() => {
+    for (let i = 0; i < 512; i++) {
+      append(turnId, { t: 'notice', code: 'other', message: String(i) });
+      append(turnId, { t: 'text.snapshot', text: String(i), final: true });
+    }
+  });
+  expect(old.every(key => lane.isRequestAnswerable(key))).toBe(true);
+  const reads = vi.spyOn(log, 'read');
+  session.push(card(live), { turnId });
+  await until(() => pending().includes(live));
+  expect(reads.mock.calls.every(([, , limit]) => limit === 1)).toBe(true);
+  reads.mockRestore();
+  expect(pending()).toEqual([live]);
+  expect(withdrawn).toEqual(old);
+  expect(lane.activeTurn()).toBeUndefined();
+  expect(lane.isRequestAnswerable(live)).toBe(true);
+  expect(old.some(key => lane.isRequestAnswerable(key))).toBe(false);
+  expect(session.responses).toEqual([]);
+  expect(session.interrupts).toEqual([]);
+  await stop();
+  const recovered = start();
+  await recovered.lane.open();
+  expect(log.openSessionRequests!(sessionKey)).toMatchObject([{ requestId: live, turnId }]);
+  expect([live, ...old].filter(key => recovered.lane.isRequestAnswerable(key))).toEqual([live]);
+  expect(recovered.harness.session!.responses).toEqual([]);
+  expect(recovered.harness.session!.interrupts).toEqual([]);
+});
+
+it.each(['missing', 'closed', 'reused', 'wrong adapter', 'wrong envelope', 'before start', 'adopted'])(
+  'checks the exact indexed turn before touching idle controls (%s)', async proof => {
+    const { session, pending, append, withdrawn, old, live } = await fixture(pane, 'codex', true);
+    const turnId = 'other';
+    const start = () => append(proof === 'wrong envelope' ? 'mismatch' : turnId,
+      { t: 'turn.adopted', turnId, inputIds: ['x'] }, proof === 'wrong adapter' ? 'different' : 'manual');
+    const requestId = id(10, pane);
+    const open = () => append(turnId, { ...card(requestId), resolver: human, riskLevel: 'low' });
+    if (proof === 'before start') open();
+    if (proof !== 'missing') start();
+    if (proof === 'closed' || proof === 'reused') {
+      append(turnId, { t: 'turn.completed', turnId, status: 'completed' });
+      if (proof === 'reused') start();
+    }
+    if (proof !== 'before start') open();
+    session.push(card(live), { turnId });
+    await until(() => pending().includes(live));
+    expect(pending()).toEqual(proof === 'adopted' ? [...old, live] : [...old, requestId, live]);
+    expect(withdrawn).toEqual(proof === 'adopted' ? [requestId] : []);
+    expect(session.responses).toEqual([]);
+  },
+);
+
+it.each(['compacted start', 'compacted opens', 'conflicting snapshot', 'conflicting lane'])(
+  'preserves idle controls without unambiguous retained proof (%s)', async conflict => {
+    const { session, pending, append, withdrawn, old, live, turnId, log } = await fixture(pane, 'codex', true);
+    if (conflict === 'compacted start') log.compact(sessionKey, log.head(sessionKey) - log.turnStatus!(sessionKey, turnId)!.openedSeq);
+    if (conflict === 'compacted opens') log.compact(sessionKey);
+    const other: BodyOf<'turn.adopted'> = { t: 'turn.adopted', turnId: 'different', inputIds: ['x'] };
+    if (conflict === 'conflicting snapshot') append(other.turnId, other);
+    if (conflict === 'conflicting lane') {
+      session.push(other, { turnId: other.turnId });
+      await until(() => !!log.turnStatus!(sessionKey, other.turnId));
+      append(other.turnId, { t: 'turn.completed', turnId: other.turnId, status: 'completed' });
+    }
+    session.push(card(live), { turnId });
+    await until(() => pending().includes(live));
+    expect(pending()).toEqual([...old, live]);
+    expect(withdrawn).toEqual([]);
+    expect(session.responses).toEqual([]);
+  },
+);
+
+it('leaves duplicate, previously answered and foreign-adapter ids alone on the idle path', async () => {
+  const { session, pending, append, withdrawn, old, live, turnId } = await fixture(pane, 'codex', true);
+  const duplicate = id(11, pane), answered = id(12, pane), foreign = id(13, pane);
+  const open = (requestId: string) => ({ ...card(requestId), resolver: human, riskLevel: 'low' as const });
+  append('other', open(duplicate));
+  append(turnId, open(duplicate));
+  append('other', open(answered));
+  append('other', { t: 'request.resolved', requestId: answered, by: { kind: 'human', where: 'terminal' },
+    decision: { kind: 'answer', answers: { answer: 'B' } } });
+  append(turnId, open(answered));
+  append(turnId, open(foreign), 'different');
+  session.push(card(live), { turnId });
+  await until(() => pending().includes(live));
+  expect(pending()).toEqual([duplicate, answered, foreign, live]);
+  expect(withdrawn).toEqual(old);
   expect(session.responses).toEqual([]);
 });

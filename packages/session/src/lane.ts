@@ -4540,9 +4540,10 @@ export class Lane {
   private supersededQuestions(e: HarnessEvent, live: PendingRequest): Set<string> | undefined {
     const b = live.body;
     const base = /^(m:(?:[a-z2-7]{8}|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}):question:)v2:[a-f0-9]{16}$/.exec(b.requestId)?.[1];
-    if (!base || this.closed || this.detached || !e.turnId?.trim() || this.turn?.turnId !== e.turnId || e.durability !== 'durable' || e.itemId !== undefined ||
+    if (!base || this.closed || this.detached || !e.turnId?.trim() || live.turnId !== e.turnId || live.riskLevel !== 'low' ||
+        e.durability !== 'durable' || e.itemId !== undefined || e.parentItemId !== undefined ||
         !live.confirmed || !live.screen || live.inTerminal || live.resolver.kind !== 'human' || live.passUp ||
-        !this.isDurableBinding() || this.observeDeclaration()?.input !== 'pane' || e.parentItemId !== undefined) return;
+        !this.isDurableBinding() || this.observeDeclaration()?.input !== 'pane') return;
     // Exact questionCard shape, excluding even matching secrets, defaults, proxy approvals and menus.
     const options = b.questions?.[0]?.options;
     if (!b.title.trim() || (options && (!options.length || options.some(o => !o.label.trim()))) ||
@@ -4552,10 +4553,24 @@ export class Lane {
           allowedDecisions: ['answer'], allowAlways: false, defaultDeny: false,
         })) return;
     const snap = this.o.hub.snapshot(this.sessionKey);
-    if (snap.turn?.turnId !== e.turnId || snap.pendingMeta?.[b.requestId] ||
-        !snap.pendingRequests.some(r => r.requestId.startsWith(base)) || !this.codexPlacement()) return;
+    if ([this.turn, this.dangling, snap.turn].some(t => t && t.turnId !== e.turnId) ||
+        snap.pendingMeta?.[b.requestId] || !snap.pendingRequests.some(r => r.requestId.startsWith(base)) || !this.codexPlacement()) return;
     const log = this.o.hub.log;
-    if (!log.transaction || !log.lookupRequest || log.lookupRequest({ sessionKey: this.sessionKey, requestId: b.requestId })) return;
+    if (!log.transaction || !log.lookupRequest || !log.openSessionRequests ||
+        log.lookupRequest({ sessionKey: this.sessionKey, requestId: b.requestId })) return;
+    // IN-11 delivery turns can leave no foreground turn on remount. The index keeps
+    // the first start across adoptions and a terminal status even if an id is reused.
+    const turn = log.turnStatus?.(this.sessionKey, e.turnId);
+    if (!turn || turn.turnId !== e.turnId || turn.status !== null || turn.openedSeq <= 0) return;
+    const start = log.read(this.sessionKey, turn.openedSeq - 1, 1)[0];
+    if (start?.seq !== turn.openedSeq || start.durability !== 'durable' || start.harness !== this.adapter.id ||
+        start.turnId !== e.turnId || (start.body.t !== 'turn.started' && start.body.t !== 'turn.adopted') ||
+        start.body.turnId !== e.turnId) return;
+    // A snapshot has just one entry per request id, even if two turns claim it.
+    const open = new Map<string, number>();
+    for (const row of log.openSessionRequests(this.sessionKey)) {
+      open.set(row.requestId, !open.has(row.requestId) && row.turnId === e.turnId ? row.seq : 0);
+    }
     const ids = new Set<string>();
     for (const old of snap.pendingRequests) {
       const { requestId, resolver, riskLevel, ...body } = old;
@@ -4569,11 +4584,14 @@ export class Lane {
       // pendingMeta can infer a missing turn from the active one. Require the explicit
       // issuer turn on the retained open, and skip compacted or already settled rows.
       const record = log.lookupRequest({ sessionKey: this.sessionKey, turnKey: e.turnId, requestId });
-      if (record?.state !== 'open' || record.secret) continue;
+      if (record?.state !== 'open' || record.secret || record.turnKey !== e.turnId || record.resolvedSeq !== null ||
+          record.openedSeq <= turn.openedSeq || record.latestSeq !== record.openedSeq || record.openedSeq !== open.get(requestId) ||
+          log.lookupRequest({ sessionKey: this.sessionKey, requestId, resolvedOnly: true })) continue;
       const opened = log.read(this.sessionKey, record.openedSeq - 1, 1)[0];
-      if (opened?.seq !== record.openedSeq || opened.turnId !== e.turnId || opened.harness !== this.adapter.id ||
+      if (opened?.seq !== record.openedSeq || opened.durability !== 'durable' || opened.ts !== meta.openedAt ||
+          opened.turnId !== e.turnId || opened.harness !== this.adapter.id || opened.itemId !== undefined ||
           opened.parentItemId !== undefined || opened.body.t !== 'request.opened' || opened.body.resolver?.kind !== 'human' ||
-          !isDeepStrictEqual({ ...opened.body, resolver }, old)) continue;
+          !isDeepStrictEqual(opened.body, old)) continue;
       ids.add(requestId);
     }
     return ids.size ? ids : undefined;
