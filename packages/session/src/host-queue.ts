@@ -93,7 +93,7 @@ export class HostQueue {
   private readonly now: () => number;
   private readonly logFn?: RestoreLog;
   private q: Record<
-    'refGet' | 'refPut' | 'trefGet' | 'trefPut' | 'pruneTrefs' | 'pruneTargeted' | 'headTarget' | 'consumerRegister' | 'consumerTarget' | 'consumersOf' | 'routePut' | 'routeGet' | 'routeCount' | 'msgPut' | 'msgGet' | 'pruneMsgs' | 'blobPut' | 'blobGet' | 'pruneBlobs' | 'forgetBlobs' | 'forgetItems' | 'forgetTrefs' | 'forgetConsumers' | 'forgetRoutes' | 'forgetMsgs' | 'insert' | 'after' | 'one' | 'consumerGet' | 'consumerPut' | 'consumerAck' | 'consumers' | 'consumerDel' | 'head' | 'prune' | 'pruneRefs' | 'pending' | 'deferPut' | 'deferGet' | 'deferAll' | 'deferDel' | 'forgetDeferred' | 'redispatchGet' | 'redispatchPut' | 'redispatchSet' | 'redispatchDel' | 'pruneRedispatch' | 'held',
+    'anyTarget' | 'refGet' | 'refPut' | 'trefGet' | 'trefPut' | 'pruneTrefs' | 'pruneTargeted' | 'headTarget' | 'consumerRegister' | 'consumerTarget' | 'consumersOf' | 'routePut' | 'routeGet' | 'routeCount' | 'msgPut' | 'msgGet' | 'pruneMsgs' | 'blobPut' | 'blobGet' | 'pruneBlobs' | 'forgetBlobs' | 'forgetItems' | 'forgetTrefs' | 'forgetConsumers' | 'forgetRoutes' | 'forgetMsgs' | 'insert' | 'after' | 'one' | 'consumerGet' | 'consumerPut' | 'consumerAck' | 'consumers' | 'consumerDel' | 'head' | 'prune' | 'pruneRefs' | 'pending' | 'deferPut' | 'deferGet' | 'deferAll' | 'deferDel' | 'forgetDeferred' | 'redispatchGet' | 'redispatchPut' | 'redispatchSet' | 'redispatchDel' | 'pruneRedispatch' | 'held',
     StatementSync
   >;
   private waiters = new Set<() => void>();
@@ -111,6 +111,7 @@ export class HostQueue {
       CREATE TABLE IF NOT EXISTS host_consumers (name TEXT PRIMARY KEY, acked INTEGER NOT NULL, seen INTEGER NOT NULL, target TEXT);
       CREATE TABLE IF NOT EXISTS host_redispatch (cursor INTEGER PRIMARY KEY, at INTEGER NOT NULL, json TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS host_inbound_trefs (target TEXT NOT NULL, channel_ref TEXT NOT NULL, cursor INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (target, channel_ref)) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS host_inbound_trefs_ref ON host_inbound_trefs(channel_ref);
       CREATE TABLE IF NOT EXISTS host_routes (target TEXT NOT NULL, channel TEXT NOT NULL, account TEXT NOT NULL, conversation TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (target, channel, account, conversation)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS host_route_msgs (target TEXT NOT NULL, channel TEXT NOT NULL, account TEXT NOT NULL, message_id TEXT NOT NULL, conversation TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (target, channel, account, message_id)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS host_blob_grants (target TEXT NOT NULL, ref TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (target, ref)) WITHOUT ROWID;
@@ -124,6 +125,7 @@ export class HostQueue {
     this.db.exec('CREATE INDEX IF NOT EXISTS host_inbound_target ON host_inbound (target, cursor)');
     const p = (sql: string) => this.db.prepare(sql);
     this.q = {
+      anyTarget: p('SELECT 1 FROM host_inbound_trefs WHERE channel_ref = ? LIMIT 1'),
       refGet: p('SELECT cursor FROM host_inbound_refs WHERE channel_ref = ?'),
       refPut: p('INSERT INTO host_inbound_refs (channel_ref, cursor, at) VALUES (?, ?, ?)'),
       trefGet: p('SELECT cursor FROM host_inbound_trefs WHERE target = ? AND channel_ref = ?'),
@@ -176,6 +178,11 @@ export class HostQueue {
         "SELECT json AS text FROM host_inbound WHERE json LIKE '%sha256:%' UNION ALL SELECT json FROM host_deferred WHERE json LIKE '%sha256:%' UNION ALL SELECT json FROM host_redispatch WHERE json LIKE '%sha256:%' UNION ALL SELECT ref FROM host_blob_grants WHERE at >= ?",
       ),
     };
+  }
+
+  wasQueued(channel: string, account: string, id: string): boolean {
+    const key = `${account}\n${channelRefOf({ channel, id })}`;
+    return !!(this.q.refGet.get(key) ?? this.q.anyTarget.get(key));
   }
 
   /**

@@ -39,6 +39,30 @@ function tmpDb(): string {
 }
 
 describe('HostQueue', () => {
+  it('looks up retained references across targets after reopening without changing routing', () => {
+    const path = tmpDb();
+    let now = 100;
+    const first = new HostQueue({ path, now: () => now, retainAckedMs: 0 });
+    first.register('prior', 'old');
+    first.append(targeted('old', 'one'));
+    first.append(item('two'));
+    first.defer(targeted('new', 'held'));
+    now++;
+    first.ack('prior', 1);
+    expect(first.get(1)).toBeUndefined();
+    first.close();
+    const q = new HostQueue({ path });
+    for (const id of ['one', 'two']) {
+      expect(q.wasQueued('fake', 'default', id)).toBe(true);
+      expect(q.wasQueued('other', 'default', id)).toBe(false);
+      expect(q.wasQueued('fake', 'other', id)).toBe(false);
+    }
+    expect(q.wasQueued('fake', 'default', 'held')).toBe(false);
+    expect(q.append(targeted('new', 'one'))).toEqual({ cursor: 3, duplicate: false });
+    expect(q.wasQueued('fake', 'default', 'one')).toBe(true);
+    q.close();
+  });
+
   it('dedups per account: the same message id on another bot account is a different message #HQ-2', () => {
     const q = new HostQueue();
     const a = item('same-id');

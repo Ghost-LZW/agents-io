@@ -7556,12 +7556,15 @@ ${a.summary}` }],
     };
     // Test hooks on: `test.fault drop-response` applies to this adapter's sends (no change without an injection).
     this.testHooks?.wrap(ch.adapter);
+    const channel = ch.adapter.id;
+    const account = ch.account;
     entry.running = ch.adapter
       .start({
         account: ch.account,
         config: ch.config,
         signal: ac.signal,
         blobs: this.blobs,
+        wasQueued: (id) => this.hostQueue.wasQueued(channel, account, id),
         // Stamped against this instance: an envelope claiming another (channel, account) is refused.
         emit: async (env) => {
           const r = await this.accept(env, this.emitSource(entry));

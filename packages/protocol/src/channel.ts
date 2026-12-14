@@ -275,6 +275,8 @@ export interface EmitResult {
 }
 
 export interface ChannelContext {
+  /** Retained host queue reference for this registration and envelope id, across all targets. */
+  wasQueued?(id: string): boolean;
   account: string;
   config: unknown;
   signal: AbortSignal;

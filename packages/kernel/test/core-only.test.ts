@@ -1,7 +1,7 @@
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import type { Binding, HarnessOpenArgs, InputRecord, Policy, SessionEvent } from '@agents-io/protocol';
+import type { Binding, ChannelContext, HarnessOpenArgs, InputRecord, Policy, SessionEvent } from '@agents-io/protocol';
 import { KERNEL_TOOL_NAMES } from '@agents-io/host-mcp';
 import { isSnapshotEvent } from '@agents-io/session';
 import { FakeChannel, FakeHarness, type FakeTurnScript } from '@agents-io/testkit';
@@ -47,12 +47,12 @@ interface Core {
  * fake:alice on the embedder's FakeChannel `fake`, the embedder's FakeHarness behind the config's
  * one instance.
  */
-async function core(o: { dir?: string; raw?: Record<string, unknown>; script?: FakeTurnScript; policy?: Partial<Policy>; console?: boolean } = {}): Promise<Core> {
+async function core(o: { chat?: FakeChannel; dir?: string; raw?: Record<string, unknown>; script?: FakeTurnScript; policy?: Partial<Policy>; console?: boolean } = {}): Promise<Core> {
   const dir = o.dir ?? tmp('aio-core-');
   const registries = coreRegistries();
   const raw = { dataDir: dir, policy: { owners: ['fake:alice'] }, local: { principal: 'me' }, cwd: dir, ...(o.console ? { console: { port: 0 } } : {}), ...o.raw };
   const config = { ...resolveConfig(raw, { env: {}, baseDir: dir, cwd: dir, ...registries }), socketPath: join(dir, 'run', 'aio.sock') };
-  const chat = new FakeChannel('fake');
+  const chat = o.chat ?? new FakeChannel('fake');
   const harness = new FakeHarness(o.script);
   const gw = await Gateway.start({
     config,
@@ -236,6 +236,23 @@ describe('the kernel with no modules (coreRegistries, the embedder\'s channel an
     expect(of(w.log('s'), 'request.opened')).toHaveLength(1);
     expect(of(w.log('s'), 'request.resolved')).toEqual([expect.objectContaining({ requestId: 'r1', decision: { kind: 'allow_once' }, by: expect.objectContaining({ kind: 'human', id: 'me' }) })]);
     expect(of(w.log('s'), 'text.snapshot').at(-1)).toMatchObject({ text: 'got allow_once' });
+  });
+
+  it('binds wasQueued to the original registration across a restart', async () => {
+    const w = await core();
+    const admin = await w.host();
+    await admin.bindingsPut({ version: 'q1', bindings: [{ id: 'to-host', match: { channel: 'fake' }, on: 'host' }], identities: [], onHostDown: 'keep' });
+    await w.chat.inject({ id: 'retained', sender: alice, text: 'hello' });
+    await w.stop();
+    let context!: ChannelContext;
+    const chat = new FakeChannel();
+    const start = chat.start.bind(chat);
+    chat.start = ctx => { context = ctx; return start(ctx); };
+    await core({ dir: w.dir, chat });
+    context.account = 'another';
+    Object.assign(chat, { id: 'another' });
+    expect(context.wasQueued?.('retained')).toBe(true);
+    expect(context.wasQueued?.('absent')).toBe(false);
   });
 
   it('the host inbound queue keeps what the host has not acked: reads do not move the cursor, an ack does, and the rest is there after a restart #HQ-1', async () => {
