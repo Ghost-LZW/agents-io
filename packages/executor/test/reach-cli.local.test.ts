@@ -96,7 +96,7 @@ describe('executor reach-cli process proof, default socket, formatting, and exit
   it.each(['role:review', 'role:review@peer'])('warns only on stderr for unheld tells and asks to %s #SI-12', async (target) => {
     const sockPath = join(makeTmpDir(), 'reach.sock');
     const env = { AIO_SOCKET: sockPath, AIO_SESSION_PASS: 'test-pass' };
-    // The peer can reject an unheld ask before returning a request id. Preserve legacy stdout.
+    // The peer can reject an unheld ask before returning a request id. Omit the missing field.
     const linked = target.endsWith('@peer');
     const reason = 'no live session holds the role "review"';
     const tell = { delivery: 'queued', itemId: 'li_1', role: 'review', reason: reason + ': held until one is given it' };
@@ -110,7 +110,7 @@ describe('executor reach-cli process proof, default socket, formatting, and exit
     });
     for (const [command, receipt, code, out, outcome] of [
       ['tell', tell, 0, 'queued li_1\n', 'Notice held for the next holder'],
-      ['ask', ask, 65, linked ? 'unknown_recipient undefined\n' : 'unknown_recipient ask_1\n', 'Request not delivered'],
+      ['ask', ask, 65, linked ? 'unknown_recipient\n' : 'unknown_recipient ask_1\n', 'Request not delivered'],
     ] as const) {
       const argv = [command, target, 'private line', '--body', 'private body', ...(command === 'tell' ? ['--urgent'] : ['--waiter', 's:me'])];
       expect(await runReach(argv, env)).toEqual({

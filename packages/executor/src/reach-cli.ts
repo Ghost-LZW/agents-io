@@ -1170,7 +1170,7 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
         });
         if (jsonOut) print(r);
         else {
-          process.stdout.write(`${r.delivery} ${r.requestId}\n`);
+          process.stdout.write(`${r.delivery}${r.requestId ? ` ${r.requestId}` : ''}\n`);
           warnUnheldRole('ask', r);
         }
         return r.delivery === 'unknown_recipient' ? 65 : 0;
