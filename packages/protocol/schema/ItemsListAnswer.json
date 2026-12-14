@@ -103,6 +103,11 @@
           "body": {
             "type": "string"
           },
+          "bodyNext": {
+            "minimum": 1,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
           "from": {
             "additionalProperties": true,
             "type": "object",

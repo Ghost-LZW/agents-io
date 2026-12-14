@@ -1,4 +1,4 @@
-import type { IoItemDestination, IoItemRecord, ItemsListAnswer } from './items.js';
+import type { IoItemDestination, IoItemRecord, ItemsListAnswer, ItemsListQuery } from './items.js';
 
 /*
  * The plain half of the IO items (items.ts has the schemas): the kinds, the page limits and the CLI's
@@ -20,6 +20,49 @@ export const IO_ITEM_KINDS = [
 
 export const ITEMS_LIMIT_DEFAULT = 50;
 export const ITEMS_LIMIT_MAX = 500;
+
+type FetchItems = (query: ItemsListQuery) => Promise<ItemsListAnswer>;
+
+/** Collect one explicitly requested original. No paging through lists, claims or wakeups. */
+export async function readItemPages(query: ItemsListQuery, fetch: FetchItems): Promise<ItemsListAnswer> {
+  const first = await fetch(query);
+  const id = query.originalId;
+  if (!id || (!first.items.length && !first.hasMore)) return first;
+  const record = first.items[0];
+  if (!record || record.id !== id || first.items.length !== 1 || first.hasMore) throw new Error('Invalid original message');
+  if (record.bodyNext === undefined) return first;
+  let offset = query.bodyOffset ?? 0;
+  let page = first;
+  const parts: string[] = [];
+  for (;;) {
+    const item = page.items[0];
+    if (page.items.length !== 1 || page.hasMore || item?.id !== id || item.kind !== record.kind ||
+        typeof item.body !== 'string' || !item.body.length) throw new Error('Incomplete original message');
+    parts.push(item.body);
+    if (item.bodyNext === undefined) break;
+    offset += item.body.length;
+    if (!Number.isSafeInteger(offset) || item.bodyNext !== offset) throw new Error('Invalid original message offset');
+    page = await fetch({ ...query, bodyOffset: offset });
+  }
+  const whole = { ...record, body: parts.join('') };
+  delete whole.bodyNext;
+  return { ...first, items: [whole] };
+}
+
+/** --item is an explicit request. A failed read after a claim must still show the durable reference. */
+export async function expandClaimedItem(
+  item: { id: string; bodyRef?: string; body?: string } | undefined,
+  fetch: FetchItems,
+): Promise<void> {
+  if (!item?.bodyRef || item.bodyRef !== `li:${item.id}` || item.body !== undefined) return;
+  try {
+    const answer = await readItemPages({ originalId: item.bodyRef }, fetch);
+    const body = answer.items[0]?.body;
+    if (body !== undefined) item.body = body;
+  } catch {
+    // Keep the summary and original id. The caller can retry with the non-consuming items command.
+  }
+}
 
 const TERMINAL_UNSAFE = /[\x00-\x1f\x7f-\x9f؜‎‏‪-‮⁦-⁩]/g;
 

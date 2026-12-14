@@ -1200,6 +1200,9 @@ export class Gateway {
   readonly ioRuleEngine: IoRuleEngine;
   /** Unified IO item record (feature `io.items`). */
   readonly ioItems: IoItemStore;
+  // One scoped read can span several transport frames. Only the next offset
+  // actually issued to this caller for these filters continues a paid read.
+  private readonly originalReads = new Map<string, { next: number; expiry: NodeJS.Timeout }>();
   private readonly feedDeliverer: FeedDeliverer;
   private readonly pendingTurnNoticeDuration = new Map<string, number>();
   private readonly pendingNoticeUpstream = new Map<string, IoNoticeUpstream>();
@@ -14948,9 +14951,24 @@ ${a.summary}` }],
         if (raw.sessionKey !== undefined && raw.sessionKey !== S) {
           return { ok: false, code: 'forbidden', message: `session ${S} may only list its own items (RF-23)`, retryable: false };
         }
-        const quota = this.listen.manager.takeReadQuota(S);
-        if (!quota.ok) return { ok: false, code: 'rate_limited', message: quota.message, retryable: true, detail: { reason: 'rate_limited', retryAt: quota.retryAt } };
-        return nonRetryable(this.ioItems.listOfSession(S, raw));
+        const { bodyOffset, ...filters } = raw;
+        const key = raw.originalId ? JSON.stringify([S, filters]) : undefined;
+        const reading = key && this.originalReads.get(key);
+        if (!reading || reading.next !== bodyOffset) {
+          const quota = this.listen.manager.takeReadQuota(S);
+          if (!quota.ok) return { ok: false, code: 'rate_limited', message: quota.message, retryable: true, detail: { reason: 'rate_limited', retryAt: quota.retryAt } };
+        }
+        const answer = this.ioItems.listOfSession(S, raw);
+        if (key) {
+          if (reading) clearTimeout(reading.expiry);
+          this.originalReads.delete(key);
+          const next = answer.ok ? answer.value.items[0]?.bodyNext : undefined;
+          if (next !== undefined) {
+            const expiry = setTimeout(() => this.originalReads.delete(key), 60_000).unref();
+            this.originalReads.set(key, { next, expiry });
+          }
+        }
+        return nonRetryable(answer);
       }
       case 'rules.list': {
         if (!check(RulesListArgsSchema, raw)) return badSchema(RulesListArgsSchema, raw);

@@ -4102,7 +4102,6 @@
           "type": "string"
         },
         "body": {
-          "maxLength": 4096,
           "type": "string"
         },
         "from": {
@@ -4278,7 +4277,6 @@
           "type": "string"
         },
         "body": {
-          "maxLength": 4096,
           "type": "string"
         },
         "from": {
@@ -5546,6 +5544,11 @@
           "minLength": 4,
           "maxLength": 128,
           "type": "string"
+        },
+        "bodyOffset": {
+          "minimum": 0,
+          "maximum": 9007199254740991,
+          "type": "integer"
         },
         "askId": {
           "pattern": "^ask_(?:[0-9a-f]{12}|[0-9a-f]{32})$",

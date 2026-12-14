@@ -286,6 +286,10 @@
               "minLength": 1,
               "type": "string"
             },
+            "importHistory": {
+              "const": true,
+              "type": "boolean"
+            },
             "run": {
               "type": "object",
               "required": [

@@ -716,8 +716,8 @@ const KernelFile = Type.Object(
            * The limits on agent tell/ask (`aio tell`, `aio ask`; RF-16), each defaulting to today's
            * value: per sender 6 a minute (`perMinute`) and 60 an hour (`perHour`); 10 to one
            * session (`pairCount`) per 15 min (`pairWindowMs`); 8 hops (`maxHops`); a 240-character
-           * line (`lineMaxChars`) and a 4096-character body (`bodyMaxChars`), which the wire caps
-           * too, so they can only be lowered. A session sees them with `aio whoami --json`.
+           * line (`lineMaxChars`) and up to 4096 inline characters (`bodyMaxChars`). A longer
+           * body stays on the receipt for `aio items --original`. `aio whoami --json` lists these limits.
            */
           reach: Type.Optional(
             Type.Object(

@@ -97,6 +97,11 @@
       "maxLength": 16384,
       "type": "string"
     },
+    "bodyRef": {
+      "minLength": 4,
+      "maxLength": 128,
+      "type": "string"
+    },
     "child": {
       "maxLength": 512,
       "type": "string"

@@ -150,7 +150,7 @@ export function listenLineCommand(items: readonly Pick<ListenItem, 'id'>[]): str
  * `REQ(<kind>)` for one that expects a reply), then each line of its body as `  | <line>`, control
  * characters and escape sequences removed.
  */
-export function listenItemLines(items: readonly Pick<ListenItem, 'id' | 'kind' | 'expect' | 'from' | 'summary' | 'body' | 'topic' | 'urgent' | 'requestId' | 'replyTo'>[]): string[] {
+export function listenItemLines(items: readonly Pick<ListenItem, 'id' | 'kind' | 'expect' | 'from' | 'summary' | 'body' | 'bodyRef' | 'topic' | 'urgent' | 'requestId' | 'replyTo'>[]): string[] {
   const lines: string[] = [];
   for (const item of items) {
     const tag = item.expect === 'reply' ? `REQ(${item.kind})` : item.kind;
@@ -206,7 +206,9 @@ export function formatListenSystemInput(items: readonly ListenItem[]): string {
     if (item.child) lines.push(`  child: ${cleanOneLine(item.child, 120)}${item.event ? ` (${cleanOneLine(item.event, 40)})` : ''}`);
     if (item.kind === 'session' && item.requestId) {
       lines.push(`  request ${cleanOneLine(item.requestId, 300)}`);
-      if (item.body) lines.push(`  Full reply: aio items --original li:${item.id}`);
+      if (item.body || item.bodyRef) lines.push(`  Full reply: aio items --original li:${item.id}`);
+    } else if (item.bodyRef) {
+      lines.push(`  Full message: aio items --original li:${item.id}`);
     } else if (item.body) {
       for (const bl of item.body.split(/\r?\n/)) lines.push(`  | ${bl}`);
     }

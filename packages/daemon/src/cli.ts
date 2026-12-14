@@ -34,6 +34,8 @@ import {
   formatAgentsListLines,
   formatAmbiguousExecutorsMessage,
   formatItemLines,
+  readItemPages,
+  expandClaimedItem,
   formatRuleDuration,
   formatWhoamiLine,
   installStdioEpipeGuard,
@@ -3006,7 +3008,7 @@ async function itemsCmd(a: CliArgs): Promise<number> {
   const client = await connectReach(a);
   try {
     try {
-      const r = await client.itemsList(q);
+      const r = await readItemPages(q, (page) => client.itemsList(page));
       if (a.values.json) {
         console.log(JSON.stringify(r, null, 2));
       } else {
@@ -5160,9 +5162,12 @@ async function waitSessionMode(
     }
 
     const resolvedChild = wait.child.sessionKey;
-    const emitWaitItem = (item: { event?: string; summary: string }) => {
+    const emitWaitItem = (item: { event?: string; summary: string; bodyRef?: string }) => {
       if (a.values.json) print(item);
-      else console.log(item.summary);
+      else {
+        console.log(item.summary);
+        if (item.bodyRef) console.log(`Full reply: aio items --original ${item.bodyRef}`);
+      }
       if (item.event === 'needs_you') return 10;
       if (item.event === 'failed') return 1;
       return 0;
@@ -5541,7 +5546,11 @@ async function listenCmd(a: CliArgs): Promise<number> {
           }
           return r.timedOut && r.items.length === 0 ? 124 : 0;
         };
-        if (item !== undefined) return printItems(await client.listenNext({ target, item }));
+        if (item !== undefined) {
+          const result = await client.listenNext({ target, item });
+          await expandClaimedItem(result.items[0], (page) => client.itemsList(page));
+          return printItems(result);
+        }
         if (client.isSessionTokenMode && waitMs > EXEC_RPC_LIMITS.maxPollWaitMs) {
           const deadline = Date.now() + waitMs;
           let last: ListenNextResult = { target, items: [], remaining: 0, timedOut: true };

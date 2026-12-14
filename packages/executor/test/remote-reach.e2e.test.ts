@@ -351,7 +351,8 @@ describe('remote agent reach over executor link (A1-A4)', () => {
     expect(tOwner.code, tOwner.err).toBe(0);
     expect(JSON.parse(tOwner.out).delivery).toMatch(/^(queued|delivered)$/);
 
-    const askRes = await runCli('exec-aio', ['ask', 's:beta', 'please review', '--waiter', 'me', '--json'], { cwd: execBase, env: alphaEnv, aioSymlink: aioLink });
+    const fullQuestion = '跨页\n'.repeat(16_500) + '结尾🔎';
+    const askRes = await runCli('exec-aio', ['ask', 's:beta', 'please review', '--body', fullQuestion, '--waiter', 'me', '--json'], { cwd: execBase, env: alphaEnv, aioSymlink: aioLink });
     expect(askRes.code, askRes.err).toBe(0);
     expect(JSON.parse(askRes.out)).toMatchObject({ delivery: expect.stringMatching(/^(queued|delivered)$/), requestId: expect.any(String) });
 
@@ -366,7 +367,8 @@ describe('remote agent reach over executor link (A1-A4)', () => {
     expect(thread.every((r) => r.requestId === askId)).toBe(true);
     const question = thread.find((r) => r.kind === 'ask');
     expect(question).toMatchObject({ summary: 'please review' });
-    expect(await query(['--original', question!.id])).toMatchObject([{ id: question!.id, requestId: askId }]);
+    expect(question).not.toHaveProperty('body');
+    expect(await query(['--original', question!.id])).toMatchObject([{ id: question!.id, requestId: askId, body: fullQuestion }]);
     expect(await query(['--request', 'ask_' + '0'.repeat(32)])).toEqual([]);
 
     // Agent timer below default policy.timerMinSeconds (60s) is refused with exit 65 bad_request.

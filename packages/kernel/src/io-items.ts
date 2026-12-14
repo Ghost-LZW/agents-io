@@ -86,7 +86,6 @@ interface Cursor {
 
 interface RawOutcomeRow {
   id: string;
-  sent_body?: string | null;
   has_sent_body?: number;
   sent_topic?: string | null;
   sent_urgent?: number | null;
@@ -113,7 +112,6 @@ interface RawExplainRow {
 
 interface RawListenItemRow {
   has_body: number;
-  body?: string | null;
   id: string;
   target: string;
   kind: string;
@@ -531,6 +529,16 @@ function matchesSessionFilter(item: IoItemRecord, sessionKey: string): boolean {
   return item.destinations.some((d) => d.kind === 'agent' && !d.remote && d.sessionKey === sessionKey);
 }
 
+// Budget the *encoded frame*, not the message. A UTF-16 unit can take six bytes
+// in JSON. Leave room for the receipt and the transport envelope even in that case.
+const ORIGINAL_PAGE_CHARS = 48 * 1024;
+
+function splitsPair(text: string, offset: number): boolean {
+  const before = text.charCodeAt(offset - 1);
+  const after = text.charCodeAt(offset);
+  return before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff;
+}
+
 export class IoItemStore {
   private readonly now: () => number;
   private readonly retentionMs: number;
@@ -881,6 +889,44 @@ export class IoItemStore {
     return this.query({ ...query, sessionKey });
   }
 
+  // Both stores keep an immutable body per id. Avoid reloading and re-redacting
+  // an entire message per page. Cache one in-flight read, never the access decision.
+  private reading?: { id: string; at: number; text: string };
+  private readingExpiry?: NodeJS.Timeout;
+
+  private originalPage(item: IoItemRecord, start: number): boolean {
+    const { id, at } = item;
+    let text: string;
+    if (start && this.reading?.id === id && this.reading.at === at) {
+      text = this.reading.text;
+    } else {
+      const sent = id.startsWith('li:sent_');
+      // Read as bytes so SQLite TEXT containing U+0000 survives the JS binding.
+      const row = (sent
+        ? this.d.recordsDb.prepare('SELECT CAST(sent_body AS BLOB) AS body FROM io_item_outcomes WHERE id = ?').get(id)
+        : this.d.listenDb.prepare('SELECT CAST(body AS BLOB) AS body FROM listen_items WHERE id = ?').get(id.slice(3))
+      ) as { body: Uint8Array | null } | undefined;
+      if (!row?.body) return false;
+      const raw = Buffer.from(row.body.buffer, row.body.byteOffset, row.body.byteLength).toString('utf8');
+      // A credential can straddle a page. Sent copies were already redacted at write time.
+      text = sent ? raw : redactLine(raw);
+    }
+    if (start > text.length || splitsPair(text, start)) return false;
+    let end = Math.min(start + ORIGINAL_PAGE_CHARS, text.length);
+    if (splitsPair(text, end)) end--;
+    item.body = text.slice(start, end);
+    if (end < text.length) {
+      item.bodyNext = end;
+      this.reading = { id, at, text };
+      clearTimeout(this.readingExpiry);
+      this.readingExpiry = setTimeout(() => { this.reading = undefined; }, 30_000).unref();
+    } else if (this.reading?.id === id) {
+      clearTimeout(this.readingExpiry);
+      this.reading = undefined;
+    }
+    return true;
+  }
+
   private query(
     query: ItemsListQuery,
   ): { ok: true; value: ItemsListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> } {
@@ -933,6 +979,9 @@ export class IoItemStore {
 
     const streams: SourceStream[] = [];
     const original = query.originalId;
+    if (query.bodyOffset !== undefined && (!original || !Number.isSafeInteger(query.bodyOffset) || query.bodyOffset < 0)) {
+      return { ok: false, code: 'bad_request', message: 'bodyOffset requires originalId and a non-negative integer' };
+    }
     const askId = query.askId;
     const wantReceipt = letterKind === undefined && (wantKind('tell') || wantKind('ask') || wantKind('notice'));
     if (askId !== undefined) {
@@ -1010,6 +1059,10 @@ export class IoItemStore {
       if (query.sessionKey !== undefined && !matchesSessionFilter(candidate, query.sessionKey)) continue;
       if (query.addressee !== undefined && !matchesAddressee(candidate, query.addressee)) continue;
 
+      // Every page passes the same scope, kind, time and recipient checks.
+      if (original && candidate.id === original && candidate.hasBody && !this.originalPage(candidate, query.bodyOffset ?? 0)) {
+        return { ok: false, code: 'bad_request', message: 'bodyOffset is not a valid position in this message' };
+      }
       results.push(candidate);
     }
 
@@ -1091,7 +1144,7 @@ export class IoItemStore {
     let curAt = initialCursor ? Math.min(until, initialCursor.at) : until;
     let { curRawId, strictBefore } = prefixedStreamBoundary(initialCursor, 'li:');
     const stmt = this.d.listenDb.prepare(`
-      SELECT id, target, kind, from_id, meta_json, summary, body IS NOT NULL AS has_body, ${original ? 'body,' : ''} child, event, request_id, created_at, delivered_at, state, topic, urgent, delivery_mode
+      SELECT id, target, kind, from_id, meta_json, summary, body IS NOT NULL AS has_body, child, event, request_id, created_at, delivered_at, state, topic, urgent, delivery_mode
       FROM listen_items
       WHERE ${original ? 'id = ? AND' : lookup ? 'id IN (SELECT value FROM json_each(?)) AND' : askId ? 'request_id = ? AND' : ''}
         (kind IN ('tell', 'ask') OR (kind = 'session' AND request_id IS NOT NULL AND event IS NOT NULL)) AND created_at >= ? AND (
@@ -1144,7 +1197,6 @@ export class IoItemStore {
             sessionKey: r.target,
             ...(r.summary ? { summary: cleanSummary(r.summary) } : {}),
             ...(r.has_body ? { hasBody: true } : {}),
-            ...(typeof r.body === 'string' ? { body: redactLine(r.body) } : {}),
             from: {
               ...(fromSession ? { sessionKey: fromSession } : {}),
               sender: r.from_id,
@@ -1561,7 +1613,6 @@ export class IoItemStore {
       ...(r.event_id ? { eventId: r.event_id } : {}),
       ...(r.summary ? { summary: r.summary } : {}),
       ...(r.has_sent_body ? { hasBody: true } : {}),
-      ...(r.sent_body ? { body: r.sent_body } : {}),
       ...(r.sent_topic ? { topic: r.sent_topic } : {}),
       ...(r.sent_urgent != null ? { urgent: r.sent_urgent === 1 } : {}),
       from,
@@ -1593,7 +1644,7 @@ export class IoItemStore {
     const stmt = this.d.recordsDb.prepare(`
       SELECT id, kind, at, code, session_key, request_id, event_id, summary,
              from_json, rule_ids_json, destinations_json, went_to_nobody, upstream_json, letter_kind,
-             sent_body IS NOT NULL AS has_sent_body, sent_topic, sent_urgent ${originalId ? ', sent_body' : ''}
+             sent_body IS NOT NULL AS has_sent_body, sent_topic, sent_urgent
       FROM io_item_outcomes
       WHERE at >= ? ${extraSql} AND (
         (? = 0 AND at <= ?)

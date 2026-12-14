@@ -320,6 +320,10 @@ describe('executor reach-cli process proof, default socket, formatting, and exit
         if (body.ref === 'rf_ratelimit') return { ok: false, code: 'rate_limited', message: 'retry in 30 s', retryable: true };
         return { ok: true, value: brief };
       }
+      if (type === 'items.list' && body.originalId) {
+        const part = body.bodyOffset === undefined ? { body: '第一页🚀', bodyNext: 5 } : { body: '最后一页' };
+        return { ok: true, value: { items: [{ id: body.originalId, kind: 'tell', ...part }], hasMore: false } };
+      }
       if (type === 'items.list') return { ok: true, value: items };
       return { ok: false, code: 'unsupported', message: `unknown ${type}` };
     });
@@ -358,7 +362,10 @@ describe('executor reach-cli process proof, default socket, formatting, and exit
     }
     const original = await runReach(['items', '--original', 'li:li_0123456789ab', '--json'], env);
     expect(original.code, original.err).toBe(0);
-    expect(calls.filter((c) => c.type === 'items.list').at(-1)?.body).toEqual({ originalId: 'li:li_0123456789ab' });
+    expect(JSON.parse(original.out).items).toEqual([{ id: 'li:li_0123456789ab', kind: 'tell', body: '第一页🚀最后一页' }]);
+    expect(calls.filter((c) => c.type === 'items.list').slice(-2).map((c) => c.body)).toEqual([
+      { originalId: 'li:li_0123456789ab' }, { originalId: 'li:li_0123456789ab', bodyOffset: 5 },
+    ]);
     const listedJson = await runReach(['items', '--json'], env);
     expect(JSON.parse(listedJson.out)).toEqual(items);
     expect((await runReach(['items', '--kind', 'nope'], env)).code).toBe(2);

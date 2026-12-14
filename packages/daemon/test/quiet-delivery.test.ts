@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { LocalClient } from '@agents-io/kernel';
-import { LISTEN_LIMITS, type ListenItem, type ListenNextResult, type ListenSummaryResult, type SessionTellResult } from '@agents-io/protocol';
+import { LISTEN_LIMITS, type ItemsListAnswer, type ListenItem, type ListenNextResult, type ListenSummaryResult, type SessionTellResult } from '@agents-io/protocol';
 import type { FakeTurnScript } from '@agents-io/testkit';
 import { runReachCli } from '../../executor/src/reach-cli.js';
 import { cli } from './cli-helpers.js';
@@ -39,6 +39,57 @@ async function host(w: World, args: string[]) {
 }
 
 describe('durable agent notices #RF-16 #RF-24', () => {
+  it('loads a long original after restart and handover, scoped on every page and claimed only on demand #RF-23', async () => {
+    const w = await daemon({ script: ok });
+    const admin = await w.client();
+    const from = 's:writer', target = 's:previous', to = 's:next';
+    for (const sessionKey of [from, target, to]) await admin.createSession({ sessionKey });
+    await admin.setSessionRole(target, 'lead');
+    const width = 48 * 1024;
+    const prefix = '文'.repeat(width - 1) + '🚲\u0000\n';
+    const body = prefix + 'x'.repeat(width - 11) + ' Bearer synthetic-across-pages\n尾声';
+    const expected = body.replace('synthetic-across-pages', '[redacted]');
+    const result = await (await session(w, from)).tell({ target: 'role:lead', line: 'draft', body });
+    const id = result.itemId!;
+    const originalId = 'li:' + id;
+    const page = (await admin.itemsList({ originalId })).items[0]!;
+    expect(page.bodyNext).toBe(width - 1);
+    expect(page.body === expected.slice(0, width - 1)).toBe(true);
+    // Invalid offsets do not disclose a hidden message or move into a surrogate pair.
+    await expect(admin.itemsList({ originalId, bodyOffset: width })).rejects.toMatchObject({ code: 'bad_request' });
+    await expect(admin.itemsList({ originalId, bodyOffset: body.length + 1 })).rejects.toMatchObject({ code: 'bad_request' });
+    await expect(admin.itemsList({ bodyOffset: 0 })).rejects.toMatchObject({ code: 'bad_request' });
+    expect(w.gw.ioItems.listOfSession(to, { originalId, bodyOffset: width })).toMatchObject({ ok: true, value: { items: [] } });
+    await w.stop();
+
+    const next = await daemon({ dir: w.dir, script: ok });
+    const owner = await next.client();
+    const previous = await session(next, target);
+    expect((await previous.itemsList({ originalId })).items[0]?.bodyNext).toBe(page.bodyNext);
+    expect((await owner.roleHandover({ role: 'lead', to, handoff: 'docs/project.md' })).moved.items).toBe(1);
+    expect((await previous.itemsList({ originalId, bodyOffset: page.bodyNext })).items).toEqual([]);
+    const show = ['items', '--original', originalId];
+    const parts = [
+      await shim<ItemsListAnswer>(next, to, show),
+      JSON.parse(await host(next, [...show, '--json'])) as ItemsListAnswer,
+    ];
+    for (const answer of parts) {
+      expect(answer.items[0]?.body === expected).toBe(true);
+      expect(answer.items[0]).not.toHaveProperty('bodyNext');
+    }
+    expect((await owner.listenSummary({ target: to })).count).toBe(1);
+    const claimed = await shim<ListenNextResult>(next, to, ['listen', '--once', '--item', id]);
+    expect(claimed.items[0]?.body === expected).toBe(true);
+    expect((await owner.listenSummary({ target: to })).count).toBe(0);
+    // Two multi-page reads used two of the six slots. Replaying offsets
+    // and unrelated lookups still count, just as before.
+    const reader = await session(next, to);
+    for (let n = 0; n < 4; n++) await reader.itemsList({ originalId, bodyOffset: page.bodyNext });
+    await expect(reader.itemsList({ originalId })).rejects.toMatchObject({ code: 'rate_limited' });
+    const senderCopy = await shim<ItemsListAnswer>(next, from, show);
+    expect(senderCopy.items[0]?.body === expected).toBe(true);
+  });
+
   it('retains 10 × 10 independent tells across interactive traffic, restart and role handover, then drains exactly once #RF-24 #RF-23 #SI-12', async () => {
     let now = Date.now() - 240_000;
     const gateway = { reachListen: { now: () => now } };

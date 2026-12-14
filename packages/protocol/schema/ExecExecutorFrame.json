@@ -6850,6 +6850,23 @@
             }
           }
         },
+        "task": {
+          "type": "object",
+          "required": [
+            "launchX",
+            "endX"
+          ],
+          "properties": {
+            "launchX": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "endX": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        },
         "closed": {
           "type": "object",
           "required": [
