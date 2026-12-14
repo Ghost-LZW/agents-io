@@ -90,9 +90,12 @@ describe('Claude Code TUI on a session', () => {
     expect(card.edits.at(-1)?.text ?? card.msg.text).toBe('It passes.');
 
     // The TUI exits: the bridge's stream closes. The next message runs headless, resuming the same Claude session.
+    // Closing the client socket precedes the server's close callback. Wait for
+    // this session to hand back ownership before sending the next user input.
+    const hosting = () => w.gw.sessions().find((s) => s.sessionKey === t.sessionKey)?.placement?.hosting;
+    expect(hosting()).toBe('terminal');
     b.close();
-    await until(() => w.gw.sessions().length > 0);
-    await new Promise((r) => setTimeout(r, 30));
+    await until(() => hosting() === 'headless');
     await w.chat.inject({ conversation: { id: 'c-alice', kind: 'dm' }, sender: alice, text: 'thanks' });
     await until(() => w.chat.sent.filter((s) => s.finalized).length === 2);
     expect(w.headless.sessions).toHaveLength(1);
