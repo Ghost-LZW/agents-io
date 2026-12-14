@@ -1,3 +1,6 @@
+import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { commandExecution, type ItemSummary } from '@agents-io/protocol';
 
 type Outcome = 'completed' | 'failed' | 'killed';
@@ -11,6 +14,55 @@ const START = /^Tool is running as a background task with task id:\s*((?:[\w.-]+
 const CHILD = /^Subagent conversationId:\s*([\w.-]{1,256})\s*$/im;
 
 const SYSTEM_HEADER = 'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n';
+
+// Only a just-finished command in a live pane can reach this check. Native AGY
+// shortens the middle of long results, even when the notification is intact.
+// Verify the adjacent full record locally. Never project its hidden text.
+export function completeAgyNotice(record: Record<string, unknown>, path?: string): boolean {
+  const { content, truncated_fields: cut, ...meta } = record;
+  if (typeof content !== 'string') return false;
+  const marker = /\n<truncated ([1-9]\d*) bytes>\n/.exec(content);
+  if (cut === undefined || (Array.isArray(cut) && !cut.length)) return !marker;
+  if (!path || basename(path) !== 'transcript.jsonl' || !marker || !Array.isArray(cut) ||
+      cut.length !== 1 || cut[0] !== 'content' || typeof meta.created_at !== 'string' ||
+      !Number.isFinite(Date.parse(meta.created_at)) || !Number.isSafeInteger(meta.step_index)) return false;
+  const head = content.slice(0, marker.index);
+  const tail = content.slice(marker.index + marker[0].length);
+  if (!head || !tail || tail.includes('<truncated ')) return false;
+  try {
+    const fd = openSync(join(dirname(path), 'transcript_full.jsonl'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile() || !stat.size) return false;
+      // This step is at the growing end. Never scan an entire long conversation
+      // synchronously on the executor. Ignore a partial line at either edge.
+      const buf = Buffer.alloc(Math.min(stat.size, 1024 * 1024));
+      const offset = stat.size - buf.length;
+      if (readSync(fd, buf, 0, buf.length, offset) !== buf.length) return false;
+      const start = offset ? buf.indexOf(10) + 1 : 0;
+      const end = buf.lastIndexOf(10);
+      if ((offset && !start) || end <= start) return false;
+      let matched = false;
+      for (const line of new TextDecoder('utf-8', { fatal: true }).decode(buf.subarray(start, end)).split('\n')) {
+        if (!line) continue;
+        const step = JSON.parse(line);
+        if (step.step_index !== meta.step_index) continue;
+        const { content: full, ...other } = step;
+        if (matched || !isDeepStrictEqual(meta, other) || typeof full !== 'string' ||
+            !full.startsWith(head) || !full.endsWith(tail) ||
+            Buffer.byteLength(full) !== Buffer.byteLength(head) + Number(marker[1]) + Buffer.byteLength(tail) ||
+            !notification(full, meta.source, meta.status)?.exact) return false;
+        matched = true;
+      }
+      return matched;
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
 const TASK_MESSAGE = /^\[Message\] timestamp=(?<time>\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z) sender=(?<task>(?:[\w.-]+\/)?task-\d+) priority=MESSAGE_PRIORITY_HIGH content=Task id "\k<task>" finished with result:\n(?<summary>[\s\S]*?)\n<\/SYSTEM_MESSAGE>$/;
 
 function notification(content: string, source: unknown, status: unknown): Signal | undefined {

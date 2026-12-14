@@ -3,7 +3,7 @@ import { extname, isAbsolute, relative } from 'node:path';
 import { countLineDiff } from '@agents-io/harness-claude-code';
 import { observedEnd } from './end.js';
 import { agyWake, type AgyEvent } from '../task-receipts.js';
-import { AgyRuns } from './agy-runs.js';
+import { AgyRuns, completeAgyNotice } from './agy-runs.js';
 import { promptImages, type PromptImage, type PutBlob } from './prompt-images.js';
 import {
   blockedNotice,
@@ -843,7 +843,7 @@ export class AgyTranscriptParser {
     this.explicitStep = undefined;
   }
 
-  line(value: unknown): HarnessEvent[] {
+  line(value: unknown, transcriptPath?: string): HarnessEvent[] {
     // Consume even on a silent line (including an injected or duplicate input).
     const wake = this.wake;
     const ended = this.endedStep;
@@ -892,7 +892,7 @@ export class AgyTranscriptParser {
       case 'SYSTEM_MESSAGE':
         // A native job can finish after its turn. A notice alone never opens a turn.
         if (this.background.notice(v, this.ts, this.publishRun) && ended !== undefined && v.step_index === ended + 1 &&
-            indexed && this.out.length === 1 && !this.turn && (!v.truncated_fields || v.truncated_fields.length === 0)) {
+            indexed && this.out.length === 1 && !this.turn && completeAgyNotice(v, transcriptPath)) {
           const receipt = this.out[0]! as AgyEvent;
           const item = receipt.body.t === 'item.completed' ? receipt.body.item : undefined;
           const jobId = item?.execution?.jobId;

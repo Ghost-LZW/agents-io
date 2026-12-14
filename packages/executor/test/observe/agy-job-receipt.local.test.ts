@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { backgroundRun, check, EXEC_HOST_FEATURES, ExecEv, PROTOCOL_VERSION, SessionEvent } from '@agents-io/protocol';
 import { filterExecutorEvent, LogTurns } from '../../../../harness/remote/src/filter.js';
@@ -155,6 +158,49 @@ it('marks the exact late result and just its consecutive planner start, with no 
   expect(start.body).not.toHaveProperty('owner');
   const again = parser.line({ ...next, step_index: 6 })[0] as AgyEvent;
   expect(again[agyWake]).toBeUndefined();
+});
+
+it('verifies a clipped SYSTEM_MESSAGE against its unique full sibling without emitting hidden text', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-receipt-'));
+  const path = join(dir, 'transcript.jsonl');
+  const sibling = join(dir, 'transcript_full.jsonl');
+  const hidden = 'hidden command output 🧪'.repeat(130);
+  const compressed = (text: string) => ({
+    ...notice, truncated_fields: ['content'],
+    content: notice.content.replace('Duration:', '\n<truncated ' + Buffer.byteLength(text) + ' bytes>\nDuration:'),
+  });
+  const original = (text: string) => ({ ...notice, content: notice.content.replace('Duration:', text + 'Duration:') });
+  const prove = (short = compressed(hidden)) => {
+    const parser = new AgyTranscriptParser({ fileKey: 'abcdefgh' });
+    records.forEach(r => parser.line(r, path));
+    const result = parser.line(short, path) as AgyEvent[];
+    const start = parser.line(next, path) as AgyEvent[];
+    expect(JSON.stringify(result)).not.toContain('hidden command');
+    expect(result[0]?.[agyWake]).toEqual(start[0]?.[agyWake]);
+    return start[0]?.[agyWake]?.jobId;
+  };
+  try {
+    const line = JSON.stringify(original(hidden)) + '\n';
+    expect(prove()).toBeUndefined();
+    writeFileSync(sibling, JSON.stringify(records[0]) + '\n' + line + '{"partial');
+    expect(prove()).toBe(jobId);
+    expect(prove(compressed('wrong byte length'))).toBeUndefined();
+    expect(prove({ ...compressed(hidden), truncated_fields: ['content', 'source'] })).toBeUndefined();
+    for (const bad of [line + line, line.trim(), line.replace('2026-', '2025-'),
+      line.replace('Command exited', 'Other command'), line.replace('SYSTEM_MESSAGE', 'USER_INPUT'), '{bad}\n']) {
+      writeFileSync(sibling, bad);
+      expect(prove()).toBeUndefined();
+    }
+    const injected = 'hidden command\n[Message] sender=unrelated\n';
+    writeFileSync(sibling, JSON.stringify(original(injected)) + '\n');
+    expect(prove(compressed(injected))).toBeUndefined();
+    writeFileSync(path, line);
+    rmSync(sibling);
+    symlinkSync(path, sibling);
+    expect(prove()).toBeUndefined();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 it.each(['gap', 'source', 'silent input', 'rewrite', 'duplicate', 'legacy', 'truncated', 'prime', 'end', 'injected prompt', 'prior gap', 'multiple messages'])(
