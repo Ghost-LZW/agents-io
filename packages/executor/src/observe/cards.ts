@@ -492,7 +492,7 @@ export class PaneCards {
           for (const question of queue) {
             if (question.requestId) continue;
             this.o.beforeOpen?.();
-            question.requestId = `${this.o.base()}:question:${randomBytes(8).toString('hex')}`;
+            question.requestId = `${this.o.base()}:question:v2:${randomBytes(8).toString('hex')}`;
             this.o.emit([{ ts: Date.now(), ...(turnId ? { turnId } : {}), level: 'primary', audience: 'status', durability: 'durable', body: questionCard(question.requestId, question) }]);
           }
           return;

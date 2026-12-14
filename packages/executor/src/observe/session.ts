@@ -172,7 +172,7 @@ export const isObsCursor = (v: unknown): v is ObsCursor => {
   if (b !== undefined && !(!!b && typeof b === 'object' && typeof b.requestId === 'string' && (b.turnId === undefined || typeof b.turnId === 'string'))) return false;
   if (c.questions !== undefined) {
     if (!Array.isArray(c.questions)) return false;
-    const prefixes = [`m:${c.fileKey}:question:`, `m:${c.nativeId}:question:`];
+    const prefixes = [`m:${c.fileKey}:question:v2:`, `m:${c.nativeId}:question:v2:`];
     const fingerprints = new Set<string>();
     const requests = new Set<string>();
     for (const q of c.questions) {

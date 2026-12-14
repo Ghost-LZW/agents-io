@@ -1,0 +1,148 @@
+import { afterEach, expect, it, vi } from 'vitest';
+import type { BodyOf, Resolver } from '@agents-io/protocol';
+import { Hub, Lane, SqliteSessionLog } from '../src/index.js';
+import { ManualHarness, input, origin, policy, until } from './helpers.js';
+
+const human: Resolver = { kind: 'human', principals: ['fake:alice'], routes: [] };
+const sessionKey = 'synthetic';
+const observer = 'abcdefgh';
+const pane = '01000000-0000-7000-8000-000000000077';
+const id = (n: number, base = observer, version = '') => `m:${base}:question:${version}${n.toString(16).padStart(16, '0')}`;
+const card = (requestId: string): BodyOf<'request.opened'> => ({
+  t: 'request.opened', requestId, title: 'Choose?', kind: 'question', defaultDeny: false, allowAlways: false,
+  risk: {}, allowedDecisions: ['answer'], questions: [{ id: 'answer', text: 'Choose?', options: [{ label: 'A' }, { label: 'B' }] }],
+});
+
+const cleanup: Array<() => Promise<void>> = [];
+afterEach(async () => { for (const stop of cleanup.splice(0).reverse()) await stop(); });
+
+async function fixture(base = observer, kind = 'codex') {
+  const log = new SqliteSessionLog();
+  const hub = new Hub(log);
+  cleanup.push(async () => log.close());
+  const pending = () => hub.snapshot(sessionKey).pendingRequests.map(r => r.requestId);
+  const events = () => log.read(sessionKey, 0);
+  const withdrawn: string[] = [];
+  const observe = { input: 'pane', answers: 'screen', interrupt: 'keys', fidelity: 'transcript', ...(base === pane ? { origin: 'pane' } : {}) };
+  const appointed: Resolver = { kind: 'agent', sessionKey: 'delegate', appointedBy: 'fake:alice',
+    appointmentId: 'delegate-1', timeoutMs: 5000, kinds: ['question'], maxRisk: 'medium' };
+  const start = () => {
+    const harness = Object.assign(new ManualHarness(), {
+      adopts: true, dispatch: 'durable' as const, inner: { placeOf: () => ({ machine: 'synthetic', kind }) },
+    });
+    const lane = new Lane({ sessionKey, harness, hub, observable: true, policy: policy({ resolve: async b => b.requestId === id(21) || b.requestId === id(22, observer, 'v2:') ? appointed : human }),
+      onRequestWaitState: update => { if (update.state === 'withdrawn') hub.afterCommit(() => withdrawn.push(update.requestId)); },
+    });
+    const stop = async () => { lane.detach(); await harness.session!.close(); };
+    cleanup.push(stop);
+    return { lane, harness, stop };
+  };
+  const first = start();
+  await first.lane.command({ type: 'input', sessionKey, mode: 'queue', input: input('go', { id: 'i' }) });
+  await until(() => first.harness.session?.starts.length === 1);
+  const s = first.harness.session!;
+  const turnId = s.starts[0]!.turnId;
+  const bound = { t: 'session.bound', nativeId: pane, observe } as const;
+  s.push(bound);
+  const old = [1, 2, 3, 4].map(n => id(n, base));
+  for (const key of old) s.push(card(key), { turnId });
+  await until(() => pending().length === 4);
+  await first.stop();
+  const next = start();
+  await next.lane.open();
+  const session = next.harness.session!;
+  session.push(bound);
+  if (base === pane) session.push({ t: 'turn.adopted', turnId, nativeTurnId: 'native', inputIds: ['i'] }, { turnId });
+  await until(() => next.lane.activeTurn()?.turnId === turnId);
+  return { lane: next.lane, session, pending, events, withdrawn, old, turnId, log, live: id(5, base, 'v2:') };
+}
+
+it.each([observer, pane])('rebinds %s with a durable new card before withdrawing four obsolete controls', async base => {
+  const { lane, session, pending, events, withdrawn, old, turnId, live } = await fixture(base);
+  expect(pending()).toEqual(old);
+  session.push(card(live), { turnId, src: 'synthetic:binding:5' });
+  await until(() => pending().includes(live));
+  expect(pending()).toEqual([live]);
+  expect(lane.isRequestAnswerable(live)).toBe(true);
+  expect(withdrawn).toEqual(old);
+  const audit = events().filter(e => e.body.t.startsWith('request.'));
+  expect(audit.slice(0, 5).map(e => e.body)).toMatchObject([...old, live].map(requestId => ({ t: 'request.opened', requestId })));
+  expect(audit.slice(5)).toMatchObject(old.map(requestId => ({ turnId, body: {
+    t: 'request.resolved', requestId, decision: null, by: 'runtime_cancelled', reason: 'superseded_codex_question',
+  } })));
+  expect(await lane.resolveRequest(old[0]!, { kind: 'answer', answers: { answer: 'B' } }, origin('fake:alice'))).toMatchObject({ ok: false, reason: 'already_resolved' });
+  for (const key of [...old, live, id(6, base, 'v2:')]) session.push(card(key), { turnId });
+  await until(() => pending().length === 2);
+  expect(pending()).toEqual([live, id(6, base, 'v2:')]);
+  expect(session.responses).toEqual([]);
+  expect(session.interrupts).toEqual([]);
+});
+
+it('preserves unrelated controls, prior answers, and a later legacy open on replay', async () => {
+  const { lane, session, pending, events, old, turnId, live } = await fixture();
+  session.push({ t: 'request.resolved', requestId: old[0]!, decision: { kind: 'answer', answers: { answer: 'A' } }, by: { kind: 'human', where: 'terminal' } }, { turnId });
+  const changed = card(id(10));
+  changed.questions![0]!.options!.reverse();
+  const other = [
+    changed, card(id(21)), card('ordinary'), card(id(11, 'abcdefga')), card(id(12).toUpperCase()),
+    { ...card(id(13)), requireHuman: true }, { ...card(id(14)), kind: 'permissions' as const },
+    { ...card(id(15)), questions: [{ id: 'menu', text: 'Choose?' }] },
+    { ...card(id(16)), questions: [{ ...card(id(16)).questions![0]!, secret: true }] },
+  ];
+  for (const b of other) session.push(b, { turnId });
+  session.push(card(id(17)), { turnId: 'another' });
+  session.push(card(id(18)), { turnId, itemId: 'another' });
+  session.push(card(id(20)));
+  session.push(card(live), { turnId });
+  session.push(card(id(19)), { turnId });
+  session.push(card(live), { turnId });
+  session.push(card('sentinel'), { turnId });
+  await until(() => lane.isRequestAnswerable('sentinel'));
+  expect(pending()).toEqual([...other.map(b => b.requestId), id(17), id(18), id(20), live, id(19), 'sentinel']);
+  expect(events().filter(e => e.body.t === 'request.resolved' && e.body.requestId === old[0])).toMatchObject([{ body: { decision: { answers: { answer: 'A' } } } }]);
+  expect(session.responses).toEqual([]);
+});
+
+it.each(['open', 'withdrawal'])('keeps every old control through %s rollback and retries a fresh open', async failure => {
+  const { log, lane, session, pending, events, withdrawn, old, turnId, live } = await fixture();
+  const append = log.append.bind(log);
+  const spy = vi.spyOn(log, 'append').mockImplementation((key, draft) => {
+    const fail = failure === 'open' ? draft.body.t === 'request.opened' :
+      draft.body.t === 'request.resolved' && draft.body.requestId === old[2];
+    if (fail) throw new Error('synthetic write failure');
+    return append(key, draft);
+  });
+  session.push(card(live), { turnId });
+  await until(() => events().some(e => e.body.t === 'notice' && e.body.message.includes('synthetic write failure')));
+  spy.mockRestore();
+  expect(pending()).toEqual(old);
+  expect(withdrawn).toEqual([]);
+  expect(old.every(key => lane.isRequestAnswerable(key))).toBe(true);
+  expect(lane.isRequestAnswerable(live)).toBe(false);
+  session.push(card(live), { turnId });
+  await until(() => pending().includes(live));
+  expect(pending()).toEqual([live]);
+  expect(withdrawn).toEqual(old);
+  expect(session.responses).toEqual([]);
+});
+
+it('ignores a non-Codex terminal with matching text and ids', async () => {
+  const { session, pending, old, turnId, live } = await fixture(observer, 'claude-code');
+  session.push(card(live), { turnId });
+  await until(() => pending().includes(live));
+  expect(pending()).toEqual([...old, live]);
+});
+
+it('requires a fresh human answer path and an explicit live turn', async () => {
+  const { session, pending, old, turnId } = await fixture();
+  const candidate = (n: number) => card(id(n, observer, 'v2:'));
+  session.push(candidate(22), { turnId }); // appointment
+  session.push(candidate(23)); // only an inferred turn
+  session.push(candidate(24), { turnId: 'stale' });
+  session.push({ ...candidate(25), requireHuman: true }, { turnId });
+  session.push({ ...candidate(26), questions: [{ id: 'answer', text: 'Choose?', secret: true }] }, { turnId });
+  session.push(card('sentinel'), { turnId });
+  await until(() => pending().includes('sentinel'));
+  expect(pending()).toEqual([...old, ...[22, 23, 24, 25, 26].map(n => candidate(n).requestId), 'sentinel']);
+  expect(session.responses).toEqual([]);
+});

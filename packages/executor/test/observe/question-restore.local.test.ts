@@ -92,6 +92,8 @@ it('keeps the original answer target through three independent cold observer rep
   expect(isObsCursor(cursor)).toBe(true);
   expect(JSON.stringify(cursor)).not.toMatch(/Private|call_secret/);
   const entry = cursor.questions![0]!;
+  expect(entry.requestId).toMatch(/^m:[a-z2-7]{8}:question:v2:[a-f0-9]{16}$/);
+  expect(isObsCursor({ ...cursor, questions: [{ ...entry, requestId: entry.requestId.replace(':v2:', ':') }] })).toBe(false);
   expect(isObsCursor({ ...cursor, questions: [entry, entry] })).toBe(false);
   expect(isObsCursor({ ...cursor, questions: [{ ...entry, requestId: 'unrelated' }] })).toBe(false);
   for (const reopen of [true, false, true]) {

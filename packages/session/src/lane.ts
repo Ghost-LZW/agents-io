@@ -3376,40 +3376,44 @@ export class Lane {
     reason: string,
     predicate: (requestId: string, p: PendingRequest | undefined, meta?: { openedAt: number; turnId?: string }) => boolean,
     fallbackTurnId?: string,
+    deferUntilCommit = false,
   ): string[] {
     const snap = this.o.hub.snapshot(this.sessionKey);
     const out: string[] = [];
     const seen = new Set<string>();
     const now = Date.now();
+    const forget = (id: string, turnId: string | undefined, p?: PendingRequest) => {
+      const remove = () => {
+        if (p) this.dropPending(id, p);
+        this.resolvedIds.add(id);
+        this.resolvedByTurn.add(turnReqKey(turnId, id));
+        this.replayableResolved.delete(turnReqKey(turnId, id));
+        this.expiredByRequest.delete(id);
+        this.nonExpiredResolvedIds.add(id);
+      };
+      if (deferUntilCommit) this.o.hub.afterCommit(remove);
+      else remove();
+    };
     for (const [id, p] of [...this.requests]) {
       seen.add(id);
       const meta = snap.pendingMeta?.[id];
       if (!predicate(id, p, meta)) continue;
-      this.dropPending(id, p);
       const turnId = p.turnId ?? meta?.turnId ?? fallbackTurnId;
-      this.resolvedIds.add(id);
-      this.resolvedByTurn.add(turnReqKey(turnId, id));
-      this.replayableResolved.delete(turnReqKey(turnId, id));
-      this.expiredByRequest.delete(id);
-      this.nonExpiredResolvedIds.add(id);
+      forget(id, turnId, p);
       out.push(id);
       this.emit({
         ...(turnId !== undefined ? { turnId } : {}),
         audience: p.audience,
         body: { t: 'request.resolved', requestId: id, decision: null, by: 'runtime_cancelled', reason },
       });
-      this.notifySettledWaitState(p, 'withdrawn', now, reason);
+      this.notifySettledWaitState(deferUntilCommit ? { ...p } : p, 'withdrawn', now, reason);
     }
     for (const req of snap.pendingRequests) {
       if (seen.has(req.requestId)) continue;
       const meta = snap.pendingMeta?.[req.requestId];
       if (!predicate(req.requestId, undefined, meta)) continue;
       const turnId = meta?.turnId ?? fallbackTurnId;
-      this.resolvedIds.add(req.requestId);
-      this.resolvedByTurn.add(turnReqKey(turnId, req.requestId));
-      this.replayableResolved.delete(turnReqKey(turnId, req.requestId));
-      this.expiredByRequest.delete(req.requestId);
-      this.nonExpiredResolvedIds.add(req.requestId);
+      forget(req.requestId, turnId);
       seen.add(req.requestId);
       out.push(req.requestId);
       const audience = req.resolver ? audienceFor(req.resolver, 'approval') : 'approval';
@@ -3443,7 +3447,7 @@ export class Lane {
         }
       }
     }
-    if (out.length && !this.closed) this.refreshState();
+    if (!deferUntilCommit && out.length && !this.closed) this.refreshState();
     return out;
   }
 
@@ -4514,6 +4518,67 @@ export class Lane {
 
   // ---- requests -----------------------------------------------------------
 
+  // Gateway wrappers (including InstanceHarness for placed sessions) forward dispatch
+  // but keep placeOf on their inner adapter. Missing inventory cannot prove the kind.
+  private codexPlacement(): boolean {
+    let adapter: HarnessAdapter | undefined = this.adapter;
+    const seen = new Set<HarnessAdapter>();
+    try {
+      while (adapter && !seen.has(adapter)) {
+        if (adapter.placeOf) return adapter.placeOf(this.sessionKey)?.kind === 'codex';
+        seen.add(adapter);
+        adapter = (adapter as { inner?: HarnessAdapter }).inner;
+      }
+    } catch {
+      // Placement lookup must never prevent the new question from opening.
+    }
+    return false;
+  }
+
+  // Only the cursor-aware Codex screen issuer mints v2. It never restores a v1 id.
+  // The legacy log has no call/index, so never use this comparison between two v2s.
+  private supersededQuestions(e: HarnessEvent, live: PendingRequest): Set<string> | undefined {
+    const b = live.body;
+    const base = /^(m:(?:[a-z2-7]{8}|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}):question:)v2:[a-f0-9]{16}$/.exec(b.requestId)?.[1];
+    if (!base || this.closed || this.detached || !e.turnId?.trim() || this.turn?.turnId !== e.turnId || e.durability !== 'durable' || e.itemId !== undefined ||
+        !live.confirmed || !live.screen || live.inTerminal || live.resolver.kind !== 'human' || live.passUp ||
+        !this.isDurableBinding() || this.observeDeclaration()?.input !== 'pane' || e.parentItemId !== undefined) return;
+    // Exact questionCard shape, excluding even matching secrets, defaults, proxy approvals and menus.
+    const options = b.questions?.[0]?.options;
+    if (!b.title.trim() || (options && (!options.length || options.some(o => !o.label.trim()))) ||
+        !isDeepStrictEqual(b, {
+          t: 'request.opened', requestId: b.requestId, kind: 'question', title: b.title, risk: {},
+          questions: [{ id: 'answer', text: b.title, ...(options ? { options: options.map(({ label }) => ({ label })) } : {}) }],
+          allowedDecisions: ['answer'], allowAlways: false, defaultDeny: false,
+        })) return;
+    const snap = this.o.hub.snapshot(this.sessionKey);
+    if (snap.turn?.turnId !== e.turnId || snap.pendingMeta?.[b.requestId] ||
+        !snap.pendingRequests.some(r => r.requestId.startsWith(base)) || !this.codexPlacement()) return;
+    const log = this.o.hub.log;
+    if (!log.transaction || !log.lookupRequest || log.lookupRequest({ sessionKey: this.sessionKey, requestId: b.requestId })) return;
+    const ids = new Set<string>();
+    for (const old of snap.pendingRequests) {
+      const { requestId, resolver, riskLevel, ...body } = old;
+      if (!requestId.startsWith(base) || !/^[a-f0-9]{16}$/.test(requestId.slice(base.length))) continue;
+      const meta = snap.pendingMeta?.[requestId];
+      const p = this.requests.get(requestId);
+      if (meta?.turnId !== e.turnId || meta.itemId !== undefined || meta.escalatedAt !== undefined ||
+          resolver?.kind !== 'human' || (riskLevel !== undefined && riskLevel !== 'low') ||
+          (p && (p.turnId !== e.turnId || !p.screen || p.inTerminal || p.resolver.kind !== 'human' || p.passUp || p.appointmentId)) ||
+          !isDeepStrictEqual({ ...body, requestId: b.requestId }, b)) continue;
+      // pendingMeta can infer a missing turn from the active one. Require the explicit
+      // issuer turn on the retained open, and skip compacted or already settled rows.
+      const record = log.lookupRequest({ sessionKey: this.sessionKey, turnKey: e.turnId, requestId });
+      if (record?.state !== 'open' || record.secret) continue;
+      const opened = log.read(this.sessionKey, record.openedSeq - 1, 1)[0];
+      if (opened?.seq !== record.openedSeq || opened.turnId !== e.turnId || opened.harness !== this.adapter.id ||
+          opened.parentItemId !== undefined || opened.body.t !== 'request.opened' || opened.body.resolver?.kind !== 'human' ||
+          !isDeepStrictEqual({ ...opened.body, resolver }, old)) continue;
+      ids.add(requestId);
+    }
+    return ids.size ? ids : undefined;
+  }
+
   private async openRequest(e: HarnessEvent, b: BodyOf<'request.opened'>, gen: number): Promise<void> {
     const path = this.answerPath(b);
     const reqTurnId = e.turnId ?? this.turn?.turnId;
@@ -4830,17 +4895,29 @@ export class Lane {
       ...(passUp ? { passUp } : {}),
       waitPolicy,
     };
-    this.expiredByRequest.delete(b.requestId);
-    this.nonExpiredResolvedIds.delete(b.requestId);
-    this.requests.set(b.requestId, p);
+    const obsolete = !already && !existing && this.supersededQuestions(e, p);
     let preNotified = false;
-    if (agentResolver) {
-      this.notifyWaitState(p, { updated: false });
-      preNotified = true;
-    } else if (resolver.kind === 'human' || resolver.kind === 'host') {
-      preNotified = this.prepareInitialWaitState(p);
-    }
-    this.emitHarness(e, gen, { body: { ...b, riskLevel: p.riskLevel, resolver }, audience: p.audience });
+    const publish = () => {
+      this.expiredByRequest.delete(b.requestId);
+      this.nonExpiredResolvedIds.delete(b.requestId);
+      this.requests.set(b.requestId, p);
+      if (agentResolver) {
+        this.notifyWaitState(p, { updated: false });
+        preNotified = true;
+      } else if (resolver.kind === 'human' || resolver.kind === 'host') {
+        preNotified = this.prepareInitialWaitState(p);
+      }
+      this.emitHarness(e, gen, { body: { ...b, riskLevel: p.riskLevel, resolver }, audience: p.audience });
+    };
+    if (obsolete) {
+      // The observer restores silently. Commit the open first in the same transaction as
+      // every withdrawal so a crash cannot strand a partially migrated inbox.
+      this.o.hub.batch(() => {
+        this.o.hub.onRollback(() => this.dropPending(b.requestId, p));
+        publish();
+        this.withdrawPending('superseded_codex_question', id => obsolete.has(id), undefined, true);
+      });
+    } else publish();
 
     switch (resolver.kind) {
       case 'auto':
