@@ -1,0 +1,88 @@
+# Inbound receipts
+
+A host can record decisions and outcomes on the local IO item for a queued
+channel message or webhook. Each record describes an observation. The daemon
+does no delivery, scheduling, notification, permission change or reply.
+
+## Record before acknowledging
+
+Use the host token with a registered consumer and the exact cursor from
+`inbound.read`. For example, given cursor 42 for backend `reports`, run
+
+```sh
+aio ack --consumer backend:reports 42 --file - --json <<'JSON'
+{"routing":[{"sourceKey":"channel/account/chat/report-3","sourceRef":"report-3","site":"office","personalInbox":true,"handler":null,"operationId":"report-3/archive","action":"archive","status":"pending"}]}
+JSON
+```
+
+The CLI reads one UTF-8 JSON object (up to 64 KiB from stdin or a file).
+It calls `LocalClient.inboundReceipt(consumer, cursor, routing)` first.
+The wire request is `{v:1,id,type:"inbound.receipt",consumer,cursor,routing}`.
+A successful result carries `ok:true,value:{recorded:true,inputId}`. The server
+gets the input ID from the queue row. It checks the configured backend, the
+consumer's registered target and the queued target. This frame leaves the
+consumer cursor alone.
+
+Only after confirmation does the CLI send `inbound.ack` and print
+`{consumer,acked}`. The two operations are separate. Retry with the same
+operation IDs after an interruption. To correct a status without advancing
+the queue, supply `--record-only --file -` and the full updated record.
+The JSON output is then `{recorded:true,inputId}`. Omitting both options
+keeps plain ack behavior. An unsupported receipt, invalid input or storage
+failure stops the sequence.
+
+## Record fields and limits
+
+Use plain text identifiers and short explanations. Keep message content,
+prompts, credentials and permissions out of these records. The object and
+each record reject extra keys.
+
+| Field | Type and limit |
+| --- | --- |
+| sourceKey, sourceRef, operationId | Required nonblank strings up to 1024 characters each |
+| site, action | Required nonblank strings up to 256 each |
+| personalInbox | Required boolean |
+| status | pending, queued, delivered, handled, unknown, failed or skipped |
+| handler | Optional nonblank label up to 256 or null |
+| attention | Optional reference, request or incident |
+| policyVersion, replyPolicy | Optional nonblank strings up to 256 each |
+| reason, receiptRef, error | Optional strings up to 1024 each. Reason and error undergo credential redaction. |
+
+Supply 1–16 records. Each item holds up to 16 operations and 16 KiB of encoded
+routing JSON. The consumer name is at most 256 characters and the cursor a
+positive safe integer. Within an item each operation ID fixes its source key,
+source reference, site and action. A later accepted record replaces the entire
+operation in place. Pending cannot overwrite another status. Delivered can
+advance only to explicitly reported handled. Handled stays final. Other
+updates follow write order. A batch succeeds or fails together.
+
+Missing host authentication returns `unauthorized`. Backend keys (including
+read keys) and wrong targets get `forbidden`. An unregistered consumer gets
+`unknown_backend`, a missing queue row or explanation gets `not_found`.
+Malformed frames get `invalid_frame`, conflicting operation identity gets
+`bad_request`, cumulative overflow gets `too_large`. Treat any other error
+(including `unsupported` and `internal`) or missing confirmation as failure.
+
+## Owner reads
+
+`items.list`, `KernelContext.items.list` and `items.onChange` expose optional
+top-level `routing` on the same `in:<inputId>` row. No body appears on a list
+or stream. The bounded summary and original timestamp still apply. A change
+produces an update for that item only. Use `{personalInbox:true}` or
+`aio items --personal-inbox --json` for items with any personal record.
+Existing filters, descending order and `nextCursor` apply (default 50, max
+500). This filter selects inbound items only and cannot accompany `askId`
+or a `li:` original. Session callers get no routing data and receive
+`forbidden` for the personal filter or inbound originals.
+
+Use `{originalId:"in:<inputId>"}` for one item. When `hasBody:true`, the
+redacted envelope text is in `body`. Repeat the query with `bodyOffset`
+set to the returned `bodyNext` until omitted (up to 49152 UTF-16 units per
+page). Invalid offsets get `bad_request`. The CLI joins pages with
+`aio items --original in:<inputId> --json`. Reads never claim the input.
+The first receipt pins the source cursor. Before a receipt, the earliest
+retained copy supplies the original. Text stays in the existing queue, whose
+acked items are normally eligible for pruning after 24 hours of age.
+A pruned original leaves an item without body fields. Receipts expire with
+the route explanation (default seven days, swept every 1000 records).
+Missing explanations give an empty item list. Corrections require both rows.

@@ -1832,6 +1832,7 @@ export class Gateway {
         }
       },
       queue: this.hostQueue,
+      receipt: (target, f) => this.ioItems.recordRouting(target, f.cursor, f.routing),
       records: this.records,
       runs: this.runs,
       deliver: (name, f, backend) => this.deliver(name, f, backend),
@@ -2297,6 +2298,7 @@ export class Gateway {
     this.ioItems = new IoItemStore({
       recordsDb: this.records.db,
       routerDb: this.router.explanationDb,
+      inboundDb: this.hostQueue.db,
       waitsDb: this.waits.dispatcher.registry.db,
       listenDb: this.listen.manager.db,
       ...(log instanceof SqliteSessionLog ? { logDb: log.db } : {}),
@@ -14954,6 +14956,9 @@ ${a.summary}` }],
         if (!check(ItemsListQuery, raw)) return badSchema(ItemsListQuery, raw);
         if (raw.sessionKey !== undefined && raw.sessionKey !== S) {
           return { ok: false, code: 'forbidden', message: `session ${S} may only list its own items (RF-23)`, retryable: false };
+        }
+        if (raw.personalInbox || raw.originalId?.startsWith('in:')) {
+          return { ok: false, code: 'forbidden', message: 'inbound originals and personal inbox require owner access', retryable: false };
         }
         const { bodyOffset, ...filters } = raw;
         const key = raw.originalId ? JSON.stringify([S, filters]) : undefined;

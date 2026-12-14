@@ -2,7 +2,7 @@
 import { spawn } from 'node:child_process';
 import * as nodeModule from 'node:module';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { createReadStream, existsSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { constants as osConstants, homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -164,9 +164,9 @@ local ends (as the local principal)
   aio deliveries [--session <key>] [--request <id>] [--item <key>] [--limit <n>] [--json]
                                                                       (durable feed channel delivery receipts, newest first;
                                                                        --json: { deliveries }; 69 older daemon, 77 not allowed)
-  aio items     [--original <li:id> | --request <ask_id>] [--since <ts|dur>] [--until <ts|dur>] [--kind <k[,k2]>] [--letter-kind problem] [--session <key>] [--addressee <target>] [--nobody] [--limit <n>] [--cursor <c>] [--json]
+  aio items     [--original <li:id|in:id> | --request <ask_id>] [--since <ts|dur>] [--until <ts|dur>] [--kind <k[,k2]>] [--letter-kind problem] [--session <key>] [--addressee <target>] [--nobody] [--personal-inbox] [--limit <n>] [--cursor <c>] [--json]
                                                                       (--request ask_ID finds a question and its replies across dates.
-                                                                       --original li:ID includes one original body without claiming the message.
+                                                                       --original li:ID or in:ID includes one original body without claiming the message.
                                                                        The IO item record, newest first, includes items that went to nobody. An owner
                                                                        sees every item; inside a session, the items of that session only (what it sent,
                                                                        received, or was read by; --session may only name it); --kind read: who read
@@ -428,7 +428,7 @@ host commands (authenticate with the token file next to the socket; docs/HOSTS.m
                                                                       (a conversation the channel makes, e.g. a group; the same
                                                                        --operation-id again answers the first)
   aio tail      --consumer <name> [--from <cursor>] [--once]          (JSON lines, each with its cursor)
-  aio ack       --consumer <name> <cursor> [--json]
+  aio ack       --consumer <name> <cursor> [--file <path|-> [--record-only]] [--json]
   aio history   <cursor> [--scope thread|chat] [--limit n]            (earlier messages of the conversation an aio tail item is in, oldest first)
   aio blob      stat <ref> | get <ref> [-o <file>] | put <file | -> [--mime <type>] [--blob-name <n>]
                                                                       (the media of aio tail items, files for aio send: get writes the bytes
@@ -825,6 +825,8 @@ export function parseCli(argv: string[]): CliArgs {
         'revoke-rule': { type: 'boolean' },
         addressee: { type: 'string' },
         original: { type: 'string' },
+        'record-only': { type: 'boolean' },
+        'personal-inbox': { type: 'boolean' },
         nobody: { type: 'boolean' },
         dir: { type: 'string' },
         // `aio new --set`, `--env-secret`; `aio settings`.
@@ -2941,13 +2943,13 @@ async function itemsSupported(client: LocalClient): Promise<boolean> {
 export { formatItemLines };
 
 /**
- * `aio items [--original <li:id> | --request <ask_id>] [--since <ts|dur>] [--until <ts|dur>] [--kind <k[,k2]>] [--session <key>] [--addressee <target>] [--nobody] [--limit <n>] [--cursor <c>] [--json]` (feature `io.items`).
+ * `aio items [--original <li:id|in:id> | --request <ask_id>] [--since <ts|dur>] [--until <ts|dur>] [--kind <k[,k2]>] [--session <key>] [--addressee <target>] [--nobody] [--personal-inbox] [--limit <n>] [--cursor <c>] [--json]` (feature `io.items`).
  * Exit codes: 0; 2 usage; 65 refused; 69 no daemon or older daemon; 77 not allowed.
  */
 async function itemsCmd(a: CliArgs): Promise<number> {
   if (a.rest.length > 0) {
     throw new ConfigError(
-      'usage: aio items [--original <li:id> | --request <ask_id>] [--since <ts|dur>] [--until <ts|dur>] [--kind <k[,k2]>] [--letter-kind problem] [--session <key>] [--addressee <target>] [--nobody] [--limit <n>] [--cursor <c>] [--json]',
+      'usage: aio items [--original <li:id|in:id> | --request <ask_id>] [--since <ts|dur>] [--until <ts|dur>] [--kind <k[,k2]>] [--letter-kind problem] [--session <key>] [--addressee <target>] [--nobody] [--personal-inbox] [--limit <n>] [--cursor <c>] [--json]',
     );
   }
   const rawLimit = str(a, 'limit');
@@ -2999,6 +3001,7 @@ async function itemsCmd(a: CliArgs): Promise<number> {
     ...(kinds !== undefined ? { kinds } : {}),
     ...(sessionKey !== undefined ? { sessionKey } : {}),
     ...(addressee !== undefined ? { addressee } : {}),
+    ...(a.values['personal-inbox'] === true ? { personalInbox: true } : {}),
     ...(a.values.nobody === true ? { nobody: true } : {}),
     ...(letterKind !== undefined ? { letterKind: letterKind as LetterKind } : {}),
     ...(limit !== undefined ? { limit } : {}),
@@ -6821,12 +6824,49 @@ async function tail(a: CliArgs): Promise<number> {
   }
 }
 
+async function receiptInput(file: string) {
+  if (sessionTokenFromEnv(cliBaseEnv)) throw new ConfigError('inbound receipts require a host connection');
+  if (file === '-' && process.stdin.isTTY) throw new ConfigError('pipe receipt JSON on stdin');
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  const input = file === '-' ? process.stdin : createReadStream(file);
+  for await (const chunk of input) {
+    bytes += chunk.length;
+    if (bytes > 65536) throw new ConfigError('receipt file exceeds 64 KiB');
+    chunks.push(chunk);
+  }
+  let body: unknown;
+  try {
+    body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
+  } catch {
+    throw new ConfigError('invalid receipt JSON');
+  }
+  const { check, InboundReceiptBody } = await import('@agents-io/protocol');
+  if (!check(InboundReceiptBody, body)) throw new ConfigError('expected a routing array of valid inbound records');
+  return body.routing;
+}
+
 async function ack(a: CliArgs): Promise<number> {
   const consumer = need(a, 'consumer');
   const cursor = a.rest[0];
   if (!cursor || !/^\d+$/.test(cursor)) throw new ConfigError('usage: aio ack --consumer <name> <cursor>');
+  const file = str(a, 'file');
+  const only = a.values['record-only'] === true;
+  if (only && file === undefined) throw new ConfigError('--record-only requires --file');
+  const routing = file === undefined ? undefined : await receiptInput(file);
   const client = await hostClient(a);
   try {
+    if (routing) {
+      const receipt = await client.inboundReceipt(consumer, Number(cursor), routing);
+      if (receipt?.recorded !== true || typeof receipt.inputId !== 'string' || !receipt.inputId) {
+        throw new ConfigError('host did not confirm the inbound receipt');
+      }
+      if (only) {
+        if (a.values.json) print(receipt);
+        else console.log(`recorded in:${receipt.inputId}`);
+        return 0;
+      }
+    }
     const r = await client.inboundAck(consumer, Number(cursor));
     if (a.values.json) print(r);
     else console.log(`${r.consumer} acked ${r.acked}`);

@@ -9,6 +9,8 @@ import {
   proveByChild,
 } from '@agents-io/protocol/lite';
 import type {
+  InboundReceiptResult,
+  InboundRoutingRecord,
   MethodEntry,
   MachineStateSetAnswer,
   MachineStateSetRequest,
@@ -1219,6 +1221,10 @@ export class LocalClient {
 
   inboundRead(o: { consumer: string; after?: number; limit?: number; waitMs?: number }): Promise<{ items: InboundItem[]; acked: number; head: number }> {
     return this.call('inbound.read', o);
+  }
+
+  inboundReceipt(consumer: string, cursor: number, routing: InboundRoutingRecord[]): Promise<InboundReceiptResult> {
+    return this.call('inbound.receipt', { consumer, cursor, routing });
   }
 
   inboundAck(consumer: string, cursor: number): Promise<{ consumer: string; acked: number }> {

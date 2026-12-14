@@ -4,6 +4,10 @@
   "additionalProperties": false,
   "type": "object",
   "properties": {
+    "personalInbox": {
+      "const": true,
+      "type": "boolean"
+    },
     "originalId": {
       "minLength": 4,
       "maxLength": 128,

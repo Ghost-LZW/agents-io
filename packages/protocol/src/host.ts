@@ -1,4 +1,6 @@
 import { Type, type Static, type TObject, type TSchema } from '@sinclair/typebox';
+import { InboundRouting } from './inbound-routing.js';
+export * from './inbound-routing.js';
 import { AttentionChanged } from './attention.js';
 import { ContentBlock, Evidence, OriginEvidence, ReplyRoute, V } from './common.js';
 import { Body } from './events.js';
@@ -633,6 +635,12 @@ export const InboundRead = Type.Object({
   /** Long-poll for up to this long when nothing is pending. */
   waitMs: Type.Optional(Type.Number()),
 });
+export const InboundReceipt = Type.Object({
+  ...Req('inbound.receipt'),
+  consumer: Type.String({ minLength: 1, maxLength: 256 }),
+  cursor: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
+  routing: InboundRouting,
+}, { additionalProperties: false });
 export const InboundAck = Type.Object({ ...Req('inbound.ack'), consumer: Type.String(), cursor: Type.Number() });
 
 /**
@@ -919,7 +927,7 @@ export const TenantRemove = Type.Object({ ...Req('tenant.remove'), name: TenantN
 export const HostSlotsStatusRequest = Type.Object({ ...Req('host.slots.status') });
 export type HostSlotsStatusRequest = Static<typeof HostSlotsStatusRequest>;
 
-export const HostRequestFrame = Type.Union([HostHello, BindingsPut, BindingsGet, RunStart, RunCancel, Deliver, DeliverUpdate, MessageAck, ConversationCreate, SchedulePut, ScheduleRemove, ScheduleList, SchedulePause, ScheduleResume, TimersList, TimerPause, TimerResume, TimerCancel, HistoryRead, InputVerify, InboundRead, InboundAck, Explain, SessionPrepare, InboundRedispatch, SessionCompact, SessionPrewarm, TestReplay, TestFault, HostOutboundScope, BackendsList, BackendsKey, BackendsForget, ClientsList, ClientsKey, HostBlobStat, HostBlobGet, HostBlobPut, ScopesList, ScopesChannels, OverviewRead, TenantList, TenantApply, TenantStop, TenantRemove, HostSlotsStatusRequest]);
+export const HostRequestFrame = Type.Union([HostHello, BindingsPut, BindingsGet, RunStart, RunCancel, Deliver, DeliverUpdate, MessageAck, ConversationCreate, SchedulePut, ScheduleRemove, ScheduleList, SchedulePause, ScheduleResume, TimersList, TimerPause, TimerResume, TimerCancel, HistoryRead, InputVerify, InboundRead, InboundReceipt, InboundAck, Explain, SessionPrepare, InboundRedispatch, SessionCompact, SessionPrewarm, TestReplay, TestFault, HostOutboundScope, BackendsList, BackendsKey, BackendsForget, ClientsList, ClientsKey, HostBlobStat, HostBlobGet, HostBlobPut, ScopesList, ScopesChannels, OverviewRead, TenantList, TenantApply, TenantStop, TenantRemove, HostSlotsStatusRequest]);
 export type HostRequestFrame = Static<typeof HostRequestFrame>;
 
 // ---- daemon → host --------------------------------------------------------
@@ -1248,7 +1256,7 @@ export type TimersChanged = Static<typeof TimersChanged>;
 export const HostEventFrame = Type.Union([InboundFrame, RouteCallout, FrontCallout, ResolveCallout, ReviewCallout, OutboundCallout, ContactCallout, ExternalCallout, RunEnded, AttentionChanged, SlotsChanged, TimersChanged, ResultFrame]);
 export type HostEventFrame = Static<typeof HostEventFrame>;
 
-export const HOST_REQUEST_FRAME_TYPES = ['host.hello', 'bindings.put', 'bindings.get', 'run.start', 'run.cancel', 'deliver', 'deliver.update', 'message.ack', 'conversation.create', 'schedule.put', 'schedule.remove', 'schedule.list', 'schedule.pause', 'schedule.resume', 'timers.list', 'timer.pause', 'timer.resume', 'timer.cancel', 'history.read', 'input.verify', 'inbound.read', 'inbound.ack', 'explain', 'session.prepare', 'inbound.redispatch', 'session.compact', 'session.prewarm', 'test.replay', 'test.fault', 'host.outboundScope', 'backends.list', 'backends.key', 'backends.forget', 'clients.list', 'clients.key', 'blob.stat', 'blob.get', 'blob.put', 'scopes.list', 'scopes.channels', 'overview.read', 'tenant.list', 'tenant.apply', 'tenant.stop', 'tenant.remove', 'host.slots.status'] as const;
+export const HOST_REQUEST_FRAME_TYPES = ['host.hello', 'bindings.put', 'bindings.get', 'run.start', 'run.cancel', 'deliver', 'deliver.update', 'message.ack', 'conversation.create', 'schedule.put', 'schedule.remove', 'schedule.list', 'schedule.pause', 'schedule.resume', 'timers.list', 'timer.pause', 'timer.resume', 'timer.cancel', 'history.read', 'input.verify', 'inbound.read', 'inbound.receipt', 'inbound.ack', 'explain', 'session.prepare', 'inbound.redispatch', 'session.compact', 'session.prewarm', 'test.replay', 'test.fault', 'host.outboundScope', 'backends.list', 'backends.key', 'backends.forget', 'clients.list', 'clients.key', 'blob.stat', 'blob.get', 'blob.put', 'scopes.list', 'scopes.channels', 'overview.read', 'tenant.list', 'tenant.apply', 'tenant.stop', 'tenant.remove', 'host.slots.status'] as const;
 export const HOST_EVENT_FRAME_TYPES = ['inbound', 'policy', 'run.ended', 'attention.changed', 'slots.changed', 'timers.changed', 'result'] as const;
 
 // ---- result values --------------------------------------------------------
@@ -1460,6 +1468,9 @@ export const InboundReadResult = Type.Object({
   head: Type.Number(),
 });
 export type InboundReadResult = Static<typeof InboundReadResult>;
+
+export const InboundReceiptResult = Type.Object({ recorded: Type.Literal(true), inputId: Type.String({ minLength: 1 }) });
+export type InboundReceiptResult = Static<typeof InboundReceiptResult>;
 
 /** `inbound.ack`: the consumer's cursor after the ack (it never moves back). */
 export const InboundAckResult = Type.Object({ consumer: Type.String(), acked: Type.Number() });
@@ -1888,6 +1899,7 @@ export const HOST_RESULT_VALUES = {
   'conversation.create': ConversationCreateResult,
   'input.verify': InputVerifyResult,
   'inbound.read': InboundReadResult,
+  'inbound.receipt': InboundReceiptResult,
   'inbound.ack': InboundAckResult,
   explain: ExplainResult,
   'session.prepare': SessionPrepareResult,

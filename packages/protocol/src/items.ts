@@ -1,4 +1,5 @@
 import { Type, type Static } from '@sinclair/typebox';
+import { InboundRouting } from './inbound-routing.js';
 import { ITEMS_LIMIT_MAX } from './items-format.js';
 import { ChannelAccountProfile, ChannelPlace } from './places.js';
 import { IoNoticeUpstream } from './rules.js';
@@ -156,6 +157,7 @@ export const IoItemRecord = Type.Object(
     summary: Type.Optional(Type.String()),
     topic: Type.Optional(Type.String({ minLength: 1, maxLength: TELL_TOPIC_MAX, pattern: TELL_TOPIC_PATTERN.source })),
     urgent: Type.Optional(Type.Boolean()),
+    routing: Type.Optional(InboundRouting),
     hasBody: Type.Optional(Type.Boolean()),
     /** Only returned for a single authorized originalId lookup. Never part of a page or stream. */
     body: Type.Optional(Type.String()),
@@ -174,7 +176,8 @@ export const IoItemRecord = Type.Object(
 export type IoItemRecord = Static<typeof IoItemRecord>;
 
 export const ItemsListQueryFields = {
-  /** Non-consuming lookup of a tell, question or answer by its li: ledger id. */
+  personalInbox: Type.Optional(Type.Literal(true)),
+  /** Non-consuming lookup by li: ledger id or owner-only in: source id. */
   originalId: Type.Optional(Type.String({ minLength: 4, maxLength: 128 })),
   /** Offset into one authorized original. Continue only with the same originalId. */
   bodyOffset: Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER })),

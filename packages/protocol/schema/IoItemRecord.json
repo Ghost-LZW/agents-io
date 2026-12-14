@@ -87,6 +87,144 @@
     "urgent": {
       "type": "boolean"
     },
+    "routing": {
+      "minItems": 1,
+      "maxItems": 16,
+      "type": "array",
+      "items": {
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "sourceKey",
+          "sourceRef",
+          "site",
+          "operationId",
+          "action",
+          "status",
+          "personalInbox"
+        ],
+        "properties": {
+          "sourceKey": {
+            "minLength": 1,
+            "maxLength": 1024,
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "sourceRef": {
+            "minLength": 1,
+            "maxLength": 1024,
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "site": {
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "operationId": {
+            "minLength": 1,
+            "maxLength": 1024,
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "action": {
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "const": "pending",
+                "type": "string"
+              },
+              {
+                "const": "queued",
+                "type": "string"
+              },
+              {
+                "const": "delivered",
+                "type": "string"
+              },
+              {
+                "const": "handled",
+                "type": "string"
+              },
+              {
+                "const": "unknown",
+                "type": "string"
+              },
+              {
+                "const": "failed",
+                "type": "string"
+              },
+              {
+                "const": "skipped",
+                "type": "string"
+              }
+            ]
+          },
+          "personalInbox": {
+            "type": "boolean"
+          },
+          "handler": {
+            "anyOf": [
+              {
+                "minLength": 1,
+                "maxLength": 256,
+                "pattern": "\\S",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "attention": {
+            "anyOf": [
+              {
+                "const": "reference",
+                "type": "string"
+              },
+              {
+                "const": "request",
+                "type": "string"
+              },
+              {
+                "const": "incident",
+                "type": "string"
+              }
+            ]
+          },
+          "policyVersion": {
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 1024,
+            "type": "string"
+          },
+          "receiptRef": {
+            "maxLength": 1024,
+            "type": "string"
+          },
+          "error": {
+            "maxLength": 1024,
+            "type": "string"
+          },
+          "replyPolicy": {
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "\\S",
+            "type": "string"
+          }
+        }
+      }
+    },
     "hasBody": {
       "type": "boolean"
     },

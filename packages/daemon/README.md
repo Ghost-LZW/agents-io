@@ -349,6 +349,9 @@ the config while it runs still has its old read key when the newer daemon is bac
   retried; unacked items are pushed again after a reconnect.
 - `inbound.read` / `inbound.ack`: pull (long-poll with `waitMs`, at most 5 min).
   Reads never move the cursor.
+- `inbound.receipt` stores host observations on the existing owner IO item.
+  See [inbound receipts](../../docs/INBOUND-RECEIPTS.md) for recording before ack,
+  correcting an outcome and reading an original.
 - `policy { hook: "route" }`: the callout of a rule with `callout`; the rule's
   `timeoutMs` and `onFailure` apply, and the outcome is in `explain`.
 - `callouts` is `true` (= `["route"]`) or a list of hooks: `route`, `resolve`,

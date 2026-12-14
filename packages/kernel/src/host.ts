@@ -59,6 +59,7 @@ export type HelloResult = HostHelloResult;
 export type { InboundReadResult };
 
 export interface HostServiceDeps {
+  receipt?(target: string, frame: Extract<HostRequestFrame, { type: 'inbound.receipt' }>): Outcome;
   token: string;
   router: Router;
   /** Optional hook run after `bindings.put` updates the host table (e.g. fold newly unified owner feeds). */
@@ -423,6 +424,14 @@ export class HostService implements HostFrames {
         });
         // The head is the consumer's own: a backend's is the last of its items (a consumer without a target: the queue's).
         return ok<InboundReadResult>({ items, acked: this.d.queue.cursor(consumer), head: this.d.queue.headOf(consumer) });
+      }
+      case 'inbound.receipt': {
+        if (!peer.auth || backend) return fail('forbidden', 'receipt requires the host token');
+        const target = this.d.queue.consumerTarget(f.consumer);
+        if (!target || f.consumer !== `backend:${target}` || !this.backendIds().includes(target)) {
+          return fail('unknown_backend', 'expected a registered backend consumer');
+        }
+        return this.d.receipt?.(target, f) ?? fail('unsupported', 'inbound.receipt is unavailable');
       }
       case 'inbound.ack': {
         if (!f.consumer) return fail('invalid_frame', 'consumer is empty');

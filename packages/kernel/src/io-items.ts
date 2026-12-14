@@ -1,6 +1,9 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import {
   IO_ITEM_KINDS,
+  ROUTING_LIMIT,
+  type InboundItem,
+  type InboundRoutingRecord,
   ITEMS_LIMIT_DEFAULT,
   ITEMS_LIMIT_MAX,
   LETTER_KINDS,
@@ -67,6 +70,7 @@ export interface IoItemStoreDeps {
   recordsDb: DatabaseSync;
   /** DB holding `router_explain`. */
   routerDb: DatabaseSync;
+  inboundDb?: DatabaseSync;
   /** DB holding `wait_notices`. */
   waitsDb: DatabaseSync;
   /** DB holding `listen_items` and `listen_timers`. */
@@ -105,6 +109,8 @@ interface RawOutcomeRow {
 }
 
 interface RawExplainRow {
+  routing: string | null;
+  routing_cursor: number | null;
   input_id: string;
   at: number;
   json: string;
@@ -544,6 +550,8 @@ export class IoItemStore {
   private readonly retentionMs: number;
   private readonly listeners = new Set<(item: IoItemRecord) => void>();
   private writeCount = 0;
+  private readonly inboundCursor?: StatementSync;
+  private readonly pinnedCursor?: StatementSync;
   private readonly dirtyListenIds = new Set<string>();
 
   private readonly q: {
@@ -559,6 +567,13 @@ export class IoItemStore {
     this.now = d.now ?? Date.now;
     this.retentionMs = d.retentionMs ?? DEFAULT_RETENTION_MS;
     this.initSchema();
+    if (d.inboundDb) {
+      // Also covers pre-upgrade items. Never load the envelope for a list or stream.
+      const key = "CASE WHEN json_valid(json) THEN json_extract(json, '$.input.inputId') END";
+      d.inboundDb.exec(`CREATE INDEX IF NOT EXISTS host_inbound_input ON host_inbound (${key})`);
+      this.pinnedCursor = d.inboundDb.prepare('SELECT 1 FROM host_inbound WHERE cursor = ?');
+      this.inboundCursor = d.inboundDb.prepare(`SELECT cursor FROM host_inbound WHERE ${key} = ? ORDER BY cursor LIMIT 1`);
+    }
     const p = (sql: string) => d.recordsDb.prepare(sql);
     this.q = {
       getOutcome: p(`
@@ -670,7 +685,12 @@ export class IoItemStore {
       `);
     }
     if (hasTable(this.d.routerDb, 'router_explain')) {
+      const columns = this.d.routerDb.prepare('PRAGMA table_info(router_explain)').all();
+      if (!columns.some(c => c.name === 'routing')) this.d.routerDb.exec('ALTER TABLE router_explain ADD COLUMN routing TEXT');
+      if (!columns.some(c => c.name === 'routing_cursor')) this.d.routerDb.exec('ALTER TABLE router_explain ADD COLUMN routing_cursor INTEGER');
+      if (!columns.some(c => c.name === 'personal')) this.d.routerDb.exec('ALTER TABLE router_explain ADD COLUMN personal INTEGER');
       this.d.routerDb.exec(`
+        CREATE INDEX IF NOT EXISTS router_explain_personal ON router_explain (at DESC, input_id DESC) WHERE personal = 1;
         CREATE INDEX IF NOT EXISTS router_explain_at_id ON router_explain (at DESC, input_id DESC);
       `);
     }
@@ -786,10 +806,87 @@ export class IoItemStore {
     return record;
   }
 
+  /** Serialize the read/merge/write even across connections. The explanation owns retention. */
+  recordRouting(target: string, cursor: number, incoming: InboundRoutingRecord[]) {
+    if (!this.d.inboundDb) return { ok: false as const, code: 'unsupported', message: 'inbound store unavailable' };
+    const db = this.d.routerDb;
+    db.exec('BEGIN IMMEDIATE');
+    let changed: (RouteExplanation & { at: number }) | undefined;
+    let inputId: string;
+    try {
+      const source = this.d.inboundDb.prepare(`
+        SELECT target, json_extract(json, '$.to') AS recipient, json_extract(json, '$.input.inputId') AS input_id
+        FROM host_inbound WHERE cursor = ?
+      `).get(cursor);
+      if (!source || typeof source.input_id !== 'string' || !source.input_id) {
+        return { ok: false as const, code: 'not_found', message: 'inbound source is unavailable' };
+      }
+      if (source.target !== target || source.recipient !== target) {
+        return { ok: false as const, code: 'forbidden', message: 'cursor belongs to another target' };
+      }
+      inputId = source.input_id;
+      const row = db.prepare('SELECT at, json, routing FROM router_explain WHERE input_id = ?').get(inputId) as Pick<RawExplainRow, 'at' | 'json' | 'routing'> | undefined;
+      const explanation: RouteExplanation | undefined = row && JSON.parse(row.json);
+      if (!row || explanation?.inputId !== inputId) {
+        return { ok: false as const, code: 'not_found', message: 'source explanation is unavailable' };
+      }
+      const previous: InboundRoutingRecord[] = JSON.parse(row.routing ?? '[]');
+      const records = new Map(previous.map(r => [r.operationId, r]));
+      for (const next of incoming) {
+        const prior = records.get(next.operationId);
+        if (prior) {
+          if (prior.sourceKey !== next.sourceKey || prior.sourceRef !== next.sourceRef || prior.site !== next.site || prior.action !== next.action) {
+            return { ok: false as const, code: 'bad_request', message: 'operation identity changed' };
+          }
+          if (prior.status === 'handled' || (prior.status === 'delivered' && next.status !== 'handled') ||
+              (next.status === 'pending' && prior.status !== 'pending')) continue;
+        }
+        records.set(next.operationId, {
+          ...next,
+          ...(next.reason !== undefined ? { reason: redactLine(next.reason).slice(0, 1024) } : {}),
+          ...(next.error !== undefined ? { error: redactLine(next.error).slice(0, 1024) } : {}),
+        });
+      }
+      const routing = JSON.stringify([...records.values()]);
+      if (records.size > ROUTING_LIMIT || Buffer.byteLength(routing) > 16384) {
+        return { ok: false as const, code: 'too_large', message: 'routing exceeds per-source limit' };
+      }
+      if (routing !== row.routing) {
+        const personal = [...records.values()].some(r => r.personalInbox);
+        const write = db.prepare(`
+          UPDATE router_explain SET routing = ?, personal = ?, routing_cursor = COALESCE(routing_cursor, ?)
+          WHERE input_id = ?
+        `).run(routing, Number(personal), cursor, inputId);
+        if (write.changes !== 1) return { ok: false as const, code: 'internal', message: 'receipt was not stored' };
+        changed = { ...explanation, at: row.at };
+      }
+      db.exec('COMMIT');
+    } finally {
+      if (db.isTransaction) db.exec('ROLLBACK');
+    }
+    if (changed) this.emitFromExplanation(changed);
+    return { ok: true as const, value: { recorded: true, inputId } };
+  }
+
+  // A revision can share an input id. Pin the original to the first recorded cursor.
+  private readonly sourceCursors = new WeakMap<IoItemRecord, number>();
+
+  private enrichInbound(item: IoItemRecord, row: Pick<RawExplainRow, 'routing' | 'routing_cursor'>): void {
+    if (row.routing) item.routing = JSON.parse(row.routing);
+    const cursor = row.routing_cursor ?? this.inboundCursor?.get(item.inputId!)?.cursor;
+    if (typeof cursor !== 'number') return;
+    if (row.routing_cursor && !this.pinnedCursor?.get(cursor)) return;
+    item.hasBody = true;
+    this.sourceCursors.set(item, cursor);
+  }
+
   /** Live emission hook for `Router.record`. */
   emitFromExplanation(e: RouteExplanation & { at?: number }): void {
     if (this.listeners.size === 0) return;
-    this.emit(explanationToIoItem(e));
+    const item = explanationToIoItem(e);
+    const row = this.d.routerDb.prepare('SELECT routing, routing_cursor FROM router_explain WHERE input_id = ?').get(e.inputId);
+    if (row) this.enrichInbound(item, row as Pick<RawExplainRow, 'routing' | 'routing_cursor'>);
+    this.emit(item);
   }
 
   /** Live emission hook for `FeedDeliverer.onChange`. */
@@ -874,7 +971,7 @@ export class IoItemStore {
   ): { ok: true; value: ItemsListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> } {
     const auth = this.d.authorize(origin);
     if (!auth.ok) return auth;
-    return this.query(query);
+    return this.query(query, true);
   }
 
   /**
@@ -886,19 +983,30 @@ export class IoItemStore {
     sessionKey: string,
     query: ItemsListQuery = {},
   ): { ok: true; value: ItemsListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> } {
-    return this.query({ ...query, sessionKey });
+    if (query.personalInbox || query.originalId?.startsWith('in:')) {
+      return { ok: false, code: 'forbidden', message: 'inbound originals and personal inbox require owner access' };
+    }
+    return this.query({ ...query, sessionKey }, false);
   }
 
-  // Both stores keep an immutable body per id. Avoid reloading and re-redacting
+  // The stores keep an immutable body per id. Avoid reloading and re-redacting
   // an entire message per page. Cache one in-flight read, never the access decision.
-  private reading?: { id: string; at: number; text: string };
+  private reading?: { id: string; at: number; cursor?: number; text: string };
   private readingExpiry?: NodeJS.Timeout;
 
   private originalPage(item: IoItemRecord, start: number): boolean {
     const { id, at } = item;
+    const cursor = this.sourceCursors.get(item);
     let text: string;
-    if (start && this.reading?.id === id && this.reading.at === at) {
+    if (start && this.reading?.id === id && this.reading.at === at && this.reading.cursor === cursor) {
       text = this.reading.text;
+    } else if (id.startsWith('in:')) {
+      if (cursor === undefined) return false;
+      const row = this.d.inboundDb!.prepare('SELECT json FROM host_inbound WHERE cursor = ?').get(cursor);
+      if (!row) return false;
+      const source = JSON.parse(row.json as string) as InboundItem;
+      if (source.input.inputId !== item.inputId) return false;
+      text = redactLine(source.envelope.content.flatMap(b => b.type === 'text' ? [b.text] : []).join('\n'));
     } else {
       const sent = id.startsWith('li:sent_');
       // Read as bytes so SQLite TEXT containing U+0000 survives the JS binding.
@@ -917,7 +1025,7 @@ export class IoItemStore {
     item.body = text.slice(start, end);
     if (end < text.length) {
       item.bodyNext = end;
-      this.reading = { id, at, text };
+      this.reading = { id, at, cursor, text };
       clearTimeout(this.readingExpiry);
       this.readingExpiry = setTimeout(() => { this.reading = undefined; }, 30_000).unref();
     } else if (this.reading?.id === id) {
@@ -929,6 +1037,7 @@ export class IoItemStore {
 
   private query(
     query: ItemsListQuery,
+    owner: boolean,
   ): { ok: true; value: ItemsListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> } {
     const limit = query.limit ?? ITEMS_LIMIT_DEFAULT;
     if (!Number.isInteger(limit) || limit < 1 || limit > ITEMS_LIMIT_MAX) {
@@ -984,6 +1093,9 @@ export class IoItemStore {
     }
     const askId = query.askId;
     const wantReceipt = letterKind === undefined && (wantKind('tell') || wantKind('ask') || wantKind('notice'));
+    if (query.personalInbox && (askId !== undefined || (original !== undefined && (typeof original !== 'string' || !original.startsWith('in:'))))) {
+      return { ok: false, code: 'bad_request', message: 'personalInbox selects inbound items only' };
+    }
     if (askId !== undefined) {
       if (typeof askId !== 'string' || !/^ask_(?:[0-9a-f]{12}|[0-9a-f]{32})$/.test(askId) || original !== undefined) {
         return { ok: false, code: 'bad_request', message: 'askId takes one ask_ id, separately from originalId' };
@@ -991,21 +1103,25 @@ export class IoItemStore {
       if (wantReceipt) streams.push(this.createListenItemsStream(since, until, effectiveCursor, chunkSize, undefined, askId));
       if (wantKind('notice') || wantKind('ask')) streams.push(this.createOutcomesStream(since, until, effectiveCursor, chunkSize, query.sessionKey, undefined, askId));
     } else if (original !== undefined) {
-      if (typeof original !== 'string' || !/^li:[a-zA-Z0-9_.:-]{1,125}$/.test(original)) {
-        return { ok: false, code: 'bad_request', message: 'originalId must be the li: id of a message or answer from items.list' };
+      if (typeof original !== 'string' || !/^(?:li|in):[a-zA-Z0-9_.:-]{1,125}$/.test(original)) {
+        return { ok: false, code: 'bad_request', message: 'originalId must be a li: or in: id from items.list' };
       }
       // Use the same projection and scope checks as the list. Do not call listen.next or
       // readItem: looking at the source of a receipt must never claim a recipient's work.
-      if (wantReceipt) {
+      if (original.startsWith('in:')) {
+        streams.push(this.createExplainStream(since, until, effectiveCursor, chunkSize, owner, query.personalInbox, original.slice(3)));
+      } else if (wantReceipt) {
         if (original.startsWith('li:sent_')) {
           streams.push(this.createOutcomesStream(since, until, effectiveCursor, chunkSize, query.sessionKey, undefined, undefined, original));
         } else {
           streams.push(this.createListenItemsStream(since, until, effectiveCursor, chunkSize, original.slice(3)));
         }
       }
+    } else if (query.personalInbox) {
+      streams.push(this.createExplainStream(since, until, effectiveCursor, chunkSize, owner, true));
     } else {
       if (wantKind('channel_message') || wantKind('webhook')) {
-        streams.push(this.createExplainStream(since, until, effectiveCursor, chunkSize));
+        streams.push(this.createExplainStream(since, until, effectiveCursor, chunkSize, owner));
       }
       if (wantReceipt) {
         streams.push(this.createListenItemsStream(since, until, effectiveCursor, chunkSize));
@@ -1083,20 +1199,20 @@ export class IoItemStore {
 
   // ---- Per-source chunked streams -----------------------------------------
 
-  private createExplainStream(since: number, until: number, initialCursor: Cursor | undefined, chunkSize: number): SourceStream {
+  private createExplainStream(
+    since: number, until: number, initialCursor: Cursor | undefined, chunkSize: number,
+    owner: boolean, personal = false, inputId?: string,
+  ): SourceStream {
     if (!hasTable(this.d.routerDb, 'router_explain')) {
       return { name: 'explain', exhausted: true, buffer: [], nextChunk: () => {} };
     }
     let curAt = initialCursor ? Math.min(until, initialCursor.at) : until;
     let { curRawId, strictBefore } = prefixedStreamBoundary(initialCursor, 'in:');
     const stmt = this.d.routerDb.prepare(`
-      SELECT input_id, at, json
+      SELECT input_id, at, json ${owner ? ', routing, routing_cursor' : ''}
       FROM router_explain
-      WHERE at >= ? AND (
-        (? = 0 AND at <= ?)
-        OR (? = 1 AND at < ?)
-        OR (? = 2 AND (at < ? OR (at = ? AND input_id < ?)))
-      )
+      WHERE ${personal ? 'personal = 1 AND' : ''} ${inputId ? 'input_id = ? AND' : ''}
+        at >= ? AND at <= ? AND (at < ? OR (? = 0 OR (? = 2 AND input_id < ?)))
       ORDER BY at DESC, input_id DESC
       LIMIT ?
     `);
@@ -1108,22 +1224,16 @@ export class IoItemStore {
       nextChunk: () => {
         const mode = curRawId !== undefined ? 2 : strictBefore ? 1 : 0;
         const rows = stmt.all(
-          since,
-          mode,
-          curAt,
-          mode,
-          curAt,
-          mode,
-          curAt,
-          curAt,
-          curRawId ?? '',
-          chunkSize,
+          ...(inputId ? [inputId] : []),
+          since, curAt, curAt, mode, mode, curRawId ?? '', chunkSize,
         ) as unknown as RawExplainRow[];
         if (rows.length < chunkSize) stream.exhausted = true;
         for (const row of rows) {
           const parsed = safeJson<RouteExplanation & { at?: number } | undefined>(row.json, undefined);
           if (!parsed) continue;
-          stream.buffer.push(explanationToIoItem({ ...parsed, inputId: parsed.inputId || row.input_id, at: row.at }));
+          const item = explanationToIoItem({ ...parsed, inputId: row.input_id, at: row.at });
+          if (owner) this.enrichInbound(item, row);
+          stream.buffer.push(item);
         }
         const last = rows[rows.length - 1];
         if (last) {
