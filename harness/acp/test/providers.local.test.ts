@@ -73,6 +73,47 @@ async function open(provider: string) {
 }
 
 describe('provider wire dialects', () => {
+  it('uses Amp execution selection for fresh chats only, separately from permissions', async () => {
+    const amp = `
+      const lines = require('node:readline').createInterface({input: process.stdin});
+      const send = o => console.log(JSON.stringify({jsonrpc:'2.0',...o}));
+      const choices = value => [
+        { type:'select', id:'execution-environment', category:'mode', name:'Where', currentValue:value, options:[{value:'local',name:'Local'},{value:'orb',name:'Orb'}] },
+        { type:'select', id:'permissions', category:'mode', name:'Permissions', currentValue:'default', options:[{value:'default',name:'Default'},{value:'bypass',name:'Bypass'}] }
+      ];
+      let n = 0, writes = [];
+      lines.on('line', line => {
+        const {id,method,params} = JSON.parse(line);
+        if (id === undefined) return;
+        const reply = result => send({id,result});
+        if (method === 'initialize') return reply({protocolVersion:1, agentInfo:{name:'amp-acp',version:'1'},agentCapabilities:{loadSession:true}});
+        if (method === 'session/new') return reply({ sessionId:'new'+(++n), configOptions:choices('local') });
+        if (method === 'session/load') return reply({ configOptions:choices('local') });
+        if (method === 'session/set_config_option') {
+          writes.push([params.sessionId,params.configId,params.value]);
+          return reply({configOptions:choices(params.value)});
+        }
+        if (method === 'session/prompt') {
+          send({ method:'session/update',params:{sessionId:params.sessionId,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:JSON.stringify(writes)}}}});
+          return reply({stopReason:'end_turn'});
+        }
+        reply({});
+      });
+    `;
+    const h = new AcpHarness({ command: process.execPath, args: ['-e', amp], executionEnvironment: 'orb' });
+    launched.push(h);
+    expect(await h.inspect(openArgs().cwd)).toMatchObject({ flavor: 'amp', state: 'ready',
+      choices: [{kind:'execution', current:'local'}, {kind:'mode', current:'default'}] });
+    for (const key of ['fresh', 'resumed']) {
+      const s = await h.open(openArgs({ sessionKey: key, resume: key === 'fresh' ? undefined : 'saved' }));
+      const ev = events(s);
+      await s.startTurn(key, [input(key, 'hello')], run);
+      await ev.until(completed());
+      const writes = JSON.parse(ev.of('text.snapshot').at(-1)!.text);
+      expect(writes).toEqual([[expect.stringMatching(/^new/), 'execution-environment', 'orb']]);
+    }
+  });
+
   it('preserves child progress, isolates replay, and leaves the background shell running after end_turn', async () => {
     const { h, ev } = await open('opencode');
     await ev.until(completed());
@@ -133,7 +174,7 @@ describe('provider wire dialects', () => {
   it('maps setup-only auth methods to native commands, respecting explicit terminal and key methods', () => {
     for (const [provider, id, args] of [
       ['goose','goose-provider',['configure']], ['kilo','kilo-login',['auth','login']],
-      ['cursor','cursor_login',['login']], ['kiro','kiro-login',['login']],
+      ['cursor','cursor_login',['login']], ['kiro','kiro-login',['login']], ['auggie','auggie-login',['login','--headless']],
     ] as const) {
       const raw = { id, description:'ignored' };
       expect(methodsFrom([raw],provider)[0]?.type).toBe('terminal');

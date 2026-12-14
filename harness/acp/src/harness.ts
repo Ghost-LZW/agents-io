@@ -80,6 +80,8 @@ export interface AcpHarnessOptions {
   authMethod?: string;
   /** Managed tools can receive session instructions in the first regular prompt when unsupported by the server. */
   instructionFallback?: 'prompt';
+  /** Apply to new sessions only. A resumed thread owns its original executor. */
+  executionEnvironment?: string;
   /** Only attached to an isolated management process. Never log the account interaction. */
   login?: AcpAuthHooks;
   /** The host's blob store, read-only: images and files of inputs. */
@@ -462,13 +464,15 @@ export class AcpHarness implements HarnessAdapter {
       };
     }
     let methods = methodsFrom(p.init.authMethods, this.flavor.name);
+    const auggie = this.flavor.name === 'auggie' && !methods.length;
+    if (auggie && methodId === 'auggie-login') methods = [{ type: 'terminal', id: methodId, name: 'auggie login' }];
     if (methodId) {
       const method = methods.find(m => m.id === methodId);
       if (!method || !this.o.login) throw new Error('The selected sign-in method is not available.');
       if (method.type === 'terminal') {
         const raw = p.init.authMethods?.find(m => m.id === methodId);
         await this.stop(p);
-        await this.o.login.terminal(...signInCommand(this.flavor.name, raw, this.o.args ?? []));
+        await this.o.login.terminal(...signInCommand(this.flavor.name, raw ?? { id: methodId }, this.o.args ?? []));
         p = await this.connect();
         methods = methodsFrom(p.init.authMethods, this.flavor.name);
       } else if (method.type === 'agent') {
@@ -483,7 +487,7 @@ export class AcpHarness implements HarnessAdapter {
     const info: AcpInspection = { flavor: this.flavor.name, version: (await this.probe()).version, methods, features,
       state: 'ready', choices: [], commands: [] };
     try {
-      const session = await this.requestNew(p, { cwd, mcpServers: [] });
+      const session = await this.requestNew(p, { cwd, mcpServers: [] }, true);
       info.choices = acpChoices(session);
       for (const event of p.early.get(session.sessionId) ?? []) {
         const u = event.update;
@@ -503,6 +507,7 @@ export class AcpHarness implements HarnessAdapter {
       const config = this.flavor.name === 'goose' && /failed to resolve provider and model|configuration value not found: GOOSE_(?:PROVIDER|MODEL)/i.test(str(obj(e)?.data) ?? err.message);
       info.state = config || err.code === 'authentication_required' || /(?:sign.?in|login|authorize|unauthenticated|no.+api.?key)/i.test(err.message) ? 'login' : 'failed';
       info.failure = config ? 'provider_configuration_required' : err.code;
+      if (auggie && info.state === 'login' && !info.methods.length) info.methods.push({ type: 'terminal', id: 'auggie-login', name: 'auggie login' });
     }
     return info;
   }
@@ -647,8 +652,26 @@ export class AcpHarness implements HarnessAdapter {
     return s;
   }
 
-  private async requestNew(p: Proc, common: Record<string, unknown>): Promise<NewSessionResponse> {
-    return (await within(p.conn.agent.request('session/new', common as never), this.requestTimeoutMs, 'session/new')) as NewSessionResponse;
+  private async requestNew(p: Proc, common: Record<string, unknown>, probe = false): Promise<NewSessionResponse> {
+    const session = (await within(p.conn.agent.request('session/new', common as never), this.requestTimeoutMs, 'session/new')) as NewSessionResponse;
+    const value = this.o.executionEnvironment;
+    if (!value || probe) return session;
+    const setting = acpChoices(session).find(c => c.kind === 'execution');
+    if (setting?.current === value) return session;
+    try {
+      if (!setting?.options.some(o => o.value === value)) throw new Error('The configured execution environment is unavailable.');
+      const updated = await within(p.conn.agent.request<Pick<NewSessionResponse, 'configOptions'>>('session/set_config_option', {
+        sessionId: session.sessionId, configId: setting.id, value,
+      }), this.requestTimeoutMs, 'session/set_config_option');
+      const reported = acpChoices(updated).find(c => c.kind === 'execution')?.current;
+      if (reported && reported !== value) throw new Error('The agent selected a different execution environment.');
+      return updated?.configOptions ? { ...session, configOptions: updated.configOptions } : session;
+    } catch (error) {
+      if (p.init.agentCapabilities?.sessionCapabilities?.close)
+        await within(p.conn.agent.request('session/close', { sessionId: session.sessionId }), 3000, 'session/close').catch(() => {});
+      p.early.delete(session.sessionId);
+      throw error;
+    }
   }
 
   /** `session/load` of `s`'s id; `s` is registered before the request (the replay arrives before the answer and is collected only on first import), and not after a failure. */

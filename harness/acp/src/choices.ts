@@ -1,7 +1,7 @@
 import { obj, str, type Fields } from './dialects.js';
 
 export interface AcpChoice {
-  kind: 'mode' | 'model' | 'effort';
+  kind: 'mode' | 'model' | 'effort' | 'execution';
   id: string;
   current?: string;
   options: { value: string; label: string }[];
@@ -22,7 +22,9 @@ export function acpChoices(value: unknown): AcpChoice[] {
     const id = str(option.id);
     if (option.type !== 'select' || !id) continue;
     const key = String(option.category ?? id).replace(/[-_]/g, '').toLowerCase();
-    const kind = key === 'model' || key === 'mode' ? key :
+    // Amp groups its local/Orb selector with permissions under category=mode.
+    // It is never an approval profile and must not receive session mode writes.
+    const kind = id === 'execution-environment' ? 'execution' : key === 'model' || key === 'mode' ? key :
       ['effort', 'reasoning', 'reasoningeffort', 'thoughtlevel', 'thinkinglevel', 'thinking'].includes(key) ? 'effort' : undefined;
     if (!kind) continue;
     const values = rows(option.options).flatMap(x => Array.isArray(x.options) ? rows(x.options) : [x]);

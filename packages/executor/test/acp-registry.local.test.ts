@@ -20,7 +20,7 @@ const source = [
   "if(method==='authenticate'){call=id;return send({method:'elicitation/create',id:999,params:{mode:'url',message:'Visit',url:'https://example.invalid/sign-in',elicitationId:'example'}})}",
   "if(id===999){if(result.action==='accept')fs.writeFileSync(flag,'OK');return send({id:call,result:{}})}",
   "if(method==='session/new'&&!fs.existsSync(flag))return send({id,error:{code:-32000,message:'Authentication required'}});",
-  "if(method==='session/new')return send({id,result:{sessionId:'s',models:{currentModelId:'m',availableModels:[{modelId:'m',name:'Model'}]}}});",
+  "if(method==='session/new')return send({id,result:{sessionId:'s',configOptions:[{type:'select',name:'Where',id:'execution-environment',category:'mode',currentValue:'local',options:[{value:'local',name:'Local'},{value:'orb',name:'Orb'}]}],models:{currentModelId:'m',availableModels:[{modelId:'m',name:'Model'}]}}});",
   "if(method==='session/load'){ for(const [type,text] of [['user','previous question'],['agent','previous answer']])send({method:'session/update',params:{sessionId:params.sessionId,update:{sessionUpdate:type+'_message_chunk',content:{type:'text',text}}}});return send({id,result:{}}); }",
   "if(method==='session/list')return send({id,result:{sessions:[{sessionId:'saved',cwd:params.cwd,title:'Earlier work'}]}});",
   "if(method==='session/prompt'){fs.appendFileSync(flag,version);send({method:'session/update',params:{sessionId:params.sessionId,update:{sessionUpdate:'tool_call',toolCallId:'same',name:'bash',title:'bash',rawInput:{command:'echo test'},status:'completed',content:[{type:'content',content:{type:'text',text:version+'中'.repeat(4300)}}]}}});return send({id,result:{stopReason:'end_turn'}})}",
@@ -46,7 +46,7 @@ describe('ACP registry on an executor', () => {
       expect(frame.ok, JSON.stringify(frame.error)).toBe(true);
       return frame.value;
     };
-    async function complete(action: string, params: Record<string, unknown> = {}) {
+    async function complete(action: string, params: Record<string, unknown> = {}, reject = false) {
       let r = await ask(action, params);
       for (let i = 0; i < 200 && r.pending; i++) {
         await delay(15);
@@ -60,7 +60,8 @@ describe('ACP registry on an executor', () => {
       }
       expect(r.pending).toBe(false);
       expect(r.interaction).toBeUndefined();
-      expect(r.error).toBeUndefined();
+      if (reject) expect(r.error).toBeTruthy();
+      else expect(r.error).toBeUndefined();
       return r;
     }
     const openThread = async (b: string) => {
@@ -87,7 +88,14 @@ describe('ACP registry on an executor', () => {
       const local = (v: string) => complete('local', { command: process.execPath, args: [script, flag, v], env: { TEST_KEY: 'synthetic-private-value' } });
       expect((await local('a')).info.state).toBe('login');
       const login = await complete('login', { methodId: 'web' });
-      expect(login.info).toMatchObject({ state: 'ready', flavor: 'opencode', choices: [{ kind: 'model', current: 'm' }] });
+      expect(login.info).toMatchObject({ state: 'ready', flavor: 'opencode', choices: [{ kind: 'execution', current: 'local' }, { kind: 'model', current: 'm' }] });
+      const saved = () => JSON.parse(readFileSync(join(s.stateDir, 'acp/installed/my-code.json'), 'utf8'));
+      await complete('execution', { value: 'orb' });
+      expect(saved().executionEnvironment).toBe('orb');
+      await complete('execution', { value: 'unavailable' }, true);
+      expect(saved().executionEnvironment).toBe('orb');
+      await complete('execution', { value: null });
+      expect(saved().executionEnvironment).toBeUndefined();
       expect((await complete('sessions')).sessions).toMatchObject([{ id: 'saved' }]);
       const past = bid('p');
       const imported = await host.cmd({ cid: execCid.open(past, 1, 1), n: 1, op: 'open', bid: past, gen: 1, he: 1,

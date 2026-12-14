@@ -19,6 +19,7 @@ interface Saved {
   env: Record<string, string>;
   flavor?: string;
   authMethod?: string;
+  executionEnvironment?: string;
   at: number;
   info?: AcpInspection;
   probe?: ProbeResult;
@@ -100,7 +101,7 @@ export class AcpRegistry {
     const info = e?.info ?? this.configured.get(name);
     if (!info) return;
     return { managed: !!e, displayName: e?.displayName ?? name, state: info.state,
-      choices: info.choices.map(({ kind, current, options }) => ({ kind, current, options })) };
+      choices: info.choices.flatMap(({ kind, current, options }) => kind === 'execution' ? [] : [{ kind, current, options }]) };
   }
   snapshot(name: string) { return this.entries.get(name)?.probe; }
   private async instance(e: Saved) {
@@ -110,6 +111,7 @@ export class AcpRegistry {
     return this.make(e.name, { use: 'acp', command, args, instructionFallback: 'prompt', env: { ...env, ...e.env },
       ...(flavor !== 'generic' ? { flavor } : {}), displayName: e.displayName,
       profiles: Object.fromEntries(modes.map(m => [m.value, { mode: m.value }])),
+      ...(e.executionEnvironment ? { executionEnvironment: e.executionEnvironment } : {}),
       ...(e.authMethod ? { authMethod: e.authMethod } : {}) });
   }
 
@@ -118,7 +120,7 @@ export class AcpRegistry {
       const e = this.entries.get(inst.name);
       const launch = inst.launch as AcpHarnessLaunch;
       return { name: inst.name, displayName: e?.displayName ?? launch?.displayName ?? inst.name, source: e ? e.id ? 'registry' : 'local' : 'config',
-        id: e?.id, version: e?.version, flavor: launch?.flavor, at: e?.at, env: Object.keys(e?.env ?? {}), info: e?.info ?? this.configured.get(inst.name) };
+        id: e?.id, version: e?.version, executionEnvironment: launch?.executionEnvironment, flavor: launch?.flavor, at: e?.at, env: Object.keys(e?.env ?? {}), info: e?.info ?? this.configured.get(inst.name) };
     });
   }
 
@@ -217,7 +219,7 @@ export class AcpRegistry {
         if (action === 'update' && old?.version === a.version && old.info?.state === 'ready')
           return { installed: this.list(), unchanged: true, info: old.info };
         const tool = await installTool(join(this.root, 'tools'), a, this.env, this.request);
-        entry = { name, displayName: string(p.displayName) ?? old?.displayName ?? a.name, id, version: a.version, tool, env: old?.env ?? {}, at: Date.now() };
+        entry = { name, displayName: string(p.displayName) ?? old?.displayName ?? a.name, id, version: a.version, tool, executionEnvironment: old?.id === id ? old?.executionEnvironment : undefined, env: old?.env ?? {}, at: Date.now() };
       } else {
         const command = string(p.command);
         if (!command || !Array.isArray(p.args ?? []) || !(p.args as unknown[] | undefined ?? []).every(a => typeof a === 'string' && !a.includes('\0')))
@@ -225,7 +227,13 @@ export class AcpRegistry {
         entry = { name, displayName: string(p.displayName) ?? name, tool: { command, args: (p.args ?? []) as string[], env: {} },
           flavor: string(p.flavor), env: old?.env ?? {}, at: Date.now() };
       }
-    } else if (!['login', 'probe', 'sessions', 'environment'].includes(action)) throw new SetupError('Unknown harness management action.');
+    } else if (!['login', 'probe', 'sessions', 'environment', 'execution'].includes(action)) throw new SetupError('Unknown harness management action.');
+    if (action === 'execution') {
+      if (!entry) throw new SetupError('This instance is configured outside the ACP registry.');
+      const value = string(p.value);
+      if (p.value !== null && !value) throw new SetupError('Choose an execution environment or clear the setting.');
+      entry.executionEnvironment = value;
+    }
     if (entry) {
       entry.env = environment(p.env, entry.env);
       inst = await this.instance(entry);
@@ -244,6 +252,9 @@ export class AcpRegistry {
       const info = await adapter.inspect(cwd.value, method);
       if (op.login?.cancelled) throw new SetupError('Sign-in cancelled.');
       if (entry) {
+        if (entry.executionEnvironment && (action === 'execution' || action === 'update') &&
+          !info.choices.some(c => c.kind === 'execution' && c.options.some(o => o.value === entry!.executionEnvironment)))
+          throw new SetupError('The agent does not offer this execution environment.');
         if (old?.info?.state === 'ready' && info.state !== 'ready' && ['update', 'install', 'local'].includes(action))
           throw new SetupError('The new package could not open a session. The previous version is still active.');
         entry.at = Date.now();

@@ -450,6 +450,9 @@ harness 也可以是另一个进程里、任何语言写的程序：守护进程
 - `probe` 会启动独立进程并创建空会话，读取模型、模式、推理强度和登录方式，不发送提示。
   `login` 接受 `methodId`。`environment` 接受 `env`，字符串表示设置，空值 null 表示移除。
   执行机把配置保存在执行器状态目录下的 `acp/installed`，权限 0600。列表只返回变量名。
+- `execution {name, value}` 给该实例的新会话设置执行环境，例如 Amp 的 `local` 或 `orb`。可选值来自
+  `installed[].info.choices` 里 `kind: "execution"` 的一项，传 `null` 恢复工具默认值。
+  探测、登录和载入已有会话保持原环境。权限模式独立设置。
 - 操作返回 `pending` 时用 `status {operation}` 读取进度。发起端用 `reply` 回应浏览器登录或终端提示，用 `cancel` 中止登录。
   同一个执行器连接的其他 host 不能接手登录。登录交互只留在发起 host 的操作内存里。
   浏览器登录的 `message` 可能含设备码。打开链接后返回 `opened: true`，提示保留到本次操作结束。

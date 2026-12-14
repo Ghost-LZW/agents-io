@@ -40,6 +40,7 @@ const profiles: Record<string, Profile> = {
   pi: { label: 'Pi', agent: /^pi(?:-coding-agent)?$/, spawn: ['subagent', 'task'] },
   'qoder-cn': { label: 'Qoder', agent: /^qoder(?:-cn|-cli)?$/, spawn: ['task'] },
   dsh: { label: 'DSH', agent: /^dsh$/, spawn: ['task'] },
+  amp: { label: 'Amp', agent: /^amp(?:-cli)?$/, spawn: ['task', 'finder', 'oracle'] },
   auggie: { label: 'Auggie', agent: /^(?:auggie|augment-agent)$/, spawn: ['launch-process-agent', 'sub-agent'] },
   codebuddy: { label: 'CodeBuddy', agent: /^code-?buddy(?:-cli|-code)?$/, spawn: ['task', 'agent'] },
 };

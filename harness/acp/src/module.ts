@@ -30,6 +30,7 @@ const Instance = Type.Object({
   /** Authenticate with this method (one of the agent's `authMethods`) after `initialize`. */
   authMethod: Type.Optional(Type.String({ minLength: 1 })),
   instructionFallback: Type.Optional(Type.Literal('prompt')),
+  executionEnvironment: Type.Optional(Type.String({ minLength: 1 })),
 });
 
 /** What an acp instance's entry resolves to (`HarnessInstance.launch`). */
@@ -46,6 +47,7 @@ export interface AcpHarnessLaunch {
   elicitation?: boolean;
   authMethod?: string;
   instructionFallback?: 'prompt';
+  executionEnvironment?: string;
 }
 
 const pathish = (p: string) => p.startsWith('~') || p.startsWith('.') || p.includes('/');
@@ -79,6 +81,7 @@ export const acpHarnessModule: HarnessModule<AcpHarnessLaunch> = {
       ...(x.elicitation !== undefined ? { elicitation: x.elicitation } : {}),
       ...(x.authMethod ? { authMethod: x.authMethod } : {}),
       ...(x.instructionFallback ? { instructionFallback: x.instructionFallback } : {}),
+      ...(x.executionEnvironment ? { executionEnvironment: x.executionEnvironment } : {}),
     };
     return { launch };
   },
@@ -100,6 +103,7 @@ export const acpHarnessModule: HarnessModule<AcpHarnessLaunch> = {
       ...(x.elicitation !== undefined ? { elicitation: x.elicitation } : {}),
       ...(x.authMethod ? { authMethod: x.authMethod } : {}),
       ...(x.instructionFallback ? { instructionFallback: x.instructionFallback } : {}),
+      ...(x.executionEnvironment ? { executionEnvironment: x.executionEnvironment } : {}),
       ...(init.blobs ? { blobs: init.blobs } : {}),
       log: init.log,
     });

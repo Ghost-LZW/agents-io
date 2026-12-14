@@ -37,6 +37,7 @@ export function webLink(value: unknown): string | undefined {
 // Use the known subcommand of that launcher. Never execute description text.
 function setup(provider: string | undefined, m: Record<string, unknown>) {
   if (m.type) return;
+  if (provider === 'auggie' && m.id === 'auggie-login') return ['login', '--headless'];
   if (provider === 'goose' && m.id === 'goose-provider') return ['configure'];
   if (provider === 'kilo' && m.id === 'kilo-login') return ['auth', 'login'];
   if (provider === 'cursor' && m.id === 'cursor_login') return ['login'];
