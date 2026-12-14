@@ -409,11 +409,13 @@ describe('idle deadline', () => {
       await wait(MS);
       return interrupt();
     };
-    await wait(MS * 4);
-    expect(methods(q)).toEqual(['interrupt']); // read again after the interrupt: no setModel
+    // The fake CLI deliberately delays the interrupt. Wait for it to be recorded
+    // before injecting its result, even if the process missed a timer tick.
+    await expect.poll(() => methods(q), { interval: 5, timeout: 2000 }).toEqual(['interrupt']); // read again after the interrupt: no setModel
     expect(q.written).toHaveLength(1); // no "go on": the Bash call is not run again
     q.push(sdk.result({ uuids: [uuidOf(q, 0)], subtype: 'error_during_execution', terminal_reason: 'aborted_streaming' }));
     const evs = await collectUntil(it, isTurnCompleted);
+    expect(methods(q)).toEqual(['interrupt']);
     expect(finals(evs)).toEqual(['let me look\n\nstopped after 0 s; ran: Bash']);
     expect(bodies(evs, 'turn.completed')).toEqual([
       expect.objectContaining({ turnId: 't1', status: 'failed', error: expect.objectContaining({ code: 'idle_timeout', retryable: false }) }),
@@ -433,11 +435,13 @@ describe('idle deadline', () => {
       await wait(MS);
       return interrupt();
     };
-    await wait(MS * 4);
-    expect(methods(q)).toEqual(['interrupt']);
+    // The fake CLI deliberately delays the interrupt. Wait for it to be recorded
+    // before injecting its result, even if the process missed a timer tick.
+    await expect.poll(() => methods(q), { interval: 5, timeout: 2000 }).toEqual(['interrupt']);
     expect(q.written).toHaveLength(1);
     q.push(sdk.result({ uuids: [uuidOf(q, 0)], subtype: 'error_during_execution', terminal_reason: 'aborted_tools' }));
     const evs = await collectUntil(it, isTurnCompleted);
+    expect(methods(q)).toEqual(['interrupt']);
     expect(finals(evs).at(-1)).toBe('one moment\n\nstopped after 0 s; ran: Bash');
     expect(bodies(evs, 'turn.completed')).toEqual([
       expect.objectContaining({ status: 'failed', error: expect.objectContaining({ code: 'idle_timeout' }) }),
