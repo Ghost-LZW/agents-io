@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -253,14 +254,40 @@ func TestSendRepeatedIsSentOnce(t *testing.T) {
 	}
 }
 
+// takeFlight evaluates ctx.Done() in its wait select only after finding the first
+// request in flight. Signal that point without cancelling the repeat.
+type flightWaitContext struct {
+	context.Context
+	waiting chan struct{}
+	once    sync.Once
+}
+
+func (c *flightWaitContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	return c.Context.Done()
+}
+
 // TestSendRepeatedWhileTheFirstIsUnderWay: a repeat that arrives before the router answered the first call waits for
 // it and says the same; the router is asked once.
 func TestSendRepeatedWhileTheFirstIsUnderWay(t *testing.T) {
-	// The router answers after 150 ms; the call's own budget is far above that, so a slow runner (-race on a shared CI
-	// machine) never turns the first call into an unknown outcome. Only the overlap matters here.
-	r, fr, _, _ := sendRig(t, withTimings(func(tm *timings) { tm.send, tm.deliver = 3*time.Second, 3*time.Second }))
+	// The fake cannot read WebSocket pings while onDeliver is blocked.
+	r, fr, _, _ := sendRig(t, withTimings(func(tm *timings) {
+		tm.send, tm.pingTimeout = 15*time.Second, 15*time.Second
+	}))
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	repeat := &flightWaitContext{Context: ctx, waiting: make(chan struct{})}
 	fr.set(func(f *fakeRouter) {
-		f.onDeliver = func(int, map[string]any) *fakeAnswer { return &fakeAnswer{delay: 150 * time.Millisecond} }
+		f.onDeliver = func(n int, _ map[string]any) *fakeAnswer {
+			if n == 1 {
+				select {
+				case <-repeat.waiting:
+				case <-ctx.Done():
+					return &fakeAnswer{errCode: "repeat_did_not_wait"}
+				}
+			}
+			return nil
+		}
 	})
 	args := map[string]any{"to": demoDest("oc_demo"), "text": "only once"}
 	type answer struct {
@@ -276,10 +303,20 @@ func TestSendRepeatedWhileTheFirstIsUnderWay(t *testing.T) {
 	if rec := r.sendRec("req-1"); rec.Outcome != sendSending {
 		t.Fatalf("the first call is no longer under way: %+v", rec)
 	}
-	again, err := r.send("req-1", args)
+	// Call the same actions.do handler directly so the repeat carries our context.
+	raw, err := json.Marshal(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := r.x.doSend(repeat, wire.ConnectorDoParams{
+		Contribution: connectorID, Name: toolSendName, Args: raw, RequestID: "req-1",
+	})
 	one := <-first
 	if err != nil || one.err != nil || one.res.MessageRef != "pm_1" || !sameResult(again, one.res) {
 		t.Errorf("first %+v %v, repeat %+v %v", one.res, one.err, again, err)
+	}
+	if rec := r.sendRec("req-1"); rec.Outcome != sendDelivered || rec.MessageID != one.res.MessageRef {
+		t.Errorf("settled record = %+v", rec)
 	}
 	if d, _, sends := fr.snapshot(); len(d) != 1 || sends != 1 {
 		t.Errorf("%d delivers, %d sends", len(d), sends)
