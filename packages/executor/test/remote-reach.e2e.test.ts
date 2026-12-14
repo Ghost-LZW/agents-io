@@ -44,9 +44,10 @@ function startProc(
     stdio: ['ignore', 'pipe', 'pipe'],
     env: { ...privateHomesEnv(), AIO_CONFIG: '', AIO_SOCKET: '', ...o.env },
   });
-  child.stdout!.on('data', (d) => (out += String(d)));
-  child.stderr!.on('data', (d) => (err += String(d)));
-  const exited = new Promise<void>((r) => child.once('exit', () => r()));
+  // Pipe chunks can split a UTF-8 sequence, even though the wire decoded the message correctly.
+  child.stdout!.setEncoding('utf8').on('data', (d) => (out += d));
+  child.stderr!.setEncoding('utf8').on('data', (d) => (err += d));
+  const exited = new Promise<void>((r) => child.once('close', () => r()));
   const p = { child, out: () => out, err: () => err, exited };
   procs.push(p);
   return p;
