@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { expandClaimedItem, readItemPages, type IoItemRecord, type ItemsListAnswer } from '../src/items.js';
+import { expandClaimedItem, readCliItems, readItemPages, type IoItemRecord, type ItemsListAnswer } from '../src/items.js';
 
 const id = 'li:li_test';
 const page = (body: string, bodyNext?: number, atId = id, kind = 'tell'): ItemsListAnswer => ({
@@ -36,4 +36,19 @@ it('keeps scope and filters fixed across pages and returns one complete record',
   });
   expect(result.items).toStrictEqual([{ id, kind: 'tell', body: '🚀一\n终' }]);
   expect(q).not.toHaveProperty('bodyOffset');
+});
+
+it('keeps batch scope and envelope metadata without carrying a cursor or a partial result', async () => {
+  const ids = ['li:li_0123456789ab', 'li:li_abcdef012345'];
+  const places = [{ channel: 'test', account: 'a' }];
+  const accounts = [{ channel: 'test', account: 'a', at: 1 }];
+  const result = await readCliItems({ sessionKey: 's:reader' }, ids, async q => {
+    expect(q.sessionKey).toBe('s:reader');
+    return { ...page('same', undefined, q.originalId), nextCursor: 'unused', ...(q.originalId === ids[0] ? { places } : { accounts }) };
+  });
+  expect(result).toEqual({ items: ids.map(id => ({ id, kind: 'tell', body: 'same' })), hasMore: false, places, accounts });
+  await expect(readCliItems({}, ids, async q => {
+    if (q.bodyOffset) return { items: [], hasMore: false };
+    return page('part', q.originalId === ids[1] ? 4 : undefined, q.originalId);
+  })).rejects.toThrow('Incomplete original message');
 });

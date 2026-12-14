@@ -21,9 +21,27 @@ export const IO_ITEM_KINDS = [
 export const ITEMS_LIMIT_DEFAULT = 50;
 export const ITEMS_LIMIT_MAX = 500;
 
+const LISTEN_ID = /^li_(?:[0-9a-f]{12}|[0-9a-f]{32})$/;
+
 /** CLI only. Listen summaries expose UUID prefixes or deterministic ask/reply hashes. */
 export function cliOriginalId(id: string): string {
-  return /^li_(?:[0-9a-f]{12}|[0-9a-f]{32})$/.test(id) ? `li:${id}` : id;
+  return LISTEN_ID.test(id) ? `li:${id}` : id;
+}
+
+/** parseArgs normally loses repeated flags and the position of extra IDs. */
+export function cliOriginalIds(tokens: readonly { kind: string; index: number; name?: string; value?: string | boolean }[]): string[] | undefined {
+  const modes = tokens.filter(t => t.name === 'original' || t.name === 'request');
+  const extra = tokens.filter(t => t.kind === 'positional').slice(1); // skip the command
+  if (modes.length > 1) return undefined;
+  const mode = modes[0];
+  if (mode?.name !== 'original') return extra.length ? undefined : [];
+  if (typeof mode.value !== 'string') return undefined;
+  if (!extra.length) return [cliOriginalId(mode.value)];
+  if (extra[0]!.index < mode.index) return undefined;
+  if (tokens.some(t => t.name === 'cursor' || t.name === 'limit' || t.name === 'personal-inbox')) return undefined;
+  const ids = [mode.value, ...extra.map(t => String(t.value))].map(cliOriginalId);
+  if (ids.some(id => !id.startsWith('li:') || !LISTEN_ID.test(id.slice(3)))) return undefined;
+  return ids;
 }
 
 type FetchItems = (query: ItemsListQuery) => Promise<ItemsListAnswer>;
@@ -52,6 +70,22 @@ export async function readItemPages(query: ItemsListQuery, fetch: FetchItems): P
   const whole = { ...record, body: parts.join('') };
   delete whole.bodyNext;
   return { ...first, items: [whole] };
+}
+
+/** Buffer the whole batch. An absent or out-of-scope row invalidates the entire result. */
+export async function readCliItems(query: ItemsListQuery, ids: string[], fetch: FetchItems): Promise<ItemsListAnswer | undefined> {
+  if (!ids.length) return readItemPages(query, fetch);
+  if (ids.length === 1) return readItemPages({ ...query, originalId: ids[0] }, fetch);
+  const result: ItemsListAnswer = { items: [], hasMore: false };
+  for (const originalId of new Set(ids)) {
+    const page = await readItemPages({ ...query, originalId }, fetch);
+    const item = page.items[0];
+    if (!item || (item.hasBody && typeof item.body !== 'string')) return undefined;
+    result.items.push(item);
+    if (page.places) (result.places ??= []).push(...page.places);
+    if (page.accounts) (result.accounts ??= []).push(...page.accounts);
+  }
+  return result;
 }
 
 /** --item is an explicit request. A failed read after a claim must still show the durable reference. */

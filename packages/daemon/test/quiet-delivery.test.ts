@@ -22,13 +22,21 @@ async function session(w: World, key: string) {
 
 /** The actual session shim and host CLI, both speaking to this test's temporary gateway. */
 async function shim<T>(w: World, key: string, args: string[]): Promise<T> {
+  const { code, out } = await reach(w, key, [...args, '--json']);
+  expect(code, out).toBe(0);
+  return JSON.parse(out) as T;
+}
+
+async function reach(w: World, key: string, args: string[]) {
   let out = '';
+  let err = '';
+  const stderr = vi.spyOn(process.stderr, 'write').mockImplementation((s) => ((err += String(s)), true));
   const stdout = vi.spyOn(process.stdout, 'write').mockImplementation((s) => ((out += String(s)), true));
   try {
-    const code = await runReachCli([...args, '--json'], { AIO_SOCKET: w.config.socketPath, AIO_SESSION_PASS: pass(w, key) });
-    expect(code, out).toBe(0);
-    return JSON.parse(out) as T;
+    const code = await runReachCli(args, { AIO_SOCKET: w.config.socketPath, AIO_SESSION_PASS: pass(w, key) });
+    return { code, out, err };
   } finally {
+    stderr.mockRestore();
     stdout.mockRestore();
   }
 }
@@ -39,6 +47,49 @@ async function host(w: World, args: string[]) {
 }
 
 describe('durable agent notices #RF-16 #RF-24', () => {
+  it('reads ordered originals in both CLIs without claiming or returning partial batches #RF-23', async () => {
+    const w = await daemon({ script: ok });
+    const owner = await w.client();
+    const to = 's:reader', other = 's:other', from = 's:writer';
+    for (const sessionKey of [to, other, from]) await owner.createSession({ sessionKey });
+    const sender = await session(w, from);
+    const body = '文'.repeat(48 * 1024 - 1) + '🚲尾声';
+    const first = (await sender.tell({ target: to, line: 'short', body: 'first body' })).itemId!;
+    const second = (await sender.tell({ target: to, line: 'long', body })).itemId!;
+    const hidden = (await sender.tell({ target: other, line: 'private', body: 'hidden body' })).itemId!;
+    const args = ['items', '--original', first, second];
+    expect(await host(w, ['items', '--help'])).toContain('aio items --original li_0123456789ab li_abcdef012345 --json');
+    for (const extra of [['li_ABCDEF012345'], ['--original', first], ['--request', 'ask_0123456789ab']]) {
+      await expect(cli([...args, ...extra, '--socket', w.config.socketPath])).rejects.toThrow(/aio items/);
+    }
+    for (const answer of [
+      await shim<ItemsListAnswer>(w, to, args),
+      JSON.parse(await host(w, [...args, '--json'])) as ItemsListAnswer,
+    ]) {
+      expect(answer.items.map(i => i.id)).toEqual(['li:' + first, 'li:' + second]);
+      expect(answer.items.map(i => i.body)).toEqual(['first body', body]);
+      expect(answer.items[1]).not.toHaveProperty('bodyNext');
+      expect(answer.hasMore).toBe(false);
+      expect(answer).not.toHaveProperty('nextCursor');
+    }
+    const mixed = [...args, 'li:' + first];
+    for (const text of [await host(w, mixed), (await reach(w, to, mixed)).out]) {
+      const rows = text.trimEnd().split('\n').filter(line => line.includes('\tli:'));
+      expect(rows).toHaveLength(2);
+      expect(rows[0]).toContain('first body\tli:' + first);
+      expect(rows[1]).toContain(body + '\tli:' + second);
+    }
+    const missing = 'li_000000000000';
+    const denied = await reach(w, to, ['items', '--original', first, hidden, '--json']);
+    expect(denied.code).toBe(65);
+    expect(denied.out + denied.err).not.toMatch(/first body|hidden body|li_/);
+    expect(await reach(w, other, ['items', '--original', hidden, missing, '--json'])).toEqual(denied);
+    const absent = await cli(['items', '--original', first, missing, '--socket', w.config.socketPath]);
+    expect(absent).toMatchObject({ code: 65, out: '' });
+    expect((await owner.listenSummary({ target: to })).count).toBe(2);
+    expect((await owner.listenSummary({ target: other })).count).toBe(1);
+  });
+
   it('loads a long original after restart and handover, scoped on every page and claimed only on demand #RF-23', async () => {
     const w = await daemon({ script: ok });
     const admin = await w.client();

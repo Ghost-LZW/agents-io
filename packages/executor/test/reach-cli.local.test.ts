@@ -354,6 +354,39 @@ describe('executor reach-cli process proof, default socket, formatting, and exit
     expect(JSON.parse(askErr.out)).toMatchObject({ ok: false, error: { code: 'not_answerable' } });
   });
 
+  it('validates all original IDs before reading and buffers through the last page', async () => {
+    const sock = join(makeTmpDir(), 'reach.sock');
+    const env = { AIO_SOCKET: sock, AIO_SESSION_PASS: 'aios_h_abcdefgh23456723_' + 'a'.repeat(43) };
+    const first = 'li_' + 'f'.repeat(32), second = 'li_0123456789ab';
+    let interrupt = false;
+    const { calls } = await startReachStub(sock, (type, q) => {
+      if (type === 'session.hello') return { ok: true, value: { session: 's:me', scope: 'session' } };
+      if (interrupt && q.bodyOffset) return { ok: false, code: 'rate_limited', message: 'retry later' };
+      const part = q.originalId === 'li:' + first ? { body: '同🚲' }
+        : q.bodyOffset ? { body: '🚲' } : { body: '同', bodyNext: 1 };
+      return { ok: true, value: { items: [{ id: q.originalId, kind: 'tell', ...part }], hasMore: false } };
+    });
+    const reads = () => calls.filter(c => c.type === 'items.list').map(c => c.body);
+    for (const flags of [
+      [first, '--original', second], ['--original', first, '--original', second],
+      ['--original', first, '--request', 'ask_0123456789ab'], ['--request', 'ask_0123456789ab', first],
+      ['--original', 'in:legacy', first], ['--original', first, second, '--cursor', 'abc'],
+      ...['li:legacy', 'li_0123456789aB', first + '0', 'wrong'].map(id => ['--original', first, second, id]),
+    ]) expect((await runReach(['items', ...flags], env)).code).toBe(2);
+    expect(reads()).toEqual([]);
+    const args = ['items', '--original', first, 'li:' + second, 'li:' + first, second, '--json'];
+    const result = await runReach(args, env);
+    expect(result.code, result.err).toBe(0);
+    expect(JSON.parse(result.out)).toEqual({
+      items: [first, second].map(id => ({ id: 'li:' + id, kind: 'tell', body: '同🚲' })), hasMore: false,
+    });
+    expect(reads()).toEqual([{ originalId: 'li:' + first }, { originalId: 'li:' + second }, { originalId: 'li:' + second, bodyOffset: 1 }]);
+    interrupt = true;
+    const failed = await runReach(args, env);
+    expect(failed.code).toBe(75);
+    expect(failed.out + failed.err).not.toMatch(/同|🚲|li_/);
+  });
+
   it('aio session read and aio items over the reach socket: the brief on stdout, the handle on stderr, own items under a frame line, help, --json and exit codes #RF-22 #RF-23', async () => {
     const dir = makeTmpDir();
     const sockPath = join(dir, 'reach.sock');
@@ -439,7 +472,7 @@ describe('executor reach-cli help (an agent finds every option)', () => {
     expect(tell.code).toBe(0);
     for (const flag of ['--body <text>', '--id <clientId>', '--hop <n>', '--urgent', '--topic <id>', '--json']) expect(tell.out).toContain(flag);
     const itemsHelp = await runReach(['items', '--help'], {});
-    for (const flag of ['--request <ask_id>', '--original <li_hex|li:id>']) expect(itemsHelp.out).toContain(flag);
+    for (const flag of ['--request <ask_id>', '--original <li_hex|li:id> [ID ...]', 'li_0123456789ab li_abcdef012345 --json']) expect(itemsHelp.out).toContain(flag);
     const listen = await runReach(['listen', '--help'], {});
     for (const text of ['--summary', '--cursor <c>', '--topic <id>', '--once --for tell', '--item <id>']) expect(listen.out).toContain(text);
     expect(tell.out).toMatch(/retry/);
