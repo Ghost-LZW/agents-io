@@ -640,6 +640,13 @@ export type RegisterResult = { ok: true; wait: Wait; created: boolean } | { ok: 
 
 const isRunKey = (key: string) => key.startsWith('run:');
 
+/** IN-11: PaneInput.lineEvents records these delivery receipts as ordinary notices.
+ * The named turn is native and may have no corresponding host id in this log. */
+function isPaneHandoff(message: string): boolean {
+  return message === 'queued in the terminal while it worked: the agent takes it at its next step; its answer is there'
+    || /^taken into turn .+ in the terminal; its answer is there$/.test(message);
+}
+
 export class WaitDispatcher {
   readonly registry: WaitRegistry;
   private readonly now: () => number;
@@ -1024,7 +1031,13 @@ export class WaitDispatcher {
         case 'input.consumed': {
           const takesInput = inputId !== undefined && b.inputIds.includes(inputId);
           if (w.ask) {
-            if (admitted === undefined || (inputTurn !== undefined && inputTurn !== b.turnId)) break;
+            if (admitted === undefined) break;
+            if (inputTurn !== undefined && inputTurn !== b.turnId) {
+              // A pane can take another input under a separate host turn while this one
+              // is still open. A dispatch alone can fail before anything is typed.
+              if (b.t === 'input.consumed' && b.inputIds.some((id) => id !== inputId)) mixed = true;
+              break;
+            }
             // Only a fresh turn can answer. A steer into an older turn or a second input in this
             // one makes its output ambiguous. The recipient can still answer by item id.
             if (b.t === 'input.consumed') {
@@ -1043,7 +1056,11 @@ export class WaitDispatcher {
         }
         case 'notice':
           if (b.code !== 'session_ended') {
-            if (covers(e.turnId)) lastNotice = b.message;
+            if (!covers(e.turnId)) break;
+            // The receiving turn may predate this ask's cursor. The receipt on the
+            // delivery turn alone tells us that its completion only confirms delivery.
+            if (w.ask && b.code === 'other' && isPaneHandoff(b.message)) mixed = true;
+            else lastNotice = b.message;
             break;
           }
           {
@@ -1118,6 +1135,7 @@ export class WaitDispatcher {
           break;
         case 'turn.completed': {
           if (run && !w.ask) break; // a run's one turn is its end: `finished`
+          // Keep the admission and any intervening consumption replayable until our own turn ends.
           if (inputTurn !== undefined && inputTurn !== b.turnId) break;
           if (b.status === 'not_started' || (w.ask && (!consumed || mixed))) {
             // Unconsumed inputs can be requeued (IN-10), even on 'completed'. A consumed but

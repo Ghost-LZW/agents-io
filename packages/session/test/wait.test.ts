@@ -39,7 +39,10 @@ function world(o: { path?: string; ended?: (k: string) => ChildEnd | undefined; 
   };
   const person = (id: string, w: Partial<Omit<Wait, 'child'>> & { child: string }) =>
     waits.register({ id, child: { sessionKey: w.child }, waiter: { person: 'me' }, events: w.events ?? ['needs_you', 'turn', 'finished'], until: w.until ?? 'turn', answerBy: 'person', madeBy: 'cli', ...(w.ask ? { ask: w.ask } : {}) });
-  const feed = (q: Parameters<WaitRegistry['notices']>[1] = { all: true }) => registry.notices('me', q);
+  const feed = (q: Parameters<WaitRegistry['notices']>[1] = { all: true }) => registry.notices('me', q).map(({ block, ...row }) => {
+    if (block.event === 'notice') throw new Error(`Unexpected wait-free notice ${row.eventId}`);
+    return { ...row, block };
+  });
   return { log, hub, registry, waits, add, turn, person, feed };
 }
 
@@ -343,12 +346,137 @@ describe('input-scoped wait associations', () => {
   const requestId = 'ask_example';
   const inputId = `wake:${itemId}`;
   const bound = { child: 's', until: { inputId }, ask: { itemId, requestId } };
-  const admit = (w: ReturnType<typeof world>) => {
-    const wake = input('question', { id: inputId });
-    w.add({ t: 'input.admitted', inputId, disposition: 'queued', input: {
-      ...wake, origin: { ...wake.origin, kind: 'system', adapter: 'listen' }, waitForTurn: true, channelContext: { askItem: itemId },
+  const admit = (w: ReturnType<typeof world>, item = itemId) => {
+    const wake = input('question', { id: `wake:${item}` });
+    w.add({ t: 'input.admitted', inputId: wake.inputId, disposition: 'queued', input: {
+      ...wake, origin: { ...wake.origin, kind: 'system', adapter: 'listen' }, waitForTurn: true, channelContext: { askItem: item },
     } });
   };
+  const take = (w: ReturnType<typeof world>, turnId: string, ...inputIds: string[]) => {
+    w.add({ t: 'turn.started', turnId, inputIds, replyRoute: null, initiator: 'host' }, { turnId });
+    w.add({ t: 'input.consumed', turnId, inputIds }, { turnId });
+  };
+
+  it.each([
+    'taken into turn o:native-7 in the terminal; its answer is there',
+    'queued in the terminal while it worked: the agent takes it at its next step; its answer is there',
+  ])('keeps both asks open across restart when the pane reports “%s” #IN-11 #RF-16 #WN-2', (message) => {
+    const dir = mkdtempSync(join(tmpdir(), 'aio-wait-'));
+    dirs.push(dir);
+    const path = join(dir, 'log.sqlite');
+    const first = world({ path });
+    first.waits.register({
+      ...bound, id: 'wt_a', child: { sessionKey: 's' }, waiter: { session: 's:caller' },
+      events: ['needs_you', 'turn'], answerBy: 'person', madeBy: 'session:s:caller',
+    });
+    first.person('wt_owner', { child: 's', until: { inputId } });
+    admit(first);
+    take(first, 'A', inputId);
+    first.add({ t: 'turn.adopted', turnId: 'A', nativeTurnId: 'native-7', inputIds: [inputId] });
+    first.waits.pumpChild('s');
+
+    // B's cursor is already past A's consumption. B is a delivery receipt, even though
+    // it has its own host turn and the terminal's native id need not match either id.
+    first.person('wt_b', { child: 's', until: { inputId: 'wake:li_b' }, ask: { itemId: 'li_b', requestId: 'ask_b' } });
+    admit(first, 'li_b');
+    take(first, 'B', 'wake:li_b');
+    first.add({ t: 'notice', code: 'other', message }, { turnId: 'B' });
+    first.add({ t: 'notice', code: 'other', message: 'reconnected' }, { turnId: 'B' });
+    first.add({ t: 'turn.completed', turnId: 'B', status: 'completed' });
+    first.waits.pumpChild('s');
+    expect(first.feed()).toEqual([]);
+    expect(first.registry.get('wt_a')).toMatchObject({ state: 'active', cursor: 0 });
+    expect(first.registry.get('wt_b')?.state).toBe('active');
+    first.log.close();
+
+    const next = world({ path });
+    next.add({ t: 'turn.adopted', turnId: 'A', inputIds: [inputId] });
+    next.add(question('owner-only'), { turnId: 'A' });
+    next.add({ t: 'session.state', state: 'stalled' }, { turnId: 'A' });
+    next.waits.start();
+    expect(next.registry.pendingAskDeliveries()).toEqual([]);
+    expect(next.feed()).toMatchObject([
+      { wait: 'wt_owner', block: { request: { requestId: 'owner-only', answerable: true } } },
+      { wait: 'wt_owner', block: { state: 'stalled' } },
+    ]);
+    next.add({ t: 'text.snapshot', final: true, text: 'private final' }, { turnId: 'A', audience: 'answer' });
+    next.add({ t: 'turn.completed', turnId: 'A', status: 'completed' });
+    next.waits.pumpChild('s');
+    expect(next.feed().at(-1)).toMatchObject({ wait: 'wt_owner', block: { lastText: 'private final' } });
+    expect(next.registry.pendingAskDeliveries()).toEqual([]);
+    expect(next.waits.answerAsk('wt_a', 's', 'answer A', `reply:${itemId}:1`)).toBe(true);
+    expect(next.waits.answerAsk('wt_a', 's', 'answer A', `reply:${itemId}:1`)).toBe(true);
+    expect(next.waits.answerAsk('wt_a', 's', 'another answer', `reply:${itemId}:2`)).toBe(false);
+    expect(next.waits.answerAsk('wt_b', 's', 'answer B', 'reply:li_b:1')).toBe(true);
+    expect(next.registry.pendingAskDeliveries()).toMatchObject([{ delivery: {
+      answer: { line: 'answer A' }, block: { requestId, lastText: 'answer A' },
+    } }]);
+    expect(next.feed({ wait: 'wt_b' })).toMatchObject([{ block: { requestId: 'ask_b', lastText: 'answer B' } }]);
+    next.waits.stop();
+    next.log.close();
+  });
+
+  it.each([
+    { t: 'input.consumed' as const, turnId: 'B', inputIds: ['owner', 'second'] },
+    { t: 'turn.adopted' as const, turnId: 'A', inputIds: [inputId, 'owner'] },
+  ])('keeps the ask mixed through a later adoption and timeout after $t on $turnId #IN-11 #RF-16 #WN-2', (event) => {
+    let now = 1;
+    const w = world({ now: () => now });
+    w.person('wt_ask', { ...bound, ask: { ...bound.ask, expiresAt: 5000 } });
+    admit(w);
+    take(w, 'A', inputId);
+    w.add({ t: 'input.admitted', disposition: 'queued', inputId: 'owner', input: input('private', { id: 'owner' }) });
+    // A replayed consumption can arrive under the separate dispatch id without a start or notice.
+    w.add(event);
+    w.add({ t: 'turn.adopted', turnId: 'A', inputIds: [inputId] });
+    w.add(question('private'), { turnId: 'A' });
+    w.waits.pumpChild('s');
+    expect(w.feed()).toEqual([]);
+    w.add({ t: 'turn.completed', turnId: 'A', status: 'failed', error: { code: 'other', message: 'private', retryable: false } });
+    w.waits.pumpChild('s');
+    expect(w.feed()).toEqual([]);
+    now = 5000;
+    w.waits.pumpChild('s');
+    expect(w.feed()).toMatchObject([{ final: true, block: { requestId, error: { code: 'ask_timeout' } } }]);
+    expect(JSON.stringify(w.feed())).not.toContain('private');
+    w.log.close();
+  });
+
+  it('keeps a clean adopted ask isolated while other inputs only wait or fail to start #IN-11 #WN-2', () => {
+    const w = world();
+    w.person('wt_ask', bound);
+    admit(w);
+    take(w, 'older', 'earlier');
+    w.add({ t: 'turn.completed', turnId: 'older', status: 'completed' });
+    take(w, 'A', inputId);
+    w.add({ t: 'input.admitted', disposition: 'queued', inputId: 'later', queuedWhy: 'asked' });
+    w.add({ t: 'turn.started', turnId: 'B', inputIds: ['later'], replyRoute: null });
+    w.add({ t: 'turn.completed', turnId: 'B', status: 'not_started' });
+    w.add({ t: 'turn.adopted', turnId: 'A', inputIds: [inputId] });
+    w.add({ t: 'input.consumed', turnId: 'A', inputIds: [inputId] });
+    w.add({ t: 'notice', code: 'other', message: 'queued in the terminal log' }, { turnId: 'A' });
+    w.add(question('followup'), { turnId: 'A' });
+    w.waits.pumpChild('s');
+    w.add({ t: 'text.snapshot', text: 'answer A', final: true }, { turnId: 'A', audience: 'answer' });
+    w.add({ t: 'turn.completed', turnId: 'A', status: 'completed' });
+    w.waits.pumpChild('s');
+    expect(w.feed()).toMatchObject([
+      { event: 'needs_you', block: { requestId, request: { requestId: 'followup', answerable: true } } },
+      { final: true, block: { requestId, lastText: 'answer A' } },
+    ]);
+    w.log.close();
+  });
+
+  it('reports an isolated completion even without text when there is no pane handoff #IN-11 #WN-2', () => {
+    const w = world();
+    w.person('wt_ask', bound);
+    admit(w);
+    take(w, 'A', inputId);
+    w.add({ t: 'turn.completed', turnId: 'A', status: 'completed' });
+    w.waits.pumpChild('s');
+    expect(w.feed()).toMatchObject([{ final: true, block: { requestId, turnId: 'A', status: 'completed' } }]);
+    w.log.close();
+  });
 
   it('retains only the consumed turn’s complete final answer across a restart before acknowledgement #WN-2 #RF-16', () => {
     const dir = mkdtempSync(join(tmpdir(), 'aio-wait-'));
