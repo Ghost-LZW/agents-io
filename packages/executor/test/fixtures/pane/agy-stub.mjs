@@ -12,6 +12,11 @@ if (argv[0] === '--version') {
   process.stdout.write('1.5.26\n');
   process.exit(0);
 }
+// Provider discovery runs before the pane starts. Listing models never opens a conversation.
+if (argv.length === 1 && argv[0] === 'models') {
+  process.stdout.write('gemini-4-neon-high\tGemini 4 Neon (High)\ngemini-4-neon-low\tGemini 4 Neon (Low)\n');
+  process.exit(0);
+}
 if (argv[0] === 'acp') {
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   rl.on('line', (line) => {

@@ -173,7 +173,16 @@ describe('recorded ACP transcripts (Claude Code ACP agent 0.110.1), replayed thr
   it('a load: session/load on a new agent process; the conversation it replays before answering is no event, the next turn is #RS-1 #HC-1', async () => {
     const r = await replay('load');
     expect(r.violations).toEqual([]);
-    expect(r.events.filter((e) => e.durability === 'durable').map((e) => e.body.t)).toEqual(['session.bound', 'turn.started', 'input.consumed', 'text.snapshot', 'text.snapshot', 'turn.completed']);
+    // The three native meter updates all follow session/prompt, including two with the
+    // same token count. No messages or usage may be emitted by session/load's replay.
+    expect(r.events.filter((e) => e.durability === 'durable').map((e) => e.body.t)).toEqual([
+      'session.bound', 'turn.started', 'usage', 'input.consumed', 'usage', 'usage', 'text.snapshot', 'text.snapshot', 'turn.completed',
+    ]);
+    expect(r.events.filter((e) => e.body.t === 'usage')).toMatchObject(
+      [19_314, 18_704, 18_704].map((used) => ({
+        turnId: 't1', body: { context: { used, limit: 1_000_000, limitSource: 'harness' } },
+      })),
+    );
     expect(r.of('session.bound')).toEqual([{ t: 'session.bound', nativeId: 'session-1' }]);
     expect(r.of('text.snapshot').filter((x) => x.final).at(-1)?.text).toBe(recordedAnswer(r.t).trim());
   });
