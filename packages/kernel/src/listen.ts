@@ -225,6 +225,16 @@ function tellMetadata(f: Pick<SessionTellRequest, 'topic' | 'urgent'>) {
   };
 }
 
+/** A hosted wake has no separate item list. Match each original to its position in this batch. */
+function withOriginals(text: string, items: readonly ListenItem[]): string {
+  for (const [index, item] of items.entries()) {
+    if (!item.bodyRef) continue;
+    const which = items.length === 1 ? '' : ` for item ${index + 1}`;
+    text += `\n[Read the full ${item.kind === 'session' ? 'reply' : 'message'}${which} with aio items --original ${item.bodyRef}]`;
+  }
+  return text;
+}
+
 function madeBy(o: Origin): string {
   const self = agentSessionOf(o);
   if (self !== undefined) return `session:${self}`;
@@ -429,6 +439,7 @@ export class KernelListen {
    * Targeting `"owner"` writes a wait-free notice (`code: "tell"`, WN-9) directly to the owner's feed.
    */
   async tell(origin: Origin, f: SessionTellRequest): Promise<Outcome> {
+    if (f.body !== undefined && typeof f.body !== 'string') return fail('bad_request', 'body must be a string');
     // Pulls and pane pointers have no answerable turn. An exact item address uses the existing
     // tell surface, never the displayed sender (which need not even be the waiter).
     const reply = /^reply:(li_(?:[0-9a-f]{12}|[0-9a-f]{32}))$/.exec(f.target);
@@ -669,7 +680,7 @@ export class KernelListen {
     if (!item) return fail('not_found', 'no received question for that item');
     const line = cleanOneLine(f.line, this.manager.limits.lineMaxChars);
     if (!line) return fail('bad_request', 'an answer needs a line');
-    const body = f.body?.slice(0, this.manager.limits.bodyMaxChars);
+    const body = f.body;
     const text = body ? `${line}\n${body}` : line;
     const eventId = `reply:${itemId}:${askKey(f.clientId === undefined ? 'text' : 'client', f.clientId ?? text)}`;
     if (!this.d.waits.dispatcher.answerAsk(this.manager.legacyAskWait(itemId) ?? askWaitId(itemId), item.target, line, eventId, body)) {
@@ -684,6 +695,7 @@ export class KernelListen {
    * holding the role now; nobody holding it is `unknown_recipient` (an ask needs a session to wait on: a tell is held).
    */
   async ask(origin: Origin, f: SessionAskRequest): Promise<Outcome> {
+    if (f.body !== undefined && typeof f.body !== 'string') return fail('bad_request', 'body must be a string');
     const far = this.farOf(f.target);
     if (far) return this.askFar(origin, f, far);
     const requestId = askRequestId(agentSessionOf(origin) ?? f.from ?? madeBy(origin), f.target, f.clientId);
@@ -957,9 +969,9 @@ export class KernelListen {
   }
 
   private async receiveFarCall(from: string, call: FarCall): Promise<Outcome> {
+    if (call.body !== undefined && typeof call.body !== 'string') return fail('bad_request', 'body must be a string');
     if (call.kind === 'answer') {
-      if (call.body !== undefined && (!call.requestId || typeof call.body !== 'string' || call.body.length > LISTEN_LIMITS.bodyMaxChars))
-        return fail('bad_request', 'answer body requires a question and must fit the message body limit');
+      if (call.body !== undefined && !call.requestId) return fail('bad_request', 'answer body requires a question');
       if (!FAR_EVENTS.has(call.event)) return fail('bad_request', `an answer's event is needs_you, turn, finished or failed`);
       if (typeof call.clientId !== 'string' || !call.clientId) return fail('bad_request', 'an answer names its clientId');
       if (call.requestId !== undefined && (typeof call.requestId !== 'string' || !/^[A-Za-z0-9_.:-]{1,300}$/.test(call.requestId))) return fail('bad_request', 'invalid answer requestId');
@@ -993,7 +1005,6 @@ export class KernelListen {
       }
     }
     if (call.hop !== undefined && (!Number.isInteger(call.hop) || call.hop < 0 || call.hop > 64)) return fail('bad_request', 'hop is an integer from 0 to 64');
-    if (call.body !== undefined && (typeof call.body !== 'string' || call.body.length > LISTEN_LIMITS.bodyMaxChars)) return fail('bad_request', 'body is too long');
     if (call.line.length > LISTEN_LIMITS.lineMaxChars) return fail('bad_request', 'line is too long');
     let target = call.target;
     let role: string | undefined;
@@ -1519,7 +1530,7 @@ export class KernelListen {
     for (const [n, group] of groups.entries()) {
       if (!group.length) continue;
       const ids = group.map((i) => i.id);
-      const out = await this.d.deliverSystemInput(target, formatWakeInput(group), group, () => {
+      const out = await this.d.deliverSystemInput(target, withOriginals(formatWakeInput(group), group), group, () => {
         markDelivered(ids);
       }, { owner: n === 0 });
       if (out !== 'delivered') return out;
@@ -1685,7 +1696,7 @@ export class KernelListen {
     }
 
     if (via === 'input') {
-      const text = formatListenSystemInput(items);
+      const text = withOriginals(formatListenSystemInput(items), items);
       const ids = items.map((i) => i.id);
       return this.d.deliverSystemInput(target, text, items, () => {
         if (markDelivered) markDelivered(ids);

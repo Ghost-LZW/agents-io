@@ -112,6 +112,45 @@ describe('a tell or an ask to <target>@<link> reaches another deployment (reach.
     expect(sent.find((s) => s.call.kind === 'answer')).toMatchObject({ from: 'home', link: 'company', call: { target: 's:asker', from: 's:expert', event: 'turn', requestId: asked.requestId } });
   });
 
+  it('carries full tells, questions and explicit replies over the link with compact receipts #RF-25 #RF-16', async () => {
+    const { company, home, sent } = await linked();
+    const from = 's:author';
+    const to = 's:reviewer';
+    for (const [world, sessionKey] of [[company, from], [home, to]] as const) {
+      const owner = await world.client();
+      await owner.createSession({ sessionKey });
+      await owner.listenHold({ target: sessionKey, hold: true });
+    }
+    const writer = await connectSession(company, from);
+    const reviewer = await connectSession(home, to);
+    const target = to + '@home';
+    const details = 'Section checked.\n'.repeat(500) + 'Last entry: 杭州 🛶\n';
+    const notice = await writer.tell({ target, line: 'New report', body: 'Notice\n' + details });
+    const ask = await writer.ask({ target, line: 'Ready?', body: 'Question\n' + details, waiter: { session: from } });
+    expect(wakes(home, to)).toEqual([]);
+    const [tell, question] = (await reviewer.listenNext({ target: to, once: true })).items;
+    expect(tell).toMatchObject({ kind: 'tell', bodyRef: 'li:' + notice.itemId });
+    expect(question).toMatchObject({ kind: 'ask', requestId: ask.requestId, bodyRef: 'li:' + ask.itemId });
+    await reviewer.tell({ target: question!.replyTo!, line: 'Approved', body: 'Reply\n' + details, clientId: 'review' });
+    const [answer] = (await writer.listenNext({ target: from, once: true, kinds: ['session'] })).items;
+    expect(answer).toMatchObject({ child: to + '@home', requestId: ask.requestId, summary: 'Approved', bodyRef: 'li:' + answer!.id });
+    expect(sent.map(({ call }) => call.kind)).toEqual(['tell', 'ask', 'answer']);
+    for (const [i, item] of [tell!, question!, answer!].entries()) {
+      const original = ['Notice', 'Question', 'Reply'][i] + '\n' + details;
+      expect(sent[i]!.call.body).toBe(original);
+      expect(item).not.toHaveProperty('body');
+      const db = (i === 2 ? company : home).gw.listen.manager.db;
+      expect(db.prepare('SELECT body FROM listen_items WHERE id = ?').get(item.id)?.body).toBe(original);
+    }
+    expect(wakes(company, from)).toEqual([]);
+    const receive = (call: FarCall) => company.gw.listen.receiveFar('home', call);
+    expect(await receive({ kind: 'answer', target: from, from: to, event: 'turn', clientId: 'unbound', line: 'reply', body: details }))
+      .toMatchObject({ ok: false, code: 'bad_request' });
+    for (const { call } of sent) {
+      expect(await receive({ ...call, body: 42 } as unknown as FarCall)).toMatchObject({ ok: false, code: 'bad_request' });
+    }
+  });
+
   it('the loop guard holds across: hops past the limit are refused on either side; the pair window counts the far address #RF-25', async () => {
     const { company, home } = await linked();
     await (await company.client()).createSession({ sessionKey: 's:a' });

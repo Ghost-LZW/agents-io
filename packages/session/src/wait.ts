@@ -1,5 +1,5 @@
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import { LISTEN_LIMITS, restoreEach, waitActionId, type FeedNoticeBlock, type ReplyRoute, type RestoreFailure, type RestoreLog, type SessionEvent, type Wait, type WaitEvent, type WaitNotice, type WaitNoticeBlock, type WaitState, type Waiter } from '@agents-io/protocol';
+import { restoreEach, waitActionId, type FeedNoticeBlock, type ReplyRoute, type RestoreFailure, type RestoreLog, type SessionEvent, type Wait, type WaitEvent, type WaitNotice, type WaitNoticeBlock, type WaitState, type Waiter } from '@agents-io/protocol';
 import type { OwnerFeedGroup } from './identity.js';
 import type { SessionLog } from './log.js';
 import { oneLine, waitNoticeLine } from './wait-line.js';
@@ -1143,11 +1143,9 @@ export class WaitDispatcher {
               ...(b.end ? { end: b.end } : {}),
               ...(text !== undefined ? { lastText: this.cut(text) } : {}),
             };
-            // The ordinary notice is a short preview. Only the isolated, consumed turn may supply an
-            // original. The full turn stays in the child's log if larger than the reach body limit.
-            const cap = LISTEN_LIMITS.bodyMaxChars;
-            const answer = w.ask && 'session' in w.waiter && text
-              ? { body: text.length > cap ? `${text.slice(0, cap - 1)}…` : text } : undefined;
+            // Only this isolated, consumed turn can supply an original. Keep it with the durable
+            // delivery through retries, independently of the short notice above.
+            const answer = w.ask && 'session' in w.waiter && text ? { body: text } : undefined;
             if (tell({ eventId: `turn:${child}:${b.turnId}`, event: 'turn', block, final: w.until !== 'end', ...(answer ? { answer } : {}) }, e.seq)) return;
           }
           safe = e.seq;

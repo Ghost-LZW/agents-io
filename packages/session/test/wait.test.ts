@@ -350,6 +350,43 @@ describe('input-scoped wait associations', () => {
     } });
   };
 
+  it('retains only the consumed turn’s complete final answer across a restart before acknowledgement #WN-2 #RF-16', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aio-wait-'));
+    dirs.push(dir);
+    const path = join(dir, 'log.sqlite');
+    const first = world({ path });
+    first.waits.register({
+      ...bound, id: 'wt_ask', child: { sessionKey: 's' }, waiter: { session: 's:caller' },
+      events: ['turn'], answerBy: 'person', madeBy: 'session:s:caller',
+    });
+    first.person('wt_person', bound);
+    const text = 'Results\n' + 'All checks passed.\n'.repeat(512) + 'Final stop: 東京 🚉\n';
+    admit(first);
+    first.turn('unconsumed', 'unrelated retry', 's', [inputId]);
+    first.add({ t: 'turn.started', turnId: 'right', inputIds: [inputId], replyRoute: null });
+    first.add({ t: 'input.consumed', turnId: 'right', inputIds: [inputId] });
+    first.add({ t: 'text.snapshot', text, final: true }, { turnId: 'right', audience: 'answer' });
+    first.add({ t: 'text.snapshot', text: 'unrelated late answer', final: true }, { turnId: 'old', audience: 'answer' });
+    first.add({ t: 'text.snapshot', text: 'commentary', final: true }, { turnId: 'right', audience: 'commentary' });
+    first.add({ t: 'turn.completed', turnId: 'right', status: 'completed' });
+    first.waits.pumpChild('s');
+    first.log.close();
+
+    const next = world({ path });
+    const pending = next.registry.pendingAskDeliveries();
+    expect(pending).toMatchObject([{ wait: { id: 'wt_ask', state: 'done' }, delivery: {
+      eventId: 'turn:s:right', answer: { body: text }, block: { requestId, turnId: 'right' },
+    } }]);
+    const { delivery } = pending[0]!;
+    expect(delivery.block.lastText).toBe('…' + text.slice(-999));
+    expect(waitNoticeLine(delivery, 200).length).toBeLessThan(260);
+    expect(next.feed()).toMatchObject([{ wait: 'wt_person', block: { lastText: delivery.block.lastText } }]);
+    expect(JSON.stringify(next.feed())).not.toContain('Results');
+    next.registry.ackAskDelivery('wt_ask', delivery.eventId);
+    expect(next.registry.pendingAskDeliveries()).toEqual([]);
+    next.log.close();
+  });
+
   it('keeps the queued admission behind the cursor across an unrelated completion and restart #WN-2 #RF-16', () => {
     const dir = mkdtempSync(join(tmpdir(), 'aio-wait-'));
     dirs.push(dir);

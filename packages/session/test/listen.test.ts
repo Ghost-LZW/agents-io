@@ -152,6 +152,60 @@ describe('WaitRegistry wait-free notices & session waiters (WN-9)', () => {
 });
 
 describe('ListenManager core guarantees (RF-16, RF-17)', () => {
+  it('uses the UTF-16 inline budget on enqueue, retry, pane read and restart without clipping the original #RF-16 #RF-17 #RF-24', () => {
+    const path = tempDb();
+    const first = new ListenManager({ path });
+    const tell = { kind: 'tell', expect: 'none', target: 's:reader', from: 's:author', agentTell: true, summary: 'Report' } as const;
+    const inline = '字'.repeat(LISTEN_LIMITS.bodyMaxChars - 2) + '📄';
+    const body = 'x'.repeat(LISTEN_LIMITS.bodyMaxChars - 1) + '📄';
+    const small = first.enqueue({ ...tell, body: inline });
+    const long = first.enqueue({ ...tell, body, clientId: 'report' });
+    if (!small.ok || !long.ok) throw new Error('could not enqueue reports');
+    expect(small.item.body).toBe(inline);
+    expect(small.item).not.toHaveProperty('bodyRef');
+    const { id } = long.item;
+    const bodyRef = 'li:' + id;
+    expect(long.item.bodyRef).toBe(bodyRef);
+    expect(long.item).not.toHaveProperty('body');
+    expect(first.enqueue({ ...tell, body: 'retry', clientId: 'report' })).toEqual({ ...long, duplicate: true });
+    expect(first.findByClientId(tell.target, tell.from, 'report')).toEqual(long.item);
+    expect(first.summary({ target: tell.target }).count).toBe(2);
+    first.markDelivered([id], 123, false, 'listen');
+    first.markTyped([id]);
+    first.close();
+
+    const next = new ListenManager({ path });
+    expect(next.db.prepare('SELECT body FROM listen_items WHERE id = ?').get(id)?.body).toBe(body);
+    expect(next.readItem('s:other', id)).toBeUndefined();
+    const [item] = next.claimBatch(tell.target, 1).items;
+    expect(item).toMatchObject({ id, bodyRef, deliveredAt: 123 });
+    expect(item).not.toHaveProperty('body');
+    expect(next.readItem(tell.target, id)).toEqual(item);
+    expect(next.claimBatch(tell.target).items).toMatchObject([{ id: small.item.id, body: inline }]);
+    expect(next.pendingCount(tell.target)).toBe(0);
+    next.close();
+  });
+
+  it('keeps a lower reach budget independent of system items and rule prompts #RF-16 #IR-3', () => {
+    const mgr = new ListenManager({ limits: { bodyMaxChars: 5 } });
+    const input = { target: 's:reader', expect: 'none', from: 's:writer', summary: 'Report', body: 'report details' } as const;
+    const ask = mgr.enqueue({ ...input, kind: 'ask', expect: 'reply', requestId: 'ask_1' });
+    if (!ask.ok) throw new Error(ask.message);
+    expect(ask.item.bodyRef).toBe('li:' + ask.item.id);
+    expect(ask.item).not.toHaveProperty('body');
+    expect(mgr.db.prepare('SELECT body FROM listen_items WHERE id = ?').get(ask.item.id)?.body).toBe(input.body);
+    expect(mgr.enqueue({ ...input, kind: 'session' })).toMatchObject({ item: { body: 'repor' } });
+    expect(mgr.enqueue({ ...input, kind: 'tell', from: 'role:review', skipRateCheck: true })).toMatchObject({ item: { body: 'repor' } });
+    const prompt = 'x'.repeat(LISTEN_LIMITS.ruleBodyMaxChars);
+    const rule = mgr.enqueueRuleItem({
+      ...input, body: prompt + 'oversize', clientId: 'rule-1', from: 'rule:delegate',
+      meta: { ruleId: 'delegate', stepIndex: 0, inputId: 'in_1', standing: 'observe' },
+    });
+    expect(rule).toMatchObject({ item: { body: prompt } });
+    expect(mgr.claimBatch(input.target, 1, ['request']).items).toMatchObject([{ body: prompt }]);
+    mgr.close();
+  });
+
   it('batches items and guarantees at most one active push delivery at a time per session #RF-16', async () => {
     let active = 0;
     let maxConcurrent = 0;

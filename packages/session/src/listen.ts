@@ -329,6 +329,7 @@ type RawItem = {
   topic: string | null;
   urgent: number | null;
   delivery_mode: 'quiet' | 'wake' | 'listen' | 'pull' | null;
+  has_body: number;
   body: string | null;
   child: string | null;
   event: string | null;
@@ -392,6 +393,19 @@ const INTERACTIVE = "state = 'pending' AND delivery_mode IS NULL";
 const TYPED_UNREAD = "state = 'delivered' AND typed_at IS NOT NULL AND read_at IS NULL";
 const UNREAD_TELLS = `kind = 'tell' AND (state = 'pending' OR (${TYPED_UNREAD}))`;
 const DROPPABLE = `${INTERACTIVE} AND expect = 'none' AND kind NOT IN ('timer', 'request') AND NOT (kind = 'session' AND request_id IS NOT NULL)`;
+
+// A UTF-16 unit takes at most three bytes in SQLite's UTF-8. Avoid materializing large
+// originals for a claim, wake or retry. toItem checks the exact JS length and local budget.
+const ITEM_COLUMNS = `seq, id, target, kind, expect, from_id, summary, topic, urgent, delivery_mode,
+  body IS NOT NULL AS has_body,
+  CASE WHEN kind = 'request' OR octet_length(body) <= ${3 * LISTEN_LIMITS.bodyMaxChars} THEN body END AS body,
+  child, event, request_id, timer_id, client_id, hop, created_at, delivered_at, state, typed_at, read_at, meta_json`;
+
+/** Only these kinds have an original in the listen ledger (items.list). */
+function hasOriginal(kind: ListenKind, requestId?: string | null, event?: string | null): boolean {
+  return kind === 'tell' || kind === 'ask' || (kind === 'session' && requestId != null && event != null);
+}
+
 type ListenFilter = { kinds?: readonly ListenKind[]; child?: string; topic?: string; waitId?: string };
 type PullOptions = ListenFilter & { waitMs?: number; once?: boolean; maxBatch?: number };
 
@@ -448,36 +462,6 @@ function toListener(r: RawListener): Listener {
     madeBy: r.made_by,
     ...(r.note !== null ? { note: r.note } : {}),
     ...(r.client_id !== null ? { clientId: r.client_id } : {}),
-  };
-}
-
-function toItem(r: RawItem): ListenItem {
-  // Questions and their answers deduplicate by their original address, including across a move
-  // to another holder. Their public clientId need not be unique among the successor's items.
-  const reach = (r.kind === 'ask' || r.kind === 'session') && r.meta_json
-    ? JSON.parse(r.meta_json) as { clientId?: string; legacyWaitId?: string; historical?: boolean } : undefined;
-  const clientId = reach?.clientId ?? r.client_id;
-  return {
-    id: r.id,
-    seq: Number(r.seq),
-    target: r.target,
-    kind: r.kind,
-    expect: reach?.historical ? 'none' : r.expect,
-    from: r.from_id,
-    summary: r.summary,
-    ...(r.topic !== null ? { topic: r.topic } : {}),
-    ...(r.urgent !== null ? { urgent: r.urgent === 1 } : {}),
-    ...(r.body !== null ? { body: r.body } : {}),
-    ...(r.child !== null ? { child: r.child } : {}),
-    ...(r.event !== null ? { event: r.event } : {}),
-    ...(r.request_id !== null ? { requestId: r.request_id } : {}),
-    ...(r.kind === 'ask' && (reach?.legacyWaitId || /^li_[0-9a-f]{32}$/.test(r.id)) ? { replyTo: `reply:${r.id}` } : {}),
-    ...(r.timer_id !== null ? { timerId: r.timer_id } : {}),
-    ...(clientId != null ? { clientId } : {}),
-    hop: Number(r.hop),
-    createdAt: Number(r.created_at),
-    ...(r.delivered_at !== null ? { deliveredAt: Number(r.delivered_at) } : {}),
-    state: r.state,
   };
 }
 
@@ -746,11 +730,11 @@ export class ListenManager {
       lSetWaitIds: p('UPDATE listeners SET wait_ids_json = ? WHERE id = ?'),
       lRetarget: p('UPDATE listeners SET target = ?, made_by = ? WHERE id = ?'),
       // Items
-      iByDedup: p('SELECT * FROM listen_items WHERE target = ? AND from_id = ? AND client_id = ?'),
+      iByDedup: p(`SELECT ${ITEM_COLUMNS} FROM listen_items WHERE target = ? AND from_id = ? AND client_id = ?`),
       iInsert: p(
         'INSERT INTO listen_items (id, target, kind, expect, from_id, summary, body, child, event, request_id, timer_id, client_id, hop, created_at, delivered_at, state, meta_json, standing, topic, urgent, delivery_mode) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)',
       ),
-      iById: p('SELECT * FROM listen_items WHERE id = ?'),
+      iById: p(`SELECT ${ITEM_COLUMNS} FROM listen_items WHERE id = ?`),
       iDelivery: p('SELECT state, delivery_mode AS mode FROM listen_items WHERE id = ?'),
       iRetarget: p("UPDATE listen_items SET target = ? WHERE id = ? AND state = 'pending'"),
       iStanding: p('SELECT standing FROM listen_items WHERE id = ?'),
@@ -771,8 +755,8 @@ export class ListenManager {
         WHERE target = ? AND ${UNREAD_TELLS} AND seq > ? ORDER BY seq LIMIT ?`),
       iSummaryTopic: p(`SELECT seq, id, topic, urgent, from_id, summary, created_at FROM listen_items INDEXED BY listen_topic
         WHERE target = ? AND ${UNREAD_TELLS} AND topic = ? AND seq > ? ORDER BY seq LIMIT ?`),
-      iPendingTimers: p("SELECT * FROM listen_items INDEXED BY listen_pending_kind WHERE target = ? AND state = 'pending' AND kind = 'timer' ORDER BY seq ASC LIMIT ?"),
-      iPendingRuleItems: p("SELECT * FROM listen_items INDEXED BY listen_pending_kind WHERE target = ? AND state = 'pending' AND kind = 'request' AND meta_json IS NOT NULL ORDER BY seq ASC LIMIT ?"),
+      iPendingTimers: p(`SELECT ${ITEM_COLUMNS} FROM listen_items INDEXED BY listen_pending_kind WHERE target = ? AND state = 'pending' AND kind = 'timer' ORDER BY seq ASC LIMIT ?`),
+      iPendingRuleItems: p(`SELECT ${ITEM_COLUMNS} FROM listen_items INDEXED BY listen_pending_kind WHERE target = ? AND state = 'pending' AND kind = 'request' AND meta_json IS NOT NULL ORDER BY seq ASC LIMIT ?`),
       iPendingRuleItemsByTarget: p("SELECT id FROM listen_items WHERE target = ? AND state = 'pending' AND kind = 'request'"),
       iPendingTimersByTarget: p("SELECT id, timer_id FROM listen_items WHERE target = ? AND state = 'pending' AND kind = 'timer' AND timer_id IS NOT NULL"),
       iPendingSelfTimers: p(
@@ -912,10 +896,42 @@ export class ListenManager {
     return { ok: true };
   }
 
+  private toItem(r: RawItem): ListenItem {
+    // Questions and their answers deduplicate by their original address, including across a move
+    // to another holder. Their public clientId need not be unique among the successor's items.
+    const reach = (r.kind === 'ask' || r.kind === 'session') && r.meta_json
+      ? JSON.parse(r.meta_json) as { clientId?: string; legacyWaitId?: string; historical?: boolean } : undefined;
+    const clientId = reach?.clientId ?? r.client_id;
+    const byRef = r.has_body && hasOriginal(r.kind, r.request_id, r.event)
+      && (r.body === null || r.body.length > this.limits.bodyMaxChars);
+    return {
+      id: r.id,
+      seq: Number(r.seq),
+      target: r.target,
+      kind: r.kind,
+      expect: reach?.historical ? 'none' : r.expect,
+      from: r.from_id,
+      summary: r.summary,
+      ...(r.topic !== null ? { topic: r.topic } : {}),
+      ...(r.urgent !== null ? { urgent: r.urgent === 1 } : {}),
+      ...(byRef ? { bodyRef: `li:${r.id}` } : r.body !== null ? { body: r.body } : {}),
+      ...(r.child !== null ? { child: r.child } : {}),
+      ...(r.event !== null ? { event: r.event } : {}),
+      ...(r.request_id !== null ? { requestId: r.request_id } : {}),
+      ...(r.kind === 'ask' && (reach?.legacyWaitId || /^li_[0-9a-f]{32}$/.test(r.id)) ? { replyTo: `reply:${r.id}` } : {}),
+      ...(r.timer_id !== null ? { timerId: r.timer_id } : {}),
+      ...(clientId != null ? { clientId } : {}),
+      hop: Number(r.hop),
+      createdAt: Number(r.created_at),
+      ...(r.delivered_at !== null ? { deliveredAt: Number(r.delivered_at) } : {}),
+      state: r.state,
+    };
+  }
+
   /** Look up an already-enqueued item by `(target, from, clientId)` for idempotency checks. */
   findByClientId(target: string, from: string, clientId: string): ListenItem | undefined {
     const prior = this.q.iByDedup!.get(target.trim(), from.trim(), clientId) as RawItem | undefined;
-    return prior ? toItem(prior) : undefined;
+    return prior ? this.toItem(prior) : undefined;
   }
 
   /** Older questions used random wait ids. Only a verified migration records the association here. */
@@ -926,10 +942,10 @@ export class ListenManager {
     return;
   }
 
-  /** Only a delivered body is a receipt. A pane line alone just names an unread item. */
+  /** Only a delivered item is a receipt. A pane line alone just names an unread item. */
   receivedAsk(id: string): ListenItem | undefined {
     const r = this.q.iById!.get(id) as RawItem | undefined;
-    return r?.kind === 'ask' && r.state === 'delivered' && (r.typed_at == null || r.read_at != null) ? toItem(r) : undefined;
+    return r?.kind === 'ask' && r.state === 'delivered' && (r.typed_at == null || r.read_at != null) ? this.toItem(r) : undefined;
   }
 
   /** Look up an existing listener by `(target, madeBy, clientId)` for idempotency checks. */
@@ -1193,7 +1209,7 @@ export class ListenManager {
   private selectDirectTimerDelivery(target: string): { kind: 'timer'; item: ListenItem; timer: ListenTimer } | undefined {
     if (!this.o.onDeliverTimer) return undefined;
     const pendingTimers = (this.q.iPendingTimers!.all(target, 100) as RawItem[])
-      .map(toItem)
+      .map((r) => this.toItem(r))
       .filter((i) => !this.inFlightItems.has(i.id));
     for (const item of pendingTimers) {
       const timer = item.timerId ? this.getTimer(item.timerId) : undefined;
@@ -1216,7 +1232,7 @@ export class ListenManager {
       if (!meta) continue;
       // A session the predicate refuses (a terminal the host follows) takes every rule item, `answer` or
       // `observe`, the way it takes any item: pulled with `listen.next`, or as a pane line once consented (`RF-17`).
-      const item = toItem(raw);
+      const item = this.toItem(raw);
       if (this.mayDeliverDirect(target, item)) return { kind: 'rule', item, meta };
     }
     return undefined;
@@ -1254,9 +1270,9 @@ export class ListenManager {
       if (source === 'pending') index = 'listen_pending_child';
     }
     if (f.waitId !== undefined) {
-      // Both ordinary and ask receipts already have this durable idempotency key. Do not use LIKE
-      // here: '_' occurs in real wait ids and ':' terminates the id before the event suffix.
-      filters.push("kind = 'session' AND instr(client_id, ?) = 1");
+      // Ask receipts keep their public clientId in metadata across role transfers. Match the
+      // exact wait prefix in either layout. An underscore in a wait id is not a wildcard.
+      filters.push("kind = 'session' AND instr(COALESCE(client_id, json_extract(meta_json, '$.clientId')), ?) = 1");
       args.push(`wait:${f.waitId}:`);
     }
     if (kinds.length !== LISTEN_KINDS.length && source !== 'unreadTell') {
@@ -1265,7 +1281,7 @@ export class ListenManager {
       if (source === 'pending' && kinds.length === 1 && !f.child) index = 'listen_pending_kind';
     }
     // Only the filter shape varies. Every caller value (including each kind) is a bound parameter.
-    const sql = `SELECT * FROM listen_items INDEXED BY ${index}
+    const sql = `SELECT ${ITEM_COLUMNS} FROM listen_items INDEXED BY ${index}
       WHERE target = ? AND ${filters.join(' AND ')} AND seq > ? ORDER BY seq LIMIT ?`;
     return this.pages(this.q[sql] ??= this.db.prepare(sql), args, this.limits.maxBatch);
   }
@@ -1277,7 +1293,7 @@ export class ListenManager {
       const batch: ListenItem[] = [];
       for (const raw of this.candidates(target, 'pending', { kinds: listener.kinds })) {
         if (this.inFlightItems.has(raw.id)) continue;
-        const item = toItem(raw);
+        const item = this.toItem(raw);
         // A direct timer/rule delivery must not also go to a generic push listener.
         if (raw.kind === 'timer') {
           if (batch.length || (this.o.onDeliverTimer && this.mayDeliverDirect(target, item))) continue;
@@ -1354,7 +1370,7 @@ export class ListenManager {
     const listening = new Set(this.activeListeners(target).flatMap((l) => l.kinds));
     for (const raw of this.candidates(target, 'interactive')) {
       if (this.inFlightItems.has(raw.id) || !WAKE_KINDS.has(raw.kind) || raw.created_at < this.wakeSince || listening.has(raw.kind)) continue;
-      const item = toItem(raw);
+      const item = this.toItem(raw);
       if (this.pulling(target, item.kind, item) || !this.o.mayWake(target, item)) continue;
       if (item.kind === 'ask' && batch.length) break;
       batch.push(item);
@@ -1504,14 +1520,18 @@ export class ListenManager {
     }
     const summary = cleanOneLine(input.summary, this.limits.lineMaxChars);
     if (!summary) return { ok: false, code: 'bad_request', message: 'summary line must not be empty' };
-    const body = input.body !== undefined ? input.body.slice(0, this.limits.bodyMaxChars) : undefined;
+    // Internal role cards and routed inputs are bounded prompts. The session.tell producers
+    // set agentTell explicitly, including false for an owner's message to a session.
+    const systemTell = input.kind === 'tell' && input.skipRateCheck && input.agentTell === undefined;
+    const body = !systemTell && hasOriginal(input.kind, input.requestId, input.event)
+      ? input.body : input.body?.slice(0, this.limits.bodyMaxChars);
     const hop = input.hop ?? 0;
 
     // Idempotent duplicate check before bumping any rate counter.
     if (input.ask || input.clientId !== undefined) {
       const prior = (input.ask ? this.q.iById!.get(input.ask.itemId) : this.q.iByDedup!.get(target, from, input.clientId!)) as RawItem | undefined;
       if (prior) {
-        return { ok: true, item: toItem(prior), duplicate: true, pendingCount: this.pendingCount(target) };
+        return { ok: true, item: this.toItem(prior), duplicate: true, pendingCount: this.pendingCount(target) };
       }
     }
 
@@ -1618,7 +1638,7 @@ export class ListenManager {
       };
     }
 
-    const item = toItem(this.q.iById!.get(id) as RawItem);
+    const item = this.toItem(this.q.iById!.get(id) as RawItem);
     if (item.kind === 'tell' || item.kind === 'ask' || (item.kind === 'session' && item.requestId)) this.noteItem(id);
     const pendingCount = this.pendingCount(target);
 
@@ -1652,7 +1672,7 @@ export class ListenManager {
 
     const prior = this.q.iByDedup!.get(target, from, clientId) as RawItem | undefined;
     if (prior) {
-      return { ok: true, item: toItem(prior), duplicate: true, pendingCount: this.pendingCount(target) };
+      return { ok: true, item: this.toItem(prior), duplicate: true, pendingCount: this.pendingCount(target) };
     }
 
     const now = this.now();
@@ -1705,7 +1725,7 @@ export class ListenManager {
       };
     }
 
-    const item = toItem(this.q.iById!.get(id) as RawItem);
+    const item = this.toItem(this.q.iById!.get(id) as RawItem);
     const pendingCount = this.pendingCount(target);
 
     if (this.selectNextDelivery(target)) {
@@ -1896,7 +1916,7 @@ export class ListenManager {
   private claimable(raw: RawItem): boolean {
     if (this.inFlightItems.has(raw.id)) return false;
     // A hosted rule with answer standing belongs to its direct admission, never a batch pull.
-    return raw.kind !== 'request' || parseRuleMeta(raw.meta_json)?.standing !== 'answer' || !this.mayDeliverDirect(raw.target, toItem(raw));
+    return raw.kind !== 'request' || parseRuleMeta(raw.meta_json)?.standing !== 'answer' || !this.mayDeliverDirect(raw.target, this.toItem(raw));
   }
 
   /**
@@ -1916,9 +1936,9 @@ export class ListenManager {
           if (raw.state === 'delivered') {
             // A pane line pointed at this body. Keep its original delivery time and method.
             this.q.iMarkRead!.run(now, raw.id);
-            items.push(toItem(raw));
+            items.push(this.toItem(raw));
           } else if (this.claimable(raw) && Number(this.q.iClaim!.run(now, now, raw.id).changes) > 0) {
-            const claimed = { ...toItem(raw), state: 'delivered' as const, deliveredAt: now };
+            const claimed = { ...this.toItem(raw), state: 'delivered' as const, deliveredAt: now };
             items.push(claimed);
             this.noteItem(raw.id);
             if (raw.kind === 'timer') claimedTimers.push(claimed);
@@ -1951,7 +1971,7 @@ export class ListenManager {
   }
 
   /**
-   * One item sent to `target`, by id, with its body, marked read; a pending one (not being
+   * One item sent to `target`, by id, with its body or original id, marked read; a pending one (not being
    * delivered right now) is claimed as `listen.next` would. Undefined when `target` has no such
    * item or it was dropped.
    */
@@ -1962,7 +1982,7 @@ export class ListenManager {
     this.tx(() => {
       const raw = this.q.iById!.get(id) as RawItem | undefined;
       if (!raw || raw.target !== target || raw.state === 'dropped') return;
-      item = toItem(raw);
+      item = this.toItem(raw);
       claimed = raw.state === 'pending' && !this.inFlightItems.has(id) && Number(this.q.iClaim!.run(now, now, id).changes) > 0;
       if (claimed) item = { ...item, state: 'delivered', deliveredAt: now };
       else this.q.iMarkRead!.run(now, id);
@@ -2624,7 +2644,7 @@ export class ListenManager {
           created = true;
         });
         if (created) {
-          const item = toItem(this.q.iById!.get(itemId) as RawItem);
+          const item = this.toItem(this.q.iById!.get(itemId) as RawItem);
           const timer = this.getTimer(r.id);
           fired.push(item);
           if (timer) {
