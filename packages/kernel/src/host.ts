@@ -1215,6 +1215,7 @@ export const FEATURES = [
   'session.git',
   'session.fs',
   'session.fs.bytes',
+  'session.fs.outside',
   'feed.turns',
   'feed.deliveries',
   'remote.respond',

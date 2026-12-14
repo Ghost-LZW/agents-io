@@ -260,6 +260,14 @@ describe('session.git.* and session.fs.* (#SI-10)', () => {
 
     // Bytes sanitizer: clamps the chunk, recomputes mime, refuses secrets / foreign paths / bad base64 / oversized.
     const okB64 = Buffer.from('0123456789').toString('base64');
+    const raw = { kind: 'bytes', path: '~/reports/a.png', size: 10, mtimeMs: 1, offset: 0, base64: okB64 };
+    const ask = { path: raw.path, as: 'bytes' as const, cwd: '/work/repo', allowOutside: true };
+    expect(sanitizeFsReadAnswer(raw, ask)).toMatchObject({ kind: 'bytes', base64: okB64, mime: 'image/png' });
+    expect(sanitizeFsReadAnswer(raw, { ...ask, allowOutside: false })).toMatchObject({ base64: '' });
+    for (const path of ['a.png', '~/other/a.png', undefined]) {
+      expect(sanitizeFsReadAnswer({ ...raw, path }, ask)).toMatchObject({ base64: '' });
+    }
+    expect(sanitizeFsReadAnswer({ ...raw, path: '../.env' }, { ...ask, path: '../.env' })).toMatchObject({ kind: 'secret' });
     const fb = sanitizeFsReadAnswer(
       { path: 'a.png', kind: 'bytes', size: 10, mtimeMs: 1, mime: 'text/html', offset: 0, base64: okB64, eof: true },
       { path: 'a.png', cwd: '/work/repo', as: 'bytes', maxBytes: 4 },
@@ -372,6 +380,7 @@ describe('session.git.* and session.fs.* (#SI-10)', () => {
     expect(features).toContain('session.git');
     expect(features).toContain('session.fs');
     expect(features).toContain('session.fs.bytes');
+    expect(features).toContain('session.fs.outside');
 
     // Create a session in the git repo and one in the non-git dir.
     const createdGit = await client.createSession({ opId: 'op-git-1', agent: 'helper' });
@@ -688,6 +697,23 @@ describe('session.git.* and session.fs.* (#SI-10)', () => {
     // Scope escapes refused everywhere.
     await expect(client.sessionFsRead({ sessionKey: key, path: '../outside/secret.txt' })).rejects.toMatchObject({ code: 'outside_scope' });
     await expect(client.sessionFsRead({ sessionKey: key, path: 'escape-link.txt' })).rejects.toMatchObject({ code: 'outside_scope' });
+    for (const path of [join(outsideDir, 'secret.txt'), '../outside/secret.txt', 'escape-link.txt']) {
+      expect(await client.sessionFsRead({ sessionKey: key, path, outside: true })).toMatchObject({ kind: 'text', content: 'outside!' });
+      expect(await client.sessionFsRead({ sessionKey: key, path, outside: true, as: 'bytes', offset: 3, maxBytes: 3 }))
+        .toMatchObject({ kind: 'bytes', offset: 3, base64: Buffer.from('sid').toString('base64'), eof: false });
+    }
+    writeFileSync(join(outsideDir, 'page.html'), '<img src="plot.png">');
+    writeFileSync(join(outsideDir, 'plot.png'), 'png');
+    writeFileSync(join(dir, 'private.txt'), 'unrelated');
+    symlinkSync(join(dir, 'private.txt'), join(outsideDir, 'other.png'));
+    const asset = { sessionKey: key, outside: true as const, assetOf: '../outside/page.html' };
+    expect(await client.sessionFsRead({ ...asset, path: '../outside/plot.png' })).toMatchObject({ content: 'png' });
+    expect(await client.sessionFsRead({ ...asset, path: '../outside/secret.txt' })).toMatchObject({ kind: 'secret' });
+    for (const path of ['../private.txt', '../outside/other.png']) {
+      await expect(client.sessionFsRead({ ...asset, path })).rejects.toMatchObject({ code: 'outside_scope' });
+      expect(await client.sessionFsRead({ sessionKey: key, outside: true, path })).toMatchObject({ content: 'unrelated' });
+    }
+    await expect(client.sessionFsRead({ sessionKey: key, path: '../outside/missing.txt', outside: true })).rejects.toMatchObject({ code: 'not_found' });
     await expect(client.sessionFsList({ sessionKey: key, path: 'escape-dir' })).rejects.toMatchObject({ code: 'outside_scope' });
     await expect(client.sessionFsFind({ sessionKey: key, path: '../outside' })).rejects.toMatchObject({ code: 'outside_scope' });
     await expect(client.sessionGitDiff({ sessionKey: key, path: '../outside/secret.txt' })).rejects.toMatchObject({ code: 'outside_scope' });
@@ -723,7 +749,10 @@ describe('session.git.* and session.fs.* (#SI-10)', () => {
       expect(await cliMain(['fs', 'find', key, '--glob', '**/*.ts', '--json', '--socket', config.socketPath])).toBe(0);
       expect(JSON.parse(cap.out.join('\n')).entries.map((e: { path: string }) => e.path)).toEqual(['src/index.ts', 'src/nested/deep.ts']);
 
-      expect(await cliMain(['fs', 'read', key, '../outside/secret.txt', '--socket', config.socketPath])).toBe(65);
+      cap.out.length = 0;
+      expect(await cliMain(['fs', 'read', key, '../outside/secret.txt', '--json', '--socket', config.socketPath])).toBe(0);
+      expect(JSON.parse(cap.out.join('\n')).content).toBe('outside!');
+      expect(await cliMain(['fs', 'read', key, '../outside/missing.txt', '--socket', config.socketPath])).toBe(65);
     } finally {
       cap.restore();
     }
@@ -783,6 +812,8 @@ describe('session.git.* and session.fs.* (#SI-10)', () => {
     expect(await ctx.sessions.fsRead!({ sessionKey: key, path: 'pub.ts' }, outsiderOrigin)).toMatchObject({ ok: false, code: 'forbidden', detail: { reason: 'not_holder' } });
 
     // Non-owner sole holder gets secret blocked (zero bytes/hunks) for .env in fs.read and git.diff, and does NOT see withheld `changed: true`.
+    expect(await ctx.sessions.fsRead!({ sessionKey: key, path: '../other.txt', outside: true }, holderOrigin))
+      .toMatchObject({ ok: false, code: 'outside_scope' });
     const envRead = await ctx.sessions.fsRead!({ sessionKey: key, path: '.env' }, holderOrigin);
     expect(envRead).toMatchObject({ ok: true, value: { kind: 'secret', secret: true } });
     if (envRead.ok) expect('content' in envRead.value).toBe(false);
@@ -994,6 +1025,7 @@ function fakeWorkspaceExecutor(opts: {
           );
           if (op === 'workspace.fs.read') {
             const r = await workspaceFsRead({
+              ...(args.outside === true ? { outsideRoots: opts.cwdRoots } : {}),
               cwd,
               path: String(args.path ?? ''),
               ...(args.as === 'bytes' ? { as: 'bytes' as const } : {}),
@@ -1002,7 +1034,7 @@ function fakeWorkspaceExecutor(opts: {
               allowSecrets: false,
             });
             if (!r.ok) throw Object.assign(new Error(r.message), { code: r.code });
-            return r.value as unknown as Record<string, unknown>;
+            return { ...r.value, ...(args.outside === true ? { path: args.path } : {}) };
           }
           if (op === 'workspace.fs.list') {
             const r = await workspaceFsList({ cwd, ...(typeof args.path === 'string' ? { path: args.path } : {}), changedPaths });
@@ -1219,6 +1251,8 @@ describe('remote placement and regression cwd resolution (#SI-10)', () => {
     expect(diffFileAbs).toMatchObject({ ok: true, value: { path: 'tracked.txt' } });
 
     // Boundary: path outside the session's directory (even inside executor cwdRoots) is refused.
+    expect(await scopedWs.ask({ type: 'session.fs.read', sessionKey: sk, path: '../sibling/other.txt', as: 'bytes', outside: true }))
+      .toMatchObject({ ok: false, error: { code: 'outside_scope' } });
     const outsideRead = await scopedWs.ask({ type: 'session.fs.read', sessionKey: sk, path: '../sibling/other.txt' });
     expect(outsideRead).toMatchObject({ ok: false, error: { code: 'outside_scope' } });
     const outsideDiff = await scopedWs.ask({ type: 'session.diff.file', sessionKey: sk, path: '../sibling/other.txt' });
@@ -1240,6 +1274,10 @@ describe('remote placement and regression cwd resolution (#SI-10)', () => {
       path: 'hello.txt',
       content: 'from remote repo',
     });
+    const outside = { sessionKey: ownerSk, path: '../sibling/other.txt', outside: true as const };
+    expect(await ownerClient.sessionFsRead(outside)).toMatchObject({ kind: 'text', path: outside.path, content: 'outside session cwd' });
+    expect(await ownerClient.sessionFsRead({ ...outside, as: 'bytes', maxBytes: 7 }))
+      .toMatchObject({ kind: 'bytes', base64: Buffer.from('outside').toString('base64'), eof: false });
     expect(await ownerClient.sessionGitStatus({ sessionKey: ownerSk })).toMatchObject({
       isGit: true,
       branch: 'main',

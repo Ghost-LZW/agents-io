@@ -362,6 +362,8 @@ async function workspaceQuery(
     const path = typeof args.path === 'string' && args.path ? args.path : undefined;
     if (!path) return { ok: false, error: no('invalid_args', 'path is required') };
     const r = await workspaceFsRead({
+      ...(args.outside === true ? { outsideRoots: cfg.cwdRoots } : {}),
+      ...(typeof args.assetOf === 'string' ? { assetOf: args.assetOf } : {}),
       cwd,
       extraDirs,
       path,
@@ -372,7 +374,9 @@ async function workspaceQuery(
       ...(typeof args.offset === 'number' ? { offset: args.offset } : {}),
       allowSecrets,
     });
-    return r.ok ? { ok: true, value: r.value } : { ok: false, error: no(r.code, r.message) };
+    if (!r.ok) return { ok: false, error: no(r.code, r.message) };
+    // Preserve the requested spelling so the host can match it without guessing this machine's home.
+    return { ok: true, value: args.outside === true ? { ...r.value, path } : r.value };
   }
   const r = await workspaceFsFind({
     cwd,

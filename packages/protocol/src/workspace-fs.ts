@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { closeSync, createReadStream, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, relative, sep } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Type, type Static } from '@sinclair/typebox';
 import {
@@ -10,6 +10,7 @@ import {
   clampInt,
   clipDiffLine,
   contentToCreateHunks,
+  expandHomePath,
   isSecretShapedPath,
   normalizeScopedRecordPath,
   paginateDiffFiles,
@@ -243,6 +244,10 @@ export interface SessionFsListQuery {
 
 export interface SessionFsReadQuery {
   sessionKey: string;
+  /** Request a single read beyond the workspace. The host decides from the authenticated origin. */
+  outside?: true;
+  /** A resource requested automatically by a preview of this document. */
+  assetOf?: string;
   path: string;
   startLine?: number;
   maxLines?: number;
@@ -1154,7 +1159,7 @@ function readByteRange(realPath: string, offset: number, n: number): Buffer {
 }
 
 /**
- * Read one text file in bounded line ranges inside session `cwd` + `extraDirs`
+ * Read one file in bounded ranges inside the session or authorized owner roots
  * (feature `session.fs`, SI-10). Binary, oversized (>4 MiB), and blocked secret files return
  * metadata (`kind`, `size`, `mtimeMs`) only. With `as: 'bytes'` one chunk (<= 1 MiB) of any in-scope
  * file up to 32 MiB is returned base64-encoded (secret-shaped files stay `secret` unless `allowSecrets`).
@@ -1169,10 +1174,30 @@ export async function workspaceFsRead(opts: {
   as?: 'bytes';
   offset?: number;
   allowSecrets: boolean;
+  /** Additional roots for one owner read, set by the local host or executor, never by the client. */
+  outsideRoots?: readonly string[];
+  assetOf?: string;
   home?: string;
 }): Promise<{ ok: true; value: SessionFsReadAnswer } | WorkspaceOpError> {
   const home = opts.home ?? homedir();
-  const scoped = resolveScopedPath(opts.path, opts.cwd, opts.extraDirs ?? [], { home });
+  const extra = opts.extraDirs ?? [];
+  function resolveRead(path: string) {
+    if (!opts.outsideRoots?.length || typeof path !== 'string') return resolveScopedPath(path, opts.cwd, extra, { home });
+    // As with executor placement, check both the requested path and the resolved file.
+    const candidate = resolve(expandHomePath(opts.cwd, home), expandHomePath(path.trim(), home));
+    const roots = opts.outsideRoots.filter((root) => withinRealRoot(candidate, root));
+    return resolveScopedPath(path, opts.cwd, [...extra, ...roots], { home });
+  }
+  // A document's automatic dependencies can use its real directory and the normal
+  // workspace. A symlink in a report cannot silently turn into another owner read.
+  let scoped = resolveRead(opts.path);
+  if (scoped.ok && opts.assetOf !== undefined && opts.outsideRoots?.length) {
+    const doc = resolveRead(opts.assetOf);
+    if (!doc.ok) return doc;
+    if (!withinRealRoot(scoped.realPath, dirname(doc.realPath))) {
+      scoped = resolveScopedPath(opts.path, opts.cwd, extra, { home });
+    }
+  }
   if (!scoped.ok) return scoped;
 
   let st;
@@ -1187,9 +1212,9 @@ export async function workspaceFsRead(opts: {
 
   const size = st.size;
   const mtimeMs = Math.max(0, Math.floor(st.mtimeMs));
-  const secret = isSecretShapedPath(scoped.displayPath);
+  const secret = isSecretShapedPath(scoped.displayPath) || isSecretShapedPath(opts.path) || isSecretShapedPath(scoped.realPath);
 
-  if (secret && !opts.allowSecrets) {
+  if (secret && (!opts.allowSecrets || opts.assetOf !== undefined)) {
     return { ok: true, value: { path: scoped.displayPath, kind: 'secret', size, mtimeMs, secret: true } };
   }
   if (opts.as === 'bytes') {
@@ -1812,11 +1837,15 @@ export function sanitizeFsListAnswer(
 
 export function sanitizeFsReadAnswer(
   raw: unknown,
-  opts: { path: string; cwd?: string; extraDirs?: readonly string[]; allowSecrets?: boolean; maxLines?: number; maxBytes?: number; as?: 'bytes'; offset?: number },
+  opts: { path: string; cwd?: string; extraDirs?: readonly string[]; allowSecrets?: boolean; allowOutside?: boolean; maxLines?: number; maxBytes?: number; as?: 'bytes'; offset?: number },
 ): SessionFsReadAnswer {
   const r = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
-  const expectedRel = safeRelPath(opts.path, opts.cwd, opts.extraDirs);
-  const remotePath = r.path !== undefined ? safeRelPath(r.path, opts.cwd, opts.extraDirs) : expectedRel;
+  // Only the executor knows its home and real paths. It echoes the exact requested name
+  // on owner reads. An unrelated in-scope response cannot substitute for an outside file.
+  const exact = opts.allowOutside === true && r.path === opts.path && !opts.path.includes('\0') && opts.path.length <= WORKSPACE_LIMITS.maxPathChars;
+  const expectedRel = safeRelPath(opts.path, opts.cwd, opts.extraDirs) ?? (exact ? opts.path : undefined);
+  const remotePath = exact || r.path === undefined ? expectedRel : safeRelPath(r.path, opts.cwd, opts.extraDirs);
+  const pathMismatch = !expectedRel || remotePath !== expectedRel;
   const displayPath = expectedRel ?? opts.path.slice(0, WORKSPACE_LIMITS.maxPathChars);
   const size = safeNonNeg(r.size) ?? 0;
   const mtimeMs = safeNonNeg(r.mtimeMs) ?? 0;
@@ -1831,10 +1860,6 @@ export function sanitizeFsReadAnswer(
     return { path: displayPath, kind: 'secret', size, mtimeMs, secret: true };
   }
   if (opts.as === 'bytes' && r.kind === 'bytes') {
-    const pathBad =
-      (r.path !== undefined && remotePath === undefined) ||
-      (expectedRel !== undefined && remotePath !== undefined && remotePath !== expectedRel) ||
-      !remotePath;
     if (size > WORKSPACE_LIMITS.maxByteFileBytes) {
       return { path: displayPath, kind: 'oversized', size, mtimeMs, maxBytes: WORKSPACE_LIMITS.maxByteFileBytes };
     }
@@ -1843,7 +1868,7 @@ export function sanitizeFsReadAnswer(
     const b64 = typeof r.base64 === 'string' ? r.base64 : '';
     const validB64 =
       b64.length <= Math.ceil(WORKSPACE_LIMITS.maxReadChunkBytes / 3) * 4 && /^[A-Za-z0-9+/]*={0,2}$/.test(b64) && b64.length % 4 === 0;
-    const chunk = pathBad || !validB64 || safeNonNeg(r.offset) !== reqOffset ? Buffer.alloc(0) : Buffer.from(b64, 'base64').subarray(0, want);
+    const chunk = pathMismatch || !validB64 || safeNonNeg(r.offset) !== reqOffset ? Buffer.alloc(0) : Buffer.from(b64, 'base64').subarray(0, want);
     return {
       path: displayPath,
       kind: 'bytes',
@@ -1869,10 +1894,7 @@ export function sanitizeFsReadAnswer(
     };
   }
   // Fail closed if remote replied with an out-of-scope path, mismatched file, or non-'text' kind.
-  const pathMismatch =
-    (r.path !== undefined && remotePath === undefined) ||
-    (expectedRel !== undefined && remotePath !== undefined && remotePath !== expectedRel);
-  if (r.kind !== 'text' || pathMismatch || !remotePath) {
+  if (r.kind !== 'text' || pathMismatch) {
     return {
       path: displayPath,
       kind: 'text',

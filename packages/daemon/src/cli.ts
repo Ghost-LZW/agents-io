@@ -375,8 +375,8 @@ local ends (as the local principal)
                                                                        (working tree git status and uncommitted diff against HEAD on the
                                                                         session's machine; returns isGit=false outside git checkouts)
   aio fs        (ls <session key> [<path>] [--no-ignored] [--limit n] [--cursor <c>] | read <session key> <path> [--start-line n] [--max-lines n] [--max-bytes n] | find <session key> [--query q] [--glob g] [--path p] [--max-depth n] [--ignored] [--limit n] [--cursor <c>]) [--json]
-                                                                       (read-only workspace browse inside session cwd and declared extra dirs;
-                                                                        binary/oversized/secret files return metadata only, never bytes)
+                                                                       (ls and find browse the workspace. Owners can also read one named file outside it.
+                                                                        Binary, oversized and blocked secret files return metadata only.)
   aio close     <session key>… [--force] [--dry-run] [--json]         (end a session's agent in the terminal it runs in, a tab agents-io opened or
                                                                        a person's, and close that tab only if agents-io opened it; nothing is
                                                                        deleted: its next message starts it again in a new tab; 65 refused (its
@@ -4284,8 +4284,10 @@ async function fsCmd(a: CliArgs): Promise<number> {
       }
       if (sub === 'read') {
         const path = (arg3 ?? optPath)!;
+        const outside = (await client.features().catch(() => [] as string[])).includes('session.fs.outside');
         const r = await client.sessionFsRead({
           sessionKey,
+          ...(outside ? { outside: true } : {}),
           path,
           ...(startLine !== undefined ? { startLine } : {}),
           ...(maxLines !== undefined ? { maxLines } : {}),

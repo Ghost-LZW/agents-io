@@ -309,6 +309,8 @@ export async function answerMethod(
     try {
       const q: SessionFsReadQuery = {
         sessionKey: f.sessionKey,
+        ...(f.outside ? { outside: true } : {}),
+        ...(f.assetOf !== undefined ? { assetOf: f.assetOf } : {}),
         path: f.path,
         ...(f.startLine !== undefined ? { startLine: f.startLine } : {}),
         ...(f.maxLines !== undefined ? { maxLines: f.maxLines } : {}),

@@ -1009,8 +1009,8 @@ export const ClientFrame = Type.Union([
     { additionalProperties: false },
   ),
   /**
-   * Read one text file in bounded line ranges inside session scope (feature `session.fs`,
-   * docs/HOSTS.md §4.38; INVARIANTS SI-10). By default binary/oversized/blocked secret files return
+   * Read one file in bounded ranges (feature `session.fs`, docs/HOSTS.md §4.39; SI-10).
+   * `outside: true` (feature `session.fs.outside`) requests an owner read of this path only. By default binary/oversized/blocked secret files return
    * metadata only; `as: 'bytes'` reads a bounded base64 chunk (`offset`, `maxBytes` <= 1 MiB) of any
    * in-scope file up to 32 MiB. Value: `SessionFsReadAnswer`.
    */
@@ -1018,6 +1018,8 @@ export const ClientFrame = Type.Union([
     {
       v: V,
       type: Type.Literal('session.fs.read'),
+      outside: Type.Optional(Type.Literal(true)),
+      assetOf: Type.Optional(Type.String({ minLength: 1, maxLength: WORKSPACE_LIMITS.maxPathChars })),
       id: Type.String(),
       sessionKey: Type.String(),
       path: Type.String({ minLength: 1, maxLength: WORKSPACE_LIMITS.maxPathChars }),

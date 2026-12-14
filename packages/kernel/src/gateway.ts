@@ -3,7 +3,7 @@ import { blankSessionKeyField } from './session-key-check.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { homedir, hostname as osHostname } from 'node:os';
-import { dirname, join, resolve as resolvePath } from 'node:path';
+import { dirname, join, resolve as resolvePath, sep } from 'node:path';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
@@ -14407,14 +14407,16 @@ ${a.summary}` }],
     };
   }
 
-  /** Feature `session.fs` (SI-10): bounded text file read inside session scope. */
+  /** SI-10: one bounded file read. Only a full owner or host can request a path beyond the workspace. */
   async sessionFsReadQuery(q: SessionFsReadQuery, origin: Origin): Promise<Outcome> {
     const auth = this.authorizeFullSession(q.sessionKey, origin, 'session.fs.read');
     if (!auth.ok) return auth.outcome;
     if (!auth.cwd) return refusal('not_found', `session ${q.sessionKey} has no known working directory`, { sessionKey: q.sessionKey });
 
+    const outside = auth.full && q.outside === true;
     if (auth.machine === LOCAL_MACHINE) {
       const r = await workspaceFsRead({
+        ...(outside ? { outsideRoots: [sep], assetOf: q.assetOf } : {}),
         cwd: auth.cwd,
         extraDirs: auth.extraDirs,
         path: q.path,
@@ -14428,6 +14430,7 @@ ${a.summary}` }],
       return r.ok ? { ok: true, value: r.value } : refusal(r.code, r.message, { sessionKey: q.sessionKey, path: q.path });
     }
     const rem = await this.queryRemoteWorkspace(auth.machine, 'workspace.fs.read', {
+      ...(outside ? { outside: true, ...(q.assetOf !== undefined ? { assetOf: q.assetOf } : {}) } : {}),
       cwd: auth.cwd,
       ...(auth.extraDirs.length ? { extraDirs: auth.extraDirs } : {}),
       path: q.path,
@@ -14441,6 +14444,7 @@ ${a.summary}` }],
     return {
       ok: true,
       value: sanitizeFsReadAnswer(rem.raw, {
+        allowOutside: outside,
         path: q.path,
         cwd: auth.cwd,
         extraDirs: auth.extraDirs,

@@ -3691,6 +3691,15 @@
           "const": "session.fs.read",
           "type": "string"
         },
+        "outside": {
+          "const": true,
+          "type": "boolean"
+        },
+        "assetOf": {
+          "minLength": 1,
+          "maxLength": 1024,
+          "type": "string"
+        },
         "id": {
           "type": "string"
         },

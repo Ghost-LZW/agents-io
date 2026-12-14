@@ -37,6 +37,7 @@ The two classes of answers deliberately come from different sources on the sessi
   - `session.diff.outside` — owner at `full` tier sees recorded edits outside `cwd` + `extraDirs` (with `outside: true` on `SessionFileEntry` and `DiffFilePatch`, hunks included, no `outside_scope` refusal); non-owners and live disk reads (`session.fs.*`, `session.git.*`) remain strictly scoped.
   - `session.git` — `session.git.status`, `session.git.diff`.
   - `session.fs` — `session.fs.list`, `session.fs.read`, `session.fs.find`.
+  - `session.fs.outside` — an owner can request `outside: true` for one named file in `session.fs.read`, for text and byte ranges.
 - Executor features (`EXEC_FEATURES` / `EXEC_QUERY_OPS`):
   - `item.diff` — ops `session.item.diff`, `session.diff.file`.
   - `item.diff.outside` — executor honors `allowOutside: true` on `session.item.diff` / `session.diff.file` for owner queries (still fail-closed by default and `allowSecrets: false`).
@@ -82,7 +83,7 @@ type DiffFilePatch = {
   `{ isGit: true, path, scope, status: 'added' | 'modified' | 'deleted' | 'renamed' | 'untracked' | 'clean', fromPath?, binary?: true, oversized?: true, size?: number, secret?: true, redacted?: 'secret', added?: number, removed?: number, hunks: DiffHunk[], truncated: boolean, nextCursor?: string }`.
 - **`session.fs.list`**: `{ sessionKey, path?, includeIgnored?, limit?, cursor? }` →
   `{ path, extraDirs?: string[], entries: Array<{ name, path, kind: 'file' | 'dir' | 'symlink' | 'other', size?, mtimeMs?, ignored: boolean, changed: boolean, secret?: true, symlinkTargetOutside?: true }>, truncated: boolean, nextCursor?: string }`.
-- **`session.fs.read`**: `{ sessionKey, path, startLine?, maxLines?, maxBytes? }` →
+- **`session.fs.read`**: `{ sessionKey, path, outside?: true, assetOf?, startLine?, maxLines?, maxBytes?, as?: 'bytes', offset? }` →
   - Text: `{ path, kind: 'text', size, mtimeMs, startLine, endLine, content, truncated, nextStartLine?, secret?: true }`
   - Binary: `{ path, kind: 'binary', size, mtimeMs }` (never bytes)
   - Oversized (> 4 MiB): `{ path, kind: 'oversized', size, mtimeMs, maxBytes }` (never bytes)
@@ -119,7 +120,7 @@ type DiffFilePatch = {
 - Side-store (`item_diffs`): max 256 KiB per item, max 500 items and 8 MiB per session (FIFO eviction).
 
 ### Scope
-- **Live disk reads (`session.fs.*`, `session.git.*`, SI-10)**: allowed roots are strictly the session's `cwd` plus its declared `extraDirs` (e.g., configured `additionalDirectories`) for every caller including the owner. Every path is rejected on NUL bytes, resolved against the realpaths of allowed roots, and checked after `realpath` (or nearest existing ancestor's `realpath` for deleted files). Symlinks pointing outside allowed roots and `..` traversals are refused (`outside_scope`) and never followed during `list` or `find`.
+- **Live disk reads (`session.fs.*`, `session.git.*`, SI-10)**: the default roots are the session's `cwd` plus `extraDirs`. Only a full owner or host explicitly reading one file can extend them to the machine's roots (`cwdRoots` on an executor). Every path is rejected on NUL bytes, resolved against the realpaths of allowed roots, and checked after `realpath` (or nearest existing ancestor's `realpath` for deleted files). Symlinks pointing outside allowed roots and `..` traversals are refused (`outside_scope`) and never followed during `list` or `find`.
 - **Recorded session edits (`session.files`, `session.item.diff`, `session.diff.file`, SI-4 / SI-9 / `session.diff.outside`)**: this is the session's own recorded history, not a disk read. The owner/host at `full` tier sees recorded edits wherever the file is (home-shortened `~/…` under `$HOME`, else normalized `/…`, tagged `outside: true` when outside `cwd` + `extraDirs`), with hunks returned and never refused `outside_scope`. Non-owner holders, `card`-tier readers, peer hubs, and fail-closed defaults still omit outside paths (counted in `outside`) and refuse `outside_scope` on `session.diff.file`. Secret-shaped paths keep their own rule both inside and outside `cwd`: tagged `secret: true` for a local owner at `full` tier (allowing UIs to gate behind an explicit click), and redacted (`redacted: 'secret'`, empty hunks) for non-owner holders and across executor links.
 
 ### Secrets-shaped files
@@ -134,4 +135,4 @@ Identical to `session.files` (**SI-4**): `full`-tier callers only (owner, host, 
 
 ### Invariants
 - **SI-9**: On-demand item and session file diffs (`session.item.diff`, `session.diff.file`) are never pushed in the event stream, stay bounded with continuation, gate as `full` tier, return outside-cwd recorded edits tagged `outside: true` for the owner/host at `full` tier while omitting/refusing outside paths for non-owners and fail-closed defaults, obey the secret-file policy inside and outside `cwd`, sanitize remote answers, and report missing/compacted/rewritten content honestly.
-- **SI-10**: On-demand read-only git status/diff and workspace browse (`session.git.*`, `session.fs.*`) stay strictly within session `cwd` and declared `extraDirs` (no symlink or `..` escape), enforce the secret-file policy, answer binary and oversized files by kind and size only (never bytes), disable git external diff/textconv drivers, stay bounded with continuation, gate as `full` tier, and sanitize remote answers.
+- **SI-10**: On-demand read-only git status/diff and workspace browse (`session.git.*`, `session.fs.*`) stay within authorized roots, enforce the secret-file policy, return raw bytes only for explicit bounded chunk requests, disable git external diff/textconv drivers, stay bounded with continuation, gate as `full` tier, and sanitize remote answers.
