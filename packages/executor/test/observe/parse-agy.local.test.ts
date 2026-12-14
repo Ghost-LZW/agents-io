@@ -13,6 +13,37 @@ function parseLines(lines: unknown[], after?: (p: AgyTranscriptParser) => Harnes
 }
 
 describe('Antigravity CLI (agy) passive transcript parser (observe-only §15)', () => {
+  it('keeps a running reply and the gap after a tool on the original turn across idle polls', () => {
+    const p = new AgyTranscriptParser({ fileKey: 'fixture' });
+    p.line({ step_index: 0, type: 'USER_INPUT', content: 'task' });
+    const step = { step_index: 1, type: 'PLANNER_RESPONSE', content: 'running tests' };
+    expect(p.line(step)).toMatchObject([{ body: { t: 'text.snapshot', final: false } }]);
+    p.line({ ...step, status: 'RUNNING' });
+    expect(p.idle()).toEqual([]);
+    p.line({ ...step, status: 'DONE', tool_calls: [{ name: 'run_command', args: {} }] });
+    p.line({ step_index: 2, type: 'GENERIC', status: 'DONE', content: 'passed' });
+    expect(p.idle()).toEqual([]);
+    const final = { ...step, step_index: 3, status: 'DONE', content: '{"data":{"ok":true}}' };
+    expect(p.line(final)).toMatchObject([
+      { turnId: 'o:fixture:s0', body: { t: 'text.snapshot', final: true, text: final.content } },
+      { turnId: 'o:fixture:s0', body: { t: 'turn.completed', status: 'completed' } },
+    ]);
+    expect(p.line(final)).toEqual([]);
+    expect(p.line({ ...step, status: 'DONE' })).toEqual([]);
+    expect(p.end('process_exited')).toEqual([]);
+  });
+
+  it('never upgrades partial words on exit, cancellation, failure or an empty final', () => {
+    for (const [status, expected] of [['exit', 'ambiguous'], ['CANCELED', 'interrupted'], ['ERROR', 'failed'], ['DONE', 'completed']]) {
+      const p = new AgyTranscriptParser({ fileKey: 'fixture' });
+      const step = { step_index: 1, type: 'PLANNER_RESPONSE', content: 'working' };
+      p.line({ ...step, status: 'RUNNING' });
+      const events = status === 'exit' ? p.end('process_exited') : p.line({ ...step, status, content: '' });
+      expect(events.map(e => e.body)).toMatchObject([{ t: 'turn.completed', status: expected }]);
+      expect(p.line({ ...step, status: 'DONE' })).toEqual([]);
+    }
+  });
+
   it('cleans user prompts, strips metadata tags, extracts attached image paths, and decodes JSON-encoded tool args', () => {
     const raw = [
       '<USER_REQUEST>',

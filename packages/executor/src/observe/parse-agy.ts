@@ -713,13 +713,9 @@ interface AgyTurn {
   /** The provider blocked a response and agy retries it: told once it is known whether it went on (`safety`). */
   safety?: { reason: string; told?: boolean };
   openStep: number;
-  hadPlanner: boolean;
+  lastStep: number;
   /** Last emitted text per planner step (`stepIdx` → text), to deduplicate RUNNING → DONE updates without accumulating across steps. */
   emittedText: Map<number, string>;
-  lastWords?: string;
-  /** `agyReplyFullItemId` of the step that set `lastWords`, if agy cut it (for `complete`'s own final `text.snapshot`). */
-  lastWordsItemId?: string;
-  finalEmitted: boolean;
   emittedThinking: Set<number>;
   emittedTools: Set<number>;
   completedGeneric: Set<number>;
@@ -738,6 +734,7 @@ export class AgyTranscriptParser {
   private out: HarnessEvent[] = [];
   private ts = 0;
   private seq = 0;
+  private closedThrough = -1;
   private tools = new Map<string, OpenTool>();
   private readonly background = new AgyRuns();
   /** Only the launches in the existing bounded replay window, until their matching result. */
@@ -817,23 +814,16 @@ export class AgyTranscriptParser {
     return this.out;
   }
 
-  /**
-   * Live idle signal from herdr (`idle` / `done`): if a turn saw planner work and has no open tools
-   * left (e.g., ended after a tool call or stopped cleanly without a final text-only planner step),
-   * close the turn cleanly.
-   */
+  // Pane idle is sampled independently of transcript writes. It can still be set
+  // during a running planner step or between the last tool result and the reply.
   idle(): HarnessEvent[] {
-    this.out = [];
-    this.ts = (this.o.now ?? Date.now)();
-    if (this.turn && this.tools.size === 0 && this.turn.hadPlanner) this.complete('completed');
-    return this.out;
+    return [];
   }
 
   end(why: 'process_exited' | 'conversation_cleared'): HarnessEvent[] {
     this.out = [];
     this.ts = (this.o.now ?? Date.now)();
-    if (why === 'process_exited' && this.turn && this.tools.size === 0 && this.turn.hadPlanner) this.complete('completed');
-    else if (why === 'process_exited') this.complete('ambiguous', { code: 'process_exited', retryable: false, message: 'the terminal agent exited' });
+    if (why === 'process_exited') this.complete('ambiguous', { code: 'process_exited', retryable: false, message: 'the terminal agent exited' });
     else this.complete('interrupted', { code: 'conversation_cleared', retryable: false, message: 'the conversation was cleared in the terminal' });
     return this.out;
   }
@@ -847,6 +837,10 @@ export class AgyTranscriptParser {
     const stepIdx = typeof v.step_index === 'number' && Number.isInteger(v.step_index) && v.step_index >= 0 ? v.step_index : ++this.seq;
     if (typeof v.step_index === 'number' && v.step_index > this.seq) this.seq = v.step_index;
 
+    // In-place rewrites may replay a settled step with a new key. Background
+    // tool updates still pass through onGeneric even after their turn ended.
+    if (stepIdx <= this.closedThrough && (v.type === 'PLANNER_RESPONSE' || v.type === 'USER_INPUT' || v.type === 'ERROR_MESSAGE')) return this.out;
+    if (this.turn && v.type !== 'USER_INPUT') this.turn.lastStep = Math.max(this.turn.lastStep, stepIdx);
     switch (v.type) {
       case 'USER_INPUT':
         this.onUserInput(v, stepIdx);
@@ -880,9 +874,8 @@ export class AgyTranscriptParser {
     const turn: AgyTurn = {
       turnId,
       openStep: stepIdx,
-      hadPlanner: false,
+      lastStep: stepIdx,
       emittedText: new Map(),
-      finalEmitted: false,
       emittedThinking: new Set(),
       emittedTools: new Set(),
       completedGeneric: new Set(),
@@ -963,7 +956,6 @@ export class AgyTranscriptParser {
     // If a preceding canceled tool step already closed the turn as interrupted, a trailing canceled planner step is the same cancellation.
     if (cancelled && !this.turn && this.lastTurnInterrupted) return;
     const turn = this.ensureTurn(stepIdx, 'harness');
-    turn.hadPlanner = true;
     this.recordUsage(turn, stepIdx, v);
 
     const thinking = typeof v.thinking === 'string' ? v.thinking.trim() : '';
@@ -989,15 +981,15 @@ export class AgyTranscriptParser {
 
     const calls = Array.isArray(v.tool_calls) ? (v.tool_calls as Line[]).filter((c) => !!c && typeof c === 'object') : [];
     const text = typeof v.content === 'string' ? v.content.trim() : '';
-    const running = isAgyRunningStatus(v.status);
+    // Only a settled planner record can supply the answer. A partial write
+    // with a missing or unrecognized status is still just a preview.
+    const done = typeof v.status === 'string' && /^(?:CORTEX_STEP_STATUS_)?DONE$/i.test(v.status.trim());
     const failed = !cancelled && isAgyFailedStatus(v.status);
     const replyItemId = agyReplyFullItemId(this.o.fileKey, stepIdx, v);
 
     if (cancelled) {
       if (text && turn.emittedText.get(stepIdx) !== text) {
         turn.emittedText.set(stepIdx, text);
-        turn.lastWords = text;
-        turn.lastWordsItemId = replyItemId;
         this.emit({ t: 'text.snapshot', text, final: false }, replyItemId);
       }
       this.complete('interrupted');
@@ -1056,18 +1048,13 @@ export class AgyTranscriptParser {
           if (steps) this.emit({ t: 'plan.updated', steps });
         }
       }
-      turn.lastWords = undefined;
-      turn.lastWordsItemId = undefined;
       return;
     }
 
     if (text) {
-      turn.lastWords = text;
-      turn.lastWordsItemId = replyItemId;
-      if (!running) {
+      if (done) {
         turn.emittedText.set(stepIdx, text);
         this.emit({ t: 'text.snapshot', text, final: true }, replyItemId);
-        turn.finalEmitted = true;
         this.complete('completed');
         return;
       }
@@ -1079,7 +1066,7 @@ export class AgyTranscriptParser {
     }
 
     // A settled planner step with no tool calls and no pending tools closes the turn cleanly.
-    if (!running && v.status === 'DONE' && this.tools.size === 0) {
+    if (done && this.tools.size === 0) {
       this.complete('completed');
     }
   }
@@ -1092,6 +1079,7 @@ export class AgyTranscriptParser {
     const updated = Date.parse(v.updated_at) || this.ts;
     const outcome = running ? undefined : cancelled ? 'killed' : failed ? 'failed' : 'completed';
     if (this.background.update(stepIdx, outcome, updated, this.publishRun, typeof v.error === 'string' && v.error ? v.error : content, v)) return;
+    if (stepIdx <= this.closedThrough) return;
     if (running) {
       const id = this.expectedTools.get(stepIdx);
       const item = id ? this.tools.get(id)?.item : this.primed.get(stepIdx);
@@ -1351,16 +1339,13 @@ export class AgyTranscriptParser {
     if (!t) return;
     if (t.safety && !t.safety.told) {
       this.safety(t, 'stopped');
-      if (status === 'completed') (status = 'failed'), (error = { code: 'refusal', retryable: false, message: oneLine(t.safety.reason, 300) });
+      if (status === 'completed' || error?.code === 'process_exited') (status = 'failed'), (error = { code: 'refusal', retryable: false, message: oneLine(t.safety.reason, 300) });
     }
     for (const [id, open] of this.tools) this.emit({ t: 'item.completed', item: { ...open.item, status: 'skipped' } }, id);
     this.tools.clear();
     this.expectedTools.clear();
     this.pendingQueue = [];
-    if (t.lastWords && !t.finalEmitted && status !== 'ambiguous') {
-      this.emit({ t: 'text.snapshot', text: t.lastWords, final: true }, t.lastWordsItemId);
-      t.finalEmitted = true;
-    }
+    this.closedThrough = Math.max(this.closedThrough, t.lastStep);
     const usage = sumUsage(t.usageByStep);
     const context = t.lastContext;
     if (usage || context) this.emit({ t: 'usage', usage: usage ?? {}, ...(context ? { context } : {}) });
