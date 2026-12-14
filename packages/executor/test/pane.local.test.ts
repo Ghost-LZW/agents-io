@@ -323,6 +323,51 @@ const turn = (n: number, turnId: string, text: string) => ({ cid: execCid.startT
 const bodies = (host: FakeHost) => host.evs(B).map((e: ExecEv) => e.e.body);
 
 describe('open with pane, through aio-exec run #PL-9', () => {
+  it.each(['path', 'id'] as const)('ignores stale and concurrent Codex receipts at first launch (pane reports %s) #PL-9', async kind => {
+    const home = tmp('pane-fresh-');
+    const executable = join(home, 'codex');
+    writeFileSync(executable, '#!/bin/sh\necho codex-cli 0.174.0\n', { mode: 0o755 });
+    const dir = join(home, 'sessions', '2026', '12', '14');
+    mkdirSync(dir, { recursive: true });
+    const ids = [randomUUID(), randomUUID(), randomUUID()];
+    const files = ids.map(id => join(dir, `rollout-2026-12-14T00-00-00-${id}.jsonl`));
+    const prompt = 'shared task preamble '.repeat(8) + 'current assignment\n';
+    let probes = 0;
+    const { host, app } = await start({
+      config: { harnesses: { codex: { use: 'codex', executable, home } } },
+      herdr: { agents: () => {
+        if (!existsSync(files[2]!)) return [];
+        const index = Math.min(2, Math.floor(probes++ / 2));
+        return [{ pane_id: 'w1:p2', agent: 'codex', agent_status: 'working',
+          agent_session: { kind, value: (kind === 'id' ? ids : files)[index]!, agent: 'codex' } }];
+      } },
+      stub: (launch) => {
+        for (const [index, path] of files.entries()) {
+          // Yesterday's task was touched today. A second, simultaneous task shares the same directory and long prefix.
+          const timestamp = new Date(Date.now() - (index === 0 ? 86_400_000 : 0)).toISOString();
+          const text = index === 1 ? 'shared task preamble '.repeat(8) + 'sibling assignment' : launch.argv.at(-1)!.trim();
+          const answer = ['stale result', 'sibling result', 'this result'][index];
+          writeFileSync(path, [
+            { type: 'session_meta', payload: { id: ids[index], timestamp, cwd: launch.cwd, originator: 'codex_cli_rs' } },
+            { type: 'event_msg', payload: { type: 'task_started', turn_id: 't', turn_attribution: { turn_trigger: 'user' } } },
+            { type: 'event_msg', payload: { type: 'item_completed', turn_id: 't', item: { type: 'UserMessage', id: 'u', content: [{ type: 'text', text }] } } },
+            { type: 'event_msg', payload: { type: 'task_complete', turn_id: 't', last_agent_message: answer } },
+          ].map(line => JSON.stringify({ timestamp, ...line })).join('\n') + '\n');
+        }
+      },
+    });
+    expect((await host.cmd({ ...paneOpen(1, 1), harness: 'codex', run: { ...run, model: '' }, cwd: app })).ok).toBe(true);
+    expect((await host.cmd(turn(2, 'turn_1', prompt))).ok).toBe(true);
+    await host.waitFor(() => bodies(host).find(b => b.t === 'turn.completed'));
+    const events = bodies(host);
+    const bound = events.filter(b => b.t === 'session.bound');
+    expect(bound).toHaveLength(1);
+    expect(bound[0]?.nativeId).toContain(ids[2]);
+    expect(events.filter(e => e.t === 'text.snapshot' && e.final)).toMatchObject([{ text: 'this result' }]);
+    expect(JSON.stringify(events)).not.toMatch(/stale result|sibling result/);
+    expect(events.filter(e => e.t === 'turn.completed')).toHaveLength(1);
+  });
+
   it.each([false, true])('promotes a held owner message through a busy Codex binding and waits for the matching rollout receipt (resume=%s) #IN-11', async resume => {
     const home = tmp('pane-steer-');
     const executable = join(home, 'codex');

@@ -608,6 +608,8 @@ export class PaneSession implements HarnessSession {
   private uuid: string | undefined;
   private pid: number | undefined;
   private startSec: number | undefined;
+  /** Only for a newly launched UI with no native id yet. Never applied to an explicit resume. */
+  private firstLaunch?: { sinceMs: number; prompt?: string };
   private command: PaneCommand | undefined;
   /** Its private settings overlay (a resolved model's settings file): the terminal UI reads it at its start and again later; removed when this session ends. */
   private settingsFile: string | undefined;
@@ -842,7 +844,7 @@ export class PaneSession implements HarnessSession {
     const proof = await this.driver.proveProcess({
       pid: this.pid,
       ...(this.startSec !== undefined ? { startSec: this.startSec } : {}),
-      ...(this.uuid !== undefined ? { knownNativeId: this.uuid } : {}),
+      ...(this.uuid !== undefined ? { knownNativeId: this.uuid } : { firstLaunch: this.firstLaunch }),
       dirs: this.configDirs,
       inst: this.o.opt.instance,
       herdr: this.o.deps.herdr,
@@ -851,6 +853,7 @@ export class PaneSession implements HarnessSession {
     });
     if (this.uuid === undefined && proof?.nativeId !== undefined) {
       this.uuid = proof.nativeId;
+      this.firstLaunch = undefined;
       this.o.opt.hooks.nativeId?.(proof.nativeId);
     }
     // What another conversation's proof says (its status, its transcript) is not this session's: the loop's switch rule acts on it.
@@ -1086,6 +1089,7 @@ export class PaneSession implements HarnessSession {
     // The shell's start time (step 1c): with its pid, how a restarted executor knows the same process again.
     const startSec = (await (d.proc ?? defaultProc)(shellPid))?.startSec;
     this.startSec = startSec;
+    this.firstLaunch = uuid === undefined && this.kind === 'codex' ? { sinceMs: Date.now(), prompt } : undefined;
     // The pid the launcher and then the terminal UI keep (the shell's): with the uuid, how the observe scan knows it (§5.2 step 4).
     opt.hooks.launch({ ...(uuid !== undefined ? { uuid } : {}), server: server.name, pane: tab.pane, ...(tab.terminal ? { terminal: tab.terminal } : {}), pid: shellPid, ...(startSec !== undefined ? { start: startSec } : {}), ...(resume !== undefined ? { resume: true as const } : {}), launchId }, turnId !== undefined && resume !== undefined ? execCid.startTurn(turnId) : undefined);
     this.uuid = uuid;
@@ -1157,6 +1161,8 @@ export class PaneSession implements HarnessSession {
     else this.input.launched(args.run);
     this.recheck = true;
     this.uuid = f.nativeId;
+    this.firstLaunch = !f.hand && this.kind === 'codex' && !f.nativeId && f.startSec !== undefined
+      ? { sinceMs: f.startSec * 1000 } : undefined;
     this.pid = f.pid;
     this.startSec = f.startSec;
     if (f.humanTyped) this.humanTyped = true;

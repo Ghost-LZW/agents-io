@@ -1,4 +1,5 @@
-import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+import { accessSync, createReadStream, constants, existsSync, readFileSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { HarnessEvent } from '@agents-io/protocol';
 import { findOnPath, type Instance, type PaneSettings } from '../config.js';
@@ -101,6 +102,7 @@ export interface PaneDriver {
     pid: number;
     startSec?: number;
     knownNativeId?: string;
+    firstLaunch?: { sinceMs: number; prompt?: string };
     dirs: readonly string[];
     inst: Instance;
     herdr?: PaneHerdr;
@@ -263,6 +265,39 @@ const claudeDriver: PaneDriver = {
   },
 };
 
+// A reused pane may advertise yesterday's rollout before the new process has
+// written anything. A transcript timestamp, unlike mtime, survives a later touch.
+function codexCandidate(path: string, sinceMs?: number): string | undefined {
+  const meta = codexRolloutMeta(path);
+  if (!meta?.id || meta.subagent || !SESSION_ID_RE.test(meta.id)) return;
+  if (sinceMs !== undefined) {
+    const born = meta.metaSec !== undefined ? Math.round(meta.metaSec * 1000) : statSync(path, { throwIfNoEntry: false })?.birthtimeMs;
+    if (!born || Math.ceil(born) < sinceMs) return;
+  }
+  return meta.id;
+}
+
+/** Check the first real input, not its prefix. Concurrent jobs often share a long preamble and cwd. */
+async function matchesLaunchPrompt(path: string, prompt: string): Promise<boolean> {
+  const stream = createReadStream(path, { encoding: 'utf8' });
+  const lines = createInterface({ input: stream, crlfDelay: Infinity });
+  const normalized = (s: string) => s.trim().replace(/\r\n?/g, '\n');
+  try {
+    for await (const line of lines) {
+      if (!line.trim()) continue;
+      const input = codexInputLine(JSON.parse(line));
+      if (input?.k === 'prompt') return normalized(input.text) === normalized(prompt);
+      if (input?.k === 'command') return normalized(prompt).split(/\s/, 1)[0] === '/' + input.name;
+    }
+  } catch {
+    // The first record may still be in flight. Retry on the next probe.
+  } finally {
+    lines.close();
+    stream.destroy();
+  }
+  return false;
+}
+
 const codexDriver: PaneDriver = {
   kind: 'codex',
   transcriptKind: 'codex',
@@ -283,19 +318,19 @@ const codexDriver: PaneDriver = {
     const configured = (inst.launch as { bin?: string } | undefined)?.bin ?? 'codex';
     return checkConfiguredExecutable(configured, inst.name, merged.PATH, cwd);
   },
-  async proveProcess({ pid, knownNativeId, dirs, herdr, server, paneId }) {
+  async proveProcess({ pid, knownNativeId, firstLaunch, dirs, herdr, server, paneId }) {
     const info = herdr && server && paneId ? await herdr.agentInfo(server, paneId) : undefined;
     const status = mapHerdrStatus(info?.status);
     const session = info?.session;
+    let reported: PaneProcessProof | undefined;
     if (session && (!session.agent || session.agent === 'codex')) {
-      if (session.kind === 'path') {
-        const meta = codexRolloutMeta(session.value);
-        if (meta?.id && !meta.subagent && SESSION_ID_RE.test(meta.id)) {
-          return { nativeId: meta.id, transcriptPath: session.value, ...(status ? { status } : {}) };
-        }
-      } else if (session.kind === 'id' && SESSION_ID_RE.test(session.value)) {
-        const t = findCodexRolloutInDirs(dirs, session.value);
-        return { nativeId: session.value, ...(t ? { transcriptPath: t } : {}), ...(status ? { status } : {}) };
+      const path = session.kind === 'path' ? session.value :
+        SESSION_ID_RE.test(session.value) ? findCodexRolloutInDirs(dirs, session.value) : undefined;
+      const id = path ? codexCandidate(path, firstLaunch?.sinceMs) :
+        !firstLaunch && session.kind === 'id' && SESSION_ID_RE.test(session.value) ? session.value : undefined;
+      if (id && (session.kind === 'path' || id === session.value)) {
+        reported = { nativeId: id, ...(path ? { transcriptPath: path } : {}), ...(status ? { status } : {}) };
+        if (!firstLaunch && (knownNativeId === undefined || knownNativeId === id)) return reported;
       }
     }
     try {
@@ -303,9 +338,8 @@ const codexDriver: PaneDriver = {
       const files = open.map.get(pid)?.files ?? [];
       const found = new Map<string, string>();
       for (const f of files) {
-        const meta = codexRolloutMeta(f);
-        if (!meta?.id || meta.subagent || !SESSION_ID_RE.test(meta.id)) continue;
-        if (!found.has(meta.id)) found.set(meta.id, f);
+        const id = codexCandidate(f, firstLaunch?.sinceMs);
+        if (id && !found.has(id)) found.set(id, f);
       }
       // Several open rollouts: the known one breaks the tie; one alone is the one it holds now.
       if (knownNativeId !== undefined && found.has(knownNativeId)) {
@@ -318,6 +352,12 @@ const codexDriver: PaneDriver = {
     } catch {
       // Ignore FD lookup failure and fall back to knownNativeId / herdr status.
     }
+    // A process-owned descriptor beats an inconsistent pane report. Without
+    // one, a new prompted launch must match its own input before replay begins.
+    if (reported && (!firstLaunch?.prompt || (reported.transcriptPath && await matchesLaunchPrompt(reported.transcriptPath, firstLaunch.prompt)))) {
+      return reported;
+    }
+    if (firstLaunch) return undefined;
     if (knownNativeId !== undefined) {
       const t = findCodexRolloutInDirs(dirs, knownNativeId);
       if (t) return { nativeId: knownNativeId, transcriptPath: t, ...(status ? { status } : {}) };
