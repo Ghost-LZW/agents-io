@@ -1804,6 +1804,9 @@ export class Journal {
       case 'res': {
         b.maxN = Math.max(b.maxN, rec.n);
         b.results.set(rec.cid, rec);
+        if (rec.ok && rec.cid.startsWith('r:') && b.keyed.has(rec.cid) && (rec.value as { state?: string } | undefined)?.state === 'applied') {
+          this.questionDelivered(b, rec.cid.slice(2));
+        }
         b.respondIntents.delete(rec.cid);
         const t = idx.turnsByCid.get(rec.cid);
         if (t && t.state === 'intent') {
@@ -1876,6 +1879,33 @@ export class Journal {
         return;
       }
     }
+  }
+
+  /** Fold a successful screen respond into both cursors before compaction can discard
+   * its result. A key alone is uncertain. Keep historical events and other follows intact. */
+  private questionDelivered(b: BindingState, requestId: string): void {
+    const obs = b.obs;
+    const delivered = obs?.questions?.find(q => q.requestId === requestId);
+    if (!obs || !delivered) return;
+    b.openRequests.delete(requestId);
+    const mark = (cursor: ObsRecordCursor): ObsRecordCursor => {
+      const questions = cursor.questions?.map(q =>
+        q.requestId === requestId && q.fp === delivered.fp && q.state === 'pending' ? { ...q, state: 'screen' as const } : q);
+      return questions ? { ...cursor, questions } : cursor;
+    };
+    b.obs = mark(obs);
+    const key = `${b.harness}:${obs.nativeId}`;
+    const shared = this.obsCursors.get(key);
+    if (shared?.questions) this.obsCursors.set(key, mark(shared));
+  }
+
+  /** A different binding can borrow transcript position and replay counts, never a
+   * pending answer target (or the authority to withdraw it from the original binding). */
+  observeCursor(b: BindingState | undefined, harness: string, nativeId: string): ObsRecordCursor | undefined {
+    if (b?.harness === harness && b.nativeId === nativeId && b.obs?.nativeId === nativeId) return b.obs;
+    const shared = this.obsCursors.get(`${harness}:${nativeId}`);
+    if (!Array.isArray(shared?.questions)) return shared;
+    return { ...shared, questions: shared.questions.filter(q => q?.state !== 'pending') };
   }
 
   /** Whether a key command (`cid`) was already journaled for `bid` (including pre-bind launch keys). */

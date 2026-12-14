@@ -2,6 +2,8 @@ import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { HarnessEvent } from '@agents-io/protocol';
+import { Journal } from '../../src/journal.js';
+import { bid, run } from '../helpers.js';
 import { Observer } from '../../src/observe/observer.js';
 import { INPUT_OPTION, OBSERVE_CURSOR_OPTION, OBSERVE_REOPEN_OPTION, ObserveHarness, isObsCursor, type ObsCursor } from '../../src/observe/session.js';
 import { PaneHerdr } from '../../src/pane/herdr.js';
@@ -57,13 +59,13 @@ function machine() {
     const observer = new Observer({ claudeConfigDirs: [], codexHomes: [home], ps, herdrExec: fake, input: 'pane' });
     const herdr = new PaneHerdr({ exec: async (p, args) => ({ ok: true, stdout: await fake(p, args) }) });
     const harness = new ObserveHarness({ name: 'observe-codex', observer, herdr, alive: () => true,
-      pace: { runningMs: 5, idleMs: 5, scanMs: 1000 }, cardsPace: { readEveryMs: 0, stableMs: 10 } });
+      pace: { runningMs: 5, idleMs: 5, scanMs: 1000 }, cardsPace: { readEveryMs: 0, stableMs: 40, quietMs: 100 } });
     stops.push(() => harness.dispose());
     const before = state.reads;
     const session = await harness.open({ sessionKey: 'fixture', generation: 1, cwd: '/', resume: id,
       run: { harness: 'observe-codex', model: '', profile: 'default' },
       options: {
-        [INPUT_OPTION]: { step() {}, key() {}, cards: () => true, keyed: (cid: string) => state.keyed === cid },
+        [INPUT_OPTION]: { step() {}, key(cid: string) { state.keyed = cid; }, requestTurn: () => 'host-original', cards: () => true, keyed: (cid: string) => state.keyed === cid },
         ...(cursor ? { [OBSERVE_CURSOR_OPTION]: JSON.parse(JSON.stringify(cursor)), [OBSERVE_REOPEN_OPTION]: reopen } : {}),
       },
     });
@@ -153,8 +155,10 @@ it.each(['call', 'options', 'keyed', 'legacy', 'owner', 'file', 'turn'])('never 
   const next = await m.start(cursor);
   expect(next.opened()).toHaveLength(1);
   expect(next.opened()[0]!.requestId).not.toBe(old);
-  if (['keyed', 'call', 'options'].includes(change)) {
-    expect(next.events.filter(e => e.body.t === 'request.resolved')).toMatchObject([{ body: { requestId: old } }]);
+  if (['keyed', 'call', 'options', 'owner', 'file', 'turn'].includes(change)) {
+    expect(next.events.filter(e => e.body.t === 'request.resolved')).toMatchObject([{
+      body: { requestId: cursor.questions![0]!.requestId, by: 'runtime_cancelled', decision: null },
+    }]);
   }
   await expect(next.session.respond!(old, { kind: 'answer', answers: { answer: option } })).rejects.toMatchObject({ code: 'stale_request' });
   expect(m.state.keys).toEqual([]);
@@ -243,4 +247,154 @@ it('an unanswered turn ending while offline resolves once and replays through it
   ]);
   const next = await m.start(await finished.stop());
   expect(next.events).toEqual([]);
+});
+
+it.each([editor, editor.replace(title, 'Another choice?'), '? 2 questions\n⇧← to answer'])(
+  'gives a persistent unmatched editor only the blocked fallback after a reply (%#)', async screen => {
+    const m = machine();
+    const first = await m.start();
+    m.append(reply);
+    m.state.screen = screen;
+    await vi.waitFor(() => expect(first.opened()).toHaveLength(2));
+    const blocked = first.opened()[1]!;
+    expect(blocked.allowedDecisions).toEqual([]);
+    expect(blocked.questions?.[0]?.id).toBe('blocked');
+    const cursor = await first.stop();
+    const restored = await m.start(cursor);
+    expect(restored.events).toEqual([]);
+    m.state.screen = editor;
+    m.append(...ask('next'));
+    await vi.waitFor(() => expect(restored.opened()).toHaveLength(1));
+    expect(restored.events.map(e => e.body)).toMatchObject([
+      { t: 'request.resolved', requestId: blocked.requestId },
+      { t: 'request.opened', allowedDecisions: ['answer'] },
+    ]);
+    expect(m.state.keys).toEqual([]);
+  },
+);
+
+it('starts a fresh grace period even after a long blocked wait before the reply', async () => {
+  const m = machine();
+  const first = await m.start();
+  await new Promise(resolve => setTimeout(resolve, 120));
+  m.append(reply);
+  await vi.waitFor(() => expect(first.events.at(-1)?.body.t).toBe('request.resolved'), { interval: 5 });
+  const reads = m.state.reads;
+  await vi.waitFor(() => expect(m.state.reads).toBeGreaterThan(reads + 1), { interval: 5 });
+  m.state.screen = '• Working (2s • esc to interrupt)\n› Ask Codex to do anything';
+  await new Promise(resolve => setTimeout(resolve, 120));
+  expect(first.opened()).toHaveLength(1);
+});
+
+it('withdraws only pending ids on an owner change, even interrupted midway, preserving transcript counts', async () => {
+  const m = machine();
+  m.write(...turn('t1'), ...ask(), ...ask('second'), ...ask('third'));
+  m.state.screen = '? 3 questions\n⇧← to answer';
+  const first = await m.start();
+  const ids = first.opened().map(b => b.requestId);
+  m.append(reply);
+  m.state.screen = '? 2 questions\n⇧← to answer';
+  await vi.waitFor(() => expect(first.events.at(-1)?.body.t).toBe('request.resolved'));
+  const cursor = await first.stop();
+  cursor.owner = 'pid:301:1796000002';
+  const second = await m.start(cursor, false);
+  expect(second.events.map(e => e.body.t)).toEqual(['request.resolved', 'request.resolved', 'session.bound', 'request.opened', 'request.opened']);
+  expect(second.events[0]).toMatchObject({ turnId: 'host-original', body: { requestId: ids[1], by: 'runtime_cancelled' } });
+  const partial = (second.events[0]!.native as { obs: ObsCursor }).obs;
+  await second.stop();
+  const third = await m.start(partial);
+  expect(third.events.map(e => e.body.t)).toEqual(['request.resolved', 'request.opened', 'request.opened']);
+  expect(third.events[0]?.body).toMatchObject({ requestId: ids[2], by: 'runtime_cancelled' });
+  const resumed = await third.stop();
+  expect(resumed.n).toBe(cursor.n);
+  m.append(event({ type: 'task_complete', turn_id: 't1' }));
+  m.state.screen = '› Ask Codex to do anything';
+  const final = await m.start(resumed);
+  expect(final.events.map(e => e.body.t)).toEqual(['request.resolved', 'request.resolved', 'turn.completed']);
+});
+
+it.each(['applied', 'uncertain', 'terminal'])('recovers journaled keys after %s across restart and compaction', async outcome => {
+  const m = machine();
+  const live = await m.start();
+  const opened = live.events.find(e => e.body.t === 'request.opened')!;
+  const obs = (opened.native as { obs: ObsCursor }).obs;
+  const requestId = live.opened()[0]!.requestId;
+  const decision = { kind: 'answer' as const, answers: { answer: option } };
+  await live.session.respond!(requestId, decision);
+  await live.stop();
+  expect(m.state.keys).toEqual(['enter']);
+  const dir = tmp();
+  const binding = bid('q');
+  const esid = 'e_' + 'a'.repeat(26);
+  const harness = 'observe-codex';
+  let j = Journal.open(dir);
+  j.append({ k: 'bind', bid: binding, esid, gen: 1, he: 1, harness, nativeId: id, open: { harness, run } });
+  j.append({ k: 'ev', bid: binding, esid, gen: 1, x: 1, cls: 'A', e: opened, obs });
+  expect(j.observeCursor(undefined, harness, id)?.questions).toEqual([]);
+  j.append({ k: 'key', bid: binding, cid: m.state.keyed, key: 'enter' });
+  if (outcome === 'applied') j.append({ k: 'res', bid: binding, cid: m.state.keyed, n: 1, ok: true, value: { state: 'applied' } });
+  j.close();
+  j = Journal.open(dir);
+  if (outcome === 'applied') j.append({ k: 'rack', bid: binding, n: 1 });
+  j.append({ k: 'ack', bid: binding, x: 1 });
+  j.compact();
+  j.close();
+  j = Journal.open(dir);
+  const cursor = j.observeCursor(j.bindings.get(binding), harness, id)!;
+  expect(cursor.questions![0]!.state).toBe(outcome === 'applied' ? 'screen' : 'pending');
+  expect(j.obsCursors.get(harness + ':' + id)).toEqual(cursor);
+  expect(obs.questions![0]!.state).toBe('pending');
+  if (!j.isKeyed(binding, m.state.keyed)) m.state.keyed = '';
+  j.close();
+  if (outcome === 'terminal') m.append(reply);
+  const next = await m.start(cursor, false);
+  await expect(next.session.respond!(requestId, decision)).rejects.toMatchObject({ code: 'stale_request' });
+  expect(m.state.keys).toEqual(['enter']);
+  const resolved = next.events.filter(e => e.body.t === 'request.resolved');
+  if (outcome === 'applied') {
+    expect(resolved).toEqual([]);
+    const rebound = await next.stop();
+    m.append(reply, event({ type: 'task_complete', turn_id: 't1' }));
+    m.state.screen = '› Ask Codex to do anything';
+    const last = await m.start(rebound);
+    expect(last.events.map(e => e.body.t)).toEqual(['turn.completed']);
+    expect((await m.start(await last.stop())).events).toEqual([]);
+  } else if (outcome === 'terminal') {
+    expect(resolved).toMatchObject([{ body: { requestId, decision: { answers: { answer: 'private reply' } } } }]);
+  } else {
+    expect(resolved).toMatchObject([{ body: { requestId, by: 'runtime_cancelled', decision: null } }]);
+    expect(next.opened()[0]!.requestId).not.toBe(requestId);
+  }
+});
+
+it('still recognizes the distinct synchronous Codex form after an async reply', async () => {
+  const m = machine();
+  const first = await m.start();
+  m.append(reply);
+  m.state.screen = '  Question 1/1 (1 unanswered)\n  Which color?\n\n  › Type your answer (optional)\n\n  enter to submit answer | esc to interrupt';
+  await vi.waitFor(() => expect(first.opened()).toHaveLength(2));
+  const sync = first.opened()[1]!;
+  expect(sync.questions?.[0]?.text).toContain('Which color?');
+  expect(sync.allowedDecisions).toContain('answer');
+  expect(m.state.keys).toEqual([]);
+});
+
+it('never makes an async redraw a generic menu after the turn has cleared the queue', async () => {
+  const m = machine();
+  const first = await m.start();
+  m.append(reply, event({ type: 'task_complete', turn_id: 't1' }));
+  await vi.waitFor(() => expect(first.opened()).toHaveLength(2));
+  expect(first.opened()[1]?.allowedDecisions).toEqual([]);
+  expect(m.state.keys).toEqual([]);
+});
+
+it('keeps a different native session out of owner cancellation and restore', async () => {
+  const m = machine();
+  const first = await m.start();
+  const cursor = await first.stop();
+  cursor.nativeId = 'another-session';
+  cursor.owner = 'pid:301:1796000002';
+  const next = await m.start(cursor);
+  expect(next.events.filter(e => e.body.t === 'request.resolved')).toEqual([]);
+  expect(next.opened()[0]!.requestId).not.toBe(cursor.questions![0]!.requestId);
 });

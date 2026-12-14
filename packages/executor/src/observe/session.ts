@@ -18,7 +18,7 @@ import { declaredPaneCaps, paneDriverForScreen, type PaneTerminalCaps } from '..
 import { fileKeyOf, isDesktopOwner, ownersMatch, type ClaudeOrigin, type ObservedLocal } from './discover.js';
 import type { ObservedKind } from './bind.js';
 import type { QuestionCursor } from './codex-questions.js';
-import { PaneCards, type CardsPace, type OpenCard } from './cards.js';
+import { PaneCards, withdrawQuestion, type CardsPace, type OpenCard } from './cards.js';
 import { nativeInputLine, NativeParser } from './parse-native.js';
 import { nativeKey, NativeTail, type NativePosition } from './native-tail.js';
 import type { NativeRecord } from './native-records.js';
@@ -142,6 +142,8 @@ export interface InputOption {
   key?(cid: string, key: PaneKey): void;
   /** A command (`cid`) with a journaled key (a restart): never run again, its card not kept. */
   keyed?(cid: string): boolean;
+  /** Original host turn, before a follow can replace the binding's open requests. */
+  requestTurn?(requestId: string): string | undefined;
   /**
    * The host takes cards and stop (its `welcome` lists the host feature `respond`, increment 5):
    * asked each time, the declaration says `answers: "screen"` / `interrupt: "keys"` only then (an
@@ -190,6 +192,28 @@ export const isObsCursor = (v: unknown): v is ObsCursor => {
   if (p !== undefined && !(!!p && typeof p === 'object' && typeof p.server === 'string' && typeof p.id === 'string' && (p.terminal === undefined || typeof p.terminal === 'string'))) return false;
   return k === undefined || (!!k && typeof k === 'object' && typeof k.requestId === 'string' && typeof k.fp === 'string' && (k.turnId === undefined || typeof k.turnId === 'string'));
 };
+
+/** Retain completed entries for replay counts even when the terminal owner changed.
+ * Withdraw pending controls before reading any new turn. Each withdrawal checkpoints the
+ * remaining entries at the OLD position and owner, so an interrupted rebind can resume. */
+export function restoreCodexQuestions(
+  parser: CodexTranscriptParser, cursor: ObsCursor, sameFile: boolean, sameOwner: boolean,
+  port: InputOption | undefined, push: (event: HarnessEvent) => void,
+): void {
+  let questions = cursor.questions;
+  if (!questions?.length) return;
+  if (!sameOwner || !sameFile) {
+    for (const { state, requestId } of questions) {
+      if (state !== 'pending') continue;
+      questions = questions.filter(q => q.requestId !== requestId);
+      push({
+        ...withdrawQuestion(requestId, port?.requestTurn?.(requestId)),
+        native: { obs: { ...cursor, questions } },
+      });
+    }
+  }
+  if (sameFile) parser.restoreQuestions(questions);
+}
 
 /** The pid of an owner key `pid:<pid>:<start>`. */
 const pidOf = (owner: string | undefined): number | undefined => {
@@ -684,6 +708,7 @@ export class ObserveSession implements HarnessSession {
     if (port && (!nativeKind(interactiveKind) || interactiveKind === 'opencode' || interactiveKind === 'gemini'))
       this.cards = new PaneCards({
         form: () => (interactiveKind === 'opencode' || interactiveKind === 'gemini') && this.parser instanceof NativeParser ? this.parser.form : undefined,
+        ...(port?.requestTurn ? { requestTurn: port.requestTurn } : {}),
         drainQuestions: () => this.drain(),
         questions: () => this.parser instanceof CodexTranscriptParser ? this.parser.asyncQueue : undefined,
         kind: interactiveKind,
@@ -1241,10 +1266,11 @@ export class ObserveSession implements HarnessSession {
       }
       return;
     }
+    if (c?.nativeId === this.native && this.parser instanceof CodexTranscriptParser) {
+      restoreCodexQuestions(this.parser, c, c.fileKey === this.fileKey,
+        !c.owner || !this.target || ownersMatch(c.owner, this.target.owner), this.o.input, e => this.push(e));
+    }
     if (c && c.nativeId === this.native && c.fileKey === this.fileKey) {
-      if (this.parser instanceof CodexTranscriptParser && (!c.owner || !this.target || ownersMatch(c.owner, this.target.owner))) {
-        this.parser.restoreQuestions(c.questions);
-      }
       // Reopen (§4.6): verify/relocate `turnStart` (handles in-place rewrites around checkpoints while down),
       // prime cross-turn state before it, and drop events at or below the cursor when exact.
       const skipPrefixes = this.o.kind === 'claude-code' ? CLAUDE_SKIP_PREFIXES : [];

@@ -154,6 +154,11 @@ export class ScreenWatch {
       this.blockedSince = undefined;
     }
     this.lastTurn = turnNow;
+    if (cards?.hasRead && cards.hasQuestionCard) {
+      // Time spent waiting on a known question is not grace for a later unknown editor.
+      this.blockedSince = undefined;
+      return this.beforeOpen();
+    }
     if (cards?.feedbackVisible) {
       this.blockedDone = undefined;
       this.blockedSince = undefined;

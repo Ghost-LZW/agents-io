@@ -721,7 +721,7 @@ describe('journal compaction, O(1) indexing, and async scanner', () => {
     j.append({ k: 'key', bid: B1, cid: 'i:turn_other', key: 'escape' });
     j.append({ k: 'res', bid: B1, cid: 'i:turn_other', n: 2, ok: true, value: { state: 'interrupting' } });
     j.append({ k: 'key', bid: B1, cid: 'r:req_async', key: 'enter' });
-    j.append({ k: 'res', bid: B1, cid: 'r:req_async', n: 3, ok: true, value: { state: 'applied' } });
+    j.append({ k: 'res', bid: B1, cid: 'r:req_async', n: 3, ok: false, error: { code: 'unknown', message: 'uncertain' } });
 
     j.append({ k: 'ack', bid: B1, x: 1 });
     j.append({ k: 'rack', bid: B1, n: 3 });

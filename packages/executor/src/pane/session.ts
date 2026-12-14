@@ -45,7 +45,7 @@ import { SubagentWatch } from '../observe/subagents.js';
 import { ScreenWatch } from '../observe/watch.js';
 import { ConversationCheck, endConversation, type ConversationEnd } from '../observe/conversation.js';
 import { claudeInputLine, ClaudeTranscriptParser, onceKey } from '../observe/parse-claude.js';
-import { OBSERVE_CAPS, primeClaude, resolveReopenStart, type InputOption, type ObsCursor } from '../observe/session.js';
+import { OBSERVE_CAPS, primeClaude, resolveReopenStart, restoreCodexQuestions, type InputOption, type ObsCursor } from '../observe/session.js';
 import { findOpening, JsonlTail, type TailLine } from '../observe/tail.js';
 import { PANE_PROMPT_MAX, type PaneCommand } from './command.js';
 import { declaredPaneCaps, paneDriverFor, type PaneDriver, type TranscriptParser } from './drivers.js';
@@ -773,6 +773,7 @@ export class PaneSession implements HarnessSession {
       },
     });
     this.cards = new PaneCards({
+      ...(port?.requestTurn ? { requestTurn: port.requestTurn } : {}),
       drainQuestions: () => this.drain(),
       questions: () => this.parser instanceof CodexTranscriptParser ? this.parser.asyncQueue : undefined,
       kind: this.kind,
@@ -1447,10 +1448,11 @@ export class PaneSession implements HarnessSession {
     this.parser = reader.parser;
     const c = this.followed?.cursor;
     let from: number;
+    if (c?.nativeId === this.uuid && this.parser instanceof CodexTranscriptParser) {
+      restoreCodexQuestions(this.parser, c, c.fileKey === fileKey,
+        !c.owner || (!!this.owner && ownersMatch(c.owner, this.owner)), this.o.opt.input, e => this.push(e));
+    }
     if (this.followed && c && c.nativeId === this.uuid && c.fileKey === fileKey) {
-      if (this.parser instanceof CodexTranscriptParser && (!c.owner || (this.owner && ownersMatch(c.owner, this.owner)))) {
-        this.parser.restoreQuestions(c.questions);
-      }
       const resolved = resolveReopenStart(path, c.turnStart, c.turnKey, reader.keyOf, reader.skipPrefixes);
       if (resolved) {
         from = resolved.start;

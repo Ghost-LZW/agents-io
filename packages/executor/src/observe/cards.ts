@@ -65,6 +65,7 @@ export interface PaneCardsOptions {
   /** Which terminal UI's screen grammar to read (default `'claude-code'`). */
   kind?: ScreenKind;
   questions?: () => Map<string, PaneQuestion> | undefined;
+  requestTurn?: (requestId: string) => string | undefined;
   /** Catch up on replies and replacement calls before each editor action. */
   drainQuestions?: () => void;
   form?: () => PaneForm | undefined;
@@ -344,6 +345,14 @@ export async function answerLaunchPrompt(o: {
   return 'stale';
 }
 
+/** Retiring a control is not evidence that a person answered it in the terminal. */
+export function withdrawQuestion(requestId: string, turnId?: string): HarnessEvent {
+  return {
+    ts: Date.now(), ...(turnId ? { turnId } : {}), level: 'detail', audience: 'status', durability: 'durable',
+    body: { t: 'request.resolved', requestId, decision: null, by: 'runtime_cancelled' },
+  };
+}
+
 export class PaneCards {
   private readonly kind: ScreenKind;
   private readonly pace: CardsPace;
@@ -390,8 +399,13 @@ export class PaneCards {
 
   /** A card is open, or one was just answered: the choiceless request is not opened meanwhile. */
   get busy(): boolean {
-    if (this.pending().some(question => question.requestId)) return true;
+    if (this.hasQuestionCard) return true;
     return this.open !== undefined || this.restored !== undefined || this.answering || (this.quiet !== undefined && Date.now() < this.quiet.until);
+  }
+
+  /** A mismatched dialog needs its own fallback even if an earlier question is pending. */
+  get hasQuestionCard(): boolean {
+    return !this.dialogUnrecognized && this.pending().some(question => question.requestId);
   }
 
   /** Bounded plain lines of an unrecognised prompt seen on the last read, if any. */
@@ -499,9 +513,11 @@ export class PaneCards {
         }
         // A delayed editor redraw after a reply (or a changed queue) must not become an
         // unrelated generic menu with its own answer path.
-        if (this.kind === 'codex' && this.o.questions?.()?.size && hasQuestionEditor(raw)) {
-          this.feedback = this.dialogUnrecognized = false;
-          this.asksNothing = !queue.length;
+        if (this.kind === 'codex' && hasQuestionEditor(raw)) {
+          // Even an identical editor may be a new call ahead of its rollout. Let ScreenWatch
+          // surface a persistent mismatch after grace, including after the queue was cleared.
+          this.feedback = this.asksNothing = false;
+          this.dialogUnrecognized = true;
           this.question = this.unrecognized = undefined;
           this.seen(undefined, watch, pane.where());
           return;
@@ -631,7 +647,7 @@ export class PaneCards {
         delete question.requestId;
       }
     }
-    for (const requestId of missing) this.resolve({ requestId, turnId: this.o.turn() });
+    for (const id of missing) this.o.emit([withdrawQuestion(id, this.o.requestTurn?.(id))]);
   }
 
   private pending(): PaneQuestion[] {
@@ -664,6 +680,7 @@ export class PaneCards {
           journal: key => journal(`r:${requestId}`, key), settleMs: this.pace.keySettleMs ?? 800, pollMs: this.pace.keyPollMs ?? 40,
         });
         question.done = true;
+        this.quiet = { until: Date.now() + this.pace.quietMs };
       } catch (error) {
         const stillOpen = this.pending().find(entry => entry.requestId === requestId);
         if (stillOpen) {

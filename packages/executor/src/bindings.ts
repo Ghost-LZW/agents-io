@@ -1991,6 +1991,7 @@ export class HostRuntime {
         this.journal.append({ k: 'key', bid, cid, key }, true);
       },
       keyed: (cid) => this.journal.isKeyed(bid, cid),
+      requestTurn: (id) => this.journal.bindings.get(bid)?.openRequests.get(id)?.turnId,
       cards: () => this.hostFeatures.has(EXEC_HOST_FEATURES.respond),
       ...(resume?.length ? { resume } : {}),
     };
@@ -2274,7 +2275,7 @@ export class HostRuntime {
         continue;
       }
       const inst = this.cfg.instances.get(b.harness)!;
-      const cursor = b.obs ?? this.journal.obsCursors.get(`${b.harness}:${b.nativeId}`);
+      const cursor = this.journal.observeCursor(b, b.harness, b.nativeId);
       const pending = this.openInputs(b);
       const options = {
         ...(cursor ? { [OBSERVE_CURSOR_OPTION]: cursor } : {}),
@@ -3535,7 +3536,7 @@ export class HostRuntime {
           );
         }
         // A native id this journal has read before (a re-follow): continue from its cursor (§4.6).
-        const cursor = (b?.nativeId === args.resume ? b.obs : undefined) ?? this.journal.obsCursors.get(`${plan.value.instance.name}:${args.resume}`);
+        const cursor = this.journal.observeCursor(b, plan.value.instance.name, args.resume);
         // Typed input (§5.3) journals its steps on this binding.
         args = { ...args, options: { ...(cursor ? { [OBSERVE_CURSOR_OPTION]: cursor } : {}), [INPUT_OPTION]: this.inputPort(c.bid) } };
       }
@@ -3976,7 +3977,7 @@ export class HostRuntime {
       let args = plan.value.args;
       // An observed terminal agent opened again on a command: its typed input journals here too (§5.3).
       if (inst.mode === 'observe') {
-        const cursor = (b.nativeId !== undefined ? b.obs : undefined) ?? (b.nativeId !== undefined ? this.journal.obsCursors.get(`${inst.name}:${b.nativeId}`) : undefined);
+        const cursor = b.nativeId !== undefined ? this.journal.observeCursor(b, inst.name, b.nativeId) : undefined;
         args = {
           ...args,
           options: {

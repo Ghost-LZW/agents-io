@@ -594,7 +594,7 @@ export class CodexTranscriptParser {
       ])).digest('hex');
       const prior = this.asyncQueue.get(question.id);
       if (prior?.fp === fp) continue;
-      if (prior?.requestId && !prior.done) this.emit({ t: 'request.resolved', requestId: prior.requestId, decision: null, by: { kind: 'harness' } });
+      if (prior?.requestId && !prior.done) this.emit({ t: 'request.resolved', requestId: prior.requestId, decision: null, by: 'runtime_cancelled' });
       // A parser-generated fallback item number alone cannot identify a call across rewrites.
       const restored = stableId && this.turnId ? this.restoring?.get(fp) : undefined;
       if (restored) this.restoring?.delete(fp);
