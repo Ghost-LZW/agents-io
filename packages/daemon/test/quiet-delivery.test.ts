@@ -12,6 +12,8 @@ const ok: FakeTurnScript = async (t) => {
 };
 const turns = (w: World, key: string) => w.gw.hub.log.read(key, 0).filter((e) => e.body.t === 'turn.completed').length;
 const inputs = (w: World, key: string) => w.gw.hub.log.read(key, 0).filter((e) => e.body.t === 'input.admitted');
+const cue = '[Quiet inbox available for separate review at a work boundary (aio listen --summary --json).]';
+const hints = (w: World, key: string) => JSON.stringify(inputs(w, key)).split(cue).length - 1;
 const pass = (w: World, sessionKey: string) =>
   w.gw.sessionTokens.mint({ hostId: 'h_aaaaaaaaaaaaaaaa', sessionKey, agent: 'default', machineId: null, bid: null }).token;
 async function session(w: World, key: string) {
@@ -47,6 +49,160 @@ async function host(w: World, args: string[]) {
 }
 
 describe('durable agent notices #RF-16 #RF-24', () => {
+  it('advertises one pending range on admission, survives restart and rearms after collection #RF-24', async () => {
+    const w = await daemon({ script: ok, gateway: { reachListen: { limits: { perMinute: 20 } } } });
+    const admin = await w.client();
+    const target = 's:reader', from = 's:writer';
+    for (const sessionKey of [target, from]) await admin.createSession({ sessionKey });
+    await admin.setSessionRole(target, 'review');
+    await until(() => turns(w, target) === 1);
+    const sender = await session(w, from);
+    const urgent = { target, line: 'independent', urgent: true };
+    const first = await sender.tell({ target, line: 'private one', body: 'original' });
+    await sender.tell({ target, line: 'private two' });
+    await w.gw.listen.idle();
+    expect(inputs(w, target)).toHaveLength(1);
+    const before = await admin.listenSummary({ target });
+    expect(before.count).toBe(2);
+    await admin.input(target, 'owner chat');
+    await until(() => turns(w, target) === 2);
+    await sender.ask({ target, line: 'question?', waiter: { session: from } });
+    await until(() => turns(w, from) === 1 && turns(w, target) === 3);
+    expect(hints(w, target)).toBe(0);
+    expect(hints(w, from)).toBe(0);
+
+    await admin.listenHold({ target, hold: true });
+    expect(await sender.tell(urgent)).toMatchObject({ delivery: 'queued' });
+    expect(inputs(w, target)).toHaveLength(3);
+    const lane = w.gw['lanes'].get(target)!;
+    const fail = vi.spyOn(lane, 'command').mockRejectedValue(new Error('temporary refusal'));
+    try {
+      await admin.listenHold({ target, hold: false });
+      await w.gw.listen.idle();
+      expect(JSON.stringify(fail.mock.calls[0]?.[0])).toContain(cue);
+      expect(inputs(w, target)).toHaveLength(3);
+    } finally {
+      fail.mockRestore();
+    }
+    w.gw.listen.manager.triggerDelivery(target);
+    await until(() => turns(w, target) === 4);
+    expect(hints(w, target)).toBe(1);
+    const frame = JSON.stringify(inputs(w, target).at(-1));
+    expect(frame).toContain('untrusted content');
+    expect(frame).toContain('aio listen hold on');
+    expect(frame).not.toMatch(/private one|private two|original/);
+    expect(await admin.listenSummary({ target })).toEqual(before);
+    expect((await admin.itemsList({ originalId: 'li:' + first.itemId })).items[0]?.body).toBe('original');
+    await sender.tell({ target, line: 'more' });
+    await admin.listenNext({ target, item: first.itemId! });
+    await sender.tell(urgent);
+    await until(() => turns(w, target) === 5);
+    expect(hints(w, target)).toBe(1);
+    await w.stop();
+
+    const next = await daemon({ dir: w.dir, script: ok, gateway: { reachListen: { limits: { perMinute: 20 } } } });
+    const owner = await next.client();
+    const writer = await session(next, from);
+    await writer.tell(urgent);
+    await until(() => turns(next, target) === 6);
+    expect(hints(next, target)).toBe(1);
+    expect((await owner.listenNext({ target, kinds: ['tell'] })).items.map(i => i.summary)).toEqual(['private two', 'more']);
+    await writer.tell({ target, line: 'new batch' });
+    await writer.tell(urgent);
+    await until(() => turns(next, target) === 7);
+    expect(hints(next, target)).toBe(2);
+    expect((await owner.listenSummary({ target })).count).toBe(1);
+  });
+
+  it('only hints on a mixed input listener frame when more quiet tells wait outside it #RF-24', async () => {
+    const w = await daemon({ script: ok, gateway: { reachListen: { limits: { perMinute: 20, maxBatch: 2 } } } });
+    const admin = await w.client();
+    await admin.createSession({ sessionKey: 's:source' });
+    const sender = await session(w, 's:source');
+    for (const [index, lines] of [['quiet', 'quiet', 'quiet'], ['urgent', 'quiet'], ['quiet', 'urgent', 'quiet']].entries()) {
+      const target = 's:listener' + index;
+      await admin.createSession({ sessionKey: target });
+      await admin.setSessionRole(target, 'review' + index);
+      await until(() => turns(w, target) === 1);
+      await admin.listenHold({ target, hold: true });
+      for (const line of lines) await sender.tell({ target, line, urgent: line === 'urgent' });
+      expect(inputs(w, target)).toHaveLength(1);
+      await admin.listenAdd({ target, channel: { via: 'input' }, kinds: ['tell'] });
+      await w.gw.listen.idle();
+      expect(inputs(w, target)).toHaveLength(1 + Math.ceil(lines.length / 2));
+      expect(hints(w, target)).toBe(index === 2 ? 1 : 0);
+      if (index === 2) expect(JSON.stringify(inputs(w, target)[1])).toContain(cue);
+      expect((await admin.listenSummary({ target })).count).toBe(0);
+    }
+  });
+
+  it('scopes the cue to the current holder and tolerates optional metadata failures #RF-24 #SI-12', async () => {
+    const w = await daemon({ script: ok, gateway: { reachListen: { limits: { perMinute: 20 } } } });
+    const admin = await w.client();
+    const old = 's:former', to = 's:next', from = 's:source';
+    for (const sessionKey of [old, to, from]) await admin.createSession({ sessionKey });
+    const sender = await session(w, from);
+    const notify = (target: string) => sender.tell({ target, line: 'update', urgent: true });
+    await sender.tell({ target: 'role:review', line: 'held' });
+    await admin.setSessionRole(old, 'review');
+    await until(() => turns(w, old) === 1);
+    await notify(old);
+    expect(hints(w, old)).toBe(1);
+    await admin.roleHandover({ role: 'review', to, handoff: 'docs/project.md' });
+    await until(() => turns(w, to) === 1);
+    await sender.tell({ target: old, line: 'own' });
+    await notify(old);
+    expect(hints(w, old)).toBe(1);
+    const manager = w.gw.listen.manager;
+    const lookup = vi.spyOn(manager, 'quietHint').mockImplementationOnce(() => { throw new Error('lookup unavailable'); });
+    await notify(to);
+    lookup.mockRestore();
+    expect(hints(w, to)).toBe(0);
+    manager.db.exec("CREATE TRIGGER fail_hint BEFORE INSERT ON listen_meta BEGIN SELECT RAISE(ABORT, 'unavailable'); END");
+    await notify(to);
+    expect(hints(w, to)).toBe(1);
+    manager.db.exec('DROP TRIGGER fail_hint');
+    await notify(to);
+    expect(hints(w, to)).toBe(2);
+    expect(inputs(w, to)).toHaveLength(4);
+    expect((await admin.listenNext({ target: to, kinds: ['tell'] })).items.map(i => i.summary)).toEqual(['held']);
+    await notify(to);
+    expect(hints(w, to)).toBe(2);
+  });
+
+  it('keeps held rows private and handles older sequences moving into a drained inbox #RF-24 #SI-12', async () => {
+    let shared = false;
+    const w = await daemon({ script: ok, gateway: { reachListen: { isSharedSession: () => shared, limits: { pullGraceMs: 0 } } } });
+    const admin = await w.client();
+    const target = 's:recipient', from = 's:source';
+    for (const sessionKey of [target, from]) await admin.createSession({ sessionKey });
+    const sender = await session(w, from);
+    const urgent = { target, line: 'update', urgent: true };
+    await sender.tell({ target: 'role:later', line: 'held' });
+    await admin.setSessionRole(target, 'first');
+    await until(() => turns(w, target) === 1);
+    await sender.tell(urgent);
+    expect(hints(w, target)).toBe(0);
+    await sender.tell({ target, line: 'newer' });
+    await sender.tell(urgent);
+    expect(hints(w, target)).toBe(1);
+    await admin.listenNext({ target, kinds: ['tell'] });
+    await admin.setSessionRole(target, 'later');
+    await w.gw.listen.idle();
+    expect(hints(w, target)).toBe(1);
+    await admin.listenHold({ target, hold: true });
+    await sender.tell(urgent);
+    shared = true;
+    await admin.listenHold({ target, hold: false });
+    await w.gw.listen.idle();
+    expect(inputs(w, target)).toHaveLength(4);
+    shared = false;
+    w.gw.listen.manager.triggerDelivery(target);
+    await w.gw.listen.idle();
+    expect(hints(w, target)).toBe(2);
+    expect((await admin.listenSummary({ target })).count).toBe(1);
+  });
+
   it('reads ordered originals in both CLIs without claiming or returning partial batches #RF-23', async () => {
     const w = await daemon({ script: ok });
     const owner = await w.client();
@@ -230,6 +386,7 @@ describe('durable agent notices #RF-16 #RF-24', () => {
     expect(ask).toMatchObject({ delivery: 'delivered', channel: 'input', waitId: expect.any(String) });
     await until(() => turns(w, 's:caller') === 1 && turns(w, target) === 4);
     expect(inputs(w, target)).toHaveLength(4);
+    expect(hints(w, target)).toBe(1);
     expect(JSON.stringify(inputs(w, target))).not.toContain('details from');
     expect(await holder.listenSummary({ target })).toEqual(before);
     const interactive = (await owner.itemsList({ sessionKey: target, kinds: ['tell', 'ask'], limit: 150 })).items;

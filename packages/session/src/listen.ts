@@ -392,6 +392,7 @@ type DeliveryWork =
 const INTERACTIVE = "state = 'pending' AND delivery_mode IS NULL";
 const TYPED_UNREAD = "state = 'delivered' AND typed_at IS NOT NULL AND read_at IS NULL";
 const UNREAD_TELLS = `kind = 'tell' AND (state = 'pending' OR (${TYPED_UNREAD}))`;
+const PENDING_QUIET = "target = ? AND state = 'pending' AND kind = 'tell' AND delivery_mode = 'quiet'";
 const DROPPABLE = `${INTERACTIVE} AND expect = 'none' AND kind NOT IN ('timer', 'request') AND NOT (kind = 'session' AND request_id IS NOT NULL)`;
 
 // A UTF-16 unit takes at most three bytes in SQLite's UTF-8. Avoid materializing large
@@ -1118,6 +1119,12 @@ export class ListenManager {
     const now = this.now();
     const ended: Listener[] = [];
     this.tx(() => {
+      // Incoming rows retain their original seq, possibly below a drained recipient's old watermark.
+      try {
+        this.db.prepare(`DELETE FROM listen_meta WHERE key = ? AND NOT EXISTS (
+          SELECT 1 FROM listen_items INDEXED BY listen_pending_kind WHERE ${PENDING_QUIET} AND seq <= CAST(listen_meta.value AS INTEGER)
+        )`).run(`quiet-hint:${to}`, to);
+      } catch { /* Optional metadata must never block a move. */ }
       for (const raw of this.pages(this.q.iMove!, [from], 256)) {
         if (this.inFlightItems.has(raw.id) || raw.kind === 'timer') continue;
         if (raw.kind === 'request' && parseRuleMeta(raw.meta_json)?.standing === 'answer') continue;
@@ -1744,6 +1751,34 @@ export class ListenManager {
     const dropped = Number(this.q.iDropPending!.run(itemId).changes ?? 0) > 0;
     if (dropped) this.noteItem(itemId);
     return dropped;
+  }
+
+  /** Snapshot only the two ends of the pending range. The caller commits the hint on admission. */
+  quietHint(target: string, ids: readonly string[]): (() => void) | undefined {
+    const batch = JSON.stringify(ids);
+    // session.tell producers set localSender (true or false). Exclude internal role cards and
+    // routed chat held as tells. An explicit input listener may also take quiet items directly.
+    // Drive point lookups from the bounded batch. IN can instead scan the target's entire queue.
+    const eligible = this.db.prepare(`SELECT COUNT(*) FROM json_each(?) AS batch
+      CROSS JOIN listen_items AS i ON i.id = batch.value
+      WHERE target = ? AND state = 'pending'
+        AND kind = 'tell' AND expect = 'none' AND json_type(meta_json, '$.localSender') IS NOT NULL
+      HAVING COUNT(*) = ? AND MAX(delivery_mode IS NULL) = 1`).get(batch, target, ids.length);
+    if (!eligible) return;
+    const key = `quiet-hint:${target}`;
+    const edge = (order: 'ASC' | 'DESC') => (this.db.prepare(`SELECT seq FROM listen_items INDEXED BY listen_pending_kind
+      WHERE ${PENDING_QUIET} AND id NOT IN (SELECT value FROM json_each(?))
+      ORDER BY seq ${order} LIMIT 1`).get(target, batch) as { seq: number } | undefined)?.seq;
+    const oldest = edge('ASC');
+    if (oldest === undefined) return;
+    const prior = this.db.prepare('SELECT value FROM listen_meta WHERE key = ?').get(key);
+    if (prior && oldest <= Number(prior.value)) return;
+    const newest = edge('DESC')!;
+    return () => {
+      try {
+        this.db.prepare('INSERT OR REPLACE INTO listen_meta (key, value) VALUES (?, ?)').run(key, String(newest));
+      } catch { /* A missed watermark may repeat a hint, but cannot undo delivery. */ }
+    };
   }
 
   delivery(id: string): { state: RawItem['state']; mode: RawItem['delivery_mode'] } | undefined {

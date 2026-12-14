@@ -15521,6 +15521,16 @@ ${a.summary}` }],
       sortedIds.length === 1
         ? `wake:${sortedIds[0]}`
         : `wake:${createHash('sha256').update(`${target}:${sortedIds.join(',')}`).digest('hex').slice(0, 24)}`;
+    let commitHint: (() => void) | undefined;
+    if (markDelivered && items.every(i => i.kind === 'tell' && i.expect === 'none')) {
+      try {
+        const row = this.index.get(target);
+        if (row?.role !== undefined && row.endedAt === undefined && this.wakeableListenTarget(target) && !this.heldByTerminal(target, row)) {
+          commitHint = this.listen.manager.quietHint(target, sortedIds);
+          if (commitHint) text += '\n[Quiet inbox available for separate review at a work boundary (aio listen --summary --json).]';
+        }
+      } catch { /* Missing optional context must not defer an independent input. */ }
+    }
     // On the owner's behalf (RF-24, decision 85): the owner's principal, so the turn keeps the session's owner standing.
     const local = this.o.config.local.principal;
     const principal = opts.owner && local.labels.includes(OWNER_LABEL) ? local : { id: 'system:listen', labels: ['system'] };
@@ -15546,7 +15556,10 @@ ${a.summary}` }],
       markDelivered
         ? {
             decided: (res) => {
-              if (res.ok) markDelivered();
+              if (res.ok) {
+                markDelivered();
+                commitHint?.();
+              }
             },
           }
         : undefined,
