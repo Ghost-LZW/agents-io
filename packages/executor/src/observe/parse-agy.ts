@@ -778,7 +778,7 @@ export class AgyTranscriptParser {
     const silent = () => {};
     const at = Date.parse(v.updated_at ?? v.created_at) || 0;
     if (v.type === 'SYSTEM_MESSAGE') {
-      if (typeof v.content === 'string' && (!v.source || v.source === 'SYSTEM')) this.background.notice(v.content, at, silent);
+      this.background.notice(v, at, silent);
       return;
     }
     if (!Number.isSafeInteger(step)) return;
@@ -859,7 +859,7 @@ export class AgyTranscriptParser {
         break;
       case 'SYSTEM_MESSAGE':
         // A native job can finish after its turn. A notice alone never opens a turn.
-        if (typeof v.content === 'string' && (!v.source || v.source === 'SYSTEM')) this.background.notice(v.content, this.ts, this.publishRun);
+        this.background.notice(v, this.ts, this.publishRun);
         break;
       default:
         break;

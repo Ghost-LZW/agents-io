@@ -28,7 +28,7 @@ describe('Antigravity background transcript lifecycle', () => {
     p.line(planner);
     const started = [4, 2, 3].flatMap(i => p.line(start(i)));
     expect(started.map(e => e.body)).toMatchObject([
-      { item: { type: 'command', inputSummary: 'echo test', execution: { run: 'running', jobId: 'session/task-4', background: true } } },
+      { item: { type: 'command', inputSummary: 'echo test', execution: { run: 'running', jobId: 'session:task-4', background: true } } },
       { item: { type: 'subagent', detail: { run: 'running', agentType: 'workflow', background: true } } },
       { item: { type: 'subagent', detail: { run: 'running', agentId: 'child-3', background: true } } },
     ]);

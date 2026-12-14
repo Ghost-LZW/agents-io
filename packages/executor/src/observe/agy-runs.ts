@@ -10,8 +10,23 @@ type Emit = (item: ItemSummary, turnId?: string) => void;
 const START = /^Tool is running as a background task with task id:\s*((?:[\w.-]+\/)?task-\d+)\s*$/i;
 const CHILD = /^Subagent conversationId:\s*([\w.-]{1,256})\s*$/im;
 
-function notification(content: string): Signal | undefined {
-  const body = content.trim().replace(/^(?:The following is a <SYSTEM_MESSAGE> not actually sent by the user\.\s*)?<SYSTEM_MESSAGE>\s*/i, '').replace(/\s*<\/SYSTEM_MESSAGE>$/i, '');
+const SYSTEM_HEADER = 'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n';
+const TASK_MESSAGE = /^\[Message\] timestamp=(?<time>\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z) sender=(?<task>(?:[\w.-]+\/)?task-\d+) priority=PRIORITY_HIGH content=Task id "\k<task>" finished with result:\n(?<summary>[\s\S]*?)\n<\/SYSTEM_MESSAGE>$/;
+
+function notification(content: string, source: unknown, status: unknown): Signal | undefined {
+  if (source !== undefined && source !== 'SYSTEM') return;
+  const text = content.trim().replace(/\r\n/g, '\n');
+  // Only the native system envelope can speak as a task. Its sender must
+  // repeat the payload id exactly, and notice() matches that raw id to a launch.
+  if (text.startsWith(SYSTEM_HEADER)) {
+    if (source !== 'SYSTEM' || status !== 'DONE') return;
+    const message = TASK_MESSAGE.exec(text.slice(SYSTEM_HEADER.length))?.groups;
+    if (message && Number.isFinite(Date.parse(message.time!))) {
+      return { task: message.task, outcome: 'completed', summary: message.summary };
+    }
+    return;
+  }
+  const body = text.replace(/^(?:The following is a <SYSTEM_MESSAGE> not actually sent by the user\.\s*)?<SYSTEM_MESSAGE>\s*/i, '').replace(/\s*<\/SYSTEM_MESSAGE>$/i, '');
   const message = /^\[Message\]\s+timestamp=\S+\s+sender=system\s+priority=\S+\s+content=([\s\S]*)$/.exec(body);
   const legacy = /^\[Message\]\s+taskId=(\S+)\s+message=([\s\S]*)$/.exec(body);
   const payload = (message?.[1] ?? legacy?.[2] ?? body).replace(/^\[Notice\]\s*/, '');
@@ -38,10 +53,12 @@ export class AgyRuns {
     if (!task || task.length > 128) return false;
     const agentId = CHILD.exec(content)?.[1];
     const detail = item.detail?.kind === 'subagent' ? item.detail : undefined;
+    // START excludes colons, so replacing the optional slash is lossless
+    // within the protocol's activity alphabet and 128-character limit.
     const launch: ItemSummary = {
       ...item, status: 'completed',
       ...(item.type === 'command'
-        ? { execution: { jobId: task, background: true, run: 'running' } as const }
+        ? { execution: { jobId: task.replace('/', ':'), background: true, run: 'running' } as const }
         : { detail: { ...detail, kind: 'subagent', background: true, run: 'running', ...(agentId ? { agentId } : {}) } as const }),
     };
     this.jobs.set(step, { task, at, item: launch, turnId });
@@ -58,9 +75,9 @@ export class AgyRuns {
     return true;
   }
 
-  notice(text: string, at: number, emit: Emit): void {
-    if (!this.jobs.size) return;
-    const signal = notification(text);
+  notice(record: { content?: unknown; source?: unknown; status?: unknown }, at: number, emit: Emit): void {
+    if (!this.jobs.size || typeof record.content !== 'string') return;
+    const signal = notification(record.content, record.source, record.status);
     if (!signal) return;
     for (const [step, job] of this.jobs) {
       const detail = job.item.detail?.kind === 'subagent' ? job.item.detail : undefined;
