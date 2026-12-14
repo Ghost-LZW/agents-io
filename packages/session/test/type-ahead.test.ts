@@ -248,6 +248,135 @@ async function workingCodex() {
   return { ...env, harness, session, running, plan, send, held, selected, promote, withdraw, restore };
 }
 
+/** A host can reattach in the middle of a turn started by a wake. Its queued inputs survive. */
+async function resumedPane(starter: 'wake' | 'other' | 'command' | 'workspace' = 'wake') {
+  const harness = new PaneHarness();
+  const ownerPrincipals = () => ['local:owner'];
+  const env = setup({ harness, ownerPrincipals, observable: true });
+  const observe = { ...decl(true), origin: 'pane', pane: { mux: 'herdr', id: 'w1:p9' } };
+  env.hub.append('s1', draft({ t: 'session.bound', nativeId: 'm_x/codex', observe }));
+  const wake = { ...input('wake', { id: 'wake', route: null }), origin: origin('system:timer', ['system'], 'system') };
+  const owner = { ...origin('local:owner'), via: 'xm-hub:hub', adapter: 'xm-hub',
+    by: { tenant: 'home', user: 'owner', workspace: 'one', via: 'sso' } };
+  const local = (id: string): InputRecord => ({
+    ...input(id, { id }), origin: owner, replyRoute: { channel: 'local', account: 'local', conversationId: 's1' },
+  });
+  const send = (lane: Lane, record: InputRecord, mode: 'queue' | 'steer' = 'queue', expectedTurnId?: string) =>
+    lane.command({ type: 'input', sessionKey: 's1', input: record, mode, expectedTurnId });
+  const first = starter === 'workspace' ? { ...local('wake'), origin: { ...owner, by: { ...owner.by, workspace: 'different' } } }
+    : starter === 'command' ? { ...local('wake'), content: input('/compact').content }
+    : starter === 'other' ? input('other', { id: 'wake', principal: 'someone-else' }) : wake;
+  await send(env.lane, first);
+  const running = harness.session!.starts[0]!.turnId;
+  await send(env.lane, { ...wake, inputId: 'notice', waitForTurn: true });
+  await send(env.lane, { ...local('first'), waitForTurn: true });
+  await send(env.lane, { ...local('second'), waitForTurn: true });
+  env.lane.detach('host handover', { preserveQueue: true });
+  await harness.session!.close();
+  const next = new PaneHarness();
+  const lane = new Lane({ sessionKey: 's1', harness: next, hub: env.hub, observable: true, ownerPrincipals, policy: policy() });
+  await lane.open();
+  const session = next.session!;
+  session.push({ t: 'turn.adopted', turnId: running, nativeTurnId: 'native', inputIds: ['wake'] }, { turnId: running });
+  await until(() => lane.activeTurn()?.turnId === running);
+  await lane.restoreQueued();
+  const promote = (id: string) => lane.steerQueued(id, async () => true);
+  return { ...env, lane, session, running, local, promote, send };
+}
+
+describe('Owner input into a running terminal after a handover #IN-11', () => {
+  it('types only the selected message once, even behind a wake, and keeps the active turn and its owner', async () => {
+    const { lane, session, promote, events, hub, running } = await resumedPane();
+    expect(lane.queued()).toEqual(['notice', 'first', 'second']);
+    expect(await lane.steerQueued('second', async () => false)).toBe('not_queued');
+    expect(await Promise.all([promote('second'), promote('second')])).toEqual(['steered', 'not_queued']);
+    expect(session.starts.map(s => s.inputs.map(i => i.inputId))).toEqual([['second']]);
+    expect(hub.snapshot('s1').queued).toEqual(['notice', 'first']);
+    expect(session.starts[0]!.run?.profile).toBe('restricted');
+    expect(await promote('first')).toBe('queued');
+    session.complete(session.starts[0]!.turnId, ['second']);
+    await until(() => bodies(events()).some(b => b.t === 'input.consumed' && b.inputIds.includes('second')));
+    expect(bodies(events(), 'input.consumed').at(-1)).toMatchObject({ turnId: running, inputIds: ['second'] });
+    expect(lane.activeTurn()).toMatchObject({ turnId: running, owner: 'system:timer' });
+    expect(session.interrupts).toEqual([]);
+    expect(lane.queued()).toEqual(['notice', 'first']);
+    expect(await promote('first')).toBe('steered');
+    expect(session.starts[1]!.inputs.map(i => i.inputId)).toEqual(['first']);
+    expect(lane.queued()).toEqual(['notice']);
+  });
+
+  it('can type while a terminal is running a prompt entered by hand', async () => {
+    const harness = new PaneHarness();
+    const { lane, hub } = setup({ harness, observable: true, ownerPrincipals: () => ['local:owner'] });
+    const observe = { ...decl(true), pane: { mux: 'herdr', id: 'w1:p9' } };
+    hub.append('s1', draft({ t: 'session.bound', nativeId: 'm_x/codex', observe }));
+    await lane.open();
+    const turnId = 'manual';
+    harness.session!.push({ t: 'turn.started', initiator: 'foreign', turnId, inputIds: [], replyRoute: null }, { turnId });
+    await until(() => lane.activeTurn()?.turnId === turnId);
+    const message = { ...input('change of plan', { id: 'manual-now' }), waitForTurn: true as const,
+      origin: { ...origin('local:owner'), by: { user: 'owner', via: 'sso' } },
+      replyRoute: { channel: 'local', account: 'local', conversationId: 's1' } };
+    await lane.command({ type: 'input', sessionKey: 's1', input: message, mode: 'queue' });
+    expect(await lane.steerQueued('manual-now', async () => true)).toBe('steered');
+    expect(harness.session!.starts.map(s => s.inputs)).toEqual([[message]]);
+    expect(lane.activeTurn()).toMatchObject({ owner: null, turnId });
+  });
+
+  it('a fresh steer can pass a pending notification without promoting it', async () => {
+    const { lane, session, running, send, local } = await resumedPane();
+    await send(lane, local('ordinary'));
+    expect(await send(lane, local('stale'), 'steer', 'previous')).toMatchObject({ disposition: 'queued' });
+    expect(await send(lane, local('now'), 'steer', running)).toMatchObject({ disposition: 'steer' });
+    expect(session.starts.map(s => s.inputs.map(i => i.inputId))).toEqual([['now']]);
+    expect(lane.queued()).toEqual(['notice', 'first', 'second', 'ordinary', 'stale']);
+  });
+
+  it('lets the local owner retry a definitive refusal but never repeats an unconfirmed paste', async () => {
+    const { lane, session, promote, events } = await resumedPane();
+    expect(await promote('first')).toBe('steered');
+    const id = session.starts[0]!.turnId;
+    session.push({ t: 'turn.completed', turnId: id, status: 'failed', error: refusal }, { turnId: id });
+    await until(() => lane.queued().length === 3);
+    expect(lane.queued()).toEqual(['notice', 'first', 'second']);
+    expect(session.starts).toHaveLength(1);
+    expect(await promote('first')).toBe('steered');
+    const retry = session.starts[1]!.turnId;
+    session.push({ t: 'turn.completed', turnId: retry, status: 'ambiguous', error: { code: 'delivery_unconfirmed', retryable: false } }, { turnId: retry });
+    await until(() => bodies(events(), 'input.rejected').length === 1);
+    expect(await promote('first')).toBe('not_queued');
+    expect(session.starts).toHaveLength(2);
+    expect(lane.queued()).toEqual(['notice', 'second']);
+  });
+
+  it.each(['other', 'workspace', 'command'] as const)('retains the original %s boundary across adoption', async starter => {
+    const { lane, session, promote } = await resumedPane(starter);
+    expect(await promote('second')).toBe('queued');
+    expect(session.starts).toHaveLength(0);
+    expect(lane.queued()).toEqual(['notice', 'first', 'second']);
+  });
+
+  it('keeps other senders, forwarded input, and commands out of the terminal', async () => {
+    const { lane, session, promote, local, send } = await resumedPane();
+    const user = local('user').origin;
+    const variants = [
+      { ...user, principal: { id: 'not-owner', labels: ['owner'] } },
+      { ...user, kind: 'agent' as const },
+      { ...user, by: { ...user.by, via: 'link:remote' } },
+      { ...user, by: undefined },
+    ];
+    for (const [i, sender] of variants.entries()) {
+      const name = 'other' + i;
+      await send(lane, { ...local(name), origin: sender, waitForTurn: true });
+      expect(await promote(name)).toBe('queued');
+    }
+    await send(lane, { ...local('/compact'), waitForTurn: true });
+    expect(await promote('/compact')).toBe('queued');
+    expect(await promote('notice')).toBe('queued');
+    expect(session.starts).toHaveLength(0);
+  });
+});
+
 describe('Send now into a working Codex pane #IN-11', () => {
   it.each(['direct timer', 'pane timer', 'local continuation', 'other workspace', 'same sender'])('distinguishes %s from a missing receipt after a system notice', async shape => {
     const harness = new AwayPaneHarness();

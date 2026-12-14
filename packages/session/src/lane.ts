@@ -428,7 +428,7 @@ export interface LaneOptions {
   modelReviewer?: ModelReviewer;
   /** Maximum causal delegation chain depth before escalating to `human` (default `3`, `RQ-8`). */
   maxDelegationDepth?: number;
-  /** Owner principals eligible to preempt a `pending_agent` request directly (`RQ-8`). */
+  /** Owners eligible to preempt a pending agent request (RQ-8) or type into their terminal (IN-11). */
   ownerPrincipals?: () => readonly string[];
   /** Agent-tenant mode (`policy.agentOwner`, TN-7): suppress external `replyRoute` in escalated fallback routes on non-owner turns. */
   agentOwner?: boolean;
@@ -649,6 +649,8 @@ interface ActiveTurn {
   foreignConsumed: boolean;
   /** Input ids of a turn adopted from a previous host; their records are not in memory. */
   adopted?: Set<string>;
+  /** Sender and command facts only, for a working pane recovered across a host restart. */
+  paneSources?: { origin: Origin; command: boolean }[];
   /**
    * The profile the harness actually runs the turn under, when known: the planned one for a turn
    * the lane started, the one the harness reports for a turn it started itself (a delegation).
@@ -868,6 +870,8 @@ export class Lane {
   private lastRun: RunSpec | undefined;
   /** Profile the currently open `this.session` was launched with (cleared whenever `this.session` is cleared). */
   private sessionOpenedProfile: string | undefined;
+  /** A hand-entered prompt may precede the first run planned by this lane. */
+  private paneOpenRun?: RunSpec;
   /** Profile of the most recent turn verified to have started/consumed inputs (never overwritten by `start_failed`). */
   private lastVerifiedProfile: string | undefined;
   private state: SessionState = 'idle';
@@ -1441,12 +1445,49 @@ export class Lane {
     });
   }
 
-  private paneSteerBlock(turn: ActiveTurn, input: InputRecord): QueuedWhy | undefined {
+  /** Look up the original admissions once on the first owner keystroke after adoption. Do not
+   * put those inputs back in the active batch, which would also make them eligible for replay. */
+  private adoptedPaneSources(turn: ActiveTurn): { origin: Origin; command: boolean }[] {
+    if (!turn.adopted?.size) return [];
+    if (turn.paneSources) return turn.paneSources;
+    const log = this.o.hub.log;
+    const ids = turn.adopted;
+    const events = log.inputMeta && log.readBySeqs
+      ? log.readBySeqs(this.sessionKey, [...log.inputMeta(this.sessionKey, [...ids]).values()]
+        .flatMap(meta => meta.queueRecordSeq === null ? [] : [meta.queueRecordSeq]))
+      : log.read(this.sessionKey, 0);
+    const records = new Map<string, { origin: Origin; command: boolean }>();
+    for (const { body } of events) {
+      if (body.t !== 'input.admitted' || !body.input || !ids.has(body.inputId)
+        || (body.disposition !== 'queued' && body.disposition !== 'new_turn')) continue;
+      records.set(body.inputId, { origin: body.input.origin, command: paneCommand(body.input) });
+    }
+    turn.paneSources = [...records.values()];
+    return turn.paneSources;
+  }
+
+  /** An authenticated owner can already type into the local terminal. A host handover or a
+   * background notification can leave its current turn without that sender or its first receipt.
+   * This is permission to type one local message, never to take over a native turn or its route. */
+  private ownerPaneInput(turn: ActiveTurn, input: InputRecord): boolean {
+    const { kind, principal, by, self } = input.origin;
+    const route = input.replyRoute;
+    if (kind !== 'human' || self || !principal?.labels.includes(OWNER_LABEL) || !this.o.ownerPrincipals?.().includes(principal.id)
+      || !by?.user || !by.via || by.via === 'hub' || by.via.startsWith('link:') || by.user.startsWith('link:')
+      || route?.channel !== 'local' || route.account !== 'local' || route.conversationId !== this.sessionKey) return false;
+    const compatible = (origin: Origin) => origin.kind !== 'human' ||
+      (origin.principal?.id === principal.id && (!origin.by || isDeepStrictEqual(origin.by, by)));
+    return turn.inputs.every(entry => compatible(entry.origin))
+      && this.adoptedPaneSources(turn).every(entry => !entry.command && compatible(entry.origin));
+  }
+
+  private paneSteerBlock(turn: ActiveTurn, input: InputRecord, owner = this.ownerPaneInput(turn, input)): QueuedWhy | undefined {
+    if (paneCommand(input) || turn.inputs.some(paneCommand)) return 'command';
+    if (owner) return undefined;
     const sender = input.origin;
     if (turn.foreignConsumed || !turn.owner || turn.owner !== principalId(input) || !turn.inputs.every(({ origin }) =>
       origin.principal?.id === turn.owner && origin.kind === sender.kind && origin.via === sender.via
       && origin.adapter === sender.adapter && isDeepStrictEqual(origin.by, sender.by))) return 'not_owner';
-    if (paneCommand(input) || turn.inputs.some(paneCommand)) return 'command';
     if (turn.inputs.some(({ inputId }) => !turn.consumed.has(inputId))) return 'starting';
     return undefined;
   }
@@ -1455,13 +1496,15 @@ export class Lane {
     const snapshot = this.o.hub.snapshot(this.sessionKey);
     if (selected && (selected.edit || !this.queue.includes(selected) || !snapshot.queued.includes(input.inputId) || snapshot.steering?.includes(input.inputId))) return false;
     const observe = this.observeDeclaration();
+    const ownerTyping = observe?.input === 'pane' && this.ownerPaneInput(turn, input);
     if (observe?.input === 'pane') {
       if (!this.typesAhead() || !this.harnessOpen() || !observe.pane || observe.starting || observe.sessionKind || observe.fidelity !== 'transcript') return false;
-      if (!turn.run || this.paneSteerBlock(turn, input) || snapshot.turn?.owner !== turn.owner) return false;
-      if (!selected && !this.queue.every(entry => entry.input.waitForTurn && !paneCommand(entry.input))) return false;
+      if (this.paneSteerBlock(turn, input, ownerTyping)) return false;
+      if (!ownerTyping && (!turn.run || snapshot.turn?.owner !== turn.owner)) return false;
+      if (!selected && !this.queue.every(entry => (ownerTyping || entry.input.waitForTurn) && !paneCommand(entry.input))) return false;
     } else if (!selected || typeof this.session?.steerQueued !== 'function') return false;
-    return !this.closed && !this.detached && !this.requests.size && !this.blockedHold && !this.ahead && !this.aheadHeld
-      && !turn.starting && !turn.interruptRequested && turn.stopBy === undefined && !turn.parkReason && !turn.unstarted && !turn.adopted
+    return !this.closed && !this.detached && !this.requests.size && !this.blockedHold && !this.ahead && (!this.aheadHeld || (ownerTyping && !!selected))
+      && !turn.starting && !turn.interruptRequested && turn.stopBy === undefined && !turn.parkReason && (ownerTyping || (!turn.unstarted && !turn.adopted))
       && !isNativeCommand(input) && !turn.inputs.some(isNativeCommand) && !this.readOnlyRefusal()
       && this.availabilityOf(this.adapter)?.state() !== 'away'
       && snapshot.turn?.turnId === turn.turnId && snapshot.state === 'running' && !snapshot.pendingRequests.length;
@@ -2493,7 +2536,9 @@ export class Lane {
   private canTypeAhead(inputs: InputRecord[], selected?: Queued): boolean {
     const t = this.turn;
     if (!t || t.starting || t.interruptRequested || t.parkReason || !this.session || this.closed || this.detached) return false;
-    if (this.ahead || this.aheadHeld || this.blockedHold || !this.typesAhead()) return false;
+    if (this.ahead || this.blockedHold || !this.typesAhead()) return false;
+    // A manual retry rechecks the live screen after a definite pre-paste refusal. Never retry automatically.
+    if (this.aheadHeld && !(selected && this.ownerPaneInput(t, selected.input))) return false;
     if (inputs.some((record) => (record.waitForTurn && record !== selected?.input) || paneCommand(record))) return false;
     const av = this.availabilityOf(this.adapter);
     return !(av && av.state() === 'away');
@@ -2511,17 +2556,21 @@ export class Lane {
     const t = this.turn!;
     const [first, ...rest] = inputs;
     const selected = steer?.selected;
-    const previous = t.run ?? this.lastRun;
+    const ownerTyping = !!steer && this.ownerPaneInput(t, first!);
+    const previous = t.run ?? this.lastRun ?? (ownerTyping ? this.paneOpenRun : undefined);
     let run: RunSpec;
     try {
       run = await this.policy.plan({ sessionKey: this.sessionKey, inputs, ...(previous ? { previous } : {}) });
     } catch {
       return undefined;
     }
-    // Permissions are never borrowed: a message the policy would run otherwise waits for a turn of its own.
-    if (previous && run.profile !== previous.profile) return undefined;
+    // A local owner may type into a restricted wake without upgrading it. Keep the active
+    // settings too: a pending /model command must not be injected into a working prompt.
+    if (previous && run.profile !== previous.profile &&
+      !(ownerTyping && previous.profile === 'restricted' && run.profile === 'bypass')) return undefined;
     if (this.turn !== t || !this.canTypeAhead(inputs, selected)) return undefined;
     if (steer && (run.harness !== previous?.harness || !this.canPromote(t, first!, selected))) return undefined;
+    if (ownerTyping && previous) run = previous;
     const id = this.newId('turn');
     const admit = () => this.decide({ turnId: t.turnId, body: { t: 'input.admitted', inputId: first!.inputId, disposition: 'steer', ...(selected ? { promoted: true } : {}), ...pid(first!), input: first! } }, { ok: true, disposition: 'steer' }, decided);
     if (selected) {
@@ -2579,6 +2628,7 @@ export class Lane {
           if (this.turn?.turnId === a.into) this.addSteerRoute(this.turn, a.inputs[0]!);
         }
         a.consumed = true;
+        if (a.steer?.selected) this.aheadHeld = false;
         this.emitHarness(e, gen, { turnId: a.into, body: { ...b, turnId: a.into } });
         return;
       case 'turn.started': {
@@ -3244,6 +3294,7 @@ export class Lane {
     this.session = s;
     this.hasOpened = true;
     this.sessionOpenedProfile = activeRun.profile;
+    this.paneOpenRun = this.o.observable ? activeRun : undefined;
     this.unsubItemDiff?.();
     this.unsubItemDiff =
       this.o.onItemDiff && typeof s.onItemDiff === 'function'
