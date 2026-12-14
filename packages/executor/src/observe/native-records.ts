@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { databasePath, dbSession, museFrames, museTime, parsed, validSession, when, withDb } from './native-history.js';
 import type { NativeKind, SessionStore } from './native-kind.js';
+import { documentMessages } from './native-documents.js';
 import { journalMessages } from './native-sql.js';
 
 type Row = Record<string, any>;
@@ -334,6 +335,11 @@ export class RecordDecoder {
   private kimiKey?: string;
 
   constructor(private kind: NativeKind) {}
+
+  *document(path: string, doc: Row) {
+    let index = 0;
+    for (const message of documentMessages(this.kind, path, doc)) yield* this.decode(message, 'i' + index++);
+  }
   decode(raw: Row, fallback: string, defaultTs = 0): NativeRecord[] {
     const kind = this.kind;
     const v = objectOf(raw);

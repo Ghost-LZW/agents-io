@@ -46,7 +46,7 @@ async function* fileRows(kind: NativeKind, path: string) {
       const buf = Buffer.allocUnsafe(st.size);
       const { bytesRead } = await fd.read(buf, 0, buf.length, 0);
       const doc = parsed(buf.toString('utf8', 0, bytesRead));
-      for (const [i, msg] of listOf(doc?.messages ?? doc?.history).entries()) yield* decoder.decode(msg, 'i' + i);
+      if (doc) yield* decoder.document(path, doc);
       return;
     }
     // Favor the same recent portion as the live observer for very large transcripts.

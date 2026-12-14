@@ -2,7 +2,7 @@ import { closeSync, constants, fstatSync, openSync, readSync, statSync } from 'n
 import { databasePath, parsed, readPart } from './native-history.js';
 import { GeminiJobs } from './gemini-jobs.js';
 import { openCodeRows } from './native-opencode.js';
-import { digest, listOf, journalRows, RecordDecoder, type NativeRecord } from './native-records.js';
+import { digest, journalRows, RecordDecoder, type NativeRecord } from './native-records.js';
 import { openCodeStore, sqlStore, type NativeKind } from './native-kind.js';
 import type { TailLine, TailPoll } from './tail.js';
 
@@ -151,7 +151,7 @@ export class NativeTail {
     } else if (file.endsWith('.json')) {
       const doc = parsed(readPart(file, BUDGET));
       if (!doc) return [];
-      rows = listOf(doc.messages ?? doc.history).flatMap((message, i) => this.decoder.decode(message, 'i' + i));
+      rows = [...this.decoder.document(file, doc)];
     } else rows = this.jsonLines();
     if (this.kind === 'gemini' && !file.endsWith('.json')) rows = this.geminiRows(rows);
     this.stamp = nextStamp;

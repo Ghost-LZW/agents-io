@@ -37,6 +37,8 @@ export function nativeKind(value: unknown): value is NativeKind {
 
 const executable = new Map<string, NativeKind>(NATIVE_KINDS.flatMap((k) => PROGRAMS[k].map((p) => [p, k] as const)));
 const scripts: [RegExp, NativeKind][] = [
+  [/@augmentcode\/auggie\/augment\.mjs$/, 'auggie'],
+  [/@sourcegraph\/amp\/(?:dist|bin)\/amp(?:\.[cm]?js)?$/, 'amp'],
   [/@qoder-ai\/qodercli\/bundle\/qodercli\.[cm]?js$/, 'qoder-cn'],
   [/@tencent-ai\/codebuddy-code\/bin\/codebuddy(?:\.[cm]?js)?$/, 'codebuddy'],
   [/@google\/gemini-cli\/(?:dist\/(?:src\/)?)?(?:gemini|index)\.[cm]?js$/, 'gemini'],
@@ -63,6 +65,11 @@ export function terminalKind(program: string, args: readonly string[]): NativeKi
       args.includes('-l'))
   )
     return;
+  if (kind === 'amp' && (args.some(a => /^(?:-x|--execute|--stream-json)(?:=|$)/.test(a)) ||
+    /^(?:tools|permissions|usage|review|workspace|skills|tasks|doctor)$/.test(args[0] ?? '') ||
+    (args[0] === 'threads' && args[1] !== 'continue'))) return;
+  if (kind === 'auggie' && (/^(?:token|model|account|context|command|tools|analytics|sessions)$/.test(args[0] ?? '') ||
+    (args[0] === 'session' && !['continue','resume'].includes(args[1] ?? '')))) return;
   if (kind === 'muse' && /^(trace|model-profile|skills|voice|sandbox|schema|session-message|sessions|usage)$/.test(args[0] ?? '')) return;
   if (kind === 'devin' && (/^(?:ls|rm|cloud|ssh|forward|provider|providers|plugins|doctor|settings)$/.test(args[0] ?? '') || args.includes('--cloud')))
     return;
@@ -95,10 +102,11 @@ export function nativeHint(command: string, kind: NativeKind): string | undefine
       flag === '--session-id' ||
       flag === '--resume' ||
       (flag === '-s' && (openCodeStore(kind) || kind === 'kimi')) ||
-      (flag === '-r' && ['gemini', 'qwen-code', 'qoder-cn', 'codebuddy', 'devin', 'hermes'].includes(kind)) ||
+      (flag === '-r' && ['gemini', 'qwen-code', 'qoder-cn', 'codebuddy', 'devin', 'hermes', 'auggie'].includes(kind)) ||
       (flag === '--id' && kind === 'cline') ||
       (flag === '--resume-id' && kind === 'kiro') ||
-      (flag === 'resume' && ['grok', 'cursor', 'muse', 'cline'].includes(kind))
+      (flag === 'continue' && kind === 'amp' && args[i-1] === 'threads') ||
+      (flag === 'resume' && ['auggie', 'grok', 'cursor', 'muse', 'cline'].includes(kind))
     ) {
       const id = inline ?? args[i + 1];
       if (id && /^[\w-]{6,128}$/.test(id) && !['latest', 'continue', 'previous'].includes(id)) return id;

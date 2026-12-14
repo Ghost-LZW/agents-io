@@ -34,9 +34,9 @@ function summary(r: NativeRecord, itemId: string, previous?: ItemSummary): ItemS
   const name = r.name || previous?.title || 'tool';
   const v = r.input ?? {};
   const sub = !!r.agent || /^(?:agent|task|subagent|workflow|delegate|invoke_agent|spawn_agent|useSubagent|invoke_subagent)$/i.test(name);
-  const shell = /^(?:run_shell_command|execute|execute_bash|shell|bash|terminal|exec_command|powershell|command|run_terminal_cmd)$/i.test(name);
+  const shell = /^(?:run_shell_command|execute|execute_bash|shell|bash|terminal|exec_command|powershell|command|run_terminal_cmd|launch-process)$/i.test(name);
   const edit = fileTool(name);
-  const read = /^(?:read|read_file|list|list_directory|glob|grep|search|ls|rg)$/i.test(name);
+  const read = /^(?:read|read_file|view|list|list_directory|glob|grep|search|ls|rg)$/i.test(name);
   const file = clip(nativePath(v), 1024);
   const what = nativeInput(v);
   const type = previous?.type ?? (sub ? 'subagent' : shell ? 'command' : edit ? 'file_change' : /^web_?search$/i.test(name) ? 'web_search' : 'tool');

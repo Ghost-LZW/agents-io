@@ -139,6 +139,9 @@ describe('native terminal evidence', () => {
       ['node /usr/local/lib/node_modules/@qoder-ai/qodercli/bundle/qodercli.js -r work42', 'qoder-cn'],
       ['cline --id own-123', 'cline'],
       ['amp', 'amp'],
+      ['amp threads continue T-11111111-1111-4111-8111-111111111111', 'amp'],
+      ['node /opt/@augmentcode/auggie/augment.mjs --resume 999999', 'auggie'],
+      ['auggie session resume 999999', 'auggie'],
     ] as const)
       expect(harnessOf(cmd), cmd).toBe(kind);
     for (const command of [
@@ -160,6 +163,11 @@ describe('native terminal evidence', () => {
       'cline history',
       'cline --json',
       'codebuddy --print xyz',
+      'amp threads list',
+      'amp -x explain',
+      'auggie session list',
+      'auggie session stats',
+      'node /opt/@augmentcode/auggie/augment.mjs --acp',
       'kiro-cli chat --no-interactive',
       'kiro-cli chat --list-sessions',
       'muse sessions',
@@ -560,6 +568,109 @@ describe('native history projection and receipts', () => {
     const { events } = observe('hermes', selected.path);
     expect(events.filter((e) => e.body.t === 'text.snapshot' && e.body.final).map((e) => e.body)).toMatchObject([{ text: 'reply' }]);
     expect(JSON.stringify(events)).not.toContain('private');
+  });
+
+  it('binds only materialized Amp CLI threads, pairing tool receipts and stream rewrites with one turn', async () => {
+    const home = temp(),
+      cwd = join(home, 'project 文本');
+    const dir = join(home, '.local/share/amp/threads');
+    mkdirSync(dir, { recursive: true });
+    const id = 'T-11111111-1111-4111-8111-111111111111';
+    const path = join(dir, id + '.json');
+    const env = { initial: { trees: [{ uri: 'file://' + encodeURI(cwd) }], platform: { client: 'CLI', clientVersion: '2.1.0' } } };
+    const store = (o: object) => writeFileSync(path, JSON.stringify({ id, env, created: first, ...o }));
+    const target = () => new NativeCatalog(home, {}).find('amp', id);
+    expect(argvSessionId('amp threads continue ' + id, 'amp')).toEqual(id);
+    store({ serverOnly: true });
+    expect(target()).toBeUndefined();
+    store({ env: { initial: { ...env.initial, platform: { client: 'editor' } } }, messages: [{}] });
+    expect(target()).toBeUndefined();
+    const messages = [
+      { messageId: 0, role: 'user', meta: { sentAt: first + 2 }, content: [{ type: 'text', text: '查一下' }] },
+      {
+        messageId: 1,
+        role: 'assistant',
+        content: [
+          { type: 'thinking', text: 'private' },
+          { type: 'tool_use', id: 'call', name: 'Bash', input: { cmd: 'pwd' } },
+        ],
+        state: { type: 'complete', stopReason: 'tool_use' },
+        usage: { inputTokens: 8, outputTokens: 2, cacheReadInputTokens: 3, model: 'amp-test' },
+      },
+      {
+        messageId: 2,
+        role: 'user',
+        content: [{ type: 'tool_result', toolUseID: 'call', run: { status: 'done', result: { output: 'result', exitCode: 0 } } }],
+      },
+    ];
+    const answer = (state: string) => ({
+      messageId: 3,
+      role: 'assistant',
+      content: [{ type: 'text', text: state === 'complete' ? '全部完成' : '全部' }],
+      state: { type: state },
+    });
+    store({ messages: [...messages, answer('streaming')] });
+    expect(target()).toMatchObject({ cwd, path, version: '2.1.0' });
+    const log = observe('amp', path);
+    expect(log.parser.modelId).toBe('amp-test');
+    expect(log.events.filter((e) => e.body.t === 'turn.completed')).toHaveLength(0);
+    store({ messages: [...messages, answer('complete')] });
+    log.drain();
+    expect(log.events.filter((e) => e.body.t === 'turn.started')).toHaveLength(1);
+    expect(log.events.filter((e) => e.body.t === 'turn.completed').map((e) => e.body)).toMatchObject([
+      { usage: { input_tokens: 8, output_tokens: 2, cache_read_input_tokens: 3 } },
+    ]);
+    expect(JSON.stringify(log.events)).not.toContain('private');
+    const command = log.events.find((e) => e.body.t === 'item.completed' && e.body.item.type === 'command')!;
+    const itemId = command.itemId!.replace(/^n:key:/, 'n:' + fileKeyOf(id, path) + ':');
+    expect(await readNativeFull('amp', path, { nativeId: id, itemId })).toMatchObject({ result: 'result' });
+    expect(observe('amp', path, log.position()).events).toHaveLength(0);
+    store({ id: 'other', messages });
+    expect(await readNativeFull('amp', path, { nativeId: id, itemId })).toEqual({ found: false });
+  });
+
+  it('matches unique Auggie resume prefixes and projects old and new tool inputs without child or account records', async () => {
+    const home = temp(),
+      dir = join(home, '.augment/sessions');
+    mkdirSync(dir, { recursive: true });
+    const id = '99999999-9999-4999-8999-999999999999',
+      path = join(dir, id + '.json');
+    const exchange = {
+      request_id: 'a1',
+      request_message: 'check',
+      response_text: 'done',
+      request_nodes: [{ ide_state_node: { current_terminal: { current_working_directory: home } } }],
+      response_nodes: [
+        { id: 0, thinking: 'private' },
+        { id: 1, tool_use: { tool_name: 'view', input: { path: 'hello.ts' } } },
+        { id: 2, tool_use: { tool_name: 'launch-process', input_json: '{"command":"npm run check"}' } },
+        { id: 3, timestamp_ms: first + 500, token_usage: { input_tokens: 12, output_tokens: 7 } },
+        { id: 4, timestamp_ms: first + 900, token_usage: { input_tokens: 3, output_tokens: 5 } },
+      ],
+    };
+    const doc = {
+      sessionId: id,
+      created: new Date(first).toISOString(),
+      agentState: { modelId: 'aug-test', userGuidelines: 'private' },
+      chatHistory: [{ exchange }],
+    };
+    writeFileSync(join(home, '.augment/session.json'), JSON.stringify({ private: 'private' }));
+    writeFileSync(path, JSON.stringify(doc));
+    const catalog = new NativeCatalog(home, {});
+    for (const cmd of ['auggie -r 999999', 'auggie session resume 999999']) expect(catalog.resumeId('auggie', argvSessionId(cmd, 'auggie')!)).toBe(id);
+    expect(catalog.find('auggie', id)).toMatchObject({ cwd: home, path });
+    const log = observe('auggie', path);
+    expect(log.parser.modelId).toBe('aug-test');
+    expect(log.events.filter((e) => e.body.t === 'turn.completed').map((e) => e.body)).toMatchObject([{ usage: { input_tokens: 15, output_tokens: 12 } }]);
+    expect(JSON.stringify(log.events)).not.toContain('private');
+    const command = log.events.find((e) => e.body.t === 'item.completed' && e.body.item.type === 'command')!;
+    const itemId = command.itemId!.replace(/^n:key:/, 'n:' + fileKeyOf(id, path) + ':');
+    expect(await readNativeFull('auggie', path, { nativeId: id, itemId })).toMatchObject({ input: 'npm run check' });
+    expect(observe('auggie', path, log.position()).events).toHaveLength(0);
+    const second = id.slice(0, -1) + '0';
+    writeFileSync(join(dir, second + '.json'), JSON.stringify({ ...doc, sessionId: second, rootTaskUuid: 'parent' }));
+    expect(catalog.resumeId('auggie', '999999')).toBe('999999');
+    expect(catalog.find('auggie', second)).toBeUndefined();
   });
 
   it('reads Cline message documents and tracks Qoder and CodeBuddy independently of titles and injected context', async () => {

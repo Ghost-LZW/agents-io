@@ -1175,7 +1175,8 @@ export class Discovery {
         }
         applyHookCwd(p, row.pid);
         if (herdrId || hint) {
-          p.explicitId = herdrId ?? hint;
+          p.explicitId = herdrId ?? this.native.resumeId(kind, hint!);
+          if (!herdrId) p.argvId = p.explicitId;
           if (!p.cwd) {
             const file = this.native.find(kind, p.explicitId!);
             if (file?.cwd) { p.cwd = file.cwd; p.cwdReal = realOrSelf(file.cwd); }

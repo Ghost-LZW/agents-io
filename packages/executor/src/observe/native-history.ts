@@ -2,6 +2,7 @@ import { closeSync, constants, fstatSync, openSync, readSync, readdirSync, realp
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { sqlStore, sessionStores, openCodeStore, type SessionStore, type NativeKind } from './native-kind.js';
+import { localDocument, documentHeader } from './native-documents.js';
 import { journalSessions } from './native-sql.js';
 import type { BindCandidate, BindProc } from './bind.js';
 
@@ -208,7 +209,12 @@ function files(dir: string, suffix: RegExp) {
 
 type Source = { file: string; id?: string; cwd?: string; meta?: string; started?: number };
 function* sources(root: string, kind: NativeKind): Generator<Source> {
-  if (kind === 'pi' || kind === 'omp' || kind === 'droid') {
+  if (localDocument(kind)) {
+    for (const file of files(root, /\.json$/)) {
+      const id = basename(file, '.json');
+      if (validSession(id) && !/-backup\d+$/.test(id)) yield { file, id };
+    }
+  } else if (kind === 'pi' || kind === 'omp' || kind === 'droid') {
     for (const dir of [root, ...directories(root)]) for (const file of files(dir, /\.jsonl$/)) yield { file };
   } else if (kind === 'cline') {
     for (const dir of directories(root)) {
@@ -295,6 +301,10 @@ export function nativeRoots(kind: NativeKind, home: string, env: NodeJS.ProcessE
       return [env.OPENCODE_DB, join(env.XDG_DATA_HOME || join(home, '.local', 'share'), 'opencode', 'opencode.db')].filter(
         (f): f is string => !!f && isAbsolute(f),
       );
+    case 'amp':
+      return [env.AMP_THREADS_DIR || join(env.XDG_DATA_HOME || join(home, '.local', 'share'), 'amp', 'threads')].filter(isAbsolute);
+    case 'auggie':
+      return [join(home, '.augment', 'sessions')];
     case 'kilo':
       return [join(env.XDG_DATA_HOME || join(home, '.local', 'share'), 'kilo', 'kilo.db')];
     case 'goose':
@@ -343,6 +353,13 @@ export function nativeRoots(kind: NativeKind, home: string, env: NodeJS.ProcessE
 }
 
 function describe(kind: NativeKind, source: Source, path: string, birth: number, updated: number): NativeFile | undefined {
+  if (localDocument(kind)) {
+    const doc = parsed(head(path, 8 * 1024 * 1024));
+    const header = doc && documentHeader(kind, path, doc);
+    if (!header || header.id !== source.id) return;
+    return { path, nativeId: header.id, cwd: header.cwd, birthSec: (when(header.created) || birth) / 1000, mtimeSec: updated / 1000,
+      ...(header.version ? { version: header.version } : {}) };
+  }
   const raw = head(path);
   const first = parsed(raw.split('\n', 1)[0]) ?? {};
   const meta = source.meta ? parsed(head(source.meta)) : undefined;
@@ -453,24 +470,25 @@ export class NativeCatalog {
 
   private scan(kind: NativeKind, exact?: string) {
     const now = Date.now();
-    const key = sqlStore(kind) && exact ? kind + ':' + exact : kind;
+    const key = (sqlStore(kind) || localDocument(kind)) && exact ? kind + ':' + exact : kind;
     const current = this.lists.get(key);
     if (current && current.until > now) return current.rows;
     const roots = nativeRoots(kind, this.home, this.env);
-    const rows = sqlStore(kind) ? databases(kind, roots, exact) : this.files(roots, kind);
+    const rows = sqlStore(kind) ? databases(kind, roots, exact) : this.files(roots, kind, localDocument(kind) ? exact : undefined);
     if (this.lists.size >= 256) this.lists.clear();
     this.lists.set(key, { until: now + (sqlStore(kind) ? 450 : 2500), rows });
     return rows;
   }
 
-  private files(roots: string[], kind: NativeKind) {
+  private files(roots: string[], kind: NativeKind, exact?: string) {
     const rows: NativeFile[] = [];
     const seen = new Set<string>();
     const recent: { path: string; source: Source; mtime: number; birth: number; size: number }[] = [];
     for (const base of roots) {
       const root = local(base);
       if (!root) continue;
-      for (const source of sources(root, kind)) {
+      const paths: Iterable<Source> = exact ? [{ file: join(root, exact + '.json'), id: exact }] : sources(root, kind);
+      for (const source of paths) {
         try {
           const st = statSync(source.file, { throwIfNoEntry: false });
           if (!st?.isFile() || st.size === 0) continue;
@@ -484,17 +502,33 @@ export class NativeCatalog {
       }
     }
     if (this.headers.size > 4096) this.headers.clear();
+    // Whole-file journals are rewritten frequently. Bound cold parsing across all
+    // projects, cache rejected stubs too, and prioritize explicit lookups above.
+    let budget = 24 * 1024 * 1024;
     for (const { path, source, mtime, birth, size } of recent.sort((a, b) => b.mtime - a.mtime).slice(0, 512)) {
       const stamp = [mtime, birth, size, source.cwd].join('/');
       const cached = this.headers.get(path);
       let row = cached?.stamp === stamp ? cached.row : undefined;
-      if (!row || (source.meta && !row.cwd)) {
+      if (localDocument(kind) && cached?.stamp !== stamp) {
+        if (size > Math.min(budget, 8 * 1024 * 1024)) continue;
+        budget -= size;
+      }
+      if (cached?.stamp !== stamp || (source.meta && !row?.cwd)) {
         row = describe(kind, source, path, birth, mtime);
         this.headers.set(path, { stamp, row });
       }
       if (row) rows.push(row);
     }
     return rows;
+  }
+
+  /** Only expand a CLI resume prefix when one saved filename matches it. */
+  resumeId(kind: NativeKind, id: string) {
+    if (kind !== 'auggie' || !validSession(id) || id.length >= 36) return id;
+    const [root] = nativeRoots(kind, this.home, this.env);
+    const matches = root ? files(root, /\.json$/).map(file => basename(file, '.json')).filter(value =>
+      validSession(value) && !/-backup\d+$/.test(value) && value.startsWith(id)) : [];
+    return matches.length === 1 ? matches[0]! : id;
   }
 
   private steering(row: NativeFile) {
