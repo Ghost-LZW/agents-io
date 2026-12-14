@@ -15,6 +15,19 @@ export function agyCommand(launch: unknown): string | undefined {
 const levels = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 
 /**
+ * Older catalogs name an effort variant (e.g. gemini-4-neon-high). agy
+ * rejects that variant with --effort low. Strip it only for an explicit
+ * override on a known adjustable model, leaving unrelated suffixes intact.
+ */
+export function agyModelForEffort(model: string): string {
+  const raw = model.trim().toLowerCase();
+  const match = /^(.*?)(?:-([a-z]+)| \(([a-z]+)\))$/.exec(raw);
+  if (!match || !levels.includes(match[2] ?? match[3]!)) return model;
+  const base = match[3] ? match[1]!.replace(/[ .]/g, '-') : match[1]!;
+  return agyDefaults(base)?.effort ? base : model;
+}
+
+/**
  * agy models prints legacy variant IDs, one per line. The CLI and ACP config options
  * take a base ID plus effort. Only fold a suffix the display label also calls an effort.
  * For example, the three Orchestrators are distinct, non-adjustable models.

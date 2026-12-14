@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { realpathSync, statSync } from 'node:fs';
-import { agyCommand } from '../agy-models.js';
+import { agyCommand, agyModelForEffort } from '../agy-models.js';
 import { claudeRoleVariable, defaultProfile, isEffort, permissionModeFor, settingsOverlay, type ClaudeProfile } from '@agents-io/harness-claude-code';
 import { DEFAULT_PROFILES, FALLBACK_PROFILE, tomlValue, type CodexProfile } from '@agents-io/harness-codex';
 import { nestSettings, runAliasEnv, runEnvValues, type RunSpec } from '@agents-io/protocol';
@@ -368,7 +368,7 @@ export function acpPaneCommand(inst: Instance, a: PaneCommandArgs, base: Readonl
 
   const argv: string[] = [file, ...baseArgs];
   if (a.resume && a.uuid) argv.push('--conversation', a.uuid);
-  if (a.run.model) argv.push('--model', a.run.model);
+  if (a.run.model) argv.push('--model', isEffort(a.run.effort) ? agyModelForEffort(a.run.model) : a.run.model);
   if (a.run.effort) {
     if (isEffort(a.run.effort)) argv.push('--effort', a.run.effort);
     else notes.push(`the terminal UI does not take effort ${a.run.effort}`);

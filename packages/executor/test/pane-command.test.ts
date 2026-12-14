@@ -417,6 +417,14 @@ describe('pane: Codex and ACP/agy command lines & drivers', () => {
     ]);
     expect(cmd.note).toMatch(/--append-system-prompt/);
 
+    const selected = (model: string, effort?: string) => acpPaneCommand(agyInst, { run: run({ model, effort }) }, {}).argv.slice(2);
+    expect(selected('gemini-4-neon-high', 'xhigh')).toEqual(['--model', 'gemini-4-neon', '--effort', 'xhigh']);
+    expect(selected('Gemini 4 Neon (High)', 'low')).toEqual(['--model', 'gemini-4-neon', '--effort', 'low']);
+    expect(selected('claude-sonnet-5-5-medium', 'high')).toEqual(['--model', 'claude-sonnet-5-5', '--effort', 'high']);
+    expect(selected('gemini-4-neon-low')).toEqual(['--model', 'gemini-4-neon-low']);
+    expect(selected('custom-high', 'low')).toContain('custom-high');
+    expect(selected('gemini-pro-orchestrator-neon')).toEqual(['--model', 'gemini-pro-orchestrator-neon']);
+
     const isoAgy = acpPaneCommand(agyInst, { run: run({ profile: 'bypass', mode: 'plan' }), isolatedPosture: true }, {});
     expect(isoAgy.argv).toContain('--sandbox');
     expect(isoAgy.argv).not.toContain('--mode');

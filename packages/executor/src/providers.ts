@@ -1336,11 +1336,15 @@ async function askAgy(p: FoundProvider): Promise<ProviderAnswer> {
   if (!exe) return { models: failed('agy is not on this machine') };
   const env = { ...p.env, ...(exe.envPath ? { PATH: exe.envPath } : {}) };
   return new Promise((done) => {
-    execFile(exe.path, ['models'], { env, cwd: tmpdir(), timeout: REQUEST_MS, killSignal: 'SIGKILL', maxBuffer: 256 * 1024, encoding: 'utf8' }, (err, stdout) => {
-      // A diagnostic can include authentication details. Only return parsed menu rows.
-      if (err) return done({ models: failed(err.killed ? 'agy models timed out' : 'agy models failed') });
+    execFile(exe.path, ['models'], { env, cwd: tmpdir(), timeout: REQUEST_MS, killSignal: 'SIGKILL', maxBuffer: 256 * 1024, encoding: 'utf8' }, (err, stdout, stderr) => {
+      // The CLI can include authentication details in diagnostics. Never return raw output.
+      if (err?.killed) return done({ models: failed('agy models timed out') });
       const { ids, effort } = agyMenu(stdout, p.report.model);
-      if (!ids.length) return done({ models: failed('agy models returned no model IDs') });
+      if (err || !ids.length) {
+        const login = /\b(?:please sign in|sign[- ]in required|not (?:signed|logged) in)\b/i;
+        if (login.test(stderr) || login.test(stdout)) return done({ models: failed('Antigravity sign-in required') });
+        return done({ models: failed(err ? 'agy models failed' : 'agy models returned no model IDs') });
+      }
       const model = ids.find(m => m.isDefault)?.id;
       done({
         models: { state: 'ok', ids, via: 'agy models', at: Date.now() },

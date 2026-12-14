@@ -67,6 +67,12 @@ it('asks the bound agy binary with its own home, caches it and never returns dia
     const failed = await svc.list({ id, refresh: true });
     expect(failed.providers[0]?.models?.state).toBe('failed');
     expect(JSON.stringify(failed)).not.toContain('private-diagnostic');
+    for (const command of ['echo "Please sign in to the CLI: private-diagnostic" >&2\nexit 1', 'echo "Please sign in to the CLI: private-diagnostic"']) {
+      writeFileSync(bin, '#!/bin/sh\n' + command + '\n');
+      const result = await svc.list({ id, refresh: true });
+      expect(result.providers[0]?.models).toMatchObject({ state: 'failed', message: 'Antigravity sign-in required' });
+      expect(JSON.stringify(result)).not.toContain('private-diagnostic');
+    }
     writeFileSync(bin, '#!/bin/sh\necho invalid-response\n');
     expect((await askProvider(findProviders(ctx).find(p => p.report.id === id)!)).models.state).toBe('failed');
   } finally { rmSync(home, { recursive: true, force: true }); }
