@@ -27,7 +27,8 @@ const notice = {
   content: `The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.
 
 <SYSTEM_MESSAGE>
-[Message] timestamp=2026-12-14T20:14:50Z sender=${taskId} priority=PRIORITY_HIGH content=Task id "${taskId}" finished with result:
+[Message] timestamp=2026-12-14T20:14:50Z sender=${taskId} priority=MESSAGE_PRIORITY_HIGH content=Task id "${taskId}" finished with result:
+Duration: 11s
 Command exited with code 0.
 </SYSTEM_MESSAGE>`,
 };
@@ -113,6 +114,7 @@ it('requires the trusted envelope, exact sender, payload and original native tas
   const { content } = notice;
   for (const change of [
     { source: undefined }, { source: 'USER_EXPLICIT' }, { source: 'MODEL' }, { status: 'RUNNING' },
+    { content: content.replace('MESSAGE_PRIORITY_HIGH', 'unknown') },
     { content: content.replace(taskId, 'other/task-99') },
     { content: content.replace('"' + taskId + '"', '"other/task-99"') },
     { content: content.replaceAll(taskId, 'other/task-99') },

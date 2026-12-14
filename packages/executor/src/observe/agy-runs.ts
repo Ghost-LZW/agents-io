@@ -11,7 +11,7 @@ const START = /^Tool is running as a background task with task id:\s*((?:[\w.-]+
 const CHILD = /^Subagent conversationId:\s*([\w.-]{1,256})\s*$/im;
 
 const SYSTEM_HEADER = 'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n';
-const TASK_MESSAGE = /^\[Message\] timestamp=(?<time>\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z) sender=(?<task>(?:[\w.-]+\/)?task-\d+) priority=PRIORITY_HIGH content=Task id "\k<task>" finished with result:\n(?<summary>[\s\S]*?)\n<\/SYSTEM_MESSAGE>$/;
+const TASK_MESSAGE = /^\[Message\] timestamp=(?<time>\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z) sender=(?<task>(?:[\w.-]+\/)?task-\d+) priority=MESSAGE_PRIORITY_HIGH content=Task id "\k<task>" finished with result:\n(?<summary>[\s\S]*?)\n<\/SYSTEM_MESSAGE>$/;
 
 function notification(content: string, source: unknown, status: unknown): Signal | undefined {
   if (source !== undefined && source !== 'SYSTEM') return;
