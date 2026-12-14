@@ -6857,7 +6857,16 @@ async function ack(a: CliArgs): Promise<number> {
   const client = await hostClient(a);
   try {
     if (routing) {
-      const receipt = await client.inboundReceipt(consumer, Number(cursor), routing);
+      let receipt;
+      try {
+        receipt = await client.inboundReceipt(consumer, Number(cursor), routing, !only);
+      } catch (e) {
+        if (only && file === '-' && a.values.json && e instanceof CommandError && e.code === 'not_found') {
+          console.log(JSON.stringify({ recorded: false, code: 'not_found' }));
+          return 65;
+        }
+        throw e;
+      }
       if (receipt?.recorded !== true || typeof receipt.inputId !== 'string' || !receipt.inputId) {
         throw new ConfigError('host did not confirm the inbound receipt');
       }

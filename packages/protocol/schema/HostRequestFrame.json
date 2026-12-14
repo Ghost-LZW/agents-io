@@ -2650,6 +2650,9 @@
               }
             }
           }
+        },
+        "requireQueued": {
+          "type": "boolean"
         }
       }
     },

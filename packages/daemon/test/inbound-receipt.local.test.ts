@@ -1,3 +1,6 @@
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { expect, it, vi } from 'vitest';
 import { fakeEnvelope } from '@agents-io/testkit';
@@ -70,7 +73,7 @@ it('joins repeated and concurrent receipts on the original owner row across rest
   expect(next.gw.hostQueue.cursor(consumer)).toBe(0);
 });
 
-it('requires the host token, validates the entire batch and binds the consumer and cursor', async () => {
+it('rejects ordinary backend keys, validates the entire batch and binds the consumer and cursor', async () => {
   const w = await daemon({ raw });
   const inputId = await inject(w);
   const frame = { type: 'inbound.receipt', consumer, cursor: 1, routing: [personal] };
@@ -124,10 +127,18 @@ it('uses the CLI receipt before ack and fails closed for malformed, missing and 
   w.gw.hostQueue.db.exec('UPDATE host_inbound SET at = 0');
   expect(w.gw.hostQueue.prune()).toBe(1);
   await expect(ack(w, payload)).rejects.toMatchObject({ code: 'not_found' });
+  const updated = { ...role, status: 'pending', receiptRef: 'item-1' };
+  const record = (r: unknown) => ack(w, JSON.stringify({ routing: [r] }), ['--record-only']);
+  expect(JSON.parse((await record(updated)).out)).toEqual({ recorded: true, inputId });
+  await expect(record({ ...role, sourceRef: 'forged' })).rejects.toMatchObject({ code: 'bad_request' });
+  await expect(record({ ...role, operationId: 'forged' })).rejects.toMatchObject({ code: 'forbidden' });
+  await expect(h.inboundReceipt('backend:beta', 1, [role])).rejects.toMatchObject({ code: 'forbidden' });
   const after = (await h.itemsList({ originalId: 'in:' + inputId })).items[0]!;
-  expect(after.routing).toEqual([personal, role]);
+  expect(after.routing).toEqual([personal, updated]);
   expect(after).not.toHaveProperty('body');
   w.gw.router.explanationDb.exec('DELETE FROM router_explain');
+  expect(await record(updated)).toEqual({ code: 65, out: '{"recorded":false,"code":"not_found"}\n', err: '' });
+  await expect(ack(w, payload)).rejects.toMatchObject({ code: 'not_found' });
   expect((await h.itemsList({ personalInbox: true })).items).toEqual([]);
 });
 
@@ -191,7 +202,7 @@ it('keeps each site local for a replay under two aliases, without turns, notices
   expect(records).toEqual([personal, role]);
 });
 
-it('keeps a webhook visible only to the owner with a receipt, and refuses a pruned explanation', async () => {
+it('keeps a webhook visible only to the owner with a receipt, and recovers expired metadata for an unacked source', async () => {
   const w = await daemon({ raw });
   const h = await w.host();
   await w.chat.inject({ id: 'hook', source: { kind: 'webhook', webhook: 'report' }, text: 'Report available' });
@@ -213,8 +224,14 @@ it('keeps a webhook visible only to the owner with a receipt, and refuses a prun
   }
   expect((await h.itemsList({ personalInbox: true })).items).toHaveLength(1);
   page.exec('DELETE FROM router_explain');
-  await expect(ack(w, JSON.stringify({ routing: [personal] }))).rejects.toMatchObject({ code: 'not_found' });
-  expect(w.gw.hostQueue.cursor(consumer)).toBe(0);
+  expect((await ack(w, JSON.stringify({ routing: [personal] }))).code).toBe(0);
+  expect(w.gw.hostQueue.cursor(consumer)).toBe(1);
+  expect((await h.itemsList({ originalId: 'in:' + inputId })).items).toMatchObject([
+    { kind: 'webhook', routing: [personal], body: 'Report available' },
+  ]);
+  expect(page.prepare('SELECT json FROM router_explain').get()?.json).not.toContain('Report available');
+  page.exec('DELETE FROM router_explain');
+  expect((await ack(w, JSON.stringify({ routing: [personal] }), ['--record-only'])).code).toBe(65);
 });
 
 it('rejects an ignored database write and keeps the plain ack path intact', async () => {
@@ -290,4 +307,128 @@ it('pages mixed originals in source order with redaction and no private block me
   const late = (await h.itemsList({ originalId, bodyOffset: first.bodyNext })).items[0]!;
   expect(late).not.toHaveProperty('body');
   expect(late).not.toHaveProperty('bodyNext');
+});
+
+it('advances queued and unknown to pending with a reference and resists stale retries', async () => {
+  const w = await daemon({ raw });
+  const h = await w.host();
+  const originalId = 'in:' + await inject(w);
+  const pending = { ...role, status: 'pending' as const, receiptRef: 'item-1' };
+  const write = (...records: InboundRoutingRecord[]) => h.inboundReceipt(consumer, 1, records);
+  const read = async () => (await h.itemsList({ originalId })).items[0]?.routing;
+  await write(role);
+  await write(pending);
+  await write(role, { ...role, status: 'pending' });
+  expect(await read()).toEqual([pending]);
+  await write({ ...role, status: 'unknown' });
+  await write(pending);
+  expect(await read()).toEqual([pending]);
+  const delivered = { ...pending, status: 'delivered' as const };
+  await write(delivered, pending, role);
+  expect(await read()).toEqual([delivered]);
+  const handled = { ...pending, status: 'handled' as const };
+  await write(handled, delivered, role, pending);
+  expect(await read()).toEqual([handled]);
+});
+
+it('restricts an intake write key to its exact consumer and its own operations across pruning and restart', async () => {
+  const config = {
+    backends: { alpha: { intakeOnly: true, history: true, scopes: true, overview: true }, beta: { intakeOnly: true } },
+    bindings: [...raw.bindings, { ...raw.bindings[0], id: 'copy', to: 'beta' }],
+  };
+  const w = await daemon({ raw: config });
+  expect(w.config.backends.alpha?.intakeOnly).toBe(true);
+  const { c, hello, key } = await w.backend('alpha');
+  expect(key).toMatch(/^aiob_/);
+  expect(hello).toMatchObject({ host: false, backend: { access: 'readwrite' },
+    features: ['backends', 'host.takeover', 'binding.tag', 'inbound.receipt'] });
+  const denied = { code: 'forbidden' };
+  await expect(w.backend('alpha', { key, consumer: 'alpha' })).rejects.toMatchObject(denied);
+  await w.chat.inject({ id: 'shared', text: 'two copies' });
+  await until(() => w.gw.hostQueue.head() === 2);
+  const items = (await c.inboundRead({ consumer })).items;
+  expect(items).toMatchObject([{ cursor: 1, to: 'alpha' }]);
+  const other = 'backend:beta';
+  const { c: b } = await w.backend('beta');
+  const inputId = items[0]!.input.inputId;
+  expect((await b.inboundRead({ consumer: other })).items).toMatchObject([{ cursor: 2, input: { inputId } }]);
+  for (const name of ['alpha', other, 'legacy']) {
+    await expect(c.inboundRead({ consumer: name })).rejects.toMatchObject(denied);
+    await expect(c.inboundReceipt(name, 1, [personal])).rejects.toMatchObject(denied);
+    await expect(c.inboundAck(name, 1)).rejects.toMatchObject(denied);
+  }
+  await expect(c.inboundAck(consumer, 2)).rejects.toMatchObject(denied);
+  await expect(c.inboundReceipt(consumer, 2, [personal])).rejects.toMatchObject(denied);
+  const route = { channel: 'fake', account: 'default', conversationId: 'chat' };
+  for (const frame of [
+    { type: 'deliver', operationId: 'send', route, message: { text: 'denied' } },
+    { type: 'blob.stat', ref: 'blob:example' }, { type: 'bindings.get' }, { type: 'overview.read' },
+    { type: 'scopes.list' }, { type: 'backends.list' }, { type: 'message.ack', route, messageId: 'shared', state: 'done' },
+  ]) expect((await c.exchange(frame)).error, frame.type).toMatchObject(denied);
+  await expect(c.itemsList()).rejects.toBeDefined();
+  const reader = await w.backend('alpha', { access: 'read' });
+  expect(reader.hello.features).not.toContain('inbound.receipt');
+  await expect(reader.c.inboundReceipt(consumer, 1, [personal])).rejects.toMatchObject(denied);
+  expect(await c.inboundReceipt(consumer, 1, [personal])).toEqual({ recorded: true, inputId });
+  await expect(b.inboundReceipt(other, 2, [role, personal])).rejects.toMatchObject(denied);
+  expect(await b.inboundReceipt(other, 2, [role])).toEqual({ recorded: true, inputId });
+  expect(await c.inboundAck(consumer, 1)).toEqual({ consumer, acked: 1 });
+  await b.inboundAck(other, 2);
+  w.gw.hostQueue.db.exec('UPDATE host_inbound SET at = 0');
+  expect(w.gw.hostQueue.prune()).toBe(2);
+  expect(w.chat.sent).toEqual([]);
+  await w.stop();
+  const again = await daemon({ raw: config, dir: w.dir });
+  const a = (await again.backend('alpha', { key })).c;
+  const beta = (await again.backend('beta')).c;
+  await expect(a.inboundReceipt(consumer, 2, [role])).rejects.toMatchObject(denied);
+  await expect(a.inboundReceipt(consumer, 1, [role])).rejects.toMatchObject(denied);
+  await expect(a.inboundAck(consumer, 1)).rejects.toMatchObject(denied);
+  const saved = { ...personal, status: 'handled' as const };
+  const pending = { ...role, status: 'pending' as const, receiptRef: 'item-2' };
+  await a.inboundReceipt(consumer, 1, [saved]);
+  await beta.inboundReceipt(other, 2, [pending]);
+  const host = await again.host();
+  expect((await host.itemsList({ originalId: 'in:' + inputId })).items).toMatchObject([{ routing: [saved, pending] }]);
+  again.gw.hostQueue.register(consumer, 'beta');
+  await expect(a.inboundRead({ consumer })).rejects.toMatchObject(denied);
+  await expect(a.inboundReceipt(consumer, 1, [personal])).rejects.toMatchObject(denied);
+});
+
+it('upgrades an unambiguous legacy pin after pruning and invalidates it on forget', async () => {
+  const w = await daemon({ raw });
+  const h = await w.host();
+  const inputId = await inject(w);
+  await h.inboundReceipt(consumer, 1, [role]);
+  await h.inboundAck(consumer, 1);
+  w.gw.hostQueue.db.exec('UPDATE host_inbound SET at = 0');
+  expect(w.gw.hostQueue.prune()).toBe(1);
+  w.gw.router.explanationDb.exec('DROP TRIGGER forget_routing_sources; DROP TABLE routing_sources');
+  await w.stop();
+  const next = await daemon({ raw, dir: w.dir });
+  const host = await next.host();
+  const delivered = { ...role, status: 'delivered' as const };
+  await expect(host.inboundReceipt('backend:beta', 1, [role])).rejects.toMatchObject({ code: 'forbidden' });
+  expect(await host.inboundReceipt(consumer, 1, [delivered])).toEqual({ recorded: true, inputId });
+  await host.backendsForget('alpha');
+  await expect(host.inboundReceipt(consumer, 1, [delivered])).rejects.toMatchObject({ code: 'not_found' });
+  expect((await host.itemsList({ originalId: 'in:' + inputId })).items[0]?.routing).toEqual([delivered]);
+});
+
+it('exits 65 with only the recovery JSON on the built CLI pipe and leaves the queue untouched', async () => {
+  const w = await daemon({ raw });
+  await inject(w);
+  const child = spawn(process.execPath, [
+    join(import.meta.dirname, '../dist/cli.js'), 'ack', '--socket', w.config.socketPath, '--consumer', consumer,
+    '2', '--record-only', '--file', '-', '--json',
+  ], { env: { HOME: w.dir, NODE_NO_WARNINGS: '1' } });
+  let out = '';
+  let err = '';
+  child.stdout.on('data', chunk => { out += chunk; });
+  child.stderr.on('data', chunk => { err += chunk; });
+  child.stdin.end(JSON.stringify({ routing: [{ ...role, reason: 'private fixture' }] }));
+  expect(await once(child, 'close')).toEqual([65, null]);
+  expect(out).toBe('{"recorded":false,"code":"not_found"}\n');
+  expect(err).toBe('');
+  expect(w.gw.hostQueue.cursor(consumer)).toBe(0);
 });

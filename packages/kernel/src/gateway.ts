@@ -1832,7 +1832,7 @@ export class Gateway {
         }
       },
       queue: this.hostQueue,
-      receipt: (target, f) => this.ioItems.recordRouting(target, f.cursor, f.routing),
+      receipt: (target, f) => this.ioItems.recordRouting(target, f.cursor, f.routing, f.requireQueued),
       records: this.records,
       runs: this.runs,
       deliver: (name, f, backend) => this.deliver(name, f, backend),
@@ -1871,6 +1871,7 @@ export class Gateway {
         current: (id, keyId, access) => this.backends.current(id, keyId, access),
         history: (id) => this.o.config.backends?.[id]?.history === true,
         scopes: (id) => this.o.config.backends?.[id]?.scopes === true,
+        intakeOnly: (id) => this.o.config.backends?.[id]?.intakeOnly === true,
         overview: (id) => this.o.config.backends?.[id]?.overview === true,
       },
       scopes: {
@@ -4030,6 +4031,7 @@ export class Gateway {
     if (!BACKEND_ID.test(id)) return fail('invalid_frame', `backend id must match ${BACKEND_ID.source}`);
     const closed = this.host.dropBackend(id, 'the backend was forgotten');
     const r = this.hostQueue.forgetTarget(id, { consumer: `backend:${id}` });
+    this.ioItems.forgetRoutingSources(id);
     this.hostBlobs.forget(id);
     if (id in (this.o.config.backends ?? {})) this.hostQueue.register(`backend:${id}`, id);
     if (r.items || r.routes || closed) this.log('info', `backend ${id} forgotten: ${r.items} queue item(s) and ${r.routes} conversation grant(s) removed${closed ? `, ${closed} connection(s) closed` : ''}`);

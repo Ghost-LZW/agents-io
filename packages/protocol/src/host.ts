@@ -640,6 +640,8 @@ export const InboundReceipt = Type.Object({
   consumer: Type.String({ minLength: 1, maxLength: 256 }),
   cursor: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
   routing: InboundRouting,
+  /** A caller about to ack needs a live queue row, even for an existing operation. */
+  requireQueued: Type.Optional(Type.Boolean()),
 }, { additionalProperties: false });
 export const InboundAck = Type.Object({ ...Req('inbound.ack'), consumer: Type.String(), cursor: Type.Number() });
 
@@ -749,7 +751,8 @@ export type BackendsList = Static<typeof BackendsList>;
 
 /**
  * What a backend key lets its connection do (PB-7). `readwrite`: the backend itself. It consumes its
- * queue (pull, ack, push), delivers, edits, marks messages, reads and uploads its blobs. `read`: an
+ * queue (pull, ack, push). An intakeOnly backend can also record inbound receipts. Other backends
+ * can instead deliver, edit, mark messages, read and upload their blobs. `read`: an
  * observer of that backend. It looks at the backend's queue items without consuming them
  * (`inbound.read`), reads the blobs the backend may read (`blob.stat`, `blob.get`) and, where the
  * backend may, `history.read`; everything else answers `forbidden`. A backend holds at most one key

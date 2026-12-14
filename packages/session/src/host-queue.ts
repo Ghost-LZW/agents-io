@@ -396,6 +396,13 @@ export class HostQueue {
     return r?.acked ?? 0;
   }
 
+  /** Check both the queue partition and the recorded recipient before a scoped ack. */
+  ownsCursor(target: string, cursor: number): boolean {
+    return Number.isSafeInteger(cursor) && cursor > 0 && !!this.db.prepare(
+      "SELECT 1 FROM host_inbound WHERE cursor = ? AND target = ? AND json_extract(json, '$.to') = ?",
+    ).get(cursor, target, target);
+  }
+
   /** The last cursor among `target`'s items (0 when it has none). Reads only. */
   targetHead(target: string): number {
     const r = this.q.headTarget.get(target) as { head: number | null };

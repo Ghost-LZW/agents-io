@@ -306,6 +306,11 @@ upload once, at most 32 attachments per message). A binding with `on: "host"` ma
 an opaque `tag` that is copied to the queue item (`InboundItem.tag`, feature
 `binding.tag`); a `tag` key on a rule that never queues for the host is ignored.
 
+With `backends.<id>.intakeOnly: true` (default false), the write key is
+limited to hello, reading, recording receipts and acknowledging its own
+queue. See [inbound receipts](../../docs/INBOUND-RECEIPTS.md) for configuration
+and the exact consumer name.
+
 A backend's key has one of two levels (feature `backends.access`; docs/HOSTS.md §4.12,
 INVARIANTS PB-7), and a backend holds at most one key of each, issued, rotated and
 revoked on its own. The **read-write** key (`aiob_…`, the default, everything above) is

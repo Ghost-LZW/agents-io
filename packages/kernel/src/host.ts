@@ -143,6 +143,7 @@ export interface HostServiceDeps {
     scopes?(id: string): boolean;
     /** `backends.<id>.overview`: the backend may use `overview.read`. */
     overview?(id: string): boolean;
+    intakeOnly?(id: string): boolean;
   };
   /** `scopes.list` / `scopes.channels` (feature `inbox.scopes`): agent scopes and their inbound channels. */
   scopes?: {
@@ -333,6 +334,10 @@ export class HostService implements HostFrames {
     return !!h && h.hooks.has(hook) && !h.peer.signal.aborted;
   }
 
+  private intakeConsumer(id: string, consumer: string): boolean {
+    return consumer === `backend:${id}` && this.backendIds().includes(id) && this.d.queue.consumerTarget(consumer) === id;
+  }
+
   private backendIds(): readonly string[] {
     return this.d.backends?.ids() ?? [];
   }
@@ -351,6 +356,14 @@ export class HostService implements HostFrames {
         const scopeAllowed = (f.type === 'scopes.list' || f.type === 'scopes.channels') && this.d.backends.scopes?.(backend.id) === true;
         const overviewAllowed = f.type === 'overview.read' && this.d.backends.overview?.(backend.id) === true;
         if (!(READ_FRAMES.has(f.type) || (f.type === 'history.read' && this.d.backends.history(backend.id)) || scopeAllowed || overviewAllowed)) return READ_ONLY;
+      } else if (this.d.backends.intakeOnly?.(backend.id)) {
+        if (f.type !== 'inbound.read' && f.type !== 'inbound.ack' && f.type !== 'inbound.receipt') {
+          return fail('forbidden', 'this key is for inbound intake only');
+        }
+        if (!this.intakeConsumer(backend.id, f.consumer)) return fail('forbidden', 'expected the registered backend consumer');
+        if (f.type === 'inbound.ack' && !this.d.queue.ownsCursor(backend.id, f.cursor)) {
+          return fail('forbidden', 'expected an inbound cursor for this backend');
+        }
       } else {
         // PB-1: default deny. A frame added later is not a backend's until it is listed here.
         const scopeAllowed = (f.type === 'scopes.list' || f.type === 'scopes.channels') && this.d.backends.scopes?.(backend.id) === true;
@@ -426,7 +439,7 @@ export class HostService implements HostFrames {
         return ok<InboundReadResult>({ items, acked: this.d.queue.cursor(consumer), head: this.d.queue.headOf(consumer) });
       }
       case 'inbound.receipt': {
-        if (!peer.auth || backend) return fail('forbidden', 'receipt requires the host token');
+        if (!peer.auth) return fail('forbidden', 'receipt requires authentication');
         const target = this.d.queue.consumerTarget(f.consumer);
         if (!target || f.consumer !== `backend:${target}` || !this.backendIds().includes(target)) {
           return fail('unknown_backend', 'expected a registered backend consumer');
@@ -691,6 +704,10 @@ export class HostService implements HostFrames {
   private backendHello(peer: Peer, f: Extract<HostRequestFrame, { type: 'host.hello' }>, b: { id: string; keyId: string; access: BackendAccess }): Outcome {
     if (b.access === 'read') return this.observerHello(peer, f, b);
     const name = `backend:${b.id}`;
+    const intake = this.d.backends?.intakeOnly?.(b.id) === true;
+    if (intake && (!this.intakeConsumer(b.id, name) || (f.consumer !== undefined && f.consumer !== name))) {
+      return fail('forbidden', 'expected the registered backend consumer');
+    }
     if (f.consumer !== undefined && !isOwnConsumer(b.id, f.consumer)) return fail('forbidden', 'a backend key consumes only its own cursor');
     let replaced: string | undefined;
     if (f.consumer !== undefined) {
@@ -723,8 +740,8 @@ export class HostService implements HostFrames {
       bindings: { version: null, active: false },
       ...(f.consumer !== undefined ? { inbound: { consumer: name, acked: this.d.queue.cursor(name), head: this.d.queue.headOf(name) } } : {}),
       ...(replaced !== undefined ? { replaced: { name: replaced } } : {}),
-      // Only what a backend key can use now (the frames in BACKEND_FRAMES).
-      features: ['backends', 'deliver.update', 'message.ack', 'host.takeover', 'binding.tag', ...(this.d.blobs ? ['blobs'] : []), ...(this.d.backends?.history(b.id) ? ['history'] : []), ...(this.d.backends?.scopes?.(b.id) ? ['inbox.scopes'] : []), ...(this.d.backends?.overview?.(b.id) ? ['overview.read'] : [])],
+      // Advertise only what this write key can use.
+      features: intake ? ['backends', 'host.takeover', 'binding.tag', 'inbound.receipt'] : ['backends', 'deliver.update', 'message.ack', 'host.takeover', 'binding.tag', ...(this.d.blobs ? ['blobs'] : []), ...(this.d.backends?.history(b.id) ? ['history'] : []), ...(this.d.backends?.scopes?.(b.id) ? ['inbox.scopes'] : []), ...(this.d.backends?.overview?.(b.id) ? ['overview.read'] : [])],
       ...(f.callouts !== undefined ? { callouts: [] } : {}),
       ...(f.optIn !== undefined ? { optIn: [] } : {}),
     });
@@ -1279,7 +1296,7 @@ const OBSERVER_BUSY: Outcome = { ok: false, code: 'busy', message: `at most ${MA
 const OBSERVERS_FULL: Outcome = { ok: false, code: 'busy', message: `at most ${MAX_OBSERVERS} read-only connections per backend: close one first` };
 
 /**
- * PB-1: the host frames a backend's key may use, besides `history.read` when `backends.<id>.history`
+ * PB-1: the host frames a standard backend's write key may use, besides `history.read` when `backends.<id>.history`
  * is on. Every other host frame answers `forbidden` on such a connection. The `blob.*` frames see
  * only the backend's own blobs (PB-6).
  */

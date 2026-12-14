@@ -297,8 +297,8 @@ describe('config', () => {
     const { backends: _none, ...plain } = resolve({});
     const { backends, ...withBackends } = resolve({ backends: { alpha: { note: 'mine', routes: [{ channel: 'fake', account: 'default', conversationId: 'c1' }] }, 'beta.2_x-y': { history: true } } });
     expect(backends).toEqual({
-      alpha: { id: 'alpha', note: 'mine', routes: [{ channel: 'fake', account: 'default', conversationId: 'c1' }], history: false, scopes: false, overview: false },
-      'beta.2_x-y': { id: 'beta.2_x-y', routes: [], history: true, scopes: false, overview: false },
+      alpha: { id: 'alpha', note: 'mine', routes: [{ channel: 'fake', account: 'default', conversationId: 'c1' }], history: false, scopes: false, overview: false, intakeOnly: false },
+      'beta.2_x-y': { id: 'beta.2_x-y', routes: [], history: true, scopes: false, overview: false, intakeOnly: false },
     });
     expect({ ...withBackends, timeZone: '' }).toEqual({ ...plain, timeZone: '' });
 
@@ -310,6 +310,7 @@ describe('config', () => {
     expect(bad({ backends: { alpha: { routes: [{ channel: 'fake', account: 'default', conversationId: 'c1', threadId: 't' }] } } })).toMatch(/^invalid config: .*\/backends\/alpha\/routes\/0/);
     expect(bad({ backends: { alpha: { routes: [{ channel: 'fake', account: 'default', conversationId: 'c1' }, { channel: 'fake', account: '', conversationId: 'c1' }] } } })).toBe('backends.alpha.routes[1]: account is empty');
     expect(bad({ backends: { alpha: { callback: { url: 'http://127.0.0.1:1' } } } })).toMatch(/^invalid config: .*\/backends\/alpha/);
+    expect(() => resolve({ backends: { alpha: { intakeOnly: 'true' } } })).toThrow(ConfigError);
     expect(bad({ backends: { alpha: { history: 'yes' } } })).toMatch(/^invalid config: .*\/backends\/alpha\/history/);
     expect(bad({ backends: ['alpha'] })).toMatch(/^invalid config: .*\/backends/);
 

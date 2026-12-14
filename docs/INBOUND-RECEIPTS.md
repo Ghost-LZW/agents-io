@@ -4,6 +4,21 @@ A host can record decisions and outcomes on the local IO item for a queued
 channel message or webhook. Each record describes an observation. The daemon
 does no delivery, scheduling, notification, permission change or reply.
 
+## Dedicated intake backend
+
+Configure a separate backend with `{"backends":{"reports":{"intakeOnly":true}}}`
+and route inputs to it with a host binding's `to`. The setting defaults to
+false. Give the consumer its own write key (`aiob_`) and socket access.
+Keep the host token private. The local Unix socket also accepts client
+frames as the configured local principal on a separate connection without
+hello. Share it only with processes trusted with that access. The key
+restricts authenticated backend connections. Check that `host.hello` advertises
+`inbound.receipt` on this key. Its only other requests are `inbound.read`
+and `inbound.ack`. Use the exact registered consumer `backend:reports`,
+including for push. The short name is rejected. An ack must name an
+existing cursor for that target. Delivery, blobs, optional read features
+and administrative operations are unavailable. Read keys are unchanged.
+
 ## Record before acknowledging
 
 Use the host token with a registered consumer and the exact cursor from
@@ -18,6 +33,8 @@ JSON
 The CLI reads one UTF-8 JSON object (up to 64 KiB from stdin or a file).
 It calls `LocalClient.inboundReceipt(consumer, cursor, routing)` first.
 The wire request is `{v:1,id,type:"inbound.receipt",consumer,cursor,routing}`.
+The CLI adds `requireQueued:true` when it will ack, so a pruned cursor fails
+before any correction or ack.
 A successful result carries `ok:true,value:{recorded:true,inputId}`. The server
 gets the input ID from the queue row. It checks the configured backend, the
 consumer's registered target and the queued target. This frame leaves the
@@ -30,6 +47,11 @@ the queue, supply `--record-only --file -` and the full updated record.
 The JSON output is then `{recorded:true,inputId}`. Omitting both options
 keeps plain ack behavior. An unsupported receipt, invalid input or storage
 failure stops the sequence.
+
+For `--record-only --file - --json` only, a daemon receipt error with code
+`not_found` prints `{"recorded":false,"code":"not_found"}` on stdout and
+exits 65. The caller can mark the correction unpublished locally. Other
+errors retain their normal handling.
 
 ## Record fields and limits
 
@@ -52,13 +74,15 @@ Supply 1–16 records. Each item holds up to 16 operations and 16 KiB of encoded
 routing JSON. The consumer name is at most 256 characters and the cursor a
 positive safe integer. Within an item each operation ID fixes its source key,
 source reference, site and action. A later accepted record replaces the entire
-operation in place. Pending cannot overwrite another status. Delivered can
-advance only to explicitly reported handled. Handled stays final. Other
-updates follow write order. A batch succeeds or fails together.
+operation in place. Pending with a nonempty `receiptRef` can follow queued
+or unknown. Retrying queued or pending without a reference cannot undo that
+acceptance. Delivered can advance only to explicitly reported handled.
+Handled stays final. Other non-pending updates follow write order. A batch succeeds or fails together.
 
-Missing host authentication returns `unauthorized`. Backend keys (including
-read keys) and wrong targets get `forbidden`. An unregistered consumer gets
-`unknown_backend`, a missing queue row or explanation gets `not_found`.
+Missing authentication returns `unauthorized`. Ordinary backend keys, read
+keys, wrong targets and operations belonging to another cursor get
+`forbidden`. An unregistered consumer on the host connection gets
+`unknown_backend`. An unavailable source gets `not_found`.
 Malformed frames get `invalid_frame`, conflicting operation identity gets
 `bad_request`, cumulative overflow gets `too_large`. Treat any other error
 (including `unsupported` and `internal`) or missing confirmation as failure.
@@ -91,4 +115,11 @@ retained copy supplies the original. Text stays in the existing queue, whose
 acked items are normally eligible for pruning after 24 hours of age.
 A pruned original leaves an item without body fields. Receipts expire with
 the route explanation (default seven days, swept every 1000 records).
-Missing explanations give an empty item list. Corrections require both rows.
+Each operation retains its own cursor and backend with the explanation.
+After queue pruning, only existing operations on that exact copy can be
+corrected. Forgetting a backend removes these links. Older receipts can be
+linked on upgrade only when a single routed backend and the queue's retained
+cursor reference agree. If the explanation expired first, an unacked queue
+item can still receive a receipt. The daemon reconstructs limited metadata
+from the queue, retaining the original timestamp and no message body.
+An expired explanation for an already acknowledged item stays expired.

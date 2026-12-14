@@ -398,7 +398,7 @@ function prefixedStreamBoundary(
 }
 
 /** Convert a persisted `RouteExplanation` into an `IoItemRecord`. */
-export function explanationToIoItem(e: RouteExplanation & { at?: number }): IoItemRecord {
+export function explanationToIoItem(e: RouteExplanation & { at?: number; queued?: { bindingId: string; target: string } }): IoItemRecord {
   const isWebhook = e.source?.kind === 'webhook' || e.source?.webhook !== undefined;
   const kind: IoItemKind = isWebhook ? 'webhook' : 'channel_message';
   const at = typeof e.at === 'number' && Number.isFinite(e.at) ? e.at : 0;
@@ -408,6 +408,10 @@ export function explanationToIoItem(e: RouteExplanation & { at?: number }): IoIt
   const rawDests: IoItemDestination[] = [];
   let primarySession: string | undefined;
 
+  if (e.queued) {
+    rules.push(e.queued.bindingId);
+    rawDests.push({ kind: 'host', backend: e.queued.target, bindingId: e.queued.bindingId, outcome: 'queued' });
+  }
   for (const m of e.matched ?? []) {
     if (m.bindingId && !rules.includes(m.bindingId)) rules.push(m.bindingId);
     if (m.on === 'dispatch' || m.on === 'context' || m.on === 'digest') {
@@ -714,11 +718,58 @@ export class IoItemStore {
       if (!columns.some(c => c.name === 'routing')) this.d.routerDb.exec('ALTER TABLE router_explain ADD COLUMN routing TEXT');
       if (!columns.some(c => c.name === 'routing_cursor')) this.d.routerDb.exec('ALTER TABLE router_explain ADD COLUMN routing_cursor INTEGER');
       if (!columns.some(c => c.name === 'personal')) this.d.routerDb.exec('ALTER TABLE router_explain ADD COLUMN personal INTEGER');
+      this.initRoutingSources();
       this.d.routerDb.exec(`
         CREATE INDEX IF NOT EXISTS router_explain_personal ON router_explain (at DESC, input_id DESC) WHERE personal = 1;
         CREATE INDEX IF NOT EXISTS router_explain_at_id ON router_explain (at DESC, input_id DESC);
       `);
     }
+  }
+
+  private initRoutingSources(): void {
+    const { routerDb: db, inboundDb } = this.d;
+    if (hasTable(db, 'routing_sources')) return;
+    db.exec('SAVEPOINT init_sources');
+    try {
+      db.exec(`
+        CREATE TABLE routing_sources (
+          input_id TEXT NOT NULL, operation_id TEXT NOT NULL, cursor INTEGER NOT NULL, target TEXT NOT NULL,
+          PRIMARY KEY (input_id, operation_id)
+        ) WITHOUT ROWID;
+        CREATE INDEX routing_sources_cursor ON routing_sources (cursor);
+        CREATE TRIGGER forget_routing_sources AFTER DELETE ON router_explain
+          BEGIN DELETE FROM routing_sources WHERE input_id = OLD.input_id; END;
+      `);
+      // Legacy records have one pin per input. Backfill only if both the
+      // queue's dedup entry and a single routed backend prove the target.
+      const rows = db.prepare('SELECT input_id, json, routing_cursor, routing FROM router_explain WHERE routing_cursor IS NOT NULL AND routing IS NOT NULL');
+      if (inboundDb && rows.get() && hasTable(inboundDb, 'host_inbound_trefs')) {
+        const targets = new Map<number, string>();
+        for (const r of inboundDb.prepare('SELECT cursor, target FROM host_inbound_trefs').iterate()) {
+          targets.set(Number(r.cursor), String(r.target));
+        }
+        const bind = db.prepare('INSERT INTO routing_sources VALUES (?, ?, ?, ?)');
+        for (const row of rows.iterate()) {
+          const target = targets.get(Number(row.routing_cursor));
+          const explanation = safeJson<RouteExplanation | undefined>(String(row.json), undefined);
+          const recipients = new Set(explanation?.matched?.filter(m => m.on === 'host' && !m.rejected && m.to).map(m => m.to));
+          if (!target || explanation?.inputId !== row.input_id || recipients.size !== 1 || !recipients.has(target)) continue;
+          for (const op of safeJson<InboundRoutingRecord[]>(String(row.routing), [])) {
+            bind.run(row.input_id!, op.operationId, row.routing_cursor!, target);
+          }
+        }
+      }
+    } catch (e) {
+      db.exec('ROLLBACK TO init_sources');
+      throw e;
+    } finally {
+      db.exec('RELEASE init_sources');
+    }
+  }
+
+  /** Keep owner observations but drop the backend's authority to amend them. */
+  forgetRoutingSources(target: string): void {
+    this.d.routerDb.prepare('DELETE FROM routing_sources WHERE target = ?').run(target);
   }
 
   /** Subscribe to live item changes (strictly owner / host only). */
@@ -831,8 +882,28 @@ export class IoItemStore {
     return record;
   }
 
+  // The queue can outlive the explanation. Recover only verifiable metadata
+  // for a still-pending item. Never copy its envelope or invent a rule source.
+  private recoverPending(inputId: string, cursor: number, target: string): void {
+    const row = this.d.inboundDb!.prepare(`
+      SELECT json FROM host_inbound WHERE cursor = ? AND EXISTS (
+        SELECT 1 FROM host_consumers WHERE name = ? AND target = ? AND acked < ?
+      )
+    `).get(cursor, `backend:${target}`, target, cursor);
+    if (!row) return;
+    const item: InboundItem = JSON.parse(String(row.json));
+    const { input, envelope, receivedAt: at } = item;
+    const recovered: RouteExplanation & { queued: { bindingId: string; target: string } } = {
+      inputId, at, tableVersions: [], matched: [], queued: { bindingId: item.bindingId, target },
+      principal: input.origin.principal?.id ?? null, evidence: input.origin.evidence,
+      channel: envelope.channel, account: item.account, conversationId: envelope.conversation.id,
+      sender: envelope.sender.channelUserId, ...(input.source ? { source: input.source } : {}),
+    };
+    this.d.routerDb.prepare('INSERT INTO router_explain (input_id, at, json) VALUES (?, ?, ?)').run(inputId, at, JSON.stringify(recovered));
+  }
+
   /** Serialize the read/merge/write even across connections. The explanation owns retention. */
-  recordRouting(target: string, cursor: number, incoming: InboundRoutingRecord[]) {
+  recordRouting(target: string, cursor: number, incoming: InboundRoutingRecord[], requireQueued = false) {
     if (!this.d.inboundDb) return { ok: false as const, code: 'unsupported', message: 'inbound store unavailable' };
     const db = this.d.routerDb;
     db.exec('BEGIN IMMEDIATE');
@@ -843,28 +914,51 @@ export class IoItemStore {
         SELECT target, json_extract(json, '$.to') AS recipient, json_extract(json, '$.input.inputId') AS input_id
         FROM host_inbound WHERE cursor = ?
       `).get(cursor);
-      if (!source || typeof source.input_id !== 'string' || !source.input_id) {
-        return { ok: false as const, code: 'not_found', message: 'inbound source is unavailable' };
+      const missing = { ok: false as const, code: 'not_found', message: 'inbound source is unavailable' };
+      const forbidden = { ok: false as const, code: 'forbidden', message: 'cursor or operation belongs to another source' };
+      if (source && (source.target !== target || source.recipient !== target)) return forbidden;
+      if (!source && requireQueued) return missing;
+      const link = db.prepare('SELECT input_id, target FROM routing_sources WHERE cursor = ? LIMIT 1').get(cursor);
+      if (link && (link.target !== target || (source && link.input_id !== source.input_id))) return forbidden;
+      const id = source ? source.input_id : link?.input_id;
+      if (typeof id !== 'string' || !id) return missing;
+      inputId = id;
+      const lookup = db.prepare('SELECT * FROM router_explain WHERE input_id = ?');
+      let row = lookup.get(inputId) as unknown as RawExplainRow | undefined;
+      if (!row && source) {
+        this.recoverPending(inputId, cursor, target);
+        row = lookup.get(inputId) as unknown as RawExplainRow | undefined;
       }
-      if (source.target !== target || source.recipient !== target) {
-        return { ok: false as const, code: 'forbidden', message: 'cursor belongs to another target' };
-      }
-      inputId = source.input_id;
-      const row = db.prepare('SELECT at, json, routing FROM router_explain WHERE input_id = ?').get(inputId) as Pick<RawExplainRow, 'at' | 'json' | 'routing'> | undefined;
       const explanation: RouteExplanation | undefined = row && JSON.parse(row.json);
       if (!row || explanation?.inputId !== inputId) {
         return { ok: false as const, code: 'not_found', message: 'source explanation is unavailable' };
       }
       const previous: InboundRoutingRecord[] = JSON.parse(row.routing ?? '[]');
       const records = new Map(previous.map(r => [r.operationId, r]));
+      const owner = db.prepare('SELECT cursor, target FROM routing_sources WHERE input_id = ? AND operation_id = ?');
+      const bind = db.prepare('INSERT INTO routing_sources (input_id, operation_id, cursor, target) VALUES (?, ?, ?, ?)');
       for (const next of incoming) {
         const prior = records.get(next.operationId);
+        const origin = owner.get(inputId, next.operationId);
+        if (origin && (origin.cursor !== cursor || origin.target !== target)) return forbidden;
+        if (!source && (!origin || !prior)) return forbidden;
+        if (!origin) {
+          if (prior) return forbidden;
+          if (bind.run(inputId, next.operationId, cursor, target).changes !== 1) {
+            return { ok: false as const, code: 'internal', message: 'receipt source was not stored' };
+          }
+        }
         if (prior) {
           if (prior.sourceKey !== next.sourceKey || prior.sourceRef !== next.sourceRef || prior.site !== next.site || prior.action !== next.action) {
             return { ok: false as const, code: 'bad_request', message: 'operation identity changed' };
           }
-          if (prior.status === 'handled' || (prior.status === 'delivered' && next.status !== 'handled') ||
-              (next.status === 'pending' && prior.status !== 'pending')) continue;
+          if (prior.status === 'handled' || (prior.status === 'delivered' && next.status !== 'handled')) continue;
+          // A reference distinguishes an accepted send from a stale initial pending observation.
+          if (prior.status === 'pending' && prior.receiptRef && next.status === 'queued') continue;
+          if (next.status === 'pending') {
+            if (prior.status !== 'pending' && prior.status !== 'queued' && prior.status !== 'unknown') continue;
+            if (!next.receiptRef && (prior.status !== 'pending' || prior.receiptRef)) continue;
+          }
         }
         records.set(next.operationId, {
           ...next,

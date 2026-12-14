@@ -1223,8 +1223,8 @@ export class LocalClient {
     return this.call('inbound.read', o);
   }
 
-  inboundReceipt(consumer: string, cursor: number, routing: InboundRoutingRecord[]): Promise<InboundReceiptResult> {
-    return this.call('inbound.receipt', { consumer, cursor, routing });
+  inboundReceipt(consumer: string, cursor: number, routing: InboundRoutingRecord[], requireQueued = false): Promise<InboundReceiptResult> {
+    return this.call('inbound.receipt', { consumer, cursor, routing, ...(requireQueued ? { requireQueued } : {}) });
   }
 
   inboundAck(consumer: string, cursor: number): Promise<{ consumer: string; acked: number }> {

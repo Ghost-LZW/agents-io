@@ -604,6 +604,8 @@ await agent.runAgent({ runId: 'r1' }, { onEvent: ({ event }) => console.log(even
 
 几个后端可以同时在线，与凭宿主 token 的宿主互不影响：后端不占宿主位，不改变宿主表是否生效，每个后端至多一条推送连接（第二条答 `host_connected`，`takeover: true` 只顶替它自己的旧连接）。只读连接不算在这一条里：可以有多条（每个后端至多 32 条，见下“旁观”），与推送连接同时在线，顶不掉它。配置了后端时，宿主 token 的 hello 在 `features` 里多 `backends` 和 `backends.access`。
 
+`backends.<id>.intakeOnly: true`（默认关闭）只改变该后端的读写钥匙。它只允许 `host.hello`、`inbound.read`、`inbound.receipt` 和 `inbound.ack`，消费者名必须完整写成已登记的 `backend:<id>`，只能确认自己的队列条目。hello 会列出 `inbound.receipt`。宿主 token、只读钥匙和下表中的普通读写钥匙不变。详见[入站回执](INBOUND-RECEIPTS.md)。
+
 **能用的帧**（白名单，缺省拒绝：以后新加的帧不列进来就不给后端）：
 
 | 帧 | 读写钥匙 | 只读钥匙 | 限制 |
