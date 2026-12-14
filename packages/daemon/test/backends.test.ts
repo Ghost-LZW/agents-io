@@ -1189,7 +1189,16 @@ describe('backends', () => {
     await until(() => w.gw.hostQueue.head() === 1);
     expect(await a.c.blobStat(granted)).toEqual({ size: 19 });
     await w.stop();
-    const again = await daemon({ raw, gateway, dir: w.dir });
+    // The gateway starts its first sweep in the background. Let it finish at the restart
+    // time before jumping a day ahead, so it cannot remove beta during the read of alpha.
+    const startup = vi.spyOn(Object.getPrototypeOf(w.gw.hostBlobs) as typeof w.gw.hostBlobs, 'sweep');
+    let again: typeof w;
+    try {
+      again = await daemon({ raw, gateway, dir: w.dir });
+      await Promise.all(startup.mock.results.map((r) => r.value));
+    } finally {
+      startup.mockRestore();
+    }
     const a2 = await again.backend('alpha', { key: a.key });
     expect(await a2.c.blobStat(refOf(x1))).toEqual({ size: 2000 });
     expect(Buffer.from(await a2.c.readBlob(refOf(x2))).equals(x2)).toBe(true);
