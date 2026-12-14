@@ -45,6 +45,7 @@ it('does not forward the previous turn to a new asker when a busy recipient answ
   const [row] = w.gw.listen.manager.db.prepare("SELECT id, body FROM listen_items WHERE target = ? AND kind = 'session'").all(from);
   expect(row?.body).toBe(answer);
   expect(inputs(w, from)[0]).toContain(`aio items --original li:${row!.id}`);
+  expect(inputs(w, from)[0]!.match(/aio items --original/g)).toHaveLength(1);
   expect(inputs(w, from)[0]!.length).toBeLessThan(1000);
   expect(inputs(w, from)[0]).not.toContain('Detailed report');
   const [receipt] = (await caller.listenNext({ target: from, item: 'li:' + row!.id })).items;
@@ -81,6 +82,7 @@ it('keeps local reports quiet across restart and points a batched wake to each o
   expect(wakes).toHaveLength(1);
   expect(wakes[0]).toContain(`aio items --original li:${a.itemId}`);
   expect(wakes[0]).toContain(`aio items --original ${originalId}`);
+  expect(wakes[0]!.match(/aio items --original/g)).toHaveLength(2);
   expect(wakes[0]).not.toContain(short);
   expect(wakes[0]!.length).toBeLessThan(1000);
   expect(stored(next, a.itemId!)).toBe(body);

@@ -225,16 +225,6 @@ function tellMetadata(f: Pick<SessionTellRequest, 'topic' | 'urgent'>) {
   };
 }
 
-/** A hosted wake has no separate item list. Match each original to its position in this batch. */
-function withOriginals(text: string, items: readonly ListenItem[]): string {
-  for (const [index, item] of items.entries()) {
-    if (!item.bodyRef) continue;
-    const which = items.length === 1 ? '' : ` for item ${index + 1}`;
-    text += `\n[Read the full ${item.kind === 'session' ? 'reply' : 'message'}${which} with aio items --original ${item.bodyRef}]`;
-  }
-  return text;
-}
-
 function madeBy(o: Origin): string {
   const self = agentSessionOf(o);
   if (self !== undefined) return `session:${self}`;
@@ -1530,7 +1520,7 @@ export class KernelListen {
     for (const [n, group] of groups.entries()) {
       if (!group.length) continue;
       const ids = group.map((i) => i.id);
-      const out = await this.d.deliverSystemInput(target, withOriginals(formatWakeInput(group), group), group, () => {
+      const out = await this.d.deliverSystemInput(target, formatWakeInput(group), group, () => {
         markDelivered(ids);
       }, { owner: n === 0 });
       if (out !== 'delivered') return out;
@@ -1696,7 +1686,7 @@ export class KernelListen {
     }
 
     if (via === 'input') {
-      const text = withOriginals(formatListenSystemInput(items), items);
+      const text = formatListenSystemInput(items);
       const ids = items.map((i) => i.id);
       return this.d.deliverSystemInput(target, text, items, () => {
         if (markDelivered) markDelivered(ids);
