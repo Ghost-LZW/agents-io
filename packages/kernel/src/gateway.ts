@@ -723,6 +723,8 @@ export interface GatewayOptions {
    * zero changes to stay safe.
    */
   restoreOnly?: boolean;
+  /** Completed startup work only. Session reports follow each RS-10 recovery attempt. */
+  onStartupProgress?: (completed: string) => void;
   /** Shared host HTTP/WS mux seam (`KernelContext.http`, present on shared-host tenants; undefined standalone, TN-5). */
   http?: KernelHttp;
   /** Host-provided `tenants.console` config for mounted tenant consoles (TN-3). */
@@ -3288,12 +3290,14 @@ export class Gateway {
     }
     ref.gw = gw;
     try {
+      o.onStartupProgress?.('gateway constructed');
       // The modules' identities (the stranger approval's guests) before any input is identified.
       modules.identities((id, entries) => gw.setExtraIdentities(`module:${id}`, entries));
       if (!o.restoreOnly) gw.sweepSessionFiles('start');
       await gw.loadHarnessModules();
       if (!o.restoreOnly) await gw.probeHarnesses();
       gw.harness();
+      o.onStartupProgress?.('harnesses loaded');
       if (!o.restoreOnly && gw.mcp) {
         const url = await gw.mcp.listen();
         gw.log('info', `host MCP output tools on ${url}`);
@@ -3326,12 +3330,15 @@ export class Gateway {
       }
       await gw.loadConfigWatches();
       gw.loadConfigSchedules();
+      o.onStartupProgress?.('configuration restored');
       if (!o.restoreOnly) {
         // Step 3: channels initialize for outbound use while inbound remains gated (IN-7).
         await gw.startChannels();
+        o.onStartupProgress?.('channels started');
         // Step 4: sends an earlier process left in flight: replay once when safe (`outboundDedup` / `edit`),
         // else settle `unknown` and emit a `delivery_uncertain` owner notice (DL-1, DL-2).
         await gw.recoverOutbox();
+        o.onStartupProgress?.('outbox recovered');
         // Step 5 (PB-8): queue entries a previous process held back for a backend deliver in flight: that deliver is settled now, one way or the other.
         const left = gw.ingress.resolveDeferred();
         if (left.dropped + left.queued) gw.log('info', `${left.dropped + left.queued} queue entr${left.dropped + left.queued === 1 ? 'y' : 'ies'} held back for a backend deliver when the previous daemon stopped: ${left.queued} queued, ${left.dropped} dropped as the backend's own echo`);
@@ -3344,6 +3351,7 @@ export class Gateway {
       gw.ioRuleEngine.cleanupAfterRestart();
       gw.hub.rebuildIndex({ log: (level, msg) => gw.log(level, msg), onFailure: (f) => gw.recordRestoreFailure(f) });
       await gw.adoptRunningTurns();
+      o.onStartupProgress?.('initial sessions processed');
       if (!o.restoreOnly) {
         await gw.ioRuleEngine.passOnAllPendingAgent('host_restarted');
         // Step 7: reconcile feed deliveries.
@@ -3378,9 +3386,11 @@ export class Gateway {
       if (o.console) await gw.startConsole(o.consoleFactory!);
       // Step 3: after the channels, the local socket and the console (the external MCP endpoint last).
       await gw.modules.start();
+      o.onStartupProgress?.('modules started');
       gw.healModuleAgentPins();
       // The sessions whose adapter a module provides (terminals people opened): recovered as every other one, now that it exists.
       await gw.recoverObservedSessions();
+      o.onStartupProgress?.('module sessions processed');
       // Feature `session.context.limit` (SI-8): warm the local model catalog non-blocking on startup so `sessions` carries catalog windows before any `session.info` call.
       void gw.warmCatalog(LOCAL_MACHINE);
       // Feature `session.pane` (session-placement §5.6 step 1c): pane sessions follow their terminal UIs again (after the modules: their executors').
@@ -7832,8 +7842,17 @@ ${a.summary}` }],
   }
 
   private async recoverSessions(keys: string[]): Promise<void> {
+    // The iterator advances only after restoreEachAsync has awaited the session and
+    // recorded any isolated failure. A blocked open cannot generate more progress.
+    const report = this.o.onStartupProgress;
+    function* sessions() {
+      for (const key of keys) {
+        yield key;
+        report?.('session processed');
+      }
+    }
     await restoreEachAsync(
-      keys,
+      report ? sessions() : keys,
       async (key) => {
         const snap = this.hub.snapshot(key);
         if (this.index.get(key)?.endedAt !== undefined) {

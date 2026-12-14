@@ -791,6 +791,20 @@ export async function serveUnderKeeper(opts: ServeKeeperOptions): Promise<number
     tenants = tenantSup;
     await tenantSup.startListeners(c);
 
+    // One monotone count across both recovery passes. Coalesce repeated session
+    // completions without scheduling a timer or waiting for IPC on the fast path.
+    let records = 0;
+    let lastMessage = '';
+    let lastSent = 0;
+    const onStartupProgress = (message: string) => {
+      records++;
+      const now = performance.now();
+      if (message === lastMessage && now - lastSent < 500) return;
+      lastMessage = message;
+      lastSent = now;
+      void sendIpc({ t: 'starting', gen, pid: process.pid, stage: 'starting', records, message });
+    };
+    onStartupProgress('listeners started');
     let startedGw: Gateway;
     try {
       const http = tenantSup.httpFor('', true);
@@ -798,6 +812,7 @@ export async function serveUnderKeeper(opts: ServeKeeperOptions): Promise<number
         resolveReleaseRoot() ??
         (existsSync(join(DAEMON_REPO_ROOT, 'packages', 'daemon', 'package.json')) ? DAEMON_REPO_ROOT : undefined);
       startedGw = await Gateway.start({
+        onStartupProgress,
         config: c,
         ...registries,
         console: c.console.enabled,
@@ -839,6 +854,7 @@ export async function serveUnderKeeper(opts: ServeKeeperOptions): Promise<number
       return 0;
     }
 
+    onStartupProgress('gateway started');
     await tenantSup.attach(gw);
 
     // If a drain or disconnect happened while tenantSup.attach() was running, drain immediately.
