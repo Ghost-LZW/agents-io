@@ -84,11 +84,11 @@ const CODEX_MENU_LINE = /^[›>]\s*\d+[.)]\s/;
 const CODEX_WORKING = /(?:\besc to interrupt\b|\btab to queue\b)/i;
 const CODEX_QUEUE_TIP = /\bTip:\s+Press\s+tab to queue\b/gi;
 const CODEX_STATUS = /^\s{1,4}\S.*·\s*(?:~\/?|\/|\.\.?\/|\d+%\s*(?:left|context))/i;
-const CODEX_FOOTER = /(?:\?\s+for shortcuts|←\s*for agents|\bf2\s+to view\b|\b\d+%\s*context left\b)/i;
+const CODEX_FOOTER = /(?:^\s*⌃\/ for side\s*$|\?\s+for shortcuts|←\s*for agents|\bf2\s+to view\b|\b\d+%\s*context left\b)/i;
 // While steering, Codex replaces the shortcut hints with Tab and keeps the goal's
 // status right-aligned on the same row. Match the whole row, never a menu or text after it.
 const CODEX_QUEUE_FOOTER =
-  /^\s*tab to queue(?: message)?(?:\s+(?:(?:Pursuing goal|Goal (?:achieved|unmet))(?: \(\d+[dhms](?: \d+[dhms]){0,3}\))?|Goal (?:paused|stalled|hit usage limits) \(\/goal resume\)|Goal abandoned))?\s*$/i;
+  /^\s*tab to queue(?: message)?(?: · ⌃\/ for side)?(?:\s+(?:(?:Pursuing goal|Goal (?:achieved|unmet))(?: \(\d+[dhms](?: \d+[dhms]){0,3}\))?|Goal (?:paused|stalled|hit usage limits) \(\/goal resume\)|Goal abandoned))?\s*$/i;
 const CODEX_PLACEHOLDER = /^(?:Ask Codex to do anything|Ask a follow-up question|Explain this codebase|Improve documentation in @\S+|Summarize recent commits|Find and fix a bug in @\S+|Write tests for @\S+|Implement \{feature\})$/i;
 const CODEX_DIALOG_FOOTER =
   /(?:Press enter to (?:confirm|continue|select|submit)|\b(?:enter|return)\s+(?:to\s+)?(?:continue|select|confirm|submit(?:\s+answer)?)\b|\btab to add notes\b|\besc\s+(?:to\s+)?(?:cancel|skip|back|go back|close|exit|dismiss)\b|\bq\s+to\s+(?:quit|close)\b|↑\/↓\s*(?:to\s+)?(?:navigate|scroll|move|select)|\bspace\s+to\s+toggle\b)/i;
@@ -267,7 +267,8 @@ export function typeableBox(kind: ScreenKind, text: string): Extract<PaneScreen,
     return box.kind === 'idle' ? box : undefined;
   }
   if (kind === 'codex') {
-    if (sideMain(raw, lines) !== undefined) return undefined;
+    const side = sideMain(raw, lines);
+    if (side) return side.mainFocused ? typeableBox(kind, side.main) : undefined;
     const composer = findCodexBox(raw, lines);
     if (!composer) return undefined;
     const { start, end } = composer;
@@ -348,12 +349,12 @@ function hasCodexWorking(lines: string[]): boolean {
 export function readCodexScreen(text: string): PaneScreen {
   const { raw, lines } = tailLines(text);
   if (!lines.length) return { kind: 'unknown' };
-  // A side pane (Codex's agents pane) beside the main column: the main column is read alone; an idle
-  // composer beside it is not typed into (the pane may hold the keys) and asks nothing.
-  const main = sideMain(raw, lines);
-  if (main !== undefined) {
-    const sc = readCodexScreen(main);
-    return sc.kind === 'idle' ? { kind: 'dialog', nav: true } : sc;
+  // A visible sidebar may be passive. Only the main column supplies the draft, and only an
+  // explicit main-focus hint lets its idle composer take keys beside another pane.
+  const side = sideMain(raw, lines);
+  if (side) {
+    const sc = readCodexScreen(side.main);
+    return sc.kind === 'idle' && !side.mainFocused ? { kind: 'dialog', nav: true } : sc;
   }
   if (readCodexMenu(text) !== undefined) return { kind: 'dialog' };
   const tail = lines.slice(Math.max(0, lines.length - FOOTER_MAX - 9));
@@ -414,18 +415,25 @@ const SIDE_ROWS = 4;
 
 /**
  * The main column's text when a side pane is drawn right of it (a `│` after a space, in one column on
- * each of the bottom lines), else undefined. Only an idle main column is changed by it (to navigation):
- * a box's right border taken for one reads as the dialog it is.
+ * each of the bottom lines), else undefined. "Focus sidebar" means focus is currently in the
+ * main pane. With a second chat, Codex shows the switch-to-side hint in the main footer instead.
+ * A blank, unknown, or interactive sidebar footer on its own proves nothing about keyboard focus.
  */
-function sideMain(raw: string[], lines: string[]): string | undefined {
+function sideMain(raw: string[], lines: string[]): { main: string; mainFocused: boolean } | undefined {
   if (lines.length < SIDE_ROWS) return undefined;
   const foot = lines[lines.length - 1]!;
   const at = foot.search(/\s│(?:\s|$)/);
-  if (at < 0 || foot.slice(0, at).trim() === '') return undefined;
+  if (at < 0) return undefined;
+  // An active side chat can blank the main footer and put its own composer on the right.
+  // Keep a short left margin (such as a dialog's left border) out of the split detector.
+  if (at < 12 && foot.slice(0, at).trim() === '') return undefined;
   let col = 0;
   for (const ch of foot.slice(0, at + 1)) col += cells(ch);
   if (!lines.slice(-SIDE_ROWS).every((l) => l[atColumn(l, col)] === '│')) return undefined;
-  return raw.map((r) => cutColumns(r, col)).join('\n');
+  const right = foot.slice(at + 2).trim();
+  const mainFocused = /^⌃x s focus sidebar$/i.test(right) ||
+    (right === '' && /(?:^|\s)⌃\/ for side(?:\s|$)/i.test(foot.slice(0, at)));
+  return { main: raw.map((r) => cutColumns(r, col)).join('\n'), mainFocused };
 }
 
 /** Codex's bottom-most `› ` (or `> `) input box with its status/shortcut footer below (`end` is the closing boundary). */

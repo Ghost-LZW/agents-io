@@ -2,7 +2,7 @@ import { rmSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { HarnessEvent } from '@agents-io/protocol';
 import { Journal } from '../../src/journal.js';
-import { PaneInput, type InputStep } from '../../src/observe/input.js';
+import { PaneInput, type InputStep, type StageAttachmentFn } from '../../src/observe/input.js';
 import { codexInputLine, CodexTranscriptParser } from '../../src/observe/parse-codex.js';
 import { readCodexScreen, typeableBox, visibleTail } from '../../src/observe/screen.js';
 import { bid, input as message, run, tmp } from '../helpers.js';
@@ -12,7 +12,7 @@ const footer = '  sample-model medium · ~/work/app';
 const composer = (text = 'Ask Codex to do anything') => [spinner, `› ${text.replaceAll('\n', '\n  ')}`, footer, '  tab to queue message'].join('\n');
 const prompt = (text: string, id: string, turn = 'active') => ({ type: 'item_completed', turn_id: turn, item: { type: 'UserMessage', id, content: [{ type: 'text', text }] } });
 
-function fixture(receiptMs = 150, opened = true) {
+function fixture(receiptMs = 150, opened = true, stageAttachment?: StageAttachmentFn) {
   const parser = new CodexTranscriptParser({ fileKey: 'synthetic' });
   const events: HarnessEvent[] = [];
   const steps: InputStep[] = [];
@@ -25,6 +25,7 @@ function fixture(receiptMs = 150, opened = true) {
   const input = new PaneInput({
     kind: 'codex',
     inputLine: codexInputLine,
+    ...(stageAttachment && { stageAttachment }),
     rolloutOffset: () => state.offset,
     pane: () => ({ where: () => 'fake', read: async lines => visibleTail(state.screen, lines).join('\n'), status: async () => state.status, holds: async () => state.holds, paste, enter, key: async () => true }),
     step: step => steps.push(step),
@@ -125,6 +126,34 @@ describe('Codex working composer #IN-11', () => {
       test.state.screen = `${spinner}\nMessages to be submitted after next tool call\n↳ ${text}`;
       return test;
     };
+
+    it.each([false, true])('keeps an image with its caption while steering beside a sidebar (focus moved: %s)', async moved => {
+      const path = '/workspace/session-files/attachments/' + 'a'.repeat(56) + '/screenshot.png';
+      const stage = vi.fn(async () => ({ path, mime: 'image/png' }));
+      const test = fixture(8000, true, stage);
+      const frame = (rows: string[], focused: boolean) =>
+        [spinner, ...rows, footer, '  tab to queue message'].map((row, i) =>
+          row.padEnd(90) + '│' + (i === rows.length + 2 ? focused ? ' enter open · esc back' : ' ⌃x s focus sidebar' : ''),
+        ).join('\n');
+      test.state.screen = frame(['›'], false);
+      const msg = message('in-ahead', 'look at this');
+      msg.content.push({ type: 'image', ref: 'sha256:' + 'a'.repeat(64), mime: 'image/png' });
+      await test.input.start('ahead', [msg], test.state.offset);
+      const note = '[Attached image (image/png): ' + path + ']';
+      const text = 'look at this\n\n' + note;
+      expect(stage).toHaveBeenCalledTimes(1);
+      expect(test.paste).toHaveBeenCalledWith(text);
+      test.state.screen = frame(['› look at this', '', '  ' + note.slice(0, 74), '  ' + note.slice(74)], moved);
+      await vi.advanceTimersByTimeAsync(5);
+      expect(test.enter).toHaveBeenCalledTimes(moved ? 0 : 1);
+      if (!moved) {
+        test.line(prompt('look at this', 'caption-only'));
+        expect(test.consumed()).toHaveLength(0);
+        test.line(prompt(text, 'image-and-caption'));
+        expect(test.consumed()).toHaveLength(1);
+      }
+      test.input.close();
+    });
 
     it.each(['Pursuing goal (7s)', 'Goal achieved (6h 36m)', 'Goal unmet (2m 1s)', 'Goal paused (/goal resume)', 'Goal stalled (/goal resume)', 'Goal hit usage limits (/goal resume)', 'Goal abandoned'])('submits once when Tab shares a row with %s', async goal => {
       const test = fixture();

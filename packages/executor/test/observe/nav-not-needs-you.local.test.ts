@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { HarnessEvent } from '@agents-io/protocol';
 import { PaneCards } from '../../src/observe/cards.js';
 import type { InputPane } from '../../src/observe/pane.js';
-import { readCodexScreen } from '../../src/observe/screen.js';
+import { readCodexScreen, typeableBox } from '../../src/observe/screen.js';
 import { ScreenWatch } from '../../src/observe/watch.js';
 
 /*
@@ -49,6 +49,33 @@ describe('the harness\'s own navigation is not a question', () => {
     const asking = readCodexScreen(withSide(askingMain, ['', '', '', '', 'enter open · esc back']));
     expect(asking.kind).toBe('dialog');
     expect(asking).not.toHaveProperty('nav');
+  });
+
+  it('reads only the main composer when the footer offers to focus the sidebar', () => {
+    const focusSide = '⌃x s focus sidebar';
+    const passive = ['', '', '', '', '› Another draft', '', '  model · ~/other', focusSide];
+    const placeholder = '\x1b[2mAsk Codex to do anything\x1b[0m';
+    const idle = withSide(idleMain, passive).replace('Ask Codex to do anything', placeholder);
+    expect(readCodexScreen(idle)).toMatchObject({ kind: 'idle', box: '' });
+    expect(typeableBox('codex', idle)?.box).toBe('');
+    const draft = idle.replace(placeholder, 'draft in main'.padEnd(24));
+    expect(typeableBox('codex', draft)?.box).toBe('draft in main');
+    const active = withSide(['• Working (3s • esc to interrupt)', ...idleMain.slice(1, -1), '  tab to queue message'], passive).replace('Ask Codex to do anything', placeholder);
+    expect(typeableBox('codex', active)?.box).toBe('');
+    for (const hint of ['enter open · esc back · ↑/↓ move', '⌃x s focus sidebar · esc back', 'focus sidebar', '⌃/ to switch · ⌃c to archive', '']) {
+      expect(typeableBox('codex', active.replace(focusSide, hint)), hint).toBeUndefined();
+      expect(typeableBox('codex', idle.replace(focusSide, hint)), hint).toBeUndefined();
+    }
+  });
+
+  it('distinguishes the active side chat from the main composer before and after a paste', () => {
+    const left = ['• Working (3s • esc to interrupt)', '', '› hi', '', '  model · ~/main', '  tab to queue message · ⌃/ for side'];
+    const right = ['', '', '› side', '', 'model · ~/other', ''];
+    expect(typeableBox('codex', withSide(left, right))?.box).toBe('hi');
+    const focused = withSide(['', '', '›', '', '  model · ~/main', ''], [...right.slice(0, -1), '← for agents · Side from main thread · ⌃/ to switch']);
+    expect(typeableBox('codex', focused)).toBeUndefined();
+    expect(readCodexScreen(focused)).toMatchObject({ kind: 'dialog', nav: true });
+    expect(typeableBox('codex', withSide(left, [...right.slice(0, -1), 'esc back']))).toBeUndefined();
   });
 
   it('opens no needs-you request for the agents pane, and resolves one left open from before #OV-5', async () => {
