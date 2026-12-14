@@ -153,7 +153,8 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   send a notice (expect: none) to another session; never needs a waiter; prints delivered, queued or
   unknown_recipient (exit 65); target owner: a one-line letter (<=200 chars) delivered by the owner's rules;
   target role:<label> (e.g. "role:app lead"): whichever session holds that role now (aio role list); while
-  none does, the notice is held and given to the next session the owner gives the role
+  none does, the notice is held and given to the next session the owner gives the role.
+  If the host reports no live holder, default output warns on stderr even with --urgent.
   target <session|role:label>@<link> reaches the linked deployment. Agent notices are quiet by
   default and need no listener. A matching push listener can deliver them immediately.
   --urgent          request a wake even after a recent pull. Holds and listeners still apply.
@@ -189,7 +190,8 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   unknown_recipient`,
   ask: `usage: aio ask <target> <line…> [--waiter me|<session>] [--body <text>] [--id <clientId>] [--hop <n>] [--from <session>] [--json]
   send a request (expect: reply) to another session; prints its delivery and request id; target role:<label>:
-  the session holding that role now (none holds it: unknown_recipient, exit 65; a tell is held instead)
+  the session holding that role now. If the host reports no live holder, the ask is undelivered
+  (unknown_recipient, exit 65) and default output warns on stderr. Check the exact name with aio role list.
   --waiter me       the answer comes back to you (needed unless you listen for answers: aio listen add --for answer)
   --body, --id, --hop, --from: as aio tell; the same rates and caps apply`,
   listen: `usage: aio listen [next] [<target>] [--once] [--topic <id>] [--wait | --timeout <dur>] [--for <kinds>] [--child <key>] [--max <n>] [--json]
@@ -643,6 +645,15 @@ class ReachSocketClient {
 }
 
 const print = (v: unknown) => process.stdout.write(JSON.stringify(v, null, 2) + '\n');
+
+// Local and linked hosts share this reason prefix. Never echo peer text to the terminal.
+function warnUnheldRole(command: 'tell' | 'ask', r: SessionTellResult | SessionAskResult): void {
+  if (typeof r.role !== 'string' || !r.role || r.to !== undefined) return;
+  if (typeof r.reason !== 'string' || !r.reason.startsWith('no live session holds the role ')) return;
+  if (r.delivery !== (command === 'tell' ? 'queued' : 'unknown_recipient')) return;
+  const outcome = command === 'tell' ? 'Notice held for the next holder' : 'Request not delivered';
+  process.stderr.write(`No live session holds this role. ${outcome}. Check the exact role name with aio role list on the target deployment.\n`);
+}
 
 async function pollListenNext(
   client: ReachSocketClient,
@@ -1107,7 +1118,10 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
           ...(values.kind !== undefined ? { kind: values.kind as LetterKind } : {}),
         });
         if (jsonOut) print(r);
-        else process.stdout.write(`${r.delivery}${r.itemId ? ` ${r.itemId}` : ''}${r.reason === 'quiet' ? ' (quiet)' : ''}\n`);
+        else {
+          process.stdout.write(`${r.delivery}${r.itemId ? ` ${r.itemId}` : ''}${r.reason === 'quiet' ? ' (quiet)' : ''}\n`);
+          warnUnheldRole('tell', r);
+        }
         return r.delivery === 'unknown_recipient' ? 65 : 0;
       }
 
@@ -1155,7 +1169,10 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
           ...(waiter ? { waiter } : {}),
         });
         if (jsonOut) print(r);
-        else process.stdout.write(`${r.delivery} ${r.requestId}\n`);
+        else {
+          process.stdout.write(`${r.delivery} ${r.requestId}\n`);
+          warnUnheldRole('ask', r);
+        }
         return r.delivery === 'unknown_recipient' ? 65 : 0;
       }
 

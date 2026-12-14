@@ -93,6 +93,61 @@ function makeTmpDir(): string {
 }
 
 describe('executor reach-cli process proof, default socket, formatting, and exit codes', () => {
+  it.each(['role:review', 'role:review@peer'])('warns only on stderr for unheld tells and asks to %s #SI-12', async (target) => {
+    const sockPath = join(makeTmpDir(), 'reach.sock');
+    const env = { AIO_SOCKET: sockPath, AIO_SESSION_PASS: 'test-pass' };
+    // The peer can reject an unheld ask before returning a request id. Preserve legacy stdout.
+    const linked = target.endsWith('@peer');
+    const reason = 'no live session holds the role "review"';
+    const tell = { delivery: 'queued', itemId: 'li_1', role: 'review', reason: reason + ': held until one is given it' };
+    const ask = {
+      delivery: 'unknown_recipient', role: 'review', ...(linked ? {} : { requestId: 'ask_1' }),
+      reason: reason + ' to ask' + (linked ? '' : '; aio tell role:review leaves a notice held until one does'),
+    };
+    const { calls } = await startReachStub(sockPath, (type) => {
+      if (type === 'session.hello') return { ok: true, value: { session: 's:me' } };
+      return { ok: true, value: type === 'session.tell' ? tell : ask };
+    });
+    for (const [command, receipt, code, out, outcome] of [
+      ['tell', tell, 0, 'queued li_1\n', 'Notice held for the next holder'],
+      ['ask', ask, 65, linked ? 'unknown_recipient undefined\n' : 'unknown_recipient ask_1\n', 'Request not delivered'],
+    ] as const) {
+      const argv = [command, target, 'private line', '--body', 'private body', ...(command === 'tell' ? ['--urgent'] : ['--waiter', 's:me'])];
+      expect(await runReach(argv, env)).toEqual({
+        code, out, err: `No live session holds this role. ${outcome}. Check the exact role name with aio role list on the target deployment.\n`,
+      });
+      expect(await runReach([...argv, '--json'], env)).toEqual({ code, out: JSON.stringify(receipt, null, 2) + '\n', err: '' });
+    }
+    expect(calls.filter(c => c.type !== 'session.hello').map(c => [c.type, c.body.target])).toEqual([
+      ['session.tell', target], ['session.tell', target], ['session.ask', target], ['session.ask', target],
+    ]);
+  });
+
+  it('keeps live, quiet, generic queues and unknown recipients silent and never echoes peer text #SI-12', async () => {
+    const sockPath = join(makeTmpDir(), 'reach.sock');
+    const env = { AIO_SOCKET: sockPath, AIO_SESSION_PASS: 'test-pass' };
+    const live = { role: 'review', to: 's:holder@peer' };
+    let value: unknown;
+    await startReachStub(sockPath, type => ({ ok: true, value: type === 'session.hello' ? { session: 's:me' } : value }));
+    for (const [command, receipt, code, out] of [
+      ['tell', { delivery: 'delivered', ...live }, 0, 'delivered\n'],
+      ['tell', { delivery: 'queued', ...live, reason: 'quiet', itemId: 'li_2' }, 0, 'queued li_2 (quiet)\n'],
+      ['tell', { delivery: 'queued', ...live, reason: 'held_for_pull' }, 0, 'queued\n'],
+      ['tell', { delivery: 'queued', ...live, reason: 'no live session holds the role "review"' }, 0, 'queued\n'],
+      ['tell', { delivery: 'queued', role: 'review' }, 0, 'queued\n'],
+      ['tell', { delivery: 'queued' }, 0, 'queued\n'],
+      ['tell', { delivery: 'unknown_recipient', reason: 'unknown target' }, 65, 'unknown_recipient\n'],
+      ['ask', { delivery: 'queued', ...live, requestId: 'ask_2' }, 0, 'queued ask_2\n'],
+      ['ask', { delivery: 'unknown_recipient', requestId: 'ask_3', reason: 'unknown target' }, 65, 'unknown_recipient ask_3\n'],
+    ] as const) {
+      value = receipt;
+      expect(await runReach([command, 'role:review@peer', 'private'], env)).toEqual({ code, out, err: '' });
+    }
+    const role = '\x1b[2J\n' + 'x'.repeat(4096);
+    value = { delivery: 'queued', role, reason: `no live session holds the role "${role}": held until one is given it` };
+    expect((await runReach(['tell', 'role:review@peer', 'private'], env)).err).toMatch(/^[ -~]{1,160}\n$/);
+  });
+
   it('sends urgency and topic separately and previews tells without falling through to a consuming pull #RF-24', async () => {
     const sockPath = join(makeTmpDir(), 'reach.sock');
     const env = { AIO_SOCKET: sockPath, AIO_SESSION_PASS: 'test-pass' };
