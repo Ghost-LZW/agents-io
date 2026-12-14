@@ -106,6 +106,7 @@ export const claudeCodeHarnessModule: HarnessModule<ClaudeLaunch> = {
   // Feature `harness.settings`: every key it reads, as it publishes them (scripts/refresh-harness-settings.mjs), its own variables grouped.
   settings: { ...SETTINGS_SCHEMA, settings: SETTINGS_SCHEMA.settings.map((s) => { const category = s.in === 'env' ? claudeVariableCategory(s.key) : undefined; return category ? { ...s, category } : s; }) },
   runSettings: true,
+  contextWindowEnv: 'CLAUDE_CODE_MAX_CONTEXT_TOKENS',
   roleVariable: claudeRoleVariable,
   schema: Instance,
   resumeCommand: (nativeId) => `claude --resume ${nativeId}`,

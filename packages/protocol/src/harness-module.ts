@@ -212,6 +212,17 @@ export interface HarnessModule<L = unknown> {
   readonly settings?: HarnessSettingsSchema;
   /** Feature `session.create.settings`: it takes a session's own settings and variables (`RunSpec.settings`, `.env`). */
   readonly runSettings?: boolean;
+  /** Launch variable for a per-session context window, in tokens. */
+  readonly contextWindowEnv?: string;
+  /** How this harness uses the model menu of its default provider kind. */
+  readonly providerModels?: {
+    /** Refresh incomplete provider reports before listing models. */
+    readonly enumerated?: boolean;
+    /** Only use a menu bound to the run or its instance for window selection. */
+    readonly requiresBinding?: boolean;
+    /** Menu windows are estimates when a live harness limit is available. */
+    readonly preferLiveLimit?: boolean;
+  };
   /**
    * Feature `session.create.aliases`: the variable it reads for the model of each of its own roles
    * (`RunAliases`, through `runAliasEnv`). A kind without it has no such roles and takes no aliases.

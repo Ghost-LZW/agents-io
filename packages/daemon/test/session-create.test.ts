@@ -34,7 +34,7 @@ const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
 const placedEvents = (events: SessionEvent[]) => events.filter((e) => e.body.t === 'session.placed');
 
 /** A module that provides another machine, `box-a` (as the executors module does), with a fake harness there and the queries a create asks. */
-function boxA(o: { state?: 'ready' | 'away'; features?: string[]; refuseCwd?: boolean; providers?: Record<string, unknown>[]; catalog?: Record<string, unknown>[] } = {}) {
+function boxA(o: { state?: 'ready' | 'away'; features?: string[]; refuseCwd?: boolean; providersAt?: number; providers?: Record<string, unknown>[]; catalog?: Record<string, unknown>[] } = {}) {
   const asked: Record<string, unknown>[] = [];
   const opened: HarnessOpenArgs[] = [];
   // Binds a native session (as a real harness does), then echoes.
@@ -78,7 +78,7 @@ function boxA(o: { state?: 'ready' | 'away'; features?: string[]; refuseCwd?: bo
             };
           },
           query: async (_m: string, op: string, args: Record<string, unknown>) => {
-            if (op === 'providers.list') return { at: 1, providers: [...(o.providers ?? [])] };
+            if (op === 'providers.list') return { at: o.providersAt ?? 1, providers: [...(o.providers ?? [])] };
             if (op === 'models.list' && o.catalog) return { source: { state: 'ok' }, models: [...o.catalog] };
             if (op === 'providers.candidates') return { at: 2, candidates: [{ path: '~/.claude-work', kind: 'claude-code', shape: 'config-home', id: 'claude-code:~/.claude-work', from: ['dir:~'], access: 'none' }].filter((c) => args.kind === undefined || c.kind === args.kind) };
             asked.push(args);
@@ -726,6 +726,21 @@ describe('session.create settings (features harness.settings, settings.defaults,
     const old = boxA({ features: ['query', 'providers'] });
     const w2 = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, old.module]) });
     expect((await frame(await w2.client(), { type: 'providers.candidates', machine: 'box-a' })).error).toMatchObject({ code: 'unsupported', detail: { reason: 'executor_too_old' } });
+  });
+
+  it('rechecks a recent provider report missing its enumerated menu and reuses the complete report #providers', async () => {
+    const provider = { id: 'agy:~/.gemini', kind: 'agy', home: '~/.gemini', via: ['home'], access: 'subscription' };
+    const providers: Record<string, unknown>[] = [provider];
+    const g = boxA({ features: ['query', 'providers'], providers, providersAt: Date.now() });
+    const w = await daemon({ raw: granted(['box-a'], '*'), moduleRegistry: new ModuleRegistry([...builtinModules.modules, g.module]) });
+    const c = await w.client();
+    expect((await frame(c, { type: 'providers', machine: 'box-a' })).value).toMatchObject({ providers: [provider] });
+    const models = { state: 'ok', ids: [{ id: 'sample', contextWindow: 200000 }] };
+    providers[0] = { ...provider, models };
+    const list = async () => (await frame(c, { type: 'models', machine: 'box-a' })).value;
+    expect(await list()).toMatchObject({ providers: [{ models }] });
+    providers[0] = provider;
+    expect(await list()).toMatchObject({ providers: [{ models }] });
   });
 
   it("a machine's providers from its executor's current run only: a new version or a reconnect never gets an earlier run's report #providers #HS-3", async () => {

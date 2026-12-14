@@ -67,6 +67,35 @@ describe('session.config', () => {
     expect(w.harness.sessions.at(-1)?.startedRuns.at(-1)?.env).toBeUndefined();
   });
 
+  it('restores the inherited window on clear and keeps other session variables #PL-4', async () => {
+    const w = await daemon({ raw: raw(), script: script() });
+    const c = await w.client();
+    const variable = 'CLAUDE_CODE_MAX_CONTEXT_TOKENS';
+    expect((await c.exchange({ type: 'settings.defaults.set', scope: {}, kind: 'claude-code', in: 'env', key: variable, value: '200000' })).ok).toBe(true);
+    const created = await c.exchange({ type: 'session.create', opId: 'create', env: { EXTRA: '1' }, input: { content: [{ type: 'text', text: 'first' }] } });
+    expect(created.ok).toBe(true);
+    const { sessionKey } = created.value as { sessionKey: string };
+    await settled(w, sessionKey);
+    const set = (opId: string, contextWindow: number | null) => frame(c, { type: 'session.config.set', opId, sessionKey, contextWindow });
+    expect((await set('limit', 100000)).value).toMatchObject({ window: { override: 100000, inherited: 200000 } });
+    const cleared = await set('clear', null);
+    expect(cleared.value).toMatchObject({ window: { inherited: 200000 } });
+    expect(cleared.value).not.toHaveProperty('window.override');
+    await c.input(sessionKey, 'second');
+    await until(() => runs(w, sessionKey).length === 2);
+    expect(w.harness.sessions.at(-1)?.startedRuns.at(-1)?.env).toMatchObject({ [variable]: '200000', EXTRA: '1' });
+  });
+
+  it('checks window support on the harness selected by the same request #PL-4', async () => {
+    const w = await daemon({ raw: raw(), script: script() });
+    const c = await w.client();
+    await c.input('s', 'first');
+    await settled(w, 's');
+    const r = await frame(c, { type: 'session.config.set', sessionKey: 's', opId: 'switch', model: 'preset:deep', contextWindow: 100000 });
+    expect(r.error).toMatchObject({ code: 'unsupported', message: 'this harness does not accept a Claude Code context window' });
+    expect(changes(w, 's')).toHaveLength(0);
+  });
+
   it('says what the next turn runs (harness, model id, effort, mode, preset, the presets) and how a change applies; client.features lists session.config #PL-4', async () => {
     const w = await daemon({ raw: raw(), script: script() });
     const c = await w.client();

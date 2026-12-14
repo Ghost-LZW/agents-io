@@ -778,8 +778,6 @@ export interface GatewayHealthProbe {
 /** A frame's answer; a refusal may say what the refused value was and what there is instead (`detail`, the client wire only). */
 export type Outcome = { ok: true; value: unknown } | { ok: false; code: string; message: string; retryable?: boolean; detail?: Record<string, unknown> };
 
-const CLAUDE_WINDOW = 'CLAUDE_CODE_MAX_CONTEXT_TOKENS';
-
 function windowTokens(value: unknown): number | undefined {
   if (typeof value !== 'string' || !/^\d+$/.test(value.trim())) return undefined;
   const tokens = Number(value);
@@ -914,27 +912,6 @@ function runPlacement(o: RunOverride, presetGiven: boolean, presetProfile?: stri
     ...(o.effort !== undefined ? { effort: o.effort } : {}),
     ...(o.mode !== undefined ? { mode: o.mode } : {}),
   };
-}
-
-/** What is set for a session after a change (`KernelRunOverrides`: a value sets, `null` clears, absent stays); the chosen name goes with what it chose. */
-function mergeRunOverride(cur: RunOverride, o: KernelRunOverrides): RunOverride {
-  const next = { ...cur };
-  if (o.contextWindow !== undefined) {
-    const env = { ...cur.env };
-    if (o.contextWindow === null) delete env[CLAUDE_WINDOW];
-    else env[CLAUDE_WINDOW] = String(o.contextWindow);
-    if (Object.keys(env).length) next.env = env;
-    else delete next.env;
-  }
-  // A preset or model set without a name clears the name.
-  if (o.named !== undefined) o.named === null ? delete next.named : (next.named = o.named);
-  else if (o.preset !== undefined || o.model !== undefined) delete next.named;
-  if (o.preset !== undefined) o.preset === null ? delete next.preset : (next.preset = o.preset);
-  if (o.model !== undefined) o.model === null ? delete next.model : (next.model = o.model);
-  if (o.effort !== undefined) o.effort === null ? delete next.effort : (next.effort = o.effort);
-  if (o.mode !== undefined) next.mode = o.mode;
-  if (o.profile !== undefined) o.profile === null ? delete next.profile : (next.profile = o.profile);
-  return next;
 }
 
 /** The same overrides (every key, the chosen name too): a change that changes nothing. */
@@ -8955,6 +8932,30 @@ ${a.summary}` }],
     this.changeRun(key, o, { by, ...(o.newContext !== undefined ? { newContext: o.newContext } : {}) });
   }
 
+  /** What is set for a session after a change (`KernelRunOverrides`: a value sets, `null` clears, absent stays); the chosen name goes with what it chose. */
+  private mergeRunOverride(key: string, cur: RunOverride, o: KernelRunOverrides): RunOverride {
+    const next = { ...cur };
+    // A preset or model set without a name clears the name.
+    if (o.named !== undefined) o.named === null ? delete next.named : (next.named = o.named);
+    else if (o.preset !== undefined || o.model !== undefined) delete next.named;
+    if (o.preset !== undefined) o.preset === null ? delete next.preset : (next.preset = o.preset);
+    if (o.model !== undefined) o.model === null ? delete next.model : (next.model = o.model);
+    if (o.effort !== undefined) o.effort === null ? delete next.effort : (next.effort = o.effort);
+    if (o.mode !== undefined) next.mode = o.mode;
+    if (o.profile !== undefined) o.profile === null ? delete next.profile : (next.profile = o.profile);
+    if (o.contextWindow !== undefined) {
+      const kind = this.sessionRun(key, next).kind;
+      const windowEnv = this.harnessRegistry.get(kind)?.contextWindowEnv;
+      if (!windowEnv) throw Object.assign(new Error('this harness does not accept a context window'), { code: 'unsupported' });
+      const env = { ...cur.env };
+      if (o.contextWindow === null) delete env[windowEnv];
+      else env[windowEnv] = String(o.contextWindow);
+      if (Object.keys(env).length) next.env = env;
+      else delete next.env;
+    }
+    return next;
+  }
+
   /**
    * The one function every run-config change goes through (feature `session.config`; INVARIANTS
    * PL-3, PL-4): `session.config.set`, `control` `set_model` / `set_effort` and the chat's `/model`
@@ -8976,7 +8977,7 @@ ${a.summary}` }],
     if (typeof o.preset === 'string' && !this.namedRuns.get(o.preset)) no('model_unknown', `no preset ${o.preset} (${this.namedRuns.missing() ?? `configured: ${this.namedRuns.names().join(', ') || 'none'}`})`, { model: `preset:${o.preset}` });
     this.checkStaysPlaced(key, o);
     const cur = this.runOverride(key);
-    const next = this.withDefaultsFor(key, mergeRunOverride(cur, o));
+    const next = this.withDefaultsFor(key, this.mergeRunOverride(key, cur, o));
     // A session whose run cannot be said (its agent is gone): stored as before, nothing more to check.
     const runOf = (x: RunOverride): KernelSessionRun | undefined => {
       try {
@@ -9189,9 +9190,10 @@ ${a.summary}` }],
     const why = caps?.modelSwitch === 'none' ? this.modelSwitchWhy(key, caps, run.kind) : undefined;
     const row = this.index.get(key);
     const place = this.placement(key);
-    const window = run.kind === 'claude-code' ? {
-      override: windowTokens(o.env?.[CLAUDE_WINDOW]),
-      inherited: windowTokens(o.defaults?.env?.[CLAUDE_WINDOW]),
+    const windowEnv = this.harnessRegistry.get(run.kind)?.contextWindowEnv;
+    const window = windowEnv ? {
+      override: windowTokens(o.env?.[windowEnv]),
+      inherited: windowTokens(o.defaults?.env?.[windowEnv]),
       provider: this.providerContextWindow(key, row, place, run.model),
       applies: row?.observe || this.placeRecord(key)?.pane ? 'launch' as const : 'resume' as const,
     } : undefined;
@@ -9341,14 +9343,17 @@ ${a.summary}` }],
       if (!owner || clientKeyIdOfOrigin(origin) !== undefined) return refusal('launch_not_allowed', 'only the owner sets a session window', { fields: ['contextWindow'] });
       const n = set.contextWindow;
       if (n !== null && (!Number.isSafeInteger(n) || n < 1 || n > 100_000_000)) return refusal('invalid_frame', 'contextWindow must be a positive integer up to 100000000 or null');
-      const next = this.sessionRun(key, mergeRunOverride(this.runOverride(key), o));
-      if (next.kind !== 'claude-code') return refusal('unsupported', 'this harness does not accept a Claude Code context window');
+      const next = this.sessionRun(key, this.mergeRunOverride(key, this.runOverride(key), o));
+      if (!this.harnessRegistry.get(next.kind)?.contextWindowEnv) {
+        const name = this.harnessRegistry.modules.find(m => m.contextWindowEnv)?.declares?.displayName;
+        return refusal('unsupported', `this harness does not accept a ${name ? name + ' ' : ''}context window`);
+      }
       o.contextWindow = n;
     }
     const cfgClientId = clientKeyIdOfOrigin(origin);
     if (cfgClientId !== undefined) {
       const ckBounds = this.clientKeys.getById(cfgClientId)?.bounds;
-      const merged = mergeRunOverride(this.runOverride(key), o);
+      const merged = this.mergeRunOverride(key, this.runOverride(key), o);
       let nextRun: ReturnType<Gateway['sessionRun']> | undefined;
       try {
         nextRun = this.sessionRun(key, merged);
@@ -9387,7 +9392,7 @@ ${a.summary}` }],
     if (set.mode === 'plan') {
       let plan = false;
       try {
-        plan = this.sessionRun(key, mergeRunOverride(this.runOverride(key), o)).plan;
+        plan = this.sessionRun(key, this.mergeRunOverride(key, this.runOverride(key), o)).plan;
       } catch {
         plan = false;
       }
@@ -13513,10 +13518,15 @@ ${a.summary}` }],
     return { ok: true, value: { ...r.value, machine } };
   }
 
+  private missingProviderModels(providers: readonly MachineProvider[]): boolean {
+    return this.harnessRegistry.modules.some(m => m.providerModels?.enumerated &&
+      providers.some(p => p.kind === (m.defaults?.providerKind ?? m.kind) && !p.models));
+  }
+
   /** The providers a machine reported, asked now when none were (within `ms`, else none). */
   private async providersOf(machine: string, ms: number): Promise<MachineProvider[] | undefined> {
     const seen = this.seenProviders(machine);
-    if (seen && !seen.providers.some(p => p.kind === 'agy' && !p.models) && Date.now() - seen.at < 5 * 60_000) return seen.providers;
+    if (seen && !this.missingProviderModels(seen.providers) && Date.now() - seen.at < 5 * 60_000) return seen.providers;
     if (!(this.execFeaturesOf(machine) ?? []).includes(EXEC_FEATURES.providers)) return seen?.providers;
     const asked = this.readProviders({ machine }).then((r) => (r.ok ? ((r.value as { providers: MachineProvider[] }).providers) : undefined));
     return Promise.race([asked, new Promise<undefined>((res) => setTimeout(() => res(undefined), ms).unref?.())]).then((v) => v ?? seen?.providers);
@@ -18967,14 +18977,16 @@ ${a.summary}` }],
     if (!found) return found;
     // The window the session's provider declares for its model (decision 84, `ProviderModel.contextWindow`, never a
     // gateway's default) is where its endpoint refuses: a bigger one from a marker (`[1m]`) or the harness's belief is not.
-    // The agy menu has measured defaults. Its live ACP meter is more specific.
-    if (found.limitSource === 'harness' && (placement?.harness?.kind ?? row?.kind) === 'acp') return found;
+    const kind = placement?.harness?.kind ?? row?.kind;
+    const mod = kind === undefined ? undefined : this.harnessRegistry.get(kind);
+    if (found.limitSource === 'harness' && mod?.providerModels?.preferLiveLimit) return found;
     const fromProvider = this.providerContextWindow(sessionKey, row, placement);
     const selected = fromProvider !== undefined && (found.limit === undefined || fromProvider < found.limit)
       ? { ...found, limit: fromProvider, limitSource: 'model' as const } : found;
-    if ((placement?.harness?.kind ?? row?.kind) === 'claude-code') {
+    const windowEnv = mod?.contextWindowEnv;
+    if (windowEnv) {
       const o = this.runOverride(sessionKey);
-      const budget = windowTokens(o.env?.[CLAUDE_WINDOW] ?? o.defaults?.env?.[CLAUDE_WINDOW]);
+      const budget = windowTokens(o.env?.[windowEnv] ?? o.defaults?.env?.[windowEnv]);
       if (budget !== undefined && (selected.limit === undefined || budget < selected.limit)) return { ...selected, limit: budget, limitSource: 'config' };
     }
     return selected;
@@ -19004,8 +19016,10 @@ ${a.summary}` }],
     const instance = placement?.harness?.instance;
     const target = instance !== undefined ? (parsePlacedInstance(instance)?.target ?? instance) : undefined;
     const provider = this.runOverride(sessionKey).provider;
-    const kind = this.harnessRegistry.get(rawKind)?.defaults?.providerKind ?? rawKind;
-    if (rawKind === 'acp' && !provider && !seen.providers.some(p => p.kind === kind && p.usedBy?.includes('instance:' + target))) return undefined;
+    const mod = this.harnessRegistry.get(rawKind);
+    const kind = mod?.defaults?.providerKind ?? rawKind;
+    if (mod?.providerModels?.requiresBinding && !provider &&
+        (!target || !seen.providers.some(p => p.kind === kind && p.usedBy?.includes('instance:' + target)))) return undefined;
     return sessionProviderWindow(seen.providers, { kind, model, ...(provider !== undefined ? { provider } : {}), ...(target !== undefined ? { instance: target } : {}) });
   }
 
@@ -19379,7 +19393,7 @@ ${a.summary}` }],
     // Feature `providers` (decision 84): the machine's providers as its executor's current run reported them.
     let seen = this.seenProviders(machine);
     // Never heard yet: asked now, a listing waiting at most a few seconds for them (the list of a machine without them reads as empty); else refreshed in the background.
-    if ((!seen || seen.providers.some(p => p.kind === 'agy' && !p.models)) && m.state !== 'away') {
+    if ((!seen || this.missingProviderModels(seen.providers)) && m.state !== 'away') {
       await this.providersOf(machine, PROVIDERS_FIRST_WAIT_MS).catch(() => undefined);
       seen = this.seenProviders(machine);
     } else if (seen && Date.now() - seen.at > 5 * 60_000 && m.state !== 'away') void this.providersOf(machine, 0).catch(() => undefined);
