@@ -13,6 +13,8 @@ import {
   type Decision,
   mediaBlocks,
   type InboundEnvelope,
+  type ItemsListAnswer,
+  type ListenNextResult,
   type ListenTimer,
   type Origin,
   type Policy,
@@ -118,7 +120,7 @@ export interface ChoiceRecord extends ChoiceData {
 
 export interface HostToolsOptions {
   /** Dispatch as the MCP binding's own session, with the same checks as a session RPC. */
-  reach?(session: string, op: 'session.tell' | 'listen.summary' | 'listen.next', args: Record<string, unknown>): Promise<unknown>;
+  reach?(session: string, op: 'session.tell' | 'listen.summary' | 'listen.next' | 'items.list', args: Record<string, unknown>): Promise<unknown>;
   hub: Hub;
   outbox: Outbox;
   policy: Required<Pick<Policy, 'outbound'>>;
@@ -513,7 +515,23 @@ export class HostTools {
       if (name === 'listen_summary') return json(await this.o.reach(b.sessionKey, 'listen.summary', args));
       if (name === 'listen_next') {
         if (args.item !== undefined && (args.topic !== undefined || args.maxBatch !== undefined)) throw new ToolError('use item alone');
-        return json(await this.o.reach(b.sessionKey, 'listen.next', { ...args, once: true, kinds: ['tell'] }));
+        const { bodyOffset, ...claim } = args;
+        if (bodyOffset !== undefined && !claim.item) throw new ToolError('bodyOffset requires item');
+        const result = await this.o.reach(b.sessionKey, 'listen.next', { ...claim, once: true, kinds: ['tell'] }) as ListenNextResult;
+        // A batch remains lightweight. Only an explicit item can load its own original, one page per tool call.
+        const item = claim.item ? result.items[0] : undefined;
+        if (!item?.bodyRef) {
+          if (bodyOffset !== undefined) throw new ToolError('This item has no continuation');
+          return json(result);
+        }
+        const page = await this.o.reach(b.sessionKey, 'items.list', {
+          originalId: item.bodyRef, ...(bodyOffset !== undefined ? { bodyOffset } : {}),
+        }) as ItemsListAnswer;
+        const part = page.items[0];
+        if (page.items.length !== 1 || part?.id !== item.bodyRef || typeof part.body !== 'string') {
+          throw new ToolError('Could not read the original. Retry with the same item.');
+        }
+        return json({ ...result, items: [{ ...item, body: part.body, bodyNext: part.bodyNext }] });
       }
     }
     if (name === 'answer_request') {

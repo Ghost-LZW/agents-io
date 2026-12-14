@@ -329,6 +329,18 @@ describe('durable agent notices #RF-16 #RF-24', () => {
       .toMatchObject({ items: [{ id, topic: 'flow', body: 'full text' }], remaining: 1 });
     expect(JSON.parse((await mcpCall(b, 'listen_next', {}, 'empty')).text)).toMatchObject({ items: [], remaining: 1 });
     expect(JSON.parse((await mcpCall(b, 'listen_next', { item: id }, 'read')).text)).toMatchObject({ items: [{ id, body: 'full text' }] });
+    const body = '完整信息🚲\n'.repeat(8_000) + '最后一条';
+    const long = await mcpCall(a, 'agent_tell', { ...args, body }, 'large');
+    expect(long.isError, long.text).toBe(false);
+    const ref = 'li:' + JSON.parse(long.text).itemId;
+    const batch = JSON.parse((await mcpCall(b, 'listen_next', { topic: 'flow' }, 'claim')).text);
+    expect(batch.items[0]).toMatchObject({ bodyRef: ref });
+    expect(batch.items[0]).not.toHaveProperty('body');
+    const first = JSON.parse((await mcpCall(b, 'listen_next', { item: ref }, 'page-1')).text).items[0];
+    expect(first.bodyNext).toBe(first.body.length);
+    const last = JSON.parse((await mcpCall(b, 'listen_next', { item: ref, bodyOffset: first.bodyNext }, 'page-2')).text).items[0];
+    expect(last.bodyNext).toBeUndefined();
+    expect(first.body + last.body === body).toBe(true);
     expect((await owner.listenNext({ target, kinds: ['ask'] })).items).toMatchObject([{ kind: 'ask', summary: 'question' }]);
     await owner.listenHold({ target, hold: false });
     expect(JSON.parse((await mcpCall(a, 'agent_tell', { ...args, urgent: true }, 'urgent')).text))

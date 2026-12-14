@@ -636,7 +636,11 @@ Use `aio listen --summary [--json]` for a non-consuming page of unread tells. Us
 `aio listen --once --item <id>` for a full notice. At a dependency or acceptance check, repeat
 `aio listen --once --for tell` until empty. Add `--topic build-42` to select just that flow.
 The session-bound MCP tools `agent_tell`, `listen_summary` and `listen_next` expose the same
-operations under the existing agent tool configuration. See [HOSTS §4.35](../../docs/HOSTS.md).
+operations under the existing agent tool configuration. Long messages and automatic answers keep
+their original text. A preview or batch gives a `bodyRef` instead of expanding a long body. Run
+`aio items --original <bodyRef>` to read it without a claim. In MCP, pass `bodyRef` as `item` to
+`listen_next` to claim and read one message, then use any `bodyNext` as `bodyOffset` with that same item.
+See [HOSTS §4.35](../../docs/HOSTS.md).
 
 ## External MCP endpoint (agents outside the daemon)
 

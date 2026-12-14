@@ -67,7 +67,7 @@ export const TOOL_DEFS = {
     input: {
       target: z.string().min(1).max(512),
       line: z.string().min(1).max(LISTEN_LIMITS.lineMaxChars),
-      body: z.string().max(LISTEN_LIMITS.bodyMaxChars).optional(),
+      body: z.string().optional(),
       topic: tellTopic,
       urgent: z.boolean().optional(),
       clientId: z.string().min(1).max(256).optional().describe('Reuse for a retry of the same notice'),
@@ -84,9 +84,10 @@ export const TOOL_DEFS = {
     readOnly: true,
   },
   listen_next: {
-    description: 'Claim the oldest queued tells in your session, including bodies. Repeat until items is empty at a dependency or acceptance check. Or supply item alone to read a specific item by id and claim it if pending.',
+    description: 'Claim queued tells. Repeat until items is empty at a dependency or acceptance check. For a bodyRef, supply it as item to read that message and claim it if pending. When bodyNext is present, repeat with the same item and bodyOffset set to bodyNext.',
     input: {
       item: z.string().min(1).max(128).optional(),
+      bodyOffset: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
       topic: tellTopic,
       maxBatch: z.number().int().min(1).max(LISTEN_LIMITS.maxBatch).optional(),
     },
