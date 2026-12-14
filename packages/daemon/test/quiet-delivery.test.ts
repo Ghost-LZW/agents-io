@@ -68,12 +68,23 @@ describe('durable agent notices #RF-16 #RF-24', () => {
     expect((await previous.itemsList({ originalId })).items[0]?.bodyNext).toBe(page.bodyNext);
     expect((await owner.roleHandover({ role: 'lead', to, handoff: 'docs/project.md' })).moved.items).toBe(1);
     expect((await previous.itemsList({ originalId, bodyOffset: page.bodyNext })).items).toEqual([]);
-    const show = ['items', '--original', originalId];
+    const preview = await shim<ListenSummaryResult>(next, to, ['listen', '--summary']);
+    const raw = preview.groups[0]!.sample.id;
+    expect(raw).toBe(id);
+    const show = ['items', '--original', raw];
+    expect(await shim(next, target, show)).toMatchObject({ items: [] });
+    await expect(owner.itemsList({ originalId: raw })).rejects.toMatchObject({ code: 'bad_request' });
+    for (const invalid of ['li_0123456789a', 'li_0123456789ag', 'ordinary']) {
+      const result = await cli(['items', '--original', invalid, '--json', '--socket', next.config.socketPath]);
+      expect(result.code).not.toBe(0);
+      expect(result.err + result.out).toContain('originalId');
+    }
     const parts = [
       await shim<ItemsListAnswer>(next, to, show),
       JSON.parse(await host(next, [...show, '--json'])) as ItemsListAnswer,
     ];
     for (const answer of parts) {
+      expect(answer.items.map(item => item.id)).toEqual([originalId]);
       expect(answer.items[0]?.body === expected).toBe(true);
       expect(answer.items[0]).not.toHaveProperty('bodyNext');
     }
@@ -86,7 +97,7 @@ describe('durable agent notices #RF-16 #RF-24', () => {
     const reader = await session(next, to);
     for (let n = 0; n < 4; n++) await reader.itemsList({ originalId, bodyOffset: page.bodyNext });
     await expect(reader.itemsList({ originalId })).rejects.toMatchObject({ code: 'rate_limited' });
-    const senderCopy = await shim<ItemsListAnswer>(next, from, show);
+    const senderCopy = await shim<ItemsListAnswer>(next, from, ['items', '--original', originalId]);
     expect(senderCopy.items[0]?.body === expected).toBe(true);
   });
 

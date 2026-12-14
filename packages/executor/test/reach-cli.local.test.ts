@@ -418,12 +418,15 @@ describe('executor reach-cli process proof, default socket, formatting, and exit
       expect(thread.code, thread.err).toBe(0);
       expect(calls.filter((c) => c.type === 'items.list').at(-1)?.body).toEqual({ askId });
     }
-    const original = await runReach(['items', '--original', 'li:li_0123456789ab', '--json'], env);
-    expect(original.code, original.err).toBe(0);
-    expect(JSON.parse(original.out).items).toEqual([{ id: 'li:li_0123456789ab', kind: 'tell', body: '第一页🚀最后一页' }]);
-    expect(calls.filter((c) => c.type === 'items.list').slice(-2).map((c) => c.body)).toEqual([
-      { originalId: 'li:li_0123456789ab' }, { originalId: 'li:li_0123456789ab', bodyOffset: 5 },
-    ]);
+    for (const id of ['li:li_0123456789ab', 'li_0123456789ab', 'li_' + 'a'.repeat(32)]) {
+      const originalId = id.startsWith('li:') ? id : 'li:' + id;
+      const original = await runReach(['items', '--original', id, '--json'], env);
+      expect(original.code, original.err).toBe(0);
+      expect(JSON.parse(original.out).items).toEqual([{ id: originalId, kind: 'tell', body: '第一页🚀最后一页' }]);
+      expect(calls.filter((c) => c.type === 'items.list').slice(-2).map((c) => c.body)).toEqual([
+        { originalId }, { originalId, bodyOffset: 5 },
+      ]);
+    }
     const listedJson = await runReach(['items', '--json'], env);
     expect(JSON.parse(listedJson.out)).toEqual(items);
     expect((await runReach(['items', '--kind', 'nope'], env)).code).toBe(2);
@@ -436,7 +439,7 @@ describe('executor reach-cli help (an agent finds every option)', () => {
     expect(tell.code).toBe(0);
     for (const flag of ['--body <text>', '--id <clientId>', '--hop <n>', '--urgent', '--topic <id>', '--json']) expect(tell.out).toContain(flag);
     const itemsHelp = await runReach(['items', '--help'], {});
-    for (const flag of ['--request <ask_id>', '--original <li:id>']) expect(itemsHelp.out).toContain(flag);
+    for (const flag of ['--request <ask_id>', '--original <li_hex|li:id>']) expect(itemsHelp.out).toContain(flag);
     const listen = await runReach(['listen', '--help'], {});
     for (const text of ['--summary', '--cursor <c>', '--topic <id>', '--once --for tell', '--item <id>']) expect(listen.out).toContain(text);
     expect(tell.out).toMatch(/retry/);

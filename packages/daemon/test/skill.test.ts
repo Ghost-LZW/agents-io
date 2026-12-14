@@ -114,7 +114,7 @@ describe('aio skill CLI consistency #SK-1', () => {
         expect(help!, `daemon help for ${inv.cmd} documents subcommand ${inv.sub}`).toContain(inv.sub);
       }
       // Use the illustrated values too. A synthetic list of bare flags loses the receipt id in
-      // `aio items --original li:ID` and can silently fill in arguments missing from the skill.
+      // `aio items --original li_0123456789ab` and can silently fill in arguments missing from the skill.
       const argv = inv.raw.slice('aio '.length).split(/\s+/);
       expect(() => parseCli(argv), `daemon parseCli accepts ${inv.raw}`).not.toThrow();
       for (const flag of inv.flags) {

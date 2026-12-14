@@ -21,6 +21,11 @@ export const IO_ITEM_KINDS = [
 export const ITEMS_LIMIT_DEFAULT = 50;
 export const ITEMS_LIMIT_MAX = 500;
 
+/** CLI only. Listen summaries expose UUID prefixes or deterministic ask/reply hashes. */
+export function cliOriginalId(id: string): string {
+  return /^li_(?:[0-9a-f]{12}|[0-9a-f]{32})$/.test(id) ? `li:${id}` : id;
+}
+
 type FetchItems = (query: ItemsListQuery) => Promise<ItemsListAnswer>;
 
 /** Collect one explicitly requested original. No paging through lists, claims or wakeups. */

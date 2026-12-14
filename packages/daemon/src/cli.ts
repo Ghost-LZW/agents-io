@@ -34,6 +34,7 @@ import {
   formatAgentsListLines,
   formatAmbiguousExecutorsMessage,
   formatItemLines,
+  cliOriginalId,
   readItemPages,
   expandClaimedItem,
   formatRuleDuration,
@@ -164,9 +165,9 @@ local ends (as the local principal)
   aio deliveries [--session <key>] [--request <id>] [--item <key>] [--limit <n>] [--json]
                                                                       (durable feed channel delivery receipts, newest first;
                                                                        --json: { deliveries }; 69 older daemon, 77 not allowed)
-  aio items     [--original <li:id|in:id> | --request <ask_id>] [--since <ts|dur>] [--until <ts|dur>] [--kind <k[,k2]>] [--letter-kind problem] [--session <key>] [--addressee <target>] [--nobody] [--personal-inbox] [--limit <n>] [--cursor <c>] [--json]
+  aio items     [--original <li_hex|li:id|in:id> | --request <ask_id>] [--since <ts|dur>] [--until <ts|dur>] [--kind <k[,k2]>] [--letter-kind problem] [--session <key>] [--addressee <target>] [--nobody] [--personal-inbox] [--limit <n>] [--cursor <c>] [--json]
                                                                       (--request ask_ID finds a question and its replies across dates.
-                                                                       --original li:ID or in:ID includes one original body without claiming the message.
+                                                                       --original accepts a li_… ID from listen --summary, li:ID or in:ID. Reads one body without claiming.
                                                                        The IO item record, newest first, includes items that went to nobody. An owner
                                                                        sees every item; inside a session, the items of that session only (what it sent,
                                                                        received, or was read by; --session may only name it); --kind read: who read
@@ -585,7 +586,7 @@ const EXAMPLES: Record<string, string[]> = {
   ],
   agents: ['aio agents', 'aio agents --json'],
   session: ['aio session read s:coder:k3q', 'aio session read rf_7k2q4m1z0a --before 10 --limit 5', 'aio session read s:coder:k3q --json'],
-  items: ['aio items --limit 20', 'aio items --kind read --json', 'aio items --request ask_0123456789ab', 'aio items --original li:li_0123456789ab'],
+  items: ['aio items --limit 20', 'aio items --kind read --json', 'aio items --request ask_0123456789ab', 'aio items --original li_0123456789ab'],
 };
 
 /** Another name of a command (`aio help topics` is `aio topic`'s). */
@@ -2943,13 +2944,13 @@ async function itemsSupported(client: LocalClient): Promise<boolean> {
 export { formatItemLines };
 
 /**
- * `aio items [--original <li:id|in:id> | --request <ask_id>] [--since <ts|dur>] [--until <ts|dur>] [--kind <k[,k2]>] [--session <key>] [--addressee <target>] [--nobody] [--personal-inbox] [--limit <n>] [--cursor <c>] [--json]` (feature `io.items`).
+ * `aio items [--original <li_hex|li:id|in:id> | --request <ask_id>] [--since <ts|dur>] [--until <ts|dur>] [--kind <k[,k2]>] [--session <key>] [--addressee <target>] [--nobody] [--personal-inbox] [--limit <n>] [--cursor <c>] [--json]` (feature `io.items`).
  * Exit codes: 0; 2 usage; 65 refused; 69 no daemon or older daemon; 77 not allowed.
  */
 async function itemsCmd(a: CliArgs): Promise<number> {
   if (a.rest.length > 0) {
     throw new ConfigError(
-      'usage: aio items [--original <li:id|in:id> | --request <ask_id>] [--since <ts|dur>] [--until <ts|dur>] [--kind <k[,k2]>] [--letter-kind problem] [--session <key>] [--addressee <target>] [--nobody] [--personal-inbox] [--limit <n>] [--cursor <c>] [--json]',
+      'usage: aio items [--original <li_hex|li:id|in:id> | --request <ask_id>] [--since <ts|dur>] [--until <ts|dur>] [--kind <k[,k2]>] [--letter-kind problem] [--session <key>] [--addressee <target>] [--nobody] [--personal-inbox] [--limit <n>] [--cursor <c>] [--json]',
     );
   }
   const rawLimit = str(a, 'limit');
@@ -2992,8 +2993,9 @@ async function itemsCmd(a: CliArgs): Promise<number> {
   if (letterKind !== undefined && !(LETTER_KINDS as readonly string[]).includes(letterKind)) {
     throw new ConfigError(`aio items: --letter-kind must be one of ${LETTER_KINDS.join(', ')}`);
   }
+  const original = str(a, 'original');
   const q: ItemsListQuery = {
-    ...(str(a, 'original') !== undefined ? { originalId: str(a, 'original') } : {}),
+    ...(original !== undefined ? { originalId: cliOriginalId(original) } : {}),
     ...(str(a, 'request') !== undefined ? { askId: str(a, 'request') } : {}),
     ...(since !== undefined ? { since } : {}),
     ...(until !== undefined ? { until } : {}),

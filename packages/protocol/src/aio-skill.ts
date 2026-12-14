@@ -26,7 +26,7 @@ description: Reach agents or the owner, set timers and manage session rules.
 - \`aio tell owner <line>\`: a letter to the owner (<=200 chars); \`--kind problem\`: what is wrong with your task.
 - \`aio ask <session> <line> --waiter me\`. Follow it with \`aio items --request ask_ID\`.
 - \`aio session read <session>\`: \`--search <text>\`, then \`--turn <n>\`.
-- \`aio listen --summary\`: preview. \`aio items --original li:ID\` reads one without claiming. Repeat \`aio listen --once --for tell\` until empty. \`aio listen hold on\` pauses wakes.
+- \`aio listen --summary\`: preview IDs. \`aio items --original li_0123456789ab\` reads one without claiming. Repeat \`aio listen --once --for tell\` until empty. \`aio listen hold on\` pauses wakes.
 - \`aio timer set <delay> <note>\`: wake later.
 - Keep manual owner chats open. Both retire modes end the agent.
 - \`aio retire <line> --done\`: nothing left; \`--park <what>\`: wait for owner/event. Open handoffs park unless --to session/role accepts.
