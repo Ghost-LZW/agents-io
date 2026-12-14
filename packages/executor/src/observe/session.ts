@@ -22,7 +22,7 @@ import { nativeInputLine, NativeParser } from './parse-native.js';
 import { nativeKey, NativeTail, type NativePosition } from './native-tail.js';
 import type { NativeRecord } from './native-records.js';
 import { databasePath } from './native-history.js';
-import { nativeKind } from './native-kind.js';
+import { nativeKind, sqlStore } from './native-kind.js';
 import { TYPES_WHILE_WORKING } from './screen.js';
 import { attachDirOf, attachmentStager, ensureAttachDir, PaneInput, STAGED_KINDS, type AttachmentStore, type InputPace, type InputRes, type InputState, type InputStep, type StageAttachmentFn } from './input.js';
 import type { Observer } from './observer.js';
@@ -1319,7 +1319,7 @@ export class ObserveSession implements HarnessSession {
   private rewatch(): void {
     this.watcher?.close();
     try {
-      this.watcher = watch(this.o.kind === 'opencode' ? databasePath(this.path) + '-wal' : this.path, { persistent: false }, () => this.wake?.());
+      this.watcher = watch(sqlStore(this.o.kind) ? databasePath(this.path) + '-wal' : this.path, { persistent: false }, () => this.wake?.());
     } catch {
       this.watcher = undefined;
     }

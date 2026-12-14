@@ -15,7 +15,7 @@ import {
 } from '@agentclientprotocol/sdk';
 import { ACP_FLAVORS, flavorFor, withDefaults, type AcpCommand, type AcpFlavor } from './flavors.js';
 import { acpChoices } from './choices.js';
-import { methodsFrom, webLink, terminalArgs, type AcpAuthHooks, type AcpInspection } from './inspect.js';
+import { methodsFrom, webLink, signInCommand, type AcpAuthHooks, type AcpInspection } from './inspect.js';
 import { extensionCapabilities, obj, str, promptFailure } from './dialects.js';
 import { cancelled } from './questions.js';
 import { recordStream, type AcpTranscriptTap } from './record.js';
@@ -461,16 +461,16 @@ export class AcpHarness implements HarnessAdapter {
           { type: 'env_var', id: 'fx-env', name: 'Vercel AI Gateway', vars: ['AI_GATEWAY_API_KEY'] }],
       };
     }
-    let methods = methodsFrom(p.init.authMethods);
+    let methods = methodsFrom(p.init.authMethods, this.flavor.name);
     if (methodId) {
       const method = methods.find(m => m.id === methodId);
       if (!method || !this.o.login) throw new Error('The selected sign-in method is not available.');
       if (method.type === 'terminal') {
         const raw = p.init.authMethods?.find(m => m.id === methodId);
         await this.stop(p);
-        await this.o.login.terminal(...terminalArgs(raw));
+        await this.o.login.terminal(...signInCommand(this.flavor.name, raw, this.o.args ?? []));
         p = await this.connect();
-        methods = methodsFrom(p.init.authMethods);
+        methods = methodsFrom(p.init.authMethods, this.flavor.name);
       } else if (method.type === 'agent') {
         await within(p.conn.agent.request('authenticate', { methodId }), 5 * 60_000, 'authenticate');
       }
@@ -500,8 +500,9 @@ export class AcpHarness implements HarnessAdapter {
       p.early.delete(session.sessionId);
     } catch (e) {
       const err = promptFailure(e);
-      info.state = err.code === 'authentication_required' || /(?:sign.?in|login|authorize|unauthenticated|no.+api.?key)/i.test(err.message) ? 'login' : 'failed';
-      info.failure = err.code;
+      const config = this.flavor.name === 'goose' && /failed to resolve provider and model|configuration value not found: GOOSE_(?:PROVIDER|MODEL)/i.test(str(obj(e)?.data) ?? err.message);
+      info.state = config || err.code === 'authentication_required' || /(?:sign.?in|login|authorize|unauthenticated|no.+api.?key)/i.test(err.message) ? 'login' : 'failed';
+      info.failure = config ? 'provider_configuration_required' : err.code;
     }
     return info;
   }

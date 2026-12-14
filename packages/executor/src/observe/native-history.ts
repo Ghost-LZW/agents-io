@@ -1,7 +1,8 @@
 import { closeSync, constants, fstatSync, openSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { NativeKind } from './native-kind.js';
+import { sqlStore, sessionStores, openCodeStore, type SessionStore, type NativeKind } from './native-kind.js';
+import { journalSessions } from './native-sql.js';
 import type { BindCandidate, BindProc } from './bind.js';
 
 // Native stores stay authoritative. A virtual path identifies a single SQLite conversation to
@@ -86,12 +87,25 @@ function contained(root: string, path: string) {
   return !!rel && !isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep);
 }
 
-function databases(paths: string[], id?: string): NativeFile[] {
+function databases(kind: SessionStore, paths: string[], id?: string): NativeFile[] {
   const result: NativeFile[] = [];
   for (const file of new Set(paths.map(local))) {
     if (!file || !statSync(file, { throwIfNoEntry: false })?.isFile()) continue;
     try {
       withDb(file, (db, v2) => {
+        if (!openCodeStore(kind)) {
+          for (const row of journalSessions(db, kind, id)) {
+            if (!validSession(row.id) || typeof row.cwd !== 'string' || !isAbsolute(row.cwd)) continue;
+            result.push({
+              path: file + DB_MARK + row.id,
+              nativeId: row.id,
+              cwd: resolve(row.cwd),
+              birthSec: row.birth / 1000,
+              mtimeSec: row.changed / 1000,
+            });
+          }
+          return;
+        }
         const table = v2 ? 'session_v2' : 'session';
         const columns = new Set(
           db
@@ -101,6 +115,7 @@ function databases(paths: string[], id?: string): NativeFile[] {
         );
         const hasState = columns.has('time_busy') && columns.has('time_idle');
         const steer =
+          kind === 'opencode' &&
           v2 &&
           hasState &&
           db
@@ -108,7 +123,7 @@ function databases(paths: string[], id?: string): NativeFile[] {
             .all()
             .some((col) => col.name === 'delivery');
         const fields = (hasState ? ',time_busy,time_idle' : '') + (columns.has('version') ? ',version' : '');
-        const where = id ? ' AND id=?' : '';
+        const where = (columns.has('time_archived') ? ' AND time_archived IS NULL' : '') + (id ? ' AND id=?' : '');
         const rows = db
           .prepare(
             'SELECT id,directory,time_created,time_updated' +
@@ -195,6 +210,19 @@ type Source = { file: string; id?: string; cwd?: string; meta?: string; started?
 function* sources(root: string, kind: NativeKind): Generator<Source> {
   if (kind === 'pi' || kind === 'omp' || kind === 'droid') {
     for (const dir of [root, ...directories(root)]) for (const file of files(dir, /\.jsonl$/)) yield { file };
+  } else if (kind === 'cline') {
+    for (const dir of directories(root)) {
+      const id = basename(dir);
+      if (validSession(id)) yield { file: join(dir, id + '.messages.json'), id, meta: join(dir, id + '.json') };
+    }
+  } else if (kind === 'qoder-cn' || kind === 'codebuddy') {
+    for (const dir of directories(root)) {
+      if (basename(dir) === 'subagents') continue;
+      for (const file of files(dir, /\.jsonl$/)) {
+        const id = basename(file, '.jsonl');
+        if (!id.startsWith('agent-') && validSession(id)) yield { file, id };
+      }
+    }
   } else if (kind === 'kiro') {
     // V2 puts a transcript next to its manifest. V3 nests the pair one level
     // below the workspace hash. Task directories are not independent sessions.
@@ -267,6 +295,22 @@ export function nativeRoots(kind: NativeKind, home: string, env: NodeJS.ProcessE
       return [env.OPENCODE_DB, join(env.XDG_DATA_HOME || join(home, '.local', 'share'), 'opencode', 'opencode.db')].filter(
         (f): f is string => !!f && isAbsolute(f),
       );
+    case 'kilo':
+      return [join(env.XDG_DATA_HOME || join(home, '.local', 'share'), 'kilo', 'kilo.db')];
+    case 'goose':
+      return [join(env.XDG_DATA_HOME || join(home, '.local', 'share'), 'goose', 'sessions', 'sessions.db')];
+    case 'devin':
+      return [join(env.XDG_DATA_HOME || join(home, '.local', 'share'), 'devin', 'cli', 'sessions.db')];
+    case 'hermes': {
+      const base = env.HERMES_HOME || join(home, '.hermes');
+      return [base, ...directories(join(base, 'profiles'))].map((dir) => join(dir, 'state.db'));
+    }
+    case 'cline':
+      return [env.CLINE_SESSION_DATA_DIR || join(home, '.cline', 'data', 'sessions')];
+    case 'qoder-cn':
+      return [join(home, '.qoder', 'projects')];
+    case 'codebuddy':
+      return [join(home, '.codebuddy', 'projects')];
     case 'pi':
       return [join(env.PI_CODING_AGENT_DIR || join(home, '.pi', 'agent'), 'sessions')];
     case 'omp':
@@ -328,15 +372,27 @@ function describe(kind: NativeKind, source: Source, path: string, birth: number,
       ...(typeof version === 'string' ? { version: version.slice(0, 64) } : {}),
     };
   }
+  if (kind === 'cline') {
+    if (!meta || (meta.session_id && meta.session_id !== source.id) || meta.parent_session_id || meta.parentSessionId) return;
+    birth = when(meta.started_at) || birth;
+  }
+  if (kind === 'qoder-cn' || kind === 'codebuddy') {
+    const headers = raw
+      .split('\n')
+      .map((line) => parsed(line))
+      .filter((r) => !!r);
+    if (!headers.length || headers.some((r) => r.isSidechain || r.parentSessionId || (r.sessionId && r.sessionId !== source.id))) return;
+    const cwd = headers.find((r) => typeof r.cwd === 'string')?.cwd ?? headers.find((r) => r.type === 'workspace-directories')?.directories?.[0];
+    source = { ...source, cwd };
+  }
   const header = first.type === 'session' || first.type === 'session_start' || first.type === 'session.start';
-  const sessionId =
-    kind === 'kiro'
-      ? source.id
-      : (first.sessionId ??
-        first.session_id ??
-        first.data?.sessionId ??
-        (header ? first.id : undefined) ??
-        /"sessionId"\s*:\s*"([\w-]{1,128})"/.exec(raw)?.[1]);
+  const sessionId = ['kiro', 'qoder-cn', 'codebuddy', 'cline'].includes(kind)
+    ? source.id
+    : (first.sessionId ??
+      first.session_id ??
+      first.data?.sessionId ??
+      (header ? first.id : undefined) ??
+      /"sessionId"\s*:\s*"([\w-]{1,128})"/.exec(raw)?.[1]);
   const id = source.id ?? sessionId ?? (kind === 'droid' ? basename(path, '.jsonl') : undefined);
   if (
     !validSession(id) ||
@@ -354,6 +410,7 @@ function describe(kind: NativeKind, source: Source, path: string, birth: number,
     meta?.cwd ??
     meta?.info?.cwd ??
     meta?.workspacePaths?.[0] ??
+    meta?.workspace_root ??
     (kind === 'gemini' || kind === 'qwen-code' ? /\*\*Workspace Directories:\*\*\s*\\n\s*-\s*([^\\"]+)/.exec(raw)?.[1] : undefined);
   const conversationCreated =
     when(first.startTime ?? first.data?.startTime ?? first.timestamp ?? meta?.info?.createdAt) || when(/"startTime"\s*:\s*"([^"]+)"/.exec(raw)?.[1]);
@@ -396,13 +453,13 @@ export class NativeCatalog {
 
   private scan(kind: NativeKind, exact?: string) {
     const now = Date.now();
-    const key = kind === 'opencode' && exact ? kind + ':' + exact : kind;
+    const key = sqlStore(kind) && exact ? kind + ':' + exact : kind;
     const current = this.lists.get(key);
     if (current && current.until > now) return current.rows;
     const roots = nativeRoots(kind, this.home, this.env);
-    const rows = kind === 'opencode' ? databases(roots, exact) : this.files(roots, kind);
+    const rows = sqlStore(kind) ? databases(kind, roots, exact) : this.files(roots, kind);
     if (this.lists.size >= 256) this.lists.clear();
-    this.lists.set(key, { until: now + (kind === 'opencode' ? 450 : 2500), rows });
+    this.lists.set(key, { until: now + (sqlStore(kind) ? 450 : 2500), rows });
     return rows;
   }
 
@@ -463,6 +520,11 @@ export class NativeCatalog {
 
   exists(path: string) {
     const id = dbSession(path);
-    return id ? this.find('opencode', id)?.path === path : undefined;
+    if (!id) return;
+    const file = databasePath(path);
+    for (const kind of sessionStores) {
+      if (nativeRoots(kind, this.home, this.env).some((root) => root === file || local(root) === file)) return this.find(kind, id)?.path === path;
+    }
+    return false;
   }
 }

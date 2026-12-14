@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { AcpHarness, acpChoices, flavorFor } from '../src/index.js';
 import { normalizeCall, normalizeOutput, promptFailure } from '../src/dialects.js';
+import { methodsFrom, signInCommand } from '../src/inspect.js';
 import { readQuestion } from '../src/questions.js';
 import { completed, events, input, openArgs, run } from './acp-helpers.js';
 
@@ -119,6 +120,53 @@ describe('provider wire dialects', () => {
     expect(agy.reply({ kind: 'allow_once' })).toEqual({ outcome: { outcome: 'cancelled' } });
     const grok = readQuestion('grok', { questions: [{ question: 'Which?', options: [{ label: 'X' }] }] }, false)!;
     expect(grok.reply({ kind: 'answer', answers: { 0: 'free text' } })).toMatchObject({ annotations: { 'Which?': { notes: 'free text' } } });
+  });
+
+
+  it('selects the asking modes actually offered by Kilo, Goose and Devin', () => {
+    for (const [name, ids, target] of [
+      ['Kilo', ['code','ask','plan'], 'code'], ['goose',['auto','approve','smart_approve'],'approve'],
+      ['affogato',['accept-edits','smart','ask','plan','bypass'],'ask'],
+    ] as const) expect(flavorFor({ name }).restrictedMode?.(ids.map(id => ({ id })))).toBe(target);
+  });
+
+  it('maps setup-only auth methods to native commands, respecting explicit terminal and key methods', () => {
+    for (const [provider, id, args] of [
+      ['goose','goose-provider',['configure']], ['kilo','kilo-login',['auth','login']],
+      ['cursor','cursor_login',['login']], ['kiro','kiro-login',['login']],
+    ] as const) {
+      const raw = { id, description:'ignored' };
+      expect(methodsFrom([raw],provider)[0]?.type).toBe('terminal');
+      expect(signInCommand(provider,raw,['launcher.js','acp','--stdio'])).toEqual([['launcher.js', ...args],{},true]);
+      expect(signInCommand(provider,{ ...raw, type:'terminal', args:['--login'] },['acp'])).toEqual([['--login'],{}]);
+      expect(methodsFrom([raw],'generic')[0]?.type).toBe('agent');
+    }
+    expect(methodsFrom([{ id:'openai', description:'set OPENAI_API_KEY first' }],'qwen-code')).toMatchObject([{type:'env_var',vars:['OPENAI_API_KEY']}]);
+  });
+
+  it('keeps the Goose provider setup available after an empty configuration fails to open a session', async () => {
+    const script = String.raw`
+      require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
+        const {id,method}=JSON.parse(line);
+        if(id===undefined)return;
+        const body=method==='initialize'?{result:{protocolVersion:1,agentInfo:{name:'goose',version:'1'},agentCapabilities:{},authMethods:[{id:'goose-provider',name:'Configure Provider'}]}}:
+          {error:{code:-32603,message:'Internal error',data:'Failed to resolve provider and model: Configuration value not found: GOOSE_PROVIDER'}};
+        console.log(JSON.stringify({jsonrpc:'2.0',id,...body}));
+      });
+    `;
+    let prompted = false;
+    const h = new AcpHarness({ command: process.execPath, args: ['-e',script,'acp'], login: {
+      url: async () => false,
+      async terminal(args, _env, replace) {
+        expect(args).toEqual(['-e',script,'configure']);
+        expect(replace).toBe(true);
+        prompted = true;
+      }
+    } });
+    launched.push(h);
+    await expect(h.inspect(process.cwd(),'goose-provider')).resolves.toMatchObject({
+      state:'login',failure:'provider_configuration_required',methods:[{id:'goose-provider',type:'terminal'}] });
+    expect(prompted).toBe(true);
   });
 
   it('uses native model IDs and command metadata, never model names as provider identity', () => {

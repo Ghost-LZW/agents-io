@@ -106,6 +106,12 @@ responses and tool errors are decoded separately.
 `qwen-code` decodes its question form in a permission frame. These go to the human,
 including on a turn where tool approval is automatic.
 
+Kilo's current default agent is `code` (formerly `build`). Devin offers `ask` and Goose offers `approve`.
+For agents that publish instructions in place of an authentication implementation,
+the account UI uses the known login subcommand on the same launcher (Kilo, Cursor,
+older Kiro) or `goose configure`. Qwen's OpenAI method can name `OPENAI_API_KEY`.
+Explicitly negotiated terminal and environment methods take priority.
+
 `muse` recognizes Muse Code’s `onRequest` and `promptUnmatched` modes. Its device sign-in prompt accompanies the browser link until sign-in finishes.
 
 `gemini`, `copilot`, `kimi`, `kiro`, `droid`, `goose`, `devin`, `cline`, `codebuddy`,

@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -13,6 +13,7 @@ import { readObservedItemDiff } from '../src/observe/item-diff.js';
 import { readItemChildren } from '../src/observe/subagents.js';
 import { digest } from '../src/observe/native-records.js';
 import { argvSessionId, Discovery, harnessOf, fileKeyOf } from '../src/observe/discover.js';
+import { readNativeFull } from '../src/observe/native-details.js';
 import { NativeCatalog } from '../src/observe/native-history.js';
 import { NativeTail, type NativePosition } from '../src/observe/native-tail.js';
 import { NativeParser } from '../src/observe/parse-native.js';
@@ -133,6 +134,10 @@ describe('native terminal evidence', () => {
       ['muse resume last012', 'muse'],
       ['kilo', 'kilo'],
       ['goose session', 'goose'],
+      ['goose s', 'goose'],
+      ['devin -r new-session', 'devin'],
+      ['node /usr/local/lib/node_modules/@qoder-ai/qodercli/bundle/qodercli.js -r work42', 'qoder-cn'],
+      ['cline --id own-123', 'cline'],
       ['amp', 'amp'],
     ] as const)
       expect(harnessOf(cmd), cmd).toBe(kind);
@@ -148,6 +153,13 @@ describe('native terminal evidence', () => {
       'grok agent stdio',
       'pi --mode rpc',
       'kimi login',
+      'goose session list',
+      'goose configure',
+      'devin ls',
+      'devin --cloud',
+      'cline history',
+      'cline --json',
+      'codebuddy --print xyz',
       'kiro-cli chat --no-interactive',
       'kiro-cli chat --list-sessions',
       'muse sessions',
@@ -158,6 +170,8 @@ describe('native terminal evidence', () => {
     ]) {
       expect(harnessOf(command), command).toBeUndefined();
     }
+    expect(argvSessionId('cline --id own-123', 'cline')).toBe('own-123');
+    expect(argvSessionId('devin -r session456', 'devin')).toBe('session456');
     expect(argvSessionId('muse resume aaa_bbb', 'muse')).toBe('aaa_bbb');
     expect(argvSessionId('kiro-cli chat --resume-id=sess_aaa_bbb', 'kiro')).toBe('sess_aaa_bbb');
     expect(argvSessionId('opencode --session=ses_abc123', 'opencode')).toBe(session);
@@ -431,6 +445,192 @@ describe('native history projection and receipts', () => {
       { text: 'reply b' },
     ]);
     expect(observe('muse', file, log.position()).events).toHaveLength(0);
+  });
+
+  it('projects Kilo and Goose separately from one session id, including full replies and WAL appends', async () => {
+    const home = temp();
+    const { db: kilo, msg } = database(home, home, false);
+    kilo.exec('UPDATE session SET time_updated=time_created');
+    msg(2, 'user', {}, [{ type: 'text', text: 'prompt' }]);
+    msg(3, 'assistant', { finish: 'stop' }, [{ type: 'text', text: 'Kilo answer' }]);
+    const goose = join(home, '.local/share/goose/sessions/sessions.db');
+    mkdirSync(dirname(goose), { recursive: true });
+    const db = new DatabaseSync(goose);
+    dbs.push(db);
+    db.exec(
+      'PRAGMA journal_mode=WAL; CREATE TABLE sessions (id,working_dir,session_type,created_at,updated_at,archived_at,parent_session_id); CREATE TABLE messages(id INTEGER PRIMARY KEY,session_id,created_timestamp,role,content_json,metadata_json)',
+    );
+    db.prepare("INSERT INTO sessions VALUES(?,?,'user','2026-10-01 12:00:00','2026-10-01 12:01:02',NULL,NULL)").run(session, home);
+    const put = (role: string, text: string, userVisible = true) =>
+      db
+        .prepare('INSERT INTO messages(session_id,created_timestamp,role,content_json,metadata_json) VALUES(?,?,?,?,?)')
+        .run(session, t, role, JSON.stringify([{ type: 'text', text }]), JSON.stringify({ userVisible }));
+    put('user', 'test');
+    put('user', 'internal', false);
+    put('assistant', 'Goose answer');
+    const catalog = new NativeCatalog(home, {});
+    const target = catalog.find('goose', session)!;
+    expect(target.birthSec).toBe(Date.parse('2026-10-01T12:00:00Z') / 1000);
+    expect(catalog.exists(target.path)).toBe(true);
+    const journal = observe('goose', target.path);
+    expect(JSON.stringify(journal.events)).not.toContain('internal');
+    expect(journal.events.filter((e) => e.body.t === 'turn.started')).toHaveLength(1);
+    put('user', 'again');
+    put('assistant', 'One more');
+    expect(
+      journal
+        .drain()
+        .filter((e) => e.body.t === 'text.snapshot' && e.body.final)
+        .map((e) => e.body),
+    ).toMatchObject([{ text: 'One more' }]);
+    expect(observe('goose', target.path, journal.position()).events).toHaveLength(0);
+    const file = join(home, '.local/share/opencode/opencode.db');
+    const path = join(home, '.local/share/kilo/kilo.db');
+    mkdirSync(dirname(path), { recursive: true });
+    kilo.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    copyFileSync(file, path);
+    for (const [kind, answer] of [
+      ['kilo', 'Kilo answer'],
+      ['goose', 'Goose answer'],
+    ] as const) {
+      const found = catalog.find(kind, session)!;
+      expect(catalog.exists(found.path)).toBe(true);
+      const item = observe(kind, found.path).events.find((e) => e.body.t === 'text.snapshot' && e.body.final)!;
+      expect(item.body).toMatchObject({ text: answer });
+      const itemId = item.itemId!.replace(/^n:key:/, 'n:' + fileKeyOf(session, found.path) + ':');
+      expect(await readNativeFull(kind, found.path, { itemId, nativeId: session })).toEqual({ found: true, result: answer });
+      expect(await readNativeFull(kind, found.path, { itemId, nativeId: 'unrelated' })).toEqual({ found: false });
+    }
+  });
+
+  it('uses the active Devin chain only and excludes hidden, wrong-session and generated messages', async () => {
+    const home = temp(),
+      file = join(home, '.local/share/devin/cli/sessions.db');
+    mkdirSync(dirname(file), { recursive: true });
+    const db = new DatabaseSync(file);
+    dbs.push(db);
+    db.exec(
+      'CREATE TABLE sessions(id PRIMARY KEY,working_directory,created_at,last_activity_at,main_chain_id,hidden); CREATE TABLE message_nodes(session_id,node_id,parent_node_id,created_at,chat_message, PRIMARY KEY(session_id,node_id))',
+    );
+    const add = db.prepare('INSERT INTO sessions VALUES(?,?,?,?,?,?)');
+    add.run('shown', home, t, t + 4, 3, 0);
+    add.run('hidden', home, t, t + 3, 3, 1);
+    const put = db.prepare('INSERT INTO message_nodes VALUES(?,?,?,?,?)');
+    const user = (content: string) => JSON.stringify({ role: 'user', metadata: { is_user_input: true }, content });
+    put.run('shown', 0, null, t, user('request'));
+    put.run('shown', 1, 0, t + 1, JSON.stringify({ role: 'user', content: 'private context' }));
+    put.run('shown', 2, 0, t + 2, JSON.stringify({ role: 'assistant', content: 'private inactive branch' }));
+    put.run('shown', 3, 1, t + 3, JSON.stringify({ role: 'assistant', content: [{ type: 'text', text: 'answer' }] }));
+    put.run('hidden', 3, 0, t + 3, user('private hidden'));
+    const catalog = new NativeCatalog(home, {});
+    expect(catalog.find('devin', 'hidden')).toBeUndefined();
+    const bound = catalog.find('devin', 'shown')!;
+    const log = observe('devin', bound.path);
+    expect(log.events.filter((e) => e.body.t === 'turn.started')).toHaveLength(1);
+    expect(log.events.filter((e) => e.body.t === 'text.snapshot' && e.body.final).map((e) => e.body)).toMatchObject([{ text: 'answer' }]);
+    expect(JSON.stringify(log.events)).not.toContain('private');
+    put.run('shown', 4, 3, t + 4, user('continue'));
+    expect(log.drain()).toHaveLength(0);
+    db.exec("UPDATE sessions SET main_chain_id=4 WHERE id='shown'");
+    expect(log.drain().find((e) => e.body.t === 'item.completed')?.body).toMatchObject({ item: { inputSummary: 'continue' } });
+  });
+
+  it('binds Hermes profiles without crossing app sources or model-only rows', () => {
+    const home = temp(),
+      file = join(home, '.hermes/profiles/work/state.db');
+    mkdirSync(dirname(file), { recursive: true });
+    const db = new DatabaseSync(file);
+    dbs.push(db);
+    db.exec(
+      'CREATE TABLE sessions(id PRIMARY KEY,model_config,started_at,parent_session_id,source,archived); CREATE TABLE messages(id INTEGER PRIMARY KEY,session_id,role,content,timestamp,display_metadata)',
+    );
+    const add = db.prepare('INSERT INTO sessions VALUES(?,?,?,?,?,?)');
+    add.run('chosen', JSON.stringify({ cwd: home }), t, null, 'cli', 0);
+    add.run('child', JSON.stringify({ cwd: home }), t, 'chosen', 'cli', 0);
+    add.run('app', JSON.stringify({ cwd: home }), t, null, 'messenger', 0);
+    add.run('old', JSON.stringify({ cwd: home }), t, null, 'cli', 1);
+    const put = db.prepare("INSERT INTO messages(session_id,role,content,timestamp,display_metadata) VALUES('chosen',?,?,?,?)");
+    put.run('user', 'ask', t, null);
+    put.run('user', 'private', t + 1, '{"model_only":true}');
+    put.run('assistant', 'reply', t + 2, null);
+    const catalog = new NativeCatalog(home, {});
+    for (const id of ['child', 'app', 'old']) expect(catalog.find('hermes', id)).toBeUndefined();
+    const selected = catalog.find('hermes', 'chosen')!;
+    expect(selected.cwd).toBe(home);
+    const { events } = observe('hermes', selected.path);
+    expect(events.filter((e) => e.body.t === 'text.snapshot' && e.body.final).map((e) => e.body)).toMatchObject([{ text: 'reply' }]);
+    expect(JSON.stringify(events)).not.toContain('private');
+  });
+
+  it('reads Cline message documents and tracks Qoder and CodeBuddy independently of titles and injected context', async () => {
+    const home = temp();
+    const fixture = (relative: string, data: object | string) => {
+      const path = join(home, relative);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, typeof data === 'string' ? data : JSON.stringify(data));
+      return path;
+    };
+    const write = (relative: string, events: object[]) => fixture(relative, events.map((v) => JSON.stringify(v)).join('\n') + '\n');
+    const qoder = write('.qoder/projects/work/chat.jsonl', [
+      { type: 'workspace-directories', directories: [home] },
+      { type: 'runtime-config', model: 'qoder-test' },
+      { type: 'user', sessionId: 'chat', message: { role: 'user', content: 'hello' } },
+      {
+        type: 'assistant',
+        sessionId: 'chat',
+        message: {
+          role: 'assistant',
+          content: [
+            { type: 'thinking', text: 'private' },
+            { type: 'text', text: 'reply' },
+          ],
+        },
+      },
+    ]);
+    write('.qoder/projects/work/subagents/wrong.jsonl', [{ type: 'user', sessionId: 'wrong', cwd: home, message: { role: 'user', content: 'private' } }]);
+    const buddy = write('.codebuddy/projects/work/chat.jsonl', [
+      { type: 'ai-title', aiTitle: 'private' },
+      { type: 'message', sessionId: 'chat', cwd: home, role: 'user', content: 'private', providerData: { skipRun: true } },
+      { type: 'message', sessionId: 'chat', role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
+      {
+        type: 'message',
+        sessionId: 'chat',
+        role: 'assistant',
+        content: [{ type: 'output_text', text: 'reply' }],
+        providerData: { model: 'codebuddy-test' },
+      },
+    ]);
+    const cline = fixture('.cline/data/sessions/chat/chat.messages.json', {
+      messages: [
+        { role: 'user', content: 'hello' },
+        { role: 'assistant', content: [{ type: 'text', text: 'reply' }], modelInfo: { id: 'cline-test' } },
+      ],
+    });
+    const meta = '.cline/data/sessions/chat/chat.json';
+    fixture(meta, { session_id: 'mismatch', cwd: home });
+    expect(new NativeCatalog(home, {}).find('cline', 'chat')).toBeUndefined();
+    fixture(meta, { session_id: 'chat', workspace_root: home });
+    const catalog = new NativeCatalog(home, {});
+    expect(catalog.find('qoder-cn', 'wrong')).toBeUndefined();
+    for (const [kind, path, model] of [
+      ['qoder-cn', qoder, 'qoder-test'],
+      ['codebuddy', buddy, 'codebuddy-test'],
+      ['cline', cline, 'cline-test'],
+    ] as const) {
+      const bound = catalog.find(kind, 'chat');
+      expect(bound, kind).toMatchObject({ path, cwd: home });
+      const log = observe(kind, path);
+      expect(log.parser.modelId, kind).toBe(model);
+      expect(
+        log.events.filter((e) => e.body.t === 'turn.started'),
+        kind,
+      ).toHaveLength(1);
+      expect(JSON.stringify(log.events), kind).not.toContain('private');
+      const final = log.events.find((e) => e.body.t === 'text.snapshot' && e.body.final)!;
+      expect(final.body).toMatchObject({ text: 'reply' });
+      const itemId = final.itemId!.replace(/^n:key:/, 'n:' + fileKeyOf('chat', path) + ':');
+      expect(await readNativeFull(kind, path, { nativeId: 'chat', itemId })).toMatchObject({ result: 'reply' });
+    }
   });
 
   it('selects each provider’s native store and envelope and ignores a transcript symlink outside that store', () => {

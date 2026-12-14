@@ -19,7 +19,7 @@ type Profile = {
 // Match the executable/package identity, not the name of a model supplied by the agent.
 const profiles: Record<string, Profile> = {
   opencode: { label: 'OpenCode', agent: /^(?:opencode|open-code)(?:-ai|-v2)?$/, asking: ['build'], spawn: ['task', 'delegate'] },
-  kilo: { label: 'Kilo Code', agent: /^kilo(?:-?code)?$/, asking: ['build'], spawn: ['task', 'new_task'] },
+  kilo: { label: 'Kilo Code', agent: /^kilo(?:-?code)?$/, asking: ['code', 'build'], spawn: ['task', 'new_task'] },
   mimo: { label: 'MiMo', agent: /^mimo(?:-code)?$/, asking: ['build'], spawn: ['task'] },
   gemini: { label: 'Gemini CLI', agent: /^gemini(?:-cli)?$/, asking: ['default'], compact: 'compress', spawn: ['delegate_to_agent', 'invoke_agent', 'codebase_investigator', 'cli_help'] },
   grok: { label: 'Grok Build', agent: /^grok(?:-build|-cli)?$/, spawn: ['task', 'agent', 'spawnsubagent', 'launchsubagent'] },
@@ -32,9 +32,9 @@ const profiles: Record<string, Profile> = {
   kiro: { label: 'Kiro CLI', agent: /^kiro(?:-cli)?(?:-agent)?$/, spawn: ['usesubagent', 'invoke_subagent'] },
   cline: { label: 'Cline', agent: /^cline(?:-cli)?$/, spawn: ['new_task', 'usesubagent'] },
   'qwen-code': { label: 'Qwen Code', agent: /^qwen(?:-code|-cli)?$/, compact: 'compress', spawn: ['task', 'delegate_to_agent'] },
-  goose: { label: 'Goose', agent: /^goose(?:-cli)?$/, spawn: ['subagent', 'subagent__execute_task'] },
+  goose: { label: 'Goose', agent: /^goose(?:-cli)?$/, asking: ['approve'], spawn: ['subagent', 'subagent__execute_task'] },
   droid: { label: 'Factory Droid', agent: /^(?:factory-)?droid(?:-cli)?$/, spawn: ['task', 'subagent'] },
-  devin: { label: 'Devin', agent: /^devin(?:-cli)?$/, spawn: ['spawn_agent', 'delegate_task'] },
+  devin: { label: 'Devin', agent: /^(?:devin(?:-cli)?|affogato)$/, asking: ['ask'], spawn: ['spawn_agent', 'delegate_task'] },
   hermes: { label: 'Hermes', agent: /^hermes(?:-agent)?$/, compact: 'compress', spawn: ['delegate_task', 'spawn_subagent'] },
   omp: { label: 'Oh My Pi', agent: /^(?:omp|oh-my-pi)$/, spawn: ['task', 'subagent'] },
   pi: { label: 'Pi', agent: /^pi(?:-coding-agent)?$/, spawn: ['subagent', 'task'] },

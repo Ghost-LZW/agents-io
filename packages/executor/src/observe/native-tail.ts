@@ -2,8 +2,8 @@ import { closeSync, constants, fstatSync, openSync, readSync, statSync } from 'n
 import { databasePath, parsed, readPart } from './native-history.js';
 import { GeminiJobs } from './gemini-jobs.js';
 import { openCodeRows } from './native-opencode.js';
-import { digest, listOf, RecordDecoder, type NativeRecord } from './native-records.js';
-import type { NativeKind } from './native-kind.js';
+import { digest, listOf, journalRows, RecordDecoder, type NativeRecord } from './native-records.js';
+import { openCodeStore, sqlStore, type NativeKind } from './native-kind.js';
 import type { TailLine, TailPoll } from './tail.js';
 
 const BUDGET = 8 * 1024 * 1024;
@@ -120,7 +120,7 @@ export class NativeTail {
   }
 
   private read() {
-    const db = this.kind === 'opencode';
+    const db = sqlStore(this.kind);
     const file = db ? databasePath(this.path) : this.path;
     const nextStamp = stamp(file) + (db ? '/' + stamp(file + '-wal') : '');
     if (!nextStamp) return [];
@@ -128,6 +128,8 @@ export class NativeTail {
     if (nextStamp === this.stamp) {
       if ((!this.geminiEnd || this.geminiEnd.due > Date.now()) && !this.jobs?.due) return [];
       rows = [];
+    } else if (sqlStore(this.kind) && !openCodeStore(this.kind)) {
+      rows = journalRows(this.kind, this.path);
     } else if (db) {
       const batch = openCodeRows(this.path, this.seq);
       rows = batch.rows;
@@ -178,7 +180,7 @@ export class NativeTail {
       start = index;
       if (nativeKey(rows[index]!) === at) this.cursor = { at, count: previous!.count };
       for (const key of previous?.live ?? []) this.live.add(key);
-    } else if (at && previous?.ts && this.kind === 'opencode') {
+    } else if (at && previous?.ts && sqlStore(this.kind)) {
       // A rolled-back prompt or a removed message no longer has a row to anchor to.
       // Resume at the first later prompt, without replaying the earlier transcript.
       const newTurn = rows.findIndex((r) => !r.source && r.k === 'user' && r.ts > previous.ts!);

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
-import { museFrames, museTime, parsed, validSession, when } from './native-history.js';
-import type { NativeKind } from './native-kind.js';
+import { databasePath, dbSession, museFrames, museTime, parsed, validSession, when, withDb } from './native-history.js';
+import type { NativeKind, SessionStore } from './native-kind.js';
+import { journalMessages } from './native-sql.js';
 
 type Row = Record<string, any>;
 export type NativeRecord = {
@@ -389,9 +390,18 @@ export class RecordDecoder {
     }
     if (kind === 'kimi' && type === 'context.append_message' && (v.message?.role !== 'user' || v.message.origin?.kind !== 'user')) return rows;
     if (v.synthetic_reason && !['interjection', 'scheduler_fired', 'agent_message'].includes(v.synthetic_reason)) return rows;
+    if (kind === 'codebuddy' && (type !== 'message' || v.providerData?.skipRun)) return rows;
+    if (kind === 'qoder-cn' && (v.isSidechain || v.isMeta || (v.type === 'user' && v.isCompactSummary))) return rows;
     const msg = objectOf(v.message ?? (kind === 'copilot' ? data : v));
     const model =
-      stringOf(msg.model?.id) || stringOf(msg.model) || stringOf(msg.modelID) || stringOf(v.modelId) || stringOf(v.modelAlias) || stringOf(data.newModel);
+      stringOf(msg.model?.id) ||
+      stringOf(msg.model) ||
+      stringOf(msg.modelInfo?.id) ||
+      stringOf(msg.providerData?.model) ||
+      stringOf(msg.modelID) ||
+      stringOf(v.modelId) ||
+      stringOf(v.modelAlias) ||
+      stringOf(data.newModel);
     const provider = stringOf(msg.model?.providerID) || stringOf(msg.providerID);
     const modelId = provider && model ? provider + '/' + model : model;
     if (modelId && modelId.length < 200) add('model', { model: modelId });
@@ -446,4 +456,11 @@ export class RecordDecoder {
     }
     return rows;
   }
+}
+
+export function journalRows(kind: Exclude<SessionStore, 'opencode' | 'kilo'>, path: string, full = false): NativeRecord[] {
+  const session = dbSession(path);
+  if (!session) return [];
+  const decoder = new RecordDecoder(kind);
+  return withDb(databasePath(path), (db) => journalMessages(db, kind, session, full).flatMap((msg) => decoder.decode(msg, msg.id)));
 }

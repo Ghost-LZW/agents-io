@@ -13,11 +13,22 @@ import {
   type NativeItemFull,
 } from '@agents-io/protocol';
 import { fileKeyOf } from './discover.js';
-import type { NativeKind } from './native-kind.js';
+import { openCodeStore, sqlStore, type NativeKind } from './native-kind.js';
 import { dbSession, parsed, readPart, validSession } from './native-history.js';
 import { geminiOutput } from './gemini-jobs.js';
 import { openCodeRows } from './native-opencode.js';
-import { digest, fileTool, listOf, nativeInput, nativeItemId, nativePath, RecordDecoder, stringOf, type NativeRecord } from './native-records.js';
+import {
+  digest,
+  fileTool,
+  listOf,
+  journalRows,
+  nativeInput,
+  nativeItemId,
+  nativePath,
+  RecordDecoder,
+  stringOf,
+  type NativeRecord,
+} from './native-records.js';
 
 type Query = { nativeId?: string; itemId?: string; path?: string; cwd?: string };
 
@@ -126,18 +137,19 @@ export async function geminiChildRecords(path: string, itemId: string) {
   return { key, rows };
 }
 
-/** Resolve opaque item ids inside one bound record. For OpenCode the session id is
+/** Resolve opaque item ids inside one bound record. For SQLite the session id is
  * part of the database locator; never visit sibling sessions or free-form file paths. */
 async function* entries(kind: NativeKind, path: string, q: Query) {
-  if (!q.nativeId || (kind === 'opencode' && dbSession(path) !== q.nativeId)) return;
+  if (!q.nativeId || (sqlStore(kind) && dbSession(path) !== q.nativeId)) return;
   const fileKey = fileKeyOf(q.nativeId, path);
   if (q.itemId && !q.itemId.startsWith('n:' + fileKey + ':')) return;
-  const rows =
-    kind === 'opencode'
-      ? openCodeRows(path, 0, undefined, {
-          match: (r) => nativeItemId(fileKey, r) === q.itemId,
-          children: !!q.itemId,
-        }).rows
+  const rows = openCodeStore(kind)
+    ? openCodeRows(path, 0, undefined, {
+        match: (r) => nativeItemId(fileKey, r) === q.itemId,
+        children: !!q.itemId,
+      }).rows
+    : sqlStore(kind)
+      ? journalRows(kind, path, true)
       : fileRows(kind, path);
   let turnId: string | undefined;
   const children = new Map<string, { launch: NativeRecord; turnId?: string }>();

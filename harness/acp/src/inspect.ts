@@ -33,13 +33,35 @@ export function webLink(value: unknown): string | undefined {
   return;
 }
 
-export function methodsFrom(raw: unknown): AcpAccountMethod[] {
+// Older agents sometimes publish an instruction in place of authenticate.
+// Use the known subcommand of that launcher. Never execute description text.
+function setup(provider: string | undefined, m: Record<string, unknown>) {
+  if (m.type) return;
+  if (provider === 'goose' && m.id === 'goose-provider') return ['configure'];
+  if (provider === 'kilo' && m.id === 'kilo-login') return ['auth', 'login'];
+  if (provider === 'cursor' && m.id === 'cursor_login') return ['login'];
+  if (provider === 'kiro' && m.id === 'kiro-login') return ['login'];
+}
+
+export function signInCommand(provider: string, raw: unknown, launcher: readonly string[]): [string[], Record<string, string>, boolean?] {
+  const command = setup(provider, obj(raw) ?? {});
+  if (!command) return terminalArgs(raw);
+  // Preserve a possible wrapper prefix, e.g. node /path/to/cli.js acp.
+  const at = launcher.findIndex(arg => arg === 'acp' || arg === '--acp');
+  return [[...launcher.slice(0, at < 0 ? launcher.length : at), ...command], {}, true];
+}
+
+export function methodsFrom(raw: unknown, provider?: string): AcpAccountMethod[] {
   if (!Array.isArray(raw)) return [];
   return raw.flatMap((x): AcpAccountMethod[] => {
     const m = obj(x), id = str(m?.id);
     if (!m || !id) return [];
     const vars = Array.isArray(m.vars) ? m.vars.flatMap(v => str(obj(v)?.name) ?? []) : [];
-    const type = m.type === 'terminal' || m.type === 'env_var' ? m.type : 'agent';
+    if (provider === 'qwen-code' && id === 'openai' && !m.type && /\bOPENAI_API_KEY\b/.test(str(m.description) ?? '')) {
+      return [{ id, name: str(m.name) ?? id, description: str(m.description), type: 'env_var', vars: ['OPENAI_API_KEY'] }];
+    }
+    const type = setup(provider, m) ? 'terminal'
+      : m.type === 'terminal' || m.type === 'env_var' ? m.type : 'agent';
     return [{ id, name: str(m.name) ?? id, description: str(m.description), type, ...(vars.length ? { vars } : {}), link: webLink(m.link) }];
   });
 }

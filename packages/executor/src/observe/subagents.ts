@@ -10,6 +10,7 @@ import { NativeParser } from './parse-native.js';
 import { geminiChildRecords } from './native-details.js';
 import { openCodeRows } from './native-opencode.js';
 import { dbSession } from './native-history.js';
+import { openCodeStore } from './native-kind.js';
 import { digest } from './native-records.js';
 import { nativeKind } from './native-kind.js';
 import { AgyTranscriptParser } from './parse-agy.js';
@@ -330,8 +331,8 @@ export async function readItemChildren(
   agentId?: string,
   includeMessages = false,
 ): Promise<NativeItemChildren> {
-  if (kind === 'opencode' || kind === 'gemini') {
-    const session = kind === 'opencode' ? dbSession(transcript) : undefined;
+  if (openCodeStore(kind) || kind === 'gemini') {
+    const session = openCodeStore(kind) ? dbSession(transcript) : undefined;
     const gemini = kind === 'gemini' ? await geminiChildRecords(transcript, itemId) : undefined;
     if (!session && !gemini) return { found: false, items: [] };
     const key = gemini?.key ?? fileKeyOf(session!, transcript);

@@ -25,6 +25,10 @@ export const PROGRAMS = {
   devin: ['devin'],
   amp: ['amp'],
 } as const;
+export const sessionStores = ['opencode', 'kilo', 'goose', 'devin', 'hermes'] as const;
+export type SessionStore = (typeof sessionStores)[number];
+export const sqlStore = (value: string): value is SessionStore => sessionStores.some((k) => k === value);
+export const openCodeStore = (value: string): value is 'opencode' | 'kilo' => value === 'opencode' || value === 'kilo';
 export type NativeKind = keyof typeof PROGRAMS;
 export const NATIVE_KINDS = Object.keys(PROGRAMS) as NativeKind[];
 export function nativeKind(value: unknown): value is NativeKind {
@@ -33,6 +37,8 @@ export function nativeKind(value: unknown): value is NativeKind {
 
 const executable = new Map<string, NativeKind>(NATIVE_KINDS.flatMap((k) => PROGRAMS[k].map((p) => [p, k] as const)));
 const scripts: [RegExp, NativeKind][] = [
+  [/@qoder-ai\/qodercli\/bundle\/qodercli\.[cm]?js$/, 'qoder-cn'],
+  [/@tencent-ai\/codebuddy-code\/bin\/codebuddy(?:\.[cm]?js)?$/, 'codebuddy'],
   [/@google\/gemini-cli\/(?:dist\/(?:src\/)?)?(?:gemini|index)\.[cm]?js$/, 'gemini'],
   [/@qwen-code\/qwen-code\/(?:dist\/)?(?:cli|index)\.[cm]?js$/, 'qwen-code'],
   [/@github\/copilot\/(?:npm-loader|index|cli)\.[cm]?js$/, 'copilot'],
@@ -58,10 +64,25 @@ export function terminalKind(program: string, args: readonly string[]): NativeKi
   )
     return;
   if (kind === 'muse' && /^(trace|model-profile|skills|voice|sandbox|schema|session-message|sessions|usage)$/.test(args[0] ?? '')) return;
+  if (kind === 'devin' && (/^(?:ls|rm|cloud|ssh|forward|provider|providers|plugins|doctor|settings)$/.test(args[0] ?? '') || args.includes('--cloud')))
+    return;
+  if (
+    (kind === 'codebuddy' || kind === 'qoder-cn' || kind === 'cline') &&
+    /^(?:resume-list|migrate|upgrade|config|whoami|update|auth|status)$/.test(args[0] ?? '')
+  )
+    return;
+  if (
+    kind === 'cline' &&
+    (/^(connect|history|h|hook|hub|kanban|schedule|skills)$/.test(args[0] ?? '') || args.some((a) => ['--json', '--zen', '-z'].includes(a)))
+  )
+    return;
   if (kind === 'grok' && args[0] === 'agent' && args.includes('stdio')) return;
   if ((kind === 'gemini' || kind === 'qwen-code') && args.some((a) => /^--prompt(?:=|$)/.test(a))) return;
   if ((kind === 'pi' || kind === 'omp') && args.includes('--mode') && (args.includes('rpc') || args.includes('json'))) return;
-  if (kind === 'goose' && args.length && args[0] !== 'session' && !args[0]?.startsWith('-')) return;
+  if (kind === 'goose' && args[0] && !args[0].startsWith('-')) {
+    if (!['session', 's', 'term'].includes(args[0])) return;
+    if (/^(list|remove|export|import|rename|archive|unarchive|delete|search|show)$/.test(args[1] ?? '')) return;
+  }
   return kind;
 }
 
@@ -73,10 +94,11 @@ export function nativeHint(command: string, kind: NativeKind): string | undefine
       flag === '--session' ||
       flag === '--session-id' ||
       flag === '--resume' ||
-      (flag === '-s' && (kind === 'opencode' || kind === 'kimi')) ||
-      (flag === '-r' && (kind === 'gemini' || kind === 'qwen-code')) ||
+      (flag === '-s' && (openCodeStore(kind) || kind === 'kimi')) ||
+      (flag === '-r' && ['gemini', 'qwen-code', 'qoder-cn', 'codebuddy', 'devin', 'hermes'].includes(kind)) ||
+      (flag === '--id' && kind === 'cline') ||
       (flag === '--resume-id' && kind === 'kiro') ||
-      (flag === 'resume' && (kind === 'grok' || kind === 'cursor' || kind === 'muse'))
+      (flag === 'resume' && ['grok', 'cursor', 'muse', 'cline'].includes(kind))
     ) {
       const id = inline ?? args[i + 1];
       if (id && /^[\w-]{6,128}$/.test(id) && !['latest', 'continue', 'previous'].includes(id)) return id;
