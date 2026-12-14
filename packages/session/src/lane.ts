@@ -2,6 +2,7 @@ import { held as queueHeld, planQueue, queueChange, type QueueEntry as Queued } 
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import {
+  agyContinuations,
   shownRun,
   STEER_RESULTS,
   checkCompactedBody,
@@ -10,6 +11,7 @@ import {
   nextBoundDeclaration,
   mediaBlocks,
   routeKey,
+  type AgyContinuation,
   type AgentResolver,
   type BodyOf,
   type CapturedItemDiff,
@@ -356,6 +358,7 @@ export function validateDeclaredDefaults(req: BodyOf<'request.opened'>): Record<
 }
 
 export interface LaneOptions {
+  agyContinuationOwner?: (proof: AgyContinuation) => string | undefined;
   /** Optional local file snapshots bracket actual dispatch, never admission or queue edits. */
   checkpoint?: { begin(turnId: string, harness: string): Promise<void> | undefined; finish(turnId: string, discard: boolean): void };
   sessionKey: string;
@@ -4319,8 +4322,15 @@ export class Lane {
       context: [],
     };
     this.track(b.turnId, inputs);
+    // Only attribute the log row. The inputless turn keeps its ordinary
+    // policy, null active owner and null reply route.
+    const proof = agyContinuations.get(e);
+    agyContinuations.delete(e);
+    const owner = proof && proof.sessionKey === this.sessionKey && proof.gen === gen && this.generation === gen &&
+      initiator === 'harness' && !b.inputIds.length && b.owner === undefined && !this.queue.length && !this.ahead
+      ? this.o.agyContinuationOwner?.(proof) : undefined;
     // The log records the run the lane planned; the harness's own (what it began under) is in the notice below when it differs.
-    this.emitHarness(e, gen, { body: { ...b, ...(run ? { run } : {}), ...this.checkedField(this.turn, null) } });
+    this.emitHarness(e, gen, { body: { ...b, ...(owner ? { owner } : {}), ...(run ? { run } : {}), ...this.checkedField(this.turn, null) } });
     this.refreshState();
     this.probeUnstarted(this.turn);
     if (initiator === 'foreign') return;

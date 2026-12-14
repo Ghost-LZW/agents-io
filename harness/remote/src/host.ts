@@ -1470,6 +1470,7 @@ export class ExecutorHost {
         ...(this.putBlob ? [EXEC_HOST_FEATURES.blobPut] : []),
         EXEC_HOST_FEATURES.closingIdle,
         EXEC_HOST_FEATURES.taskReceipt,
+        EXEC_HOST_FEATURES.agyWake,
         EXEC_HOST_FEATURES.eph,
         EXEC_HOST_FEATURES.skills,
       ],

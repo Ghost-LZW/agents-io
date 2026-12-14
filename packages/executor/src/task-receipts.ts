@@ -1,5 +1,10 @@
 import { backgroundRun, type ExecEv, type HarnessEvent } from '@agents-io/protocol';
 
+// Preserved by PaneInput and the observe cursor's object spreads. Only the
+// hosted AGY binding lifts this parser annotation into the journal.
+export const agyWake = Symbol('agyWake');
+export type AgyEvent = HarnessEvent & { [agyWake]?: ExecEv['agyWake'] };
+
 interface Launch {
   turnId: string;
   kind: string;

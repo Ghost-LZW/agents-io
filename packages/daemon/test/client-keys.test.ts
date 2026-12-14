@@ -1,3 +1,10 @@
+import { FakeLink, enrolled, hello, newHost, FakeLog } from '../../../harness/remote/test/helpers.js';
+import { RemoteSession } from '../../../harness/remote/src/session.js';
+import { evFrame, paneWake } from '../../executor/src/bindings.js';
+import { TaskReceipts, type AgyEvent } from '../../executor/src/task-receipts.js';
+import { PaneInput } from '../../executor/src/observe/input.js';
+import { AgyTranscriptParser } from '../../executor/src/observe/parse-agy.js';
+
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -9,6 +16,9 @@ import {
   ADMIN_WS_BEARER_PREFIX,
   ADMIN_WS_SUBPROTOCOL,
   CLIENT_KEY_SCOPES,
+  EXEC_HOST_FEATURES,
+  ExecEv,
+  check,
   ClientsKeyResult,
   ClientsListResult,
   PROTOCOL_VERSION,
@@ -1132,4 +1142,176 @@ describe('scoped client keys (CK-1..CK-4)', () => {
     expect(JSON.stringify(badMachinePast)).not.toContain('box-secret');
     expect(JSON.stringify(badMachinePast)).not.toContain('box-a');
   });
+});
+
+// Synthetic placement and item store, real scoped WebSocket, remote proxy,
+// lane and gateway. Only the enrolled in-memory executor link supplies events.
+it.each([
+  'valid', 'owner', 'missing', 'mismatch', 'nested', 'intervening', 'other engine', 'injected', 'failed',
+  'reissue', 'role', 'legacy', 'wrong cursor', 'generation', 'downgrade', 'event', 'no marker', 'foreign job',
+  'other client', 'foreign', 'boundary', 'new input', 'reuse', 'process', 'missing history', 'trimmed',
+  'owner session', 'independent',
+])('scoped AGY dispatcher access through a continuation (%s) #CK-3', async mode => {
+  const native = '11111111-2222-3333-4444-555555555555';
+  const task = native + '/task-99';
+  const parser = new AgyTranscriptParser({ fileKey: 'abcdefgh' });
+  const input = new PaneInput({ kind: 'agy', pane: () => undefined, step() {}, emit() {} });
+  const tracker = new TaskReceipts();
+  const log = new FakeLog();
+  log.events = (k, from) => w.gw.hub.log.read(k, from);
+  const { host, db } = newHost({ log });
+  cleanups.push(() => db.close());
+  const { machineId } = await enrolled(host);
+  const link = new FakeLink(host, machineId);
+  link.connect(hello());
+  const machine = host.machine('box-a')!;
+  const target = 'agy-cli';
+  let x = 0;
+  let feed!: (value: unknown) => void;
+  const box: ModuleManifest = {
+    id: 'agy-box', kind: 'feature',
+    setup: () => ({
+      placement: {
+        machines: () => [{ name: 'box-a', machineId, state: 'ready', self: false, kinds: ['acp'], features: ['query', 'pane'],
+          instances: [{ target, kind: 'acp', flavor: mode === 'other engine' ? 'other' : 'agy' }], defaultCwd: '~', observed: [] }],
+        query: async (_, op) => op === 'session.item.full'
+          ? { available: true, text: 'Final answer in full' }
+          : { cwd: '~/work', target, kind: 'acp', pane: { state: 'ready', server: 'default' } },
+        adapterFor: () => ({
+          id: '@box-a/' + target, dispatch: 'durable',
+          probe: () => new FakeHarness().probe(),
+          placeOf: () => ({ machine: 'box-a', machineId, target, kind: 'acp', flavor: 'agy' }),
+          open: async args => {
+            const { bid } = host.pin(args.sessionKey, '@box-a/' + target, machine);
+            const esid = 'e_' + 'c'.repeat(26);
+            host.setBinding(bid, { esid });
+            const binding = { bid, esid, gen: args.generation };
+            const session = new RemoteSession(host, bid, machine, args.sessionKey, args.generation,
+              { db, events: log.events } as never, () => {}, false, undefined, true);
+            session.setOpenBinding(esid);
+            function send(e: AgyEvent) {
+              const task = tracker.observe(binding, ++x, e);
+              const agyWake = paneWake({ kind: 'acp', launch: { flavor: 'agy' } }, e, { nativeId: native, fileKey: 'abcdefgh' });
+              const features = mode === 'downgrade' ? [EXEC_HOST_FEATURES.taskReceipt] : Object.values(EXEC_HOST_FEATURES);
+              const frame = evFrame({ k: 'ev', ...binding, x, e, cls: 'A', task, agyWake }, new Set(features));
+              if (frame.task && mode === 'no marker') delete frame.agyWake;
+              if (mode === 'foreign job' && frame.agyWake) frame.agyWake = { ...frame.agyWake, jobId: 'other:task-99' };
+              if (frame.task && mode === 'wrong cursor') frame.task.launchX--;
+              if (frame.task && mode === 'missing') delete frame.task;
+              if (frame.e.body.t === 'turn.completed' && mode === 'failed' && !frame.e.turnId?.startsWith('o:')) frame.e.body.status = 'failed';
+              if (frame.e.body.t === 'turn.started' && frame.agyWake) {
+                if (mode === 'process') frame.esid = 'e_' + 'd'.repeat(26);
+                if (mode === 'generation') frame.gen++;
+                if (mode === 'owner') frame.e.body.owner = 'client:alpha';
+                if (mode === 'other client') frame.e.body.owner = 'client:beta';
+                if (mode === 'foreign') frame.e.body.initiator = 'foreign';
+                if (mode === 'mismatch') frame.agyWake.jobId += '1';
+                if (mode === 'nested') frame.e.parentItemId = 'other';
+              }
+              const wire = JSON.parse(JSON.stringify(frame));
+              expect(check(ExecEv, wire)).toBe(true);
+              host.event(link, wire);
+              if (frame.task && mode === 'event') send({ ts: 1, level: 'primary', audience: 'status', durability: 'durable',
+                body: { t: 'notice', code: 'other', message: 'unrelated' } });
+            }
+            feed = value => input.lineEvents(value, x, parser.line(value)).forEach(send);
+            const start = session.startTurn.bind(session);
+            session.startTurn = async (id, inputs, run) => {
+              await start(id, inputs, run);
+              send({ ts: 1, level: 'primary', audience: 'status', durability: 'durable',
+                body: { t: 'session.bound', nativeId: native, observe: { ...{ origin: 'pane' }, input: 'pane', answers: 'none', interrupt: 'none',
+                  fidelity: 'transcript', where: 'herdr', pane: { mux: 'herdr', id: 'w1:p1' } } } });
+              input.expectFirst(id, inputs.map(i => i.inputId));
+              feed({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'start' });
+              feed({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command', args: { command_line: 'echo test' } }] });
+              feed({ step_index: 2, type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: ' + task });
+              feed({ step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Interim answer' });
+            };
+            return session;
+          },
+        }),
+      },
+    }),
+  };
+  const w = await daemon({ console: true, moduleRegistry: new ModuleRegistry([...builtinModules.modules, box]), raw: {
+    harnesses: { cc: { use: 'claude-code' } }, topicTitles: { enabled: false },
+    agents: { dev: { harness: 'cc', sessionParams: { cwdRoots: ['work'], envKeys: [], machines: ['box-a'], models: '*', panes: true } } }, defaultAgent: 'dev',
+  } });
+  const admin = await w.host();
+  async function connect(id: string) {
+    const { key } = await admin.clientsKey(id, 'issue', { scopes: ['sessions:create', 'sessions:read', 'sessions:control'],
+      bounds: { agents: ['dev'], machines: ['box-a'], cwdRoots: ['~'], harnesses: [target] } });
+    return connectWs(wsUrlOf(w.gw.console!.url), { token: key! });
+  }
+  let client = await connect('alpha');
+  const other = await connect('beta');
+  const create = { type: 'session.create', opId: 'test', machine: 'box-a', agent: 'dev', harness: target,
+    cwd: '~/work', pane: 'required', input: { content: [{ type: 'text', text: 'start' }] } } as const;
+  const created = mode === 'owner session' ? await (await w.client()).exchange(create) : await client.ask(create);
+  expect(created).toMatchObject({ ok: true, value: { hosting: 'pane', paneStart: { state: 'started' } } });
+  const { sessionKey } = created.value as { sessionKey: string };
+  const rows = () => w.gw.hub.log.read(sessionKey, 0);
+  await until(() => rows().some(r => r.body.t === 'turn.completed'));
+  const subscribe = { type: 'command', command: { type: 'subscribe', sessionKey, tier: 'full' } };
+  const history = { type: 'session.history', sessionKey };
+  const full = { type: 'session.item.full', sessionKey, itemId: 'ag:abcdefgh:s5:res', part: 'text' };
+  const seen: string[] = [];
+  client.ws.on('message', msg => seen.push(msg.toString()));
+  const forbidden = { ok: false, error: { code: 'forbidden' } };
+  expect(await client.ask(subscribe)).toMatchObject(mode === 'owner session' ? forbidden : { ok: true });
+  // Append the role record alone. The interactive setter also dispatches an owner input.
+  if (mode === 'role') w.gw.hub.append(sessionKey, { ts: Date.now(), level: 'detail', audience: 'status', durability: 'durable',
+    body: { t: 'session.role', role: 'reviewer', by: 'me' } });
+  if (mode === 'boundary') w.gw.hub.append(sessionKey, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable',
+    body: { t: 'notice', code: 'session_ended', message: 'gone' } });
+  if (mode === 'new input') w.gw.hub.append(sessionKey, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable',
+    body: { t: 'input.admitted', disposition: 'queued', inputId: 'other' } });
+  if (mode === 'missing history' || mode === 'trimmed') {
+    const log = w.gw.hub.log;
+    const read = log.read.bind(log);
+    if (mode === 'trimmed') log.floor = key => key === sessionKey ? 1 : 0;
+    else log.read = (key, from, limit) => read(key, from, limit).filter(r => key !== sessionKey || r.seq !== 1);
+  }
+  feed({ step_index: 4, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', status: 'DONE',
+    content: mode === 'legacy' ? `[Message] taskId=${task} message=Task id "${task}" finished.` :
+      `The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.
+
+<SYSTEM_MESSAGE>
+[Message] timestamp=2026-12-14T20:14:50Z sender=${task} priority=MESSAGE_PRIORITY_HIGH content=Task id "${task}" finished with result:
+Command exited with code 0.
+</SYSTEM_MESSAGE>` });
+  if (mode === 'reuse') feed({ step_index: 2, type: 'GENERIC', status: 'DONE', content: 'duplicate update' });
+  if (mode === 'intervening') feed({ type: 'CHECKPOINT', step_index: 5 });
+  if (mode === 'injected') feed({ type: 'USER_INPUT', step_index: 5, source: 'SYSTEM', content: 'independent' });
+  if (mode === 'reissue') {
+    await admin.clientsKey('alpha', 'revoke');
+    client = await connect('alpha');
+  }
+  feed({ step_index: mode === 'injected' ? 6 : 5, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Final answer', truncated_fields: ['content'] });
+  await until(() => rows().filter(r => r.body.t === 'turn.completed').length === 2);
+  if (mode !== 'valid' && mode !== 'independent') {
+    const starts = rows().filter(r => r.body.t === 'turn.started');
+    expect(starts).toHaveLength(2);
+    expect(starts[1]!.body).not.toHaveProperty('owner');
+    for (const q of [subscribe, history, full]) expect(await client.ask(q)).toMatchObject(forbidden);
+    expect(await other.ask(history)).toMatchObject(forbidden);
+    expect(seen.join('')).not.toContain('Final answer');
+    return;
+  }
+  expect(rows().filter(r => r.body.t === 'turn.started').map(r => r.body)).toMatchObject([
+    { initiator: 'host', owner: 'client:alpha' },
+    { initiator: 'harness', inputIds: [], replyRoute: null, owner: 'client:alpha' },
+  ]);
+  await until(() => seen.some(s => s.includes('Final answer')));
+  const page = await client.ask(history);
+  expect(page).toMatchObject({ ok: true });
+  expect(JSON.stringify(page.value)).toContain('Final answer');
+  expect(rows().find(r => r.itemId === full.itemId)).toMatchObject({ body: { t: 'text.snapshot', final: true } });
+  expect(await client.ask(full)).toMatchObject({ ok: true, value: { available: true, text: 'Final answer in full' } });
+  for (const q of [subscribe, history, full]) expect(await other.ask(q)).toMatchObject(forbidden);
+  if (mode === 'independent') feed({ step_index: 6, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'private input' });
+  else feed({ step_index: 6, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'private input' });
+  await until(() => rows().filter(r => r.body.t === 'turn.started').length === 3);
+  for (const q of [subscribe, history, full]) expect(await client.ask(q)).toMatchObject(forbidden);
+  expect(seen.join('')).not.toContain('private input');
 });

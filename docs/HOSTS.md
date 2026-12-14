@@ -2030,6 +2030,10 @@ A background Gemini shell launch uses the provider's call id. An injected comple
 
 The host advertises `task.receipt` to accept delayed background command, subagent and workflow outcomes. The executor remembers a launch and a successful turn end on the same binding and sends their journal positions with the notification, including after a link reconnect. The host verifies the committed launch and turn end before updating the existing task independently of the foreground turn. A new process does not inherit outstanding receipts. A missing or stale proof cannot complete a task after a newer turn.
 
+For a host-launched herdr pane with ACP flavor `agy`, `agy.wake` links a verified command receipt to the immediately following planner step. Both frames name the same native task, item and notice step. The parser requires consecutive steps from the explicit input through a normal turn end, the exact system completion and the planner wake. A replay, intervening input or missing step breaks the link.
+
+The host checks the live binding, process, generation, journal and complete session log at attribution. Only the current scoped client that created and exclusively holds the session and dispatched that command can appear as `owner`. The first turn remains complete. The new turn keeps `initiator: "harness"`, empty inputs, its own run policy and a null reply route. A receipt alone, an older peer, a session with a role or an independent turn supplies no such attribution.
+
 ### 4.52 A terminal that takes input while it works gets a message at once (INVARIANTS IN-11)
 
 Claude Code takes a message typed while it works: it queues it and hands it to the model at its next step, mid-turn. An observed or pane-hosted session whose terminal does so says it in its declaration, and the host types a message into it at once instead of holding it until the turn ends (§4.50).

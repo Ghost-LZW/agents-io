@@ -1,3 +1,4 @@
+import { matchesAgyLaunch } from './agy-continuation.js';
 import { forkInput, type BranchSource } from './session-fork.js';
 import { blankSessionKeyField } from './session-key-check.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
@@ -5075,6 +5076,16 @@ export class Gateway {
     })();
     lane = new Lane({
       sessionKey,
+      agyContinuationOwner: proof => {
+        const place = this.placeRecord(sessionKey);
+        if (!place?.pane || place.kind !== 'acp' || !place.creator?.startsWith('client:')) return;
+        const client = place.creator.slice('client:'.length);
+        const machine = this.machineList().find(m => m.name === place.machine);
+        if (!machine?.machineId || !proof.nativeId.startsWith(machine.machineId + '/')) return;
+        const targets = machine.instances?.filter(i => i.target === place.target);
+        if (targets?.length !== 1 || targets[0]?.kind !== 'acp' || targets[0].flavor !== 'agy') return;
+        if (this.ownsClientSession(client, sessionKey) && matchesAgyLaunch(this.hub.log, proof, client, place.instance)) return place.creator;
+      },
       // A request asked of the owner (a guest's turn, decision 15) gets its card in the owner's chat.
       // And one asked of a person who waits on this session gets it on their route (WN-6, WN-7).
       routeOf: (key) => this.knownRoute(sessionKey, key),

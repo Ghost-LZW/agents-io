@@ -1,7 +1,7 @@
 import { commandExecution, type ItemSummary } from '@agents-io/protocol';
 
 type Outcome = 'completed' | 'failed' | 'killed';
-type Signal = { task?: string; child?: string; restart?: 'all' | 'jobs'; outcome: Outcome; summary?: string };
+type Signal = { exact?: boolean; task?: string; child?: string; restart?: 'all' | 'jobs'; outcome: Outcome; summary?: string };
 type Entry = { task: string; turnId?: string; item: ItemSummary; at: number };
 type Emit = (item: ItemSummary, turnId?: string) => void;
 
@@ -22,7 +22,9 @@ function notification(content: string, source: unknown, status: unknown): Signal
     if (source !== 'SYSTEM' || status !== 'DONE') return;
     const message = TASK_MESSAGE.exec(text.slice(SYSTEM_HEADER.length))?.groups;
     if (message && Number.isFinite(Date.parse(message.time!))) {
-      return { task: message.task, outcome: 'completed', summary: message.summary };
+      // A second envelope inside the result is ambiguous for attribution.
+      const exact = !/<\/?SYSTEM_MESSAGE>|^\[Message\]/m.test(message.summary ?? '');
+      return { exact, task: message.task, outcome: 'completed', summary: message.summary };
     }
     return;
   }
@@ -75,7 +77,7 @@ export class AgyRuns {
     return true;
   }
 
-  notice(record: { content?: unknown; source?: unknown; status?: unknown }, at: number, emit: Emit): void {
+  notice(record: { content?: unknown; source?: unknown; status?: unknown }, at: number, emit: Emit): boolean | undefined {
     if (!this.jobs.size || typeof record.content !== 'string') return;
     const signal = notification(record.content, record.source, record.status);
     if (!signal) return;
@@ -85,6 +87,7 @@ export class AgyRuns {
       if (!signal.restart && signal.task !== job.task && (!signal.child || signal.child !== detail?.agentId)) continue;
       this.finish(step, job, signal.outcome, at, emit, signal.summary);
     }
+    return signal.exact;
   }
 
   private finish(step: number, job: Entry, run: Outcome, at: number, emit: Emit, text?: string, raw?: unknown): void {

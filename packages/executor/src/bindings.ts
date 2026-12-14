@@ -98,7 +98,7 @@ import { instanceOf, resolveCwd, openBodyOf, planOpen, refusedField, runFor, wit
 import { readExecutorVersion, sessionTokenPath, sessionTokensDir } from './paths.js';
 import { answerQuery, paneInfo, shortenHome, type QueryModels } from './query.js';
 import { conformExecEv } from './wire-conform.js';
-import { TaskReceipts } from './task-receipts.js';
+import { agyWake, type AgyEvent, TaskReceipts } from './task-receipts.js';
 import { pastInfoGet, pastList, shortenMessage } from './past.js';
 import { findProviders, providerContextOf, providerLaunch, providerServiceFor, type ProviderService } from './providers.js';
 import { withClaudeWindow } from './model-window.js';
@@ -4225,7 +4225,9 @@ export class HostRuntime {
           obs.claudePin = origin ? this.pinClaude(origin, b.open.run.provider) ?? null : null;
         }
       }
-      this.emit(b, rest as HarnessEvent, undefined, obs);
+      const pane = this.paneInstances.get(instance);
+      const wake = obs && b.open.pane && !this.isHandPane(bid) ? paneWake(pane, ev, obs) : undefined;
+      this.emit(b, rest as HarnessEvent, undefined, obs, wake);
       const res = native.input as InputRes | undefined;
       if (res?.step === 'res' && typeof res.turnId === 'string') this.journal.append({ k: 'input', bid, ...res });
     } else this.emit(b, ev);
@@ -4308,7 +4310,7 @@ export class HostRuntime {
   }
 
   /** Number, journal and queue one durable event of a binding (sent after the next fsync). */
-  private emit(b: BindingState, e: HarnessEvent, closed?: { reason: string }, obs?: ObsRecordCursor): void {
+  private emit(b: BindingState, e: HarnessEvent, closed?: { reason: string }, obs?: ObsRecordCursor, wake?: ExecEv['agyWake']): void {
     if (e.body.t === 'turn.completed') void this.checkpoints?.finish(e.body.turnId, e.body.status === 'not_started');
     const x = b.lastX + 1;
     let tracker = this.taskReceipts.get(b);
@@ -4317,7 +4319,7 @@ export class HostRuntime {
       this.taskReceipts.set(b, tracker);
     }
     const task = tracker?.observe(b, x, e);
-    this.journal.append({ k: 'ev', bid: b.bid, esid: b.esid, gen: b.gen, x, cls: classOf(e), e, ...(task ? { task } : {}), ...(closed ? { closed } : {}), ...(obs ? { obs } : {}) });
+    this.journal.append({ k: 'ev', bid: b.bid, esid: b.esid, gen: b.gen, x, cls: classOf(e), e, ...(task ? { task } : {}), ...(wake ? { agyWake: wake } : {}), ...(closed ? { closed } : {}), ...(obs ? { obs } : {}) });
     this.scheduleFlush();
   }
 
@@ -4861,10 +4863,17 @@ function ephItem(e: Pick<HarnessEvent, 'body' | 'itemId'>): string | undefined {
   return e.body.t === 'item.progress' ? e.body.itemId : e.itemId;
 }
 
+export function paneWake(pane: Pick<Instance, 'kind' | 'launch'> | undefined, e: AgyEvent, obs: Pick<ObsCursor, 'nativeId' | 'fileKey'>): ExecEv['agyWake'] {
+  const wake = e[agyWake];
+  if (wake && pane?.kind === 'acp' && acpInstanceFlavor(pane) === 'agy' &&
+      wake.jobId.startsWith(obs.nativeId + ':') && wake.itemId.startsWith('ag:' + obs.fileKey + ':')) return wake;
+}
+
 /** A journaled event as this link's host takes it (`hostFeatures`: what its `welcome` listed). */
 export function evFrame(e: EvRecord, hostFeatures: ReadonlySet<string>): ExecEv {
   const frame: ExecEv = {
     t: 'ev', bid: e.bid, esid: e.esid, gen: e.gen, x: e.x, e: forHost(e.e, hostFeatures),
+    ...(e.agyWake && hostFeatures.has(EXEC_HOST_FEATURES.agyWake) ? { agyWake: e.agyWake } : {}),
     ...(e.task && hostFeatures.has(EXEC_HOST_FEATURES.taskReceipt) ? { task: e.task } : {}),
     ...(e.closed ? { closed: e.closed } : {}),
   };

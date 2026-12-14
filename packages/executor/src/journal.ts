@@ -67,7 +67,7 @@ export type JournalRecord =
   | { k: 'bind'; bid: string; esid: string; gen: number; he: number; harness: string; open: OpenBody; nativeId?: string; paneAgain?: true; hand?: HandPaneRecord }
   | { k: 'gen'; bid: string; gen: number; he: number }
   | { k: 'native'; bid: string; nativeId: string }
-  | { k: 'ev'; bid: string; esid: string; gen: number; x: number; cls: EventClass; e: HarnessEvent; task?: ExecEv['task']; closed?: { reason: string }; obs?: ObsRecordCursor }
+  | { k: 'ev'; bid: string; esid: string; gen: number; x: number; cls: EventClass; e: HarnessEvent; task?: ExecEv['task']; agyWake?: ExecEv['agyWake']; closed?: { reason: string }; obs?: ObsRecordCursor }
   | { k: 'intent'; bid: string; cid: string; n: number; turnId: string; inst: string }
   | { k: 'res'; bid: string; cid: string; n: number; ok: boolean; value?: unknown; error?: ExecError }
   | { k: 'ack'; bid: string; x: number; floor?: true }

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { AgyTranscriptParser } from '../observe/parse-agy.js';
 import { CodexTranscriptParser, codexLaunchDigest } from '../observe/parse-codex.js';
 import { existsSync, lstatSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
@@ -1321,6 +1322,8 @@ export class PaneSession implements HarnessSession {
       this.pendingTurnStart = undefined;
     }
     // The receipts (observe-only §5.3 step 6): the first message's turn, a typed input's turn.
+    // A reread can reconstruct display events but cannot prove live adjacency.
+    if (this.replaying && this.parser instanceof AgyTranscriptParser) this.parser.breakLineage();
     for (const e of this.input.lineEvents(l.value, l.offset, parser.line(l.value))) {
       if (e.body.t === 'turn.started') {
         if (this.pendingTurnStart !== undefined) {
@@ -1786,7 +1789,10 @@ export class PaneSession implements HarnessSession {
     if (!this.tail || !this.parser || !this.reader) return;
     for (;;) {
       const r = this.tail.poll();
-      if (r.rewritten) this.input.rolloutRewritten(r.rewritten === 'lost');
+      if (r.rewritten) {
+        this.input.rolloutRewritten(r.rewritten === 'lost');
+        if (this.parser instanceof AgyTranscriptParser) this.parser.breakLineage();
+      }
       if (r.rewritten === 'lost') {
         if (this.reader.rewritesInPlace) {
           this.o.deps.log?.('debug', `pane ${this.where}: transcript rewritten in place; re-reading from checkpoint/turn`);

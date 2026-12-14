@@ -23,3 +23,19 @@ export function backgroundRun(event: HarnessEvent) {
   if (item.status !== backgroundCallStatus(run) && !(run === 'killed' && item.status === 'skipped')) return;
   return { itemId, turnId, agentId, run, kind };
 }
+
+// Host process only. A wire event cannot carry this association. The proxy
+// registers the rebuilt event and the lane consumes it once, at log append.
+export interface AgyContinuation {
+  sessionKey: string;
+  gen: number;
+  turnId: string;
+  itemId: string;
+  jobId: string;
+  launch: string;
+  end: string;
+  receipt: string;
+  nativeId: string;
+  current(): boolean;
+}
+export const agyContinuations = new WeakMap<HarnessEvent, AgyContinuation>();

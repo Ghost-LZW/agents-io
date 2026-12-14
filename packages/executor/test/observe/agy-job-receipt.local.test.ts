@@ -6,7 +6,7 @@ import { emptySnapshot, foldSnapshot } from '../../../session/src/log.js';
 import { evFrame } from '../../src/bindings.js';
 import { PaneInput } from '../../src/observe/input.js';
 import { AgyTranscriptParser } from '../../src/observe/parse-agy.js';
-import { TaskReceipts } from '../../src/task-receipts.js';
+import { TaskReceipts, agyWake, type AgyEvent } from '../../src/task-receipts.js';
 import { bid } from '../helpers.js';
 
 const session = '11111111-2222-3333-4444-555555555555';
@@ -144,3 +144,36 @@ it('consumes native completion silently during priming and retains legacy taskId
   expect(legacy.line(message('other/task-99'))).toEqual([]);
   expect(legacy.line(message(taskId))).toMatchObject([{ body: { item: { execution: { jobId, run: 'failed' } } } }]);
 });
+
+it('marks the exact late result and just its consecutive planner start, with no principal', () => {
+  const parser = new AgyTranscriptParser({ fileKey: 'abcdefgh' });
+  records.forEach(r => parser.line(r));
+  const receipt = parser.line(notice)[0] as AgyEvent;
+  const start = parser.line(next)[0] as AgyEvent;
+  expect(receipt[agyWake]).toEqual({ noticeStep: 4, itemId: 'ag:abcdefgh:s1:t0', jobId });
+  expect(start[agyWake]).toEqual(receipt[agyWake]);
+  expect(start.body).not.toHaveProperty('owner');
+  const again = parser.line({ ...next, step_index: 6 })[0] as AgyEvent;
+  expect(again[agyWake]).toBeUndefined();
+});
+
+it.each(['gap', 'source', 'silent input', 'rewrite', 'duplicate', 'legacy', 'truncated', 'prime', 'end', 'injected prompt', 'prior gap', 'multiple messages'])(
+  'breaks AGY continuation proof on %s', mode => {
+    const parser = new AgyTranscriptParser({ fileKey: 'abcdefgh' });
+    records.forEach((r, i) => {
+      if (mode === 'prior gap' && i === 3) parser.line({ type: 'UNKNOWN' });
+      parser.line(mode === 'injected prompt' && !i ? { ...r, source: 'SYSTEM' } : r);
+    });
+    const completion = mode === 'legacy' ? { ...notice, content: `[Message] taskId=${taskId} message=Task id "${taskId}" finished.` }
+      : mode === 'multiple messages' ? { ...notice, content: notice.content.replace('Duration:', '[Message] sender=another\nDuration:') }
+      : mode === 'truncated' ? { ...notice, truncated_fields: ['content'] } : notice;
+    parser.line(completion);
+    if (mode === 'duplicate') parser.line(notice);
+    if (mode === 'silent input') parser.line({ type: 'USER_INPUT', step_index: 5, content: '<EPHEMERAL_MESSAGE></EPHEMERAL_MESSAGE>' });
+    if (mode === 'prime') parser.prime(notice);
+    if (mode === 'rewrite') parser.breakLineage();
+    if (mode === 'end') parser.end('conversation_cleared');
+    const events: AgyEvent[] = parser.line({ ...next, step_index: mode === 'gap' ? 6 : 5, source: mode === 'source' ? 'SYSTEM' : 'MODEL' });
+    expect(events.some(e => e[agyWake])).toBe(false);
+  },
+);
