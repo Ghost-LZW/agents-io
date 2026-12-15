@@ -162,7 +162,7 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   If the host reports no live holder, default output warns on stderr even with --urgent.
   target <session|role:label>@<link> reaches the linked deployment. Agent notices are quiet by
   default and need no listener. A matching push listener can deliver them immediately.
-  aio tell reply:li_… "done" --quiet  saves a session answer for pull only (--for session --topic <id>).
+  aio tell reply:li_0123456789ab "done" --quiet  saves a session answer for pull only (--for session --topic <id>).
   --urgent          request a wake even after a recent pull. Holds and listeners still apply.
   --topic <id>      group notices by exact task or flow id (1-256 characters). Neither flag changes owner letters.
   --kind problem    a letter to the owner only: it reports what is wrong with your task, brief or environment

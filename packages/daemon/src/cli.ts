@@ -190,7 +190,7 @@ local ends (as the local principal)
                                                                        to write a one-line letter (<=200 chars) delivered by the owner's rules;
                                                                        --kind problem: the letter reports what is wrong with your task or environment;
                                                                        agent notices stay quiet until pulled unless a push listener takes them.
-                                                                       aio tell reply:li_… "done" --quiet  saves a session answer for pull only (--for session --topic <id>).
+                                                                       aio tell reply:li_0123456789ab "done" --quiet  saves a session answer for pull only (--for session --topic <id>).
                                                                        --urgent requests a wake even after a recent pull. Holds and listeners still apply.
                                                                        --topic groups a task or flow by exact id (1-256 characters). Neither flag changes owner letters.
                                                                        never requires a waiter; reports delivered, queued, or unknown_recipient;

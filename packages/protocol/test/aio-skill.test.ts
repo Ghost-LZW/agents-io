@@ -52,7 +52,7 @@ describe('aio skill specification #SK-1', () => {
     expect(AIO_SKILL_TEXT).toContain('aio role handover');
     expect(AIO_SKILL_TEXT).toContain('quiet, one-way. `--topic <id>` groups, `--urgent` wakes');
     expect(AIO_SKILL_TEXT).toContain('`aio listen --summary`');
-    expect(AIO_SKILL_TEXT).toContain('`aio tell reply:li_ID "done" --quiet`');
+    expect(AIO_SKILL_TEXT).toContain('`aio tell reply:li_0123456789ab "done" --quiet`');
     expect(AIO_SKILL_TEXT).toContain('`aio listen --once --item ID`');
     expect(AIO_SKILL_TEXT).toContain('`aio ask <session> <line> --waiter me --topic <id>`. Topic optional.');
     expect(AIO_SKILL_TEXT).toContain('`aio items --request ask_ID`');
