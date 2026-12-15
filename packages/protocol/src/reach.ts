@@ -394,7 +394,8 @@ export type ListenStopRequest = Static<typeof ListenStopRequest>;
 /** A non-consuming page of unread tells, grouped within that page. No pull grace or listener required. */
 export const ListenSummaryFields = {
   target: Type.String({ minLength: 1, maxLength: 512 }),
-  cursor: Type.Optional(Type.String({ pattern: '^[0-9]{1,16}$' })),
+  latest: Type.Optional(Type.Literal(true)),
+  cursor: Type.Optional(Type.String({ pattern: '^b?[0-9]{1,16}$' })),
   limit: Type.Optional(Type.Integer({ minimum: 1, maximum: LISTEN_SUMMARY_MAX })),
   topic: Type.Optional(TellTopic),
 };
@@ -402,6 +403,14 @@ export const ListenSummaryRequest = Type.Object(ListenSummaryFields);
 export type ListenSummaryRequest = Static<typeof ListenSummaryRequest>;
 
 export const ListenSummaryResult = Type.Object({
+  subjects: Type.Optional(Type.Array(Type.Object({
+    id: Type.String(),
+    from: Type.String(),
+    summary: Type.String({ maxLength: LISTEN_LIMITS.lineMaxChars }),
+    createdAt: Type.Number(),
+    topic: Type.Optional(TellTopic),
+    urgent: Type.Optional(Type.Boolean()),
+  }), { maxItems: LISTEN_SUMMARY_MAX })),
   target: Type.String(),
   count: Type.Integer({ minimum: 0 }),
   groups: Type.Array(Type.Object({
@@ -419,7 +428,7 @@ export const ListenSummaryResult = Type.Object({
     }),
   }), { maxItems: LISTEN_SUMMARY_MAX }),
   hasMore: Type.Boolean(),
-  /** Last sequence seen, also usable to check for new arrivals after the last page. */
+  /** Forward sequence or b-prefixed exclusive upper bound. Forward only, also usable to check for new arrivals after the last page. */
   nextCursor: Type.Optional(Type.String()),
 });
 export type ListenSummaryResult = Static<typeof ListenSummaryResult>;

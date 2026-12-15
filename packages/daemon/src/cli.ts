@@ -43,6 +43,7 @@ import {
   itemsFrameLine,
   listenItemLines,
   listenSummaryLines,
+  validSummaryCursor,
   waitReceiptQuery,
   maintenanceText,
   parseRuleDuration,
@@ -197,8 +198,9 @@ local ends (as the local principal)
                                                                        --topic keeps the same task or flow id on the question and replies.
   aio listen    [--once] [--wait] [--timeout <dur>] [--target <key>] [--for <kinds>] [--topic <id>] [--child <key>] [--max <n>] [--json]
                                                                       (items typed into your terminal and not read yet, with their bodies, then pending ones)
-                --summary [--target <key>] [--topic <id>] [--cursor <c>] [--limit <1..100>] [--json]
+                --summary [--latest] [--target <key>] [--topic <id>] [--cursor <c>] [--limit <1..100>] [--json]
                                                                       (unread tells by topic or sender, one page with sample and ids. Consumes nothing.
+                                                                       --latest lists individual subjects newest first (default 12). Keep --latest with its cursor.
                                                                        At dependency or acceptance, repeat aio listen --once --for tell until empty.
                                                                        Add --topic <id> to drain only that task. Requests stay untouched.)
                 --once --item <id> [--json]                           (one item sent to you, by id, whatever became of it)
@@ -728,6 +730,7 @@ export function parseCli(argv: string[]): CliArgs {
         consumer: { type: 'string' },
         once: { type: 'boolean' },
         summary: { type: 'boolean' },
+        latest: { type: 'boolean' },
         urgent: { type: 'boolean' },
         topic: { type: 'string' },
         limit: { type: 'string' },
@@ -864,6 +867,7 @@ export function parseCli(argv: string[]): CliArgs {
   if (values.scope !== undefined && cmd !== 'git' && cmd !== 'diff' && cmd !== 'role' && values.scope !== 'thread' && values.scope !== 'chat') throw new ConfigError('--scope must be thread or chat');
   if (values.state !== undefined && !['working', 'done', 'failed', 'none'].includes(values.state)) throw new ConfigError('--state must be working, done, failed or none');
   // `aio <command> --help`: that command's usage (`rest` keeps the command's name for it).
+  if (values.latest && (cmd !== 'listen' || !values.summary || values.once)) throw new ConfigError('--latest requires aio listen --summary');
   if (values.help) return { cmd: 'help', values, rest: positionals };
   if (cmd === 'items') {
     const originalIds = cliOriginalIds(parsed.tokens);
@@ -5518,11 +5522,12 @@ async function listenCmd(a: CliArgs): Promise<number> {
   if (topic !== undefined && (op !== 'next' && op !== 'wait' || str(a, 'item') !== undefined || str(a, 'child') !== undefined || (str(a, 'for') ?? 'tell') !== 'tell')) {
     throw new ConfigError('aio listen: --topic filters a batch of tells only');
   }
+  if (a.values.summary && !validSummaryCursor(str(a, 'cursor'), a.values.latest === true)) throw new ConfigError('invalid summary cursor for this direction');
   if (!a.values.summary && (a.values.cursor !== undefined || a.values.limit !== undefined)) {
     throw new ConfigError('aio listen: --cursor and --limit are for --summary. Use --max to limit a pull.');
   }
   if (a.values.summary && (op !== 'next' || a.values.wait || a.values.timeout !== undefined || a.values.item !== undefined || a.values.child !== undefined || a.values.max !== undefined || (str(a, 'for') ?? 'tell') !== 'tell')) {
-    throw new ConfigError('usage: aio listen --summary [--target <key>] [--topic <id>] [--cursor <c>] [--limit <1..100>] [--json]');
+    throw new ConfigError('usage: aio listen --summary [--latest] [--target <key>] [--topic <id>] [--cursor <c>] [--limit <1..100>] [--json]');
   }
   let client: LocalClient;
   try {
@@ -5538,6 +5543,7 @@ async function listenCmd(a: CliArgs): Promise<number> {
         if (a.values.summary) {
           const r = await client.listenSummary({
             target,
+            ...(a.values.latest ? { latest: true as const } : {}),
             ...(topic !== undefined ? { topic } : {}),
             ...(str(a, 'cursor') !== undefined ? { cursor: str(a, 'cursor')! } : {}),
             ...(str(a, 'limit') !== undefined ? { limit: Number(str(a, 'limit')) } : {}),

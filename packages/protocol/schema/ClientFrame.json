@@ -4628,8 +4628,12 @@
           "maxLength": 512,
           "type": "string"
         },
+        "latest": {
+          "const": true,
+          "type": "boolean"
+        },
         "cursor": {
-          "pattern": "^[0-9]{1,16}$",
+          "pattern": "^b?[0-9]{1,16}$",
           "type": "string"
         },
         "limit": {

@@ -55,6 +55,13 @@ export const TELL_TOPIC_PATTERN = /^(?=.*\S)[^\x00-\x1f\x7f-\x9f]+$/;
 export const TELL_TOPIC_MAX = 256;
 export const LISTEN_SUMMARY_MAX = 100;
 
+export function validSummaryCursor(cursor?: string, latest = false): boolean {
+  if (cursor === undefined) return true;
+  if (cursor.startsWith('b') !== latest) return false;
+  const digits = latest ? cursor.slice(1) : cursor;
+  return /^[0-9]{1,16}$/.test(digits) && Number.isSafeInteger(Number(digits));
+}
+
 /** Bounds & defaults for listening, tell/ask, and timers. */
 export const LISTEN_LIMITS = {
   /** Maximum active listeners per target session. */
@@ -177,11 +184,20 @@ export function listenItemLines(items: readonly Pick<ListenItem, 'id' | 'kind' |
   return lines;
 }
 
-/** Human-facing counterpart to listen.summary. Only the sample id is printed, JSON carries every id. */
+/** Human-facing counterpart to listen.summary. Forward mode prints samples. Latest mode prints every subject. */
 export function listenSummaryLines(r: ListenSummaryResult, target?: string, topic?: string): string[] {
   const quote = (s: string) => /^[\w.:/@-]+$/.test(s) ? s : "'" + s.replaceAll("'", "'\\''") + "'";
   const scope = target ? ` --target ${quote(cleanOneLine(target, 512))}` : '';
   const filter = topic ? ` --topic ${quote(topic)}` : '';
+  if (r.subjects) {
+    const lines = r.subjects.map(s => [
+      s.id, cleanOneLine(s.from, 512), ...(s.topic ? ['topic=' + cleanOneLine(s.topic, 256)] : []),
+      (s.urgent ? '[urgent] ' : '') + cleanOneLine(s.summary, LISTEN_LIMITS.lineMaxChars),
+    ].join('\t'));
+    if (!lines.length) lines.push('No unread tells on this page.');
+    if (r.hasMore && r.nextCursor) lines.push(`More (earlier): aio listen --summary --latest${scope}${filter} --cursor ${r.nextCursor}`);
+    return lines;
+  }
   const lines = [`${r.count} unread tell${r.count === 1 ? '' : 's'} on this page for ${cleanOneLine(r.target, 512)}`];
   for (const group of r.groups) {
     const sample = group.sample;

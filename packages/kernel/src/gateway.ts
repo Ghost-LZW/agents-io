@@ -15538,7 +15538,7 @@ ${a.summary}` }],
         const row = this.index.get(target);
         if (row?.role !== undefined && row.endedAt === undefined && this.wakeableListenTarget(target) && !this.heldByTerminal(target, row)) {
           commitHint = this.listen.manager.quietHint(target, sortedIds);
-          if (commitHint) text += '\n[Quiet inbox available for separate review at a work boundary (aio listen --summary --json).]';
+          if (commitHint) text += '\n[Quiet inbox available for separate review at a work boundary (aio listen --summary --latest).]';
         }
       } catch { /* Missing optional context must not defer an independent input. */ }
     }

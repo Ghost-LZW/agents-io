@@ -640,7 +640,11 @@ It stays available across restarts and role changes. Only add `--urgent` if the 
 interrupted. A matching push listener may deliver ordinary notices immediately. Holds and listener
 choices still apply to urgent notices.
 
-Use `aio listen --summary [--json]` for a non-consuming page of unread tells. Use
+Use `aio listen --summary [--json]` to preview unread tells by topic or sender in forward order
+(default 100). Use its numeric cursor to continue or check for arrivals. For individual subjects
+newest first use `aio listen --summary --latest` (default 12) or MCP `listen_summary` with
+`latest: true`. Keep `--latest` with its b-prefixed cursor to see earlier subjects. Both modes
+accept `--limit` (1–100) and `--topic`, omit bodies and consume nothing. Use
 `aio listen --once --item <id>` for a full notice. At a dependency or acceptance check, repeat
 `aio listen --once --for tell` until empty. Add `--topic build-42` to select just that flow.
 The session-bound MCP tools `agent_tell`, `listen_summary` and `listen_next` expose the same

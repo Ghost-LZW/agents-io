@@ -756,6 +756,10 @@ export class ListenManager {
         WHERE target = ? AND ${UNREAD_TELLS} AND seq > ? ORDER BY seq LIMIT ?`),
       iSummaryTopic: p(`SELECT seq, id, topic, urgent, from_id, summary, created_at FROM listen_items INDEXED BY listen_topic
         WHERE target = ? AND ${UNREAD_TELLS} AND topic = ? AND seq > ? ORDER BY seq LIMIT ?`),
+      iLatest: p(`SELECT seq, id, topic, urgent, from_id, summary, created_at FROM listen_items INDEXED BY listen_tell_unread
+        WHERE target = ? AND ${UNREAD_TELLS} AND seq < ? ORDER BY seq DESC LIMIT ?`),
+      iLatestTopic: p(`SELECT seq, id, topic, urgent, from_id, summary, created_at FROM listen_items INDEXED BY listen_topic
+        WHERE target = ? AND ${UNREAD_TELLS} AND topic = ? AND seq < ? ORDER BY seq DESC LIMIT ?`),
       iPendingTimers: p(`SELECT ${ITEM_COLUMNS} FROM listen_items INDEXED BY listen_pending_kind WHERE target = ? AND state = 'pending' AND kind = 'timer' ORDER BY seq ASC LIMIT ?`),
       iPendingRuleItems: p(`SELECT ${ITEM_COLUMNS} FROM listen_items INDEXED BY listen_pending_kind WHERE target = ? AND state = 'pending' AND kind = 'request' AND meta_json IS NOT NULL ORDER BY seq ASC LIMIT ?`),
       iPendingRuleItemsByTarget: p("SELECT id FROM listen_items WHERE target = ? AND state = 'pending' AND kind = 'request'"),
@@ -1915,12 +1919,14 @@ export class ListenManager {
   }
 
   /** Read only a page of metadata. No body, request, poll registration, read marker or wake. */
-  summary({ target, topic, cursor, limit = LISTEN_SUMMARY_MAX }: ListenSummaryRequest): ListenSummaryResult {
+  summary({ target, topic, cursor, latest, limit = latest ? 12 : LISTEN_SUMMARY_MAX }: ListenSummaryRequest): ListenSummaryResult {
     const size = Math.min(LISTEN_SUMMARY_MAX, Math.max(1, limit));
-    const after = Number(cursor ?? 0);
-    const rows = (topic === undefined
-      ? this.q.iSummary!.all(target, after, size + 1)
-      : this.q.iSummaryTopic!.all(target, topic, after, size + 1)) as RawItem[];
+    const bound = latest ? Number(cursor?.slice(1) ?? Number.MAX_SAFE_INTEGER + 1) : Number(cursor ?? 0);
+    const query = topic === undefined
+      ? (latest ? this.q.iLatest : this.q.iSummary)
+      : (latest ? this.q.iLatestTopic : this.q.iSummaryTopic);
+    const rows = query!.all(target, ...(topic === undefined ? [] : [topic]), bound, size + 1) as RawItem[];
+    const subjects: ListenSummaryResult['subjects'] = latest ? [] : undefined;
     const hasMore = rows.length > size;
     if (hasMore) rows.pop();
     const groups = new Map<string, ListenSummaryResult['groups'][number]>();
@@ -1933,6 +1939,7 @@ export class ListenManager {
         createdAt: r.created_at,
         ...(r.urgent !== null ? { urgent: r.urgent === 1 } : {}),
       };
+      subjects?.push({ ...sample, ...(r.topic === null ? {} : { topic: r.topic }) });
       let group = groups.get(key);
       if (!group) {
         group = { ...(r.topic === null ? { from: r.from_id } : { topic: r.topic }), ids: [], count: 0, sample };
@@ -1941,11 +1948,11 @@ export class ListenManager {
       group.ids.push(r.id);
       group.count++;
       // Prefer the most recent urgent sample if the session is holding one for a pull.
-      if (!group.sample.urgent || sample.urgent) group.sample = sample;
+      if (latest ? !group.sample.urgent && sample.urgent : !group.sample.urgent || sample.urgent) group.sample = sample;
     }
     const last = rows.at(-1);
-    const nextCursor = last ? String(last.seq) : cursor;
-    return { target, groups: [...groups.values()], count: rows.length, hasMore, ...(nextCursor !== undefined ? { nextCursor } : {}) };
+    const nextCursor = latest ? (hasMore && last ? 'b' + last.seq : undefined) : last ? String(last.seq) : cursor;
+    return { ...(subjects ? { subjects } : {}), target, groups: [...groups.values()], count: rows.length, hasMore, ...(nextCursor !== undefined ? { nextCursor } : {}) };
   }
 
   private claimable(raw: RawItem): boolean {

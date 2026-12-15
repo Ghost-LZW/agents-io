@@ -12,7 +12,7 @@ const ok: FakeTurnScript = async (t) => {
 };
 const turns = (w: World, key: string) => w.gw.hub.log.read(key, 0).filter((e) => e.body.t === 'turn.completed').length;
 const inputs = (w: World, key: string) => w.gw.hub.log.read(key, 0).filter((e) => e.body.t === 'input.admitted');
-const cue = '[Quiet inbox available for separate review at a work boundary (aio listen --summary --json).]';
+const cue = '[Quiet inbox available for separate review at a work boundary (aio listen --summary --latest).]';
 const hints = (w: World, key: string) => JSON.stringify(inputs(w, key)).split(cue).length - 1;
 const pass = (w: World, sessionKey: string) =>
   w.gw.sessionTokens.mint({ hostId: 'h_aaaaaaaaaaaaaaaa', sessionKey, agent: 'default', machineId: null, bid: null }).token;
@@ -514,6 +514,23 @@ describe('durable agent notices #RF-16 #RF-24', () => {
     const preview = await host(w, ['listen', '--summary', '--target', target, '--json']);
     expect(JSON.parse(preview)).toMatchObject({ count: 2, groups: [{ ids: [a.itemId] }, { ids: [b.itemId] }] });
     expect(preview).not.toContain('ready?');
+    expect(JSON.parse(preview)).not.toHaveProperty('subjects');
+    const latest = ['listen', '--summary', '--latest', '--limit', '1'];
+    const json = await host(w, [...latest, '--target', target, '--json']);
+    expect(json.indexOf('"subjects"')).toBeLessThan(json.indexOf('"groups"'));
+    expect(json).not.toContain('full details');
+    const page = JSON.parse(json);
+    expect(page).toMatchObject({ subjects: [{ id: b.itemId, summary: 'second' }], hasMore: true });
+    const text = await host(w, [...latest, '--target', target]);
+    expect(text).toBe(`${b.itemId}\ts:sender\ttopic=test\tsecond\nMore (earlier): aio listen --summary --latest --target ${target} --cursor ${page.nextCursor}\n`);
+    const earlier = [...latest, '--cursor', page.nextCursor];
+    expect(await host(w, [...earlier, '--target', target])).toBe(`${a.itemId}\ts:sender\ttopic=build\tfirst\n`);
+    expect(await shim(w, target, earlier)).toMatchObject({ subjects: [{ id: a.itemId }], hasMore: false });
+    for (const args of [['listen', '--latest'], [...latest, '--once'], [...latest, '--cursor', '1'], ['listen', '--summary', '--cursor', page.nextCursor]]) {
+      await expect(cli([...args, '--socket', w.config.socketPath])).rejects.toThrow(/--latest requires|invalid summary cursor/);
+    }
+    await expect(sender.listenSummary({ target, latest: true })).rejects.toMatchObject({ code: 'forbidden' });
+    await expect(recipient.listenSummary({ target, cursor: page.nextCursor })).rejects.toMatchObject({ code: 'bad_request' });
     expect(await host(w, ['listen', '--target', target, '--once', '--for', 'tell', '--topic', 'test']))
       .toContain(`${b.itemId}\ttell topic=test\ts:sender\tsecond\n  | full details`);
     expect((await recipient.listenNext({ target, kinds: ['tell'] })).items).toMatchObject([{ id: a.itemId }]);
@@ -542,6 +559,9 @@ describe('durable agent notices #RF-16 #RF-24', () => {
     expect(JSON.parse((await mcpCall(a, 'listen_summary', {}, 'own')).text).count).toBe(0);
     await owner.listenHold({ target, hold: true });
     await owner.ask({ target, line: 'question', waiter: { person: 'me', route: 'none' } });
+    const latest = await mcpCall(b, 'listen_summary', { latest: true, topic: 'flow', limit: 1 }, 'latest');
+    expect(JSON.parse(latest.text)).toMatchObject({ subjects: [{ id, topic: 'flow', from: 's:sender' }], hasMore: false });
+    expect(latest.text).not.toContain('full text');
     const summary = JSON.parse((await mcpCall(b, 'listen_summary', { topic: 'flow' }, 'summary')).text);
     expect(summary).toMatchObject({ count: 1, groups: [{ ids: [id], topic: 'flow', sample: { from: 's:sender' } }] });
     expect(JSON.parse((await mcpCall(b, 'listen_next', { topic: 'flow' }, 'next')).text))

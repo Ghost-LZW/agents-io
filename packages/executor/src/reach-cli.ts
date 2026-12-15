@@ -26,6 +26,7 @@ import {
   itemsFrameLine,
   listenItemLines,
   listenSummaryLines,
+  validSummaryCursor,
   unheldRoleNotice,
   waitReceiptQuery,
   maintenanceText,
@@ -198,7 +199,7 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   --waiter me       the answer comes back to you (needed unless you listen for answers: aio listen add --for answer)
   --body, --id, --hop, --from: as aio tell; the same rates and caps apply`,
   listen: `usage: aio listen [next] [<target>] [--once] [--topic <id>] [--wait | --timeout <dur>] [--for <kinds>] [--child <key>] [--max <n>] [--json]
-       aio listen --summary [--target <key>] [--topic <id>] [--cursor <c>] [--limit <1..100>] [--json]
+       aio listen --summary [--latest] [--target <key>] [--topic <id>] [--cursor <c>] [--limit <1..100>] [--json]
        aio listen --once --item <id> [--json]
        aio listen wait [<target>] [--timeout <dur>] [--for <kinds>] [--child <key>] [--max <n>] [--json]
        aio listen add [<target>] [--via queue|wait|exit|input|line] [--for <kinds>] [--child <k1,k2>] [--ttl <dur>] [--note <text>] [--id <id>] [--json]
@@ -214,6 +215,7 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   listener lives (each listener's expiry: aio whoami --json); a hand-opened terminal is typed into
   (line, input) as one framed line while it is idle, at most 4 an hour, and asks no consent;
   --summary shows a page of unread tells by topic or sender with sample and ids. Consumes nothing.
+  --latest lists individual subjects newest first (default 12). Keep --latest with its cursor.
   At dependency or acceptance, repeat aio listen --once --for tell until empty. Add --topic <id>
   to drain only that task. Requests stay untouched. Asks, urgent tells and role cards can wake you.
   hold on keeps interactive items for a pull. Ordinary agent tells stay quiet without a push listener.`,
@@ -750,6 +752,7 @@ export const REACH_CLI_OPTIONS = {
   max: { type: 'string' },
   once: { type: 'boolean' },
   summary: { type: 'boolean' },
+  latest: { type: 'boolean' },
   urgent: { type: 'boolean' },
   topic: { type: 'string' },
   item: { type: 'string' },
@@ -958,6 +961,7 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
 
   let client: ReachSocketClient | undefined;
   try {
+    if (values.latest && (cmd !== 'listen' || !values.summary || values.once)) throw new ReachCliError('usage', '--latest requires aio listen --summary', 2);
     const blank = blankSessionArgument(cmd, rest, values);
     if (blank) throw new ReachCliError('usage', `${blank} must not be empty or blank (sessionKey)`, 2);
     let socketPath: string;
@@ -1184,16 +1188,18 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
         if (topic !== undefined && (op !== 'next' && op !== 'wait' || values.item !== undefined || values.child !== undefined || (values.for ?? 'tell') !== 'tell')) {
           throw new ReachCliError('usage', '--topic filters a batch of tells only', 2);
         }
+        if (values.summary && !validSummaryCursor(values.cursor, values.latest)) throw new ReachCliError('usage', 'invalid summary cursor for this direction', 2);
         if (!values.summary && (values.cursor !== undefined || values.limit !== undefined)) {
           throw new ReachCliError('usage', '--cursor and --limit are for --summary. Use --max to limit a pull.', 2);
         }
         if (values.summary) {
           if (op !== 'next' || values.wait || values.timeout !== undefined || values.item !== undefined || values.child !== undefined || values.max !== undefined || (values.for ?? 'tell') !== 'tell') {
-            throw new ReachCliError('usage', 'usage: aio listen --summary [--target <key>] [--topic <id>] [--cursor <c>] [--limit <1..100>] [--json]', 2);
+            throw new ReachCliError('usage', 'usage: aio listen --summary [--latest] [--target <key>] [--topic <id>] [--cursor <c>] [--limit <1..100>] [--json]', 2);
           }
           const target = await targetOf(args[0]);
           const r = await client.call<ListenSummaryResult>('listen.summary', {
             target,
+            ...(values.latest ? { latest: true } : {}),
             ...(topic !== undefined ? { topic } : {}),
             ...(values.cursor !== undefined ? { cursor: values.cursor } : {}),
             ...(values.limit !== undefined ? { limit: Number(values.limit) } : {}),

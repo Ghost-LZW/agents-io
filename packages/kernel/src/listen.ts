@@ -9,6 +9,7 @@ import {
   TELL_TOPIC_MAX,
   TELL_TOPIC_PATTERN,
   cleanOneLine,
+  validSummaryCursor,
   type CallerLimits,
   formatListenLine,
   formatListenSystemInput,
@@ -1246,7 +1247,7 @@ export class KernelListen {
   async summary(origin: Origin, f: ListenSummaryRequest): Promise<Outcome> {
     const authErr = await this.checkAccess(origin, f.target);
     if (authErr) return authErr;
-    if (f.cursor !== undefined && !Number.isSafeInteger(Number(f.cursor))) return fail('bad_request', 'invalid summary cursor');
+    if (!validSummaryCursor(f.cursor, f.latest)) return fail('bad_request', 'invalid summary cursor');
     return ok(this.manager.summary(f));
   }
 

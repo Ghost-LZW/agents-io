@@ -992,6 +992,48 @@ describe('quiet tell history #RF-16 #RF-24', () => {
     mgr.close();
   });
 
+  it('pages 346 quiet tells backwards across arrivals without waking or consuming #RF-24', () => {
+    const wakes: string[] = [];
+    const mgr = new ListenManager({
+      mayWake: () => true, mayDeliverDirect: () => true,
+      onWake: target => { wakes.push(target); return 'delivered'; },
+    });
+    mgr.start();
+    const target = 's:lead';
+    const ids = Array.from({ length: 346 }, (_, i) => {
+      const r = mgr.enqueue({
+        ...progress(target, i === 345 ? 'x'.repeat(300) : 'same', i >= 47 ? 'refs' : 'other'),
+        clientId: 'row-' + i, from: 's:sender-' + (i % 3),
+      });
+      if (!r.ok) throw new Error(r.message);
+      return r.item.id;
+    });
+    const first = mgr.summary({ target, latest: true });
+    expect(first.count).toBe(12);
+    expect(first.subjects![0]!.summary).toBe('x'.repeat(239) + '…');
+    expect(JSON.stringify(first)).not.toContain('details of');
+    expect(first.groups[0]!.sample.id).toBe(ids.at(-1));
+    expect(mgr.summary({ target, latest: true, topic: 'other', limit: 100 }).groups[0]!.ids).toEqual(ids.slice(0, 47).reverse());
+    const { topic: _topic, ...arrival } = progress(target, 'arrival');
+    expect(mgr.enqueue(arrival).ok).toBe(true);
+    const untagged = mgr.summary({ target, latest: true, limit: 1 });
+    expect(untagged.groups).toMatchObject([{ from: arrival.from, sample: { summary: 'arrival' } }]);
+    expect(untagged.subjects![0]).not.toHaveProperty('topic');
+    const seen = first.subjects!.map(s => s.id);
+    let page = first;
+    while (page.hasMore && seen.length <= ids.length) {
+      expect(page.nextCursor).toMatch(/^b[0-9]+$/);
+      page = mgr.summary({ target, latest: true, cursor: page.nextCursor, limit: 100 });
+      seen.push(...page.subjects!.map(s => s.id));
+    }
+    expect(page.nextCursor).toBeUndefined();
+    expect(seen).toEqual(ids.reverse());
+    mgr.retryDeferred();
+    expect(mgr.pendingCount(target)).toBe(347);
+    expect(wakes).toEqual([]);
+    mgr.close();
+  });
+
   it('interleaves quiet, listener-typed and held urgent tells in sequence and never claims the same ids twice #RF-17 #RF-24', async () => {
     const mgr = new ListenManager();
     const target = 's:reader';
@@ -1004,6 +1046,10 @@ describe('quiet tell history #RF-16 #RF-24', () => {
     mgr.markDelivered([typed], 123, false, 'listen');
     mgr.markTyped([typed]);
     expect(mgr.summary({ target })).toMatchObject({ count: 4, groups: [{ ids: items.map((i) => i.id), sample: { summary: 'urgent', urgent: true } }] });
+    expect(mgr.summary({ target, latest: true, topic: 'build' })).toMatchObject({
+      subjects: items.map(i => ({ id: i.id })).reverse(),
+      groups: [{ sample: { summary: 'urgent', urgent: true } }],
+    });
     const pull = () => mgr.next(target, { maxBatch: 2, kinds: ['tell'] });
     const batches = await Promise.all([pull(), pull(), pull()]);
     expect(batches.map((b) => b.items.map((i) => i.summary))).toEqual([['quiet', 'typed'], ['urgent', 'last'], []]);

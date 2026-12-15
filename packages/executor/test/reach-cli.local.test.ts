@@ -154,10 +154,14 @@ describe('executor reach-cli process proof, default socket, formatting, and exit
   it('sends urgency and topic separately and previews tells without falling through to a consuming pull #RF-24', async () => {
     const sockPath = join(makeTmpDir(), 'reach.sock');
     const env = { AIO_SOCKET: sockPath, AIO_SESSION_PASS: 'test-pass' };
-    const { calls } = await startReachStub(sockPath, (type) => {
+    const { calls } = await startReachStub(sockPath, (type, body) => {
       if (type === 'session.hello' || type === 'caller.whoami') return { ok: true, value: { session: 's:me' } };
       if (type === 'session.tell') return { ok: true, value: { delivery: 'queued', itemId: 'li_1', reason: 'quiet' } };
       if (type === 'session.ask') return { ok: true, value: { delivery: 'queued', requestId: 'ask_1' } };
+      if (type === 'listen.summary' && body.latest) return { ok: true, value: {
+        target: 's:me', count: 1, groups: [], hasMore: true, nextCursor: 'b5',
+        subjects: [{ id: 'li_5', from: 's:a\t', topic: 'plan 1', summary: 'one\ntwo', urgent: true }],
+      } };
       if (type === 'listen.summary') return { ok: true, value: {
         target: 's:me', count: 1, groups: [{ topic: 'plan 1', count: 1, ids: ['li_1'], sample: { id: 'li_1', from: 's:a', summary: 'done' } }],
         hasMore: true, nextCursor: '7',
@@ -177,6 +181,12 @@ describe('executor reach-cli process proof, default socket, formatting, and exit
     expect(summary.out).toContain('aio listen --once --item li_1');
     expect(summary.out).toContain("aio listen --once --for tell --topic 'plan 1'");
     expect(calls.find((c) => c.type === 'listen.summary')!.body).toEqual({ target: 's:me', topic: 'plan 1', limit: 1, cursor: '6' });
+    const latest = await runReach(['listen', '--summary', '--latest', '--topic', 'plan 1', '--limit', '1', '--cursor', 'b6'], env);
+    expect(latest.out).toBe("li_5\ts:a\ttopic=plan 1\t[urgent] one two\nMore (earlier): aio listen --summary --latest --topic 'plan 1' --cursor b5\n");
+    expect(calls.at(-1)!.body).toEqual({ target: 's:me', topic: 'plan 1', latest: true, limit: 1, cursor: 'b6' });
+    for (const args of [['listen', '--latest'], ['listen', '--summary', '--latest', '--cursor', '1'], ['listen', '--summary', '--cursor', 'b1'], ['tell', 's:a', 'hi', '--latest']]) {
+      expect((await runReach(args, env)).code).toBe(2);
+    }
     expect((await runReach(['listen', '--summary', '--item', 'li_1'], env)).code).toBe(2);
     expect((await runReach(['listen', '--topic', 'plan 1', '--for', 'ask'], env)).code).toBe(2);
     expect((await runReach(['listen', '--cursor', '7'], env)).code).toBe(2);

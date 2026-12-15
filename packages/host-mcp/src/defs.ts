@@ -75,10 +75,11 @@ export const TOOL_DEFS = {
     },
   },
   listen_summary: {
-    description: 'Preview unread tells in your session without claiming anything. Each page groups notices by topic or sender with counts, a sample and ids. Pass nextCursor as cursor to continue. Use listen_next for the full text.',
+    description: 'Preview unread tells in your session without claiming anything. Each page groups notices by topic or sender with counts, a sample and ids. Set latest=true for newest-first subjects (default 12). Pass nextCursor as cursor with the same direction to continue. Use listen_next for the full text.',
     input: {
       topic: tellTopic,
-      cursor: z.string().regex(/^[0-9]{1,16}$/).optional(),
+      latest: z.literal(true).optional(),
+      cursor: z.string().regex(/^b?[0-9]{1,16}$/).optional(),
       limit: z.number().int().min(1).max(LISTEN_SUMMARY_MAX).optional(),
     },
     readOnly: true,

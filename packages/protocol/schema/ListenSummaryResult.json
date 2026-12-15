@@ -9,6 +9,43 @@
     "hasMore"
   ],
   "properties": {
+    "subjects": {
+      "maxItems": 100,
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "from",
+          "summary",
+          "createdAt"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "from": {
+            "type": "string"
+          },
+          "summary": {
+            "maxLength": 240,
+            "type": "string"
+          },
+          "createdAt": {
+            "type": "number"
+          },
+          "topic": {
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "^(?=.*\\S)[^\\x00-\\x1f\\x7f-\\x9f]+$",
+            "type": "string"
+          },
+          "urgent": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
     "target": {
       "type": "string"
     },

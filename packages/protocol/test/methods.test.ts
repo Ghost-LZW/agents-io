@@ -21,6 +21,8 @@ describe('the method catalog', () => {
     const read = { ...frame, type: 'listen.summary', topic: 'task-1', cursor: '20', limit: 100 };
     expect(methodEntry(read.type)?.access).toBe('read');
     expect(Value.Check(ClientFrame, read)).toBe(true);
+    expect(Value.Check(ClientFrame, { ...read, latest: true, cursor: 'b20' })).toBe(true);
+    expect(Value.Check(ClientFrame, { ...read, latest: false })).toBe(false);
     expect(Value.Check(ClientFrame, { ...read, limit: 101 })).toBe(false);
     expect(Value.Check(ClientFrame, { ...read, cursor: '-1' })).toBe(false);
     const destination = { kind: 'agent', sessionKey: frame.target, outcome: 'delivered' };
