@@ -2028,7 +2028,7 @@ export const SessionRetireAnswer = Type.Object(
 export type SessionRetireAnswer = Static<typeof SessionRetireAnswer>;
 
 /** Where a hosted session's title came from (`SessionInfo.titleSource`, `SessionRenameAnswer.titleSource`, feature `session.rename`). */
-export const SessionTitleSource = Type.Union([Type.Literal('explicit'), Type.Literal('topic'), Type.Literal('session'), Type.Literal('first_message')]);
+export const SessionTitleSource = Type.Union([Type.Literal('explicit'), Type.Literal('topic'), Type.Literal('session'), Type.Literal('native'), Type.Literal('first_message')]);
 export type SessionTitleSource = Static<typeof SessionTitleSource>;
 
 /**
@@ -2284,6 +2284,9 @@ export type SessionResolvedState = Static<typeof SessionResolvedState>;
 export const SessionInfoAnswer = Type.Object(
   {
     sessionKey: Type.Optional(Type.String()),
+    /** For a hosted session, the same effective name as on SessionInfo. */
+    title: Type.Optional(Type.String()),
+    titleSource: Type.Optional(SessionTitleSource),
     nativeId: Type.Optional(Type.String()),
     machine: Type.String(),
     createdAt: Type.Union([Type.Number(), UnknownValue]),
@@ -2443,7 +2446,7 @@ export const SessionInfo = Type.Object({
    */
   createdAt: Type.Optional(Type.Number()),
   lastAt: Type.Optional(Type.Number()),
-  /** Feature `session.rename` (SI-2): the session's title (`explicit` > `topic` > `session` > `first_message`); absent when none is known. */
+  /** Feature `session.rename` (SI-2): the session's title (`explicit` > `topic` > `session` > `native` > `first_message`); absent when none is known. */
   title: Type.Optional(Type.String()),
   /** Feature `session.rename` (SI-2): where `title` came from; always present when `title` is. */
   titleSource: Type.Optional(SessionTitleSource),

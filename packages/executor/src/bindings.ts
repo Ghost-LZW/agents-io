@@ -46,6 +46,7 @@ import {
   type ExecObservedFrame,
   type ExecOpenCmd,
   type ExecPaneCloseCmd,
+  type ExecPaneLabel,
   type ExecApplyRunCmd,
   type ExecPaneTab,
   type ExecQuery,
@@ -114,6 +115,7 @@ import { transcriptLocator, type TranscriptLocator } from './transcripts.js';
 import { carryTranscript, targetHomeOf } from './transcript-copy.js';
 import { alive as pidAlive, PANE_OPTION, PaneHarness, type PaneDeps, type PaneEndHow, type PaneFollow, type PaneHolder, type PaneOpenOption, type PaneSession } from './pane/session.js';
 import { isConversationEndNotice } from './observe/conversation.js';
+import { TabLabels } from './pane/label.js';
 import { aliveNotZombie, closeHeldPane, closePane, endProcess, launcherRuns, liveOurs, ownCheck, type CloseDeps, type CloseTarget, type Own } from './pane/close.js';
 import { readScreen } from './observe/screen.js';
 import { ExecutorItemDiffStore } from './item-diff-store.js';
@@ -368,6 +370,7 @@ export class HostRuntime {
   private readonly panePlaced = new Map<string, { server?: string; id: string }>();
   /** `pane:<instance>` → its pane harness once made: a close (§5.7) asks a binding's live session. */
   private readonly paneAdapters = new Map<string, PaneHarness>();
+  private readonly tabLabels = new TabLabels();
   /** How a pane binding's session ended by itself (§5.7): `exited` after it was up, for the exit's grace close. */
   private readonly paneEnded = new Map<string, { how: PaneEndHow; transcriptPath?: string; hadOpenTurn?: boolean }>();
   /** Armed exit graces and pending closes' watches (§5.7), by close cid. */
@@ -880,6 +883,12 @@ export class HostRuntime {
     return {
       tab: (cid = openCid) => this.journal.append({ k: 'tab', bid, cid, ...(kind !== undefined ? { kind } : {}) }, true),
       tabDone: (t, cid = openCid) => this.journal.append({ k: 'tab.done', bid, cid, ...t }, true),
+      labelId: (server, pane, terminal) => {
+        const p = this.journal.panes.get(bid);
+        if (!p || this.isHandPane(bid) || !terminal || p.ended || p.left) return undefined;
+        const tab = this.journal.tabs.get(tabKey(bid, p.cid));
+        return tab?.server === server && tab.pane === pane && tab.terminal === terminal ? tab.labelId : undefined;
+      },
       launch: (l, cid = openCid) => this.journal.append({ k: 'launch', bid, cid, ...l, ...(kind !== undefined ? { kind } : {}) }, true),
       nativeId: (uuid) => {
         const p = this.journal.panes.get(bid);
@@ -1409,6 +1418,30 @@ export class HostRuntime {
     }
     const session = (this.paneSessionOf(b.bid) ?? (this.retained.get(b.bid) ?? this.servers.get(live.instance))?.server.sessionOf(b.bid)) as { reofferQuestions?: (turns: ReadonlyMap<string, string>) => void } | undefined;
     session?.reofferQuestions?.(turns);
+  }
+
+  /** A label hint carries no target tab id. Only this host's current journal and live session
+   * can supply it. Recheck those identities after every asynchronous ownership probe. */
+  paneLabel(change: ExecPaneLabel, port: LinkPort): void {
+    const { bid, labelId, server, pane } = change;
+    const b = this.journal.bindings.get(bid);
+    const p = this.journal.panes.get(bid);
+    const session = this.paneSessionOf(bid);
+    if (!this.paneDeps || !b?.open.pane || b.open.pane.label !== undefined || p?.step !== 'launch' || !session) return;
+    const tab = this.journal.tabs.get(tabKey(bid, p.cid));
+    if (!tab?.uuid || tab.labelId !== labelId) return;
+    const native = tab.uuid;
+    const current = () => this.link === port && this.synced && !this.stopped && !this.draining &&
+      !b.ended && !p.ended && !p.left && !p.again && !this.isHandPane(bid) &&
+      this.journal.bindings.get(bid) === b && this.journal.panes.get(bid) === p &&
+      this.journal.tabs.get(tabKey(bid, p.cid)) === tab && this.paneSessionOf(bid) === session &&
+      !this.pendingClose(bid) && p.pane === pane && p.server === server && p.uuid === native &&
+      session.startState() === 'started' && session.nativeId() === native &&
+      session.pane()?.id === pane && session.pane()?.server === server;
+    void this.tabLabels.mirror(this.closeDeps(), this.journal, tab, change, current,
+      () => session.confirmsLabel(labelId, native)).catch(() => {
+        this.log('debug', 'Skipped a tab label change: ownership or write could not be confirmed');
+      });
   }
 
   /** The live pane session of a binding, if this process follows one. */
@@ -3136,7 +3169,7 @@ export class HostRuntime {
         version: readExecutorVersion(),
         features: [
           EXEC_FEATURES.query,
-          ...(this.paneDeps ? [EXEC_FEATURES.pane, EXEC_FEATURES.paneStartupPolicy] : []),
+          ...(this.paneDeps ? [EXEC_FEATURES.pane, EXEC_FEATURES.paneStartupPolicy, EXEC_FEATURES.paneLabel] : []),
           EXEC_FEATURES.models,
           EXEC_FEATURES.respond,
           EXEC_FEATURES.respondDriven,

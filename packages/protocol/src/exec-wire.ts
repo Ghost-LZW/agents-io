@@ -1095,7 +1095,8 @@ export function mergePaneStartupPolicy(
 /**
  * `open.pane` (feature `pane`, docs/design/session-placement §5.2): `server` the herdr server (its
  * session name; absent: the executor config's `pane.server`, else herdr's default), `label` the new
- * tab's label (≤ 40 characters), `start` when the terminal UI starts: `now` at the open, `turn` at
+ * tab's fixed label (≤ 40 characters). With `pane.label`, omission creates a neutral tab owned
+ * by this binding. `start` says when the terminal UI starts: `now` at the open, `turn` at
  * the binding's first `startTurn`, with that turn's input as its initial prompt (the tab opens at
  * the open either way). The command line, the environment and the session id are the executor's.
  * Step 1c: an `open` of a binding whose terminal UI already ran (a reopen) opens no tab: it follows
@@ -1110,6 +1111,21 @@ export const ExecPaneOpen = Type.Object({
   startupPolicy: Type.Optional(PaneStartupPolicySchema),
 });
 export type ExecPaneOpen = Static<typeof ExecPaneOpen>;
+
+/**
+ * One-way title change on an already live link (feature pane.label). No RPC, outbox or replay.
+ * The executor chooses the tab from this binding's journal. Server and pane are assertions only.
+ */
+export const ExecPaneLabel = Type.Object({
+  t: Type.Literal('pane.label'),
+  bid: ExecBid,
+  labelId: Type.String({ minLength: 1, maxLength: 64 }),
+  server: Type.String({ minLength: 1, maxLength: 128 }),
+  pane: Type.String({ minLength: 1, maxLength: 128 }),
+  seq: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
+  label: Type.String({ minLength: 1, maxLength: 40 }),
+});
+export type ExecPaneLabel = Static<typeof ExecPaneLabel>;
 
 /**
  * Open (or rebind) the binding's harness. `esid` naming the live compute binding rebinds it to the
@@ -1431,7 +1447,7 @@ export type ExecRes = Static<typeof ExecRes>;
  * host tells whether any terminal UI there runs from that list alone; an older executor's list has
  * only the ones it did not start.
  */
-export const EXEC_FEATURES = { query: 'query', pane: 'pane', paneStartupPolicy: 'pane.startupPolicy', models: 'models', respond: 'respond', respondDriven: 'respond.driven', steerDriven: 'steer.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', itemFull: 'item.full', workspace: 'workspace', checkpoint: 'workspace.checkpoint', agentRpc: 'agent.rpc', update: 'update', updatePrestage: 'update.prestage', observeReliable: 'observe.reliable', observeChoose: 'observe.choose', observePanes: 'observe.panes', aliases: 'run.aliases', settings: 'run.settings', providers: 'providers', harnessManage: 'harness.manage', acpHistory: 'acp.history', activity: 'session.activity', providerCandidates: 'providers.candidates', provider: 'run.provider', skills: 'skills', applyRun: 'run.apply', resumeCarry: 'resume.carry' } as const;
+export const EXEC_FEATURES = { query: 'query', pane: 'pane', paneStartupPolicy: 'pane.startupPolicy', models: 'models', respond: 'respond', respondDriven: 'respond.driven', steerDriven: 'steer.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', paneLabel: 'pane.label', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', itemFull: 'item.full', workspace: 'workspace', checkpoint: 'workspace.checkpoint', agentRpc: 'agent.rpc', update: 'update', updatePrestage: 'update.prestage', observeReliable: 'observe.reliable', observeChoose: 'observe.choose', observePanes: 'observe.panes', aliases: 'run.aliases', settings: 'run.settings', providers: 'providers', harnessManage: 'harness.manage', acpHistory: 'acp.history', activity: 'session.activity', providerCandidates: 'providers.candidates', provider: 'run.provider', skills: 'skills', applyRun: 'run.apply', resumeCarry: 'resume.carry' } as const;
 
 /**
  * Host features (`welcome.features`) an executor checks before it declares what needs them.
@@ -1841,12 +1857,12 @@ export type ExecSkillsStatus = Static<typeof ExecSkillsStatus>;
 // ---- Frame unions ---------------------------------------------------------
 
 /** Every frame type the host sends; the executor ignores others. */
-export const EXEC_HOST_FRAMES = ['welcome', 'resume', 'ack', 'rack', 'cmd', 'q', 'rpc.res', 'update.offer', 'update.prestage', 'update.apply', 'update.chunk', 'blob.chunk', 'blob.put.ack', 'skills.set', 'ping', 'pong', 'bye'] as const;
+export const EXEC_HOST_FRAMES = ['welcome', 'resume', 'ack', 'rack', 'cmd', 'pane.label', 'q', 'rpc.res', 'update.offer', 'update.prestage', 'update.apply', 'update.chunk', 'blob.chunk', 'blob.put.ack', 'skills.set', 'ping', 'pong', 'bye'] as const;
 /** Every frame type the executor sends; the host ignores others. */
 export const EXEC_EXECUTOR_FRAMES = ['starting', 'hello', 'capacity', 'ev', 'eph', 'res', 'qr', 'observed', 'rpc', 'rpc.cancel', 'update.chunk.get', 'update.status', 'blob.chunk.get', 'blob.put', 'skills.status', 'ping', 'pong', 'bye'] as const;
 
 /** Host → executor. */
-export const ExecHostFrame = Type.Union([ExecWelcome, ExecResume, ExecAck, ExecRack, ExecCmd, ExecQuery, ExecRpcResult, ExecUpdateOffer, ExecUpdatePrestage, ExecUpdateApply, ExecUpdateChunk, ExecBlobChunk, ExecBlobPutAck, ExecSkillsSet, ExecPing, ExecPong, ExecBye]);
+export const ExecHostFrame = Type.Union([ExecWelcome, ExecResume, ExecAck, ExecRack, ExecCmd, ExecPaneLabel, ExecQuery, ExecRpcResult, ExecUpdateOffer, ExecUpdatePrestage, ExecUpdateApply, ExecUpdateChunk, ExecBlobChunk, ExecBlobPutAck, ExecSkillsSet, ExecPing, ExecPong, ExecBye]);
 export type ExecHostFrame = Static<typeof ExecHostFrame>;
 
 /** Executor → host. */

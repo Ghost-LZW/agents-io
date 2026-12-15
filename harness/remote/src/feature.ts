@@ -20,6 +20,7 @@ import {
   type AdminRoute,
   type ExecObservedChild,
   type ExecPaneTab,
+  type ExecPaneLabel,
   type ExecQueryOp,
   type ExecutorUpdatePolicy,
   type ExecutorVersionRelation,
@@ -827,6 +828,7 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
     // feature `session.create.place`: a session's adapter on one of them, and the questions a create asks first.
     placement: {
       machines: () => (host ? placementMachines(host) : []),
+      paneLabel: (machine: string, key: string, instance: string, change: Omit<ExecPaneLabel, 't' | 'bid'>) => host?.paneLabel(machine, key, instance, change),
       adapterFor: (machine: string, target: string, o: { cwdOf(sessionKey: string): string | undefined; paneOf?(sessionKey: string): { server?: string; label?: string; startupPolicy?: PaneStartupPolicy } | undefined; namedOf?(sessionKey: string): string | undefined }) =>
         placedAdapter(kernel, machine, target, o.cwdOf, o.paneOf, o.namedOf),
       query: (machine: string, op: ExecQueryOp, args: Record<string, unknown>, signal?: AbortSignal) => {

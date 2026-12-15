@@ -50,7 +50,7 @@ describe('session placement', () => {
     await settled(w, 's');
     const p = placed(w.gw.hub.log.read('s', 0));
     expect(p).toHaveLength(1);
-    expect(p[0]!.body).toEqual({ t: 'session.placed', machine: 'local', cwd: shortenHome(join(w.dir, 'work')), kind: 'claude-code', instance: expect.any(String) });
+    expect(p[0]!.body).toEqual({ t: 'session.placed', machine: 'local', autoTitle: true, cwd: shortenHome(join(w.dir, 'work')), kind: 'claude-code', instance: expect.any(String) });
     // A card subscriber sees it (a client re-reads `sessions` on it).
     const sub = await c.subscribe({ sessionKey: 's', tier: 'card', fromSeq: 0 });
     const seen: string[] = [];

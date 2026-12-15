@@ -67,6 +67,11 @@ switch (verb) {
     out({ id: '1', result: { workspaces } });
     done();
   }
+  case 'tab list': {
+    const tabs = (state.panes ?? []).filter(p => p.server === server).map(p => ({ tab_id: p.tab ?? p.pane.replace(':p', ':t'), label: p.label }));
+    out({ id: '1', result: { tabs } });
+    done();
+  }
   case 'tab rename': {
     const tab = state.panes.find(p => p.server === server && p.pane === argv[2].replace(':t', ':p'));
     if (!tab) done(1);

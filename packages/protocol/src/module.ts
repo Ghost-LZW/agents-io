@@ -10,7 +10,7 @@ import type { SessionCheckpointArgs, SessionCheckpointAnswer } from './workspace
 import type { ClientCommand, ModelsAnswer, ModelsQuery, Placement, PlacementMachine, RunConfigApplies, SessionAdoptAnswer, SessionAdoptArgs, SessionConfig, SessionContinueAnswer, SessionContinueArgs, SessionForkArgs, SessionForkAnswer, SessionConfigSet, SessionCreateAnswer, SessionCreateArgs, SessionArchiveAnswer, SessionCloseAnswer, SessionFilesAnswer, SessionHistoryPage, SessionInfoAnswer, SessionInfoQuery, SessionRenameAnswer, SessionRoleAnswer, SessionsPastAnswer, SessionsPastQuery, WatchDraft } from './client.js';
 import type { OutboundStatus, ReplyCheck, ReplyRoute } from './common.js';
 import type { DispatchedAnswer, DispatchedQuery } from './dispatch.js';
-import type { PaneStartupPolicy } from './exec-wire.js';
+import type { ExecPaneLabel, PaneStartupPolicy } from './exec-wire.js';
 import type { DeliveriesListAnswer, DeliveriesListQuery, FeedDelivery } from './deliveries.js';
 import type { IoItemRecord, ItemsListAnswer, ItemsListQuery } from './items.js';
 import type { Audience, BodyOf, Level, SessionEvent } from './events.js';
@@ -619,6 +619,8 @@ export interface ModuleInstance {
  */
 export interface ModulePlacement {
   machines(): PlacementMachine[];
+  /** Mirror a committed title to a currently bound tab on its existing link, if supported. */
+  paneLabel?(machine: string, sessionKey: string, instance: string, change: Omit<ExecPaneLabel, 't' | 'bid'>): void;
   /**
    * Feature `session.create.place`: the adapter that runs sessions on `target` (an instance of that
    * machine's executor config) of `machine`, one per `(machine, target)`: its id is

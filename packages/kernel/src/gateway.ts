@@ -16,6 +16,8 @@ import {
   SessionRoleHandoverRequest,
   type SessionRoleHandoverAnswer,
   EXEC_FEATURES,
+  UNTITLED_TAB,
+  sessionTabLabel,
   defaultLayers,
   hasRunSettings,
   mergeLayers,
@@ -512,7 +514,7 @@ import { runCommand, type CommandHost, type CommandReply, type CommandTable } fr
 import { ownerAgentActivity } from './agent-activity.js';
 import { capsLine, deriveSessionCaps, heldByTerminal, launchedHere } from './session-caps.js';
 import { LOCAL_MACHINE, formatContextUsage, readGitBranchSync, resolveSessionState, resumeCommandFor, shortenHome, whereLine } from './placement.js';
-import { SessionIndex, archiveChange, foldEventsToSessionFiles, type IndexPosition, type IndexRow, type IndexedStart } from './session-index.js';
+import { SessionIndex, archiveChange, foldEventsToSessionFiles, standaloneInput, type IndexPosition, type IndexRow, type IndexedStart } from './session-index.js';
 import { resolveSessionDiffFile, resolveSessionItemDiff } from './item-diff.js';
 import { RefHandles } from './refs.js';
 import { PAST_LIMIT_DEFAULT, PAST_LIMIT_MAX, PAST_REMOTE_BUDGET, decodePastCursor, encodePastCursor, expandHome, hostedPastId, inPastDir, mergePast, nativeBefore, nativePastId, pastAfter, type PastItem, type PastPos, type PastSource } from './sessions-past.js';
@@ -1494,6 +1496,8 @@ export class Gateway {
     this.dispatches = new DispatchStore(this.records.db);
     this.requestWait = new RequestWaitStore({ db: this.records.db });
     this.requestWait.prune(Date.now() - 30 * 86_400_000);
+    // Only committed changes reach an existing executor link. Listing a session is always a read.
+    this.hub.onEvent((e) => this.mirrorSessionTitle(e));
     this.hub.onAppend((e) => {
       // Feature `session.archive`: an input it admitted puts an archived session back (the fold below does, by the same rule); its `session.archived` follows this append.
       const b = e.body;
@@ -1508,7 +1512,8 @@ export class Gateway {
       const agent = e.body.t !== 'session.placed' && e.body.t !== 'topic.changed' && e.body.t !== 'config.changed' && e.body.t !== 'session.archived' && e.body.t !== 'session.titled' && e.body.t !== 'session.role' && e.body.t !== 'session.started' ? this.unplaced.get(e.sessionKey) : undefined;
       if (agent) {
         this.unplaced.delete(e.sessionKey);
-        queueMicrotask(() => this.placeOnFirstOpen(e.sessionKey, agent));
+        const direct = b.t === 'input.admitted' && standaloneInput(b.input);
+        queueMicrotask(() => this.placeOnFirstOpen(e.sessionKey, agent, direct));
       }
       if (back && b.t === 'input.admitted') {
         this.unarchiveAfter.set(e.sessionKey, e.seq);
@@ -4309,7 +4314,11 @@ export class Gateway {
         if (!pane) return undefined;
         const agentName = this.agentOfSession(key);
         const startupPolicy = agentName !== undefined ? this.o.config.agents[agentName]?.startupPolicy : undefined;
-        return startupPolicy ? { ...pane, startupPolicy } : pane;
+        const row = this.index.get(key);
+        // Retain the configured label for routed work. An absent label is an independent
+        // tab's opt-in, distinct even from a caller who chose the agent's exact name.
+        const fixed = pane.label ?? (row?.placed && row.autoTitleSeq === undefined && agentName ? sessionTabLabel(agentName) : undefined);
+        return { ...pane, ...(fixed ? { label: fixed } : {}), ...(startupPolicy ? { startupPolicy } : {}) };
       },
       // Feature `models`: the catalog name the turn runs (its plan's, or persisted state before the first plan at restart), resolved there (`namedModel`: a name, never settings).
       namedOf: (key) => this.placedNamedOf(key, name),
@@ -4897,7 +4906,7 @@ export class Gateway {
       target,
       ...(cwd !== undefined ? { cwd } : {}),
       ...(shown ? { shown } : {}),
-      pane: { ...(agent.paneServer ? { server: agent.paneServer } : {}), label: agent.name.slice(0, 40) },
+      pane: { ...(agent.paneServer ? { server: agent.paneServer } : {}) },
     };
     this.records.setFlag(placeFlag(sessionKey), JSON.stringify(place));
   }
@@ -9983,15 +9992,37 @@ ${a.summary}` }],
 
   /**
    * The one title function (feature `session.rename`, SI-2): explicit person title (`renamed_title`),
-   * else topic title, else create title (`session.placed.title`), else first line of first input.
+   * else topic title, create title (`session.placed.title`), verified native title, then first question.
    */
   titleOf(key: string, row: IndexRow | undefined = this.index.get(key), opts: { skipExplicit?: boolean } = {}): { title: string; titleSource: SessionTitleSource } | undefined {
     if (!opts.skipExplicit && row?.renamedTitle !== undefined) return { title: row.renamedTitle, titleSource: 'explicit' };
     const topicTitle = this.topics.bySession(key)?.title;
     if (topicTitle !== undefined) return { title: topicTitle, titleSource: 'topic' };
     if (row?.title !== undefined) return { title: row.title, titleSource: 'session' };
+    if (row?.nativeTitle !== undefined) return { title: row.nativeTitle, titleSource: 'native' };
     if (row?.firstLine !== undefined) return { title: row.firstLine, titleSource: 'first_message' };
     return undefined;
+  }
+
+  private mirrorSessionTitle(e: SessionEvent): void {
+    const b = e.body;
+    if (b.t !== 'input.admitted' && b.t !== 'turn.started' && b.t !== 'input.consumed' &&
+        b.t !== 'session.placed' && b.t !== 'session.titled' && !(b.t === 'session.ready' && b.nativeTitle) &&
+        !(b.t === 'session.bound' && b.observe?.labelId && !b.nativeId.startsWith('pending:'))) return;
+    const key = e.sessionKey;
+    const row = this.index.get(key);
+    if (!row?.autoTitleSeq || (b.t !== 'session.bound' && e.seq !== row.autoTitleSeq) ||
+        row.role || row.lastRoute || row.title !== undefined || row.endedAt || this.topics.bySession(key)) return;
+    const { observe, pane } = row;
+    if (!observe?.labelId || !launchedHere(observe) || observe.starting || pane?.mux !== 'herdr' || !pane.server ||
+        !row.observeNative || (b.t === 'session.bound' && (b.observe?.labelId !== observe.labelId || b.nativeId !== row.observeNative))) return;
+    const place = this.placeRecord(key);
+    if (!place?.pane || place.pane.label !== undefined || row.machine !== place.machine ||
+        (place.pane.server !== undefined && place.pane.server !== pane.server) || row.natives[place.instance] !== row.observeNative) return;
+    const label = sessionTabLabel(this.titleOf(key, row)?.title ?? '') ?? UNTITLED_TAB;
+    this.modules.placementProvider()?.paneLabel?.(place.machine, key, place.instance, {
+      labelId: observe.labelId, server: pane.server, pane: pane.id, seq: row.autoTitleSeq, label,
+    });
   }
 
   /** Protocol `Topic` view with its title resolved through `titleOf` (an explicit rename wins without touching the topic table). */
@@ -10136,8 +10167,13 @@ ${a.summary}` }],
       return { ok: true, value: { sessionKey: key, ...(t ? { title: t.title, titleSource: t.titleSource } : {}) } satisfies SessionRenameAnswer };
     };
     const sameConv = origin.kind === 'human' && origin.via ? origin.via : undefined;
-    const current = this.index.get(key)?.renamedTitle ?? null;
-    if (current === cleaned) {
+    const row = this.index.get(key);
+    const current = row?.renamedTitle ?? null;
+    const selfNamed = this.selfTitle(key, row) !== undefined;
+    // A later harness self-name cannot take a person's title. A person explicitly choosing
+    // the same name as a self-name takes ownership of it, even though the text stays the same.
+    if (opts.self && ((current !== null && !selfNamed) || row?.title !== undefined || this.topics.bySession(key)?.title !== undefined)) return answer();
+    if (current === cleaned && (opts.self || !selfNamed)) {
       // A `/rename` typed in that conversation still marks `(conversation, title)` allowed for U20.
       if (cleaned !== null && sameConv) this.allowedRenameTitles.add(`${sameConv}\u0000${cleaned}`);
       return answer();
@@ -11082,6 +11118,7 @@ ${a.summary}` }],
 
       const value: SessionInfoAnswer = {
         sessionKey: key,
+        ...this.titleOf(key),
         ...(strippedNativeId !== undefined ? { nativeId: strippedNativeId } : {}),
         machine,
         createdAt: row?.createdAt ?? 'unknown',
@@ -17583,7 +17620,7 @@ ${a.summary}` }],
    * harness), so the index is rebuilt from the log. Once per session: a session the index has as
    * placed (written before, or one from before the event) gets none. Never fails the open.
    */
-  private placeOnFirstOpen(sessionKey: string, agent: AgentConfig): void {
+  private placeOnFirstOpen(sessionKey: string, agent: AgentConfig, direct: boolean): void {
     const row = this.index.get(sessionKey);
     if (row?.placed) return;
     try {
@@ -17600,6 +17637,9 @@ ${a.summary}` }],
           t: 'session.placed',
           ...(agent.configured ? { agent: agent.name } : {}),
           machine: p.machine,
+          ...(direct && !sessionKey.startsWith('run:') && !this.topics.bySession(sessionKey) &&
+              !this.moduleReopens(sessionKey, row) && !row?.role && !row?.lastRoute && (!row?.observe || launchedHere(row.observe))
+            ? { autoTitle: true as const } : {}),
           ...(place?.machineId !== undefined ? { machineId: place.machineId } : {}),
           ...(p.cwd !== undefined ? { cwd: p.cwd } : {}),
           ...(p.harness?.kind !== undefined ? { kind: p.harness.kind } : {}),
@@ -18092,6 +18132,8 @@ ${a.summary}` }],
         },
         args.title,
         principal,
+        args.title === undefined && !opts?.branch && !args.dispatcher && bySession === undefined &&
+          clientId === undefined && (origin.kind === 'human' || origin.kind === 'peer'),
       );
       if (bySession !== undefined || origin.kind === 'agent') {
         const byPrincipal = origin.principal?.id;
@@ -18783,8 +18825,8 @@ ${a.summary}` }],
       if (no && required) return refusal(no.code, no.message, no.detail);
       hosting = { ...(no ? { pane: false as const, skipped: { reason: String(no.detail.reason ?? no.code), message: `${no.message}; started headless` } } : { pane: true as const }), ...(defaulted ? { defaulted: true as const } : {}) };
     }
-    const paneLabel = (args.title ?? agent.name).slice(0, 40);
-    const paneSpec: PlaceRecord['pane'] = hosting?.pane ? { ...paneRoute, label: paneLabel, ...(wantPane === 'required' ? { required: true as const } : {}) } : undefined;
+    const paneLabel = args.title === undefined ? undefined : sessionTabLabel(args.title) ?? UNTITLED_TAB;
+    const paneSpec: PlaceRecord['pane'] = hosting?.pane ? { ...paneRoute, ...(paneLabel !== undefined ? { label: paneLabel } : {}), ...(wantPane === 'required' ? { required: true as const } : {}) } : undefined;
     const place: PlaceRecord =
       managedHere && !(hosting?.pane && paneCwd !== undefined)
         ? { machine, instance: placedInstance(machine, harness.target), kind: harness.kind, target: harness.target,
@@ -18944,7 +18986,7 @@ ${a.summary}` }],
   }
 
   /** Write what `placePlan` decided for a new session, in one transaction (PL-5): agent and launch, place, chosen name, `session.placed`. */
-  private applyPlace(sessionKey: string, plan: PlacePlan, title: string | undefined, by: string): void {
+  private applyPlace(sessionKey: string, plan: PlacePlan, title: string | undefined, by: string, autoTitle = false): void {
     const { agent, place, localCwd, run } = plan;
     this.hub.batch(() => {
       if (agent.configured) {
@@ -18969,6 +19011,7 @@ ${a.summary}` }],
           ...(place.kind !== undefined ? { kind: place.kind } : {}),
           instance: place.instance,
           ...(title !== undefined ? { title } : {}),
+          ...(autoTitle ? { autoTitle: true as const } : {}),
         },
       });
       for (const message of plan.notes ?? []) this.hub.append(sessionKey, { ts: Date.now(), level: 'detail', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: message.slice(0, 2000) } });

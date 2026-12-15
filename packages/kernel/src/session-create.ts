@@ -48,7 +48,7 @@ export interface PlaceRecord {
   creatorGen?: number;
   /**
    * Feature `session.pane`: it runs its harness's own terminal UI in a new herdr tab on its machine
-   * (docs/design/session-placement §5), labelled so (its title, else its agent's name).
+   * (docs/design/session-placement §5), with an optional fixed label. An omitted label starts neutral.
    * `required: true` only when the caller passed `pane: "required"` (`--pane-required`); absent for
    * `pane: true`, machine defaults, and event-started sessions so a start-time tab failure falls back to headless.
    */

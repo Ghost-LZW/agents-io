@@ -19,7 +19,8 @@ import { resolveExecutableWithEnv } from '../shell-path.js';
  * OV-10: `PANE_KEYS`). For closing what it opened (session-placement §5.7, PL-9 as amended) also
  * `pane close <pane>`: one pane id, no flag, only after the caller proved that pane its own (its
  * journal's terminal id in a fresh `pane list`, and the process it launched there or herdr's word
- * that it exited); herdr closes a tab with its last pane. One close at a time per server (`serial`).
+ * that it exited); herdr closes a tab with its last pane. A change of an owned tab's label reads
+ * `tab list` before `tab rename`. Creation, closes and label writes are serialized per server.
  *
  * At open only, the dedicated named session can be started with --session NAME server.
  * Its first workspace supplies the initial shell (workspace create, then tab rename).
@@ -60,7 +61,7 @@ export const execPaneHerdr: PaneHerdrExec = async (path, args, timeoutMs) => {
 };
 
 /** The verbs (first two words after an optional `--session <name>`) this client may run. */
-const VERBS = new Set(['session list', 'workspace list', 'workspace create', 'tab rename', 'tab create', 'pane process-info', 'pane run', 'agent list', 'pane list', 'pane read', 'pane send-text', 'pane send-keys', 'pane close']);
+const VERBS = new Set(['session list', 'workspace list', 'workspace create', 'tab list', 'tab rename', 'tab create', 'pane process-info', 'pane run', 'agent list', 'pane list', 'pane read', 'pane send-text', 'pane send-keys', 'pane close']);
 /** Verbs whose last argument is text herdr types (the launch line, a paste): only the flags before it are checked. */
 const TEXT_VERBS = new Set(['pane run', 'pane send-text']);
 /**
@@ -344,6 +345,22 @@ export class PaneHerdr {
         ...(tabLabel ? { tabLabel } : {}),
       },
     };
+  }
+
+  /** Exact raw label for a single, unambiguous tab. Never compare a display-normalized or
+   * cached label for ownership. A missing label on a returned tab is an external change. */
+  async currentTabLabel(server: PaneServer, tab: string): Promise<string | null | undefined> {
+    const result = await this.run(server, ['tab', 'list'], this.readMs);
+    const tabs = result.ok ? resultOf(result.stdout)?.tabs : undefined;
+    if (!Array.isArray(tabs)) return undefined;
+    const found = tabs.filter(t => t?.tab_id === tab);
+    if (found.length !== 1) return undefined;
+    return typeof found[0].label === 'string' ? found[0].label : null;
+  }
+
+  async renameTab(server: PaneServer, tab: string, label: string): Promise<boolean> {
+    if (!tab || tab.startsWith('-') || !label || label.startsWith('-')) return false;
+    return (await this.run(server, ['tab', 'rename', tab, label], this.readMs)).ok;
   }
 
   /** Step 3: the pane's shell and its foreground (`pane process-info`); undefined when herdr did not answer. */

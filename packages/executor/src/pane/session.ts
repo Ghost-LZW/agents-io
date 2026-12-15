@@ -5,6 +5,8 @@ import { existsSync, lstatSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import {
   execCid,
+  UNTITLED_TAB,
+  sessionTabLabel,
   mergePaneStartupPolicy,
   removeSessionFile,
   type Decision,
@@ -51,6 +53,7 @@ import { PANE_PROMPT_MAX, type PaneCommand } from './command.js';
 import { declaredPaneCaps, paneDriverFor, type PaneDriver, type TranscriptParser } from './drivers.js';
 import { holdsPid, shellReady, type NewTab, type PaneHerdr, type PaneServer } from './herdr.js';
 import { launchLine, type LaunchOutcome, type LaunchServer } from './launch.js';
+import { claudeTitle, codexTitle } from './native-title.js';
 
 /*
  * A pane-hosted session (docs/design/session-placement §5.2, docs/design/pane-kinds): an ordinary
@@ -93,7 +96,8 @@ const coded = (code: string, message: string, detail?: Record<string, unknown>) 
 export interface PaneHooks {
   /** Before `tab create` (fsynced). */
   tab(cid?: string): void;
-  tabDone(t: { server: string; tab: string; pane: string; terminal?: string; label?: string; serverId?: string; at?: number }, cid?: string): void;
+  tabDone(t: { server: string; tab: string; pane: string; terminal?: string; label?: string; labelId?: string; serverId?: string; at?: number }, cid?: string): void;
+  labelId?(server: string, pane: string, terminal?: string): string | undefined;
   /** Before the launch line (fsynced): excluded from the observe scan from here on. */
   launch(l: { uuid?: string; server: string; pane: string; terminal?: string; pid: number; start?: number; resume?: true; launchId: string }, cid?: string): void;
   /** Post-launch discovery of native id (`preassignsId: false` kinds). */
@@ -327,12 +331,17 @@ async function openTab(d: PaneDeps, pace: PacePane, cwd: string, opt: PaneOpenOp
   if (!check.ok) throw coded('herdr_unavailable', `${check.message} on this machine`, { reason: check.reason, ...(want !== undefined ? { server: want } : {}) });
   const server = check.server;
   // 2. Tab: one per command, never asked again (the binding allows a start again one per open, PL-9).
-  const label = (opt.pane.label || opt.instance.name).slice(0, 40);
+  const label = sessionTabLabel(opt.pane.label ?? '') ?? UNTITLED_TAB;
   opt.hooks.tab(cid);
   const made = await d.herdr.tabCreate(server, { cwd, label });
   if (!made.ok) throw coded('pane_start_failed', `${made.message}; a tab may have opened on this machine: close it if it is empty`, { step: 'tab' });
   const tab = made.tab;
-  opt.hooks.tabDone({ server: server.name, tab: tab.tab, pane: tab.pane, ...(tab.terminal ? { terminal: tab.terminal } : {}), label, ...(server.id !== undefined ? { serverId: server.id } : {}), at: Date.now() }, cid);
+  const managed = opt.pane.label === undefined && tab.tab && tab.terminal && (!tab.tabLabel || tab.tabLabel === label);
+  opt.hooks.tabDone({
+    server: server.name, tab: tab.tab, pane: tab.pane, ...(tab.terminal ? { terminal: tab.terminal } : {}), label,
+    ...(managed ? { labelId: randomUUID() } : {}),
+    ...(server.id !== undefined ? { serverId: server.id } : {}), at: Date.now(),
+  }, cid);
   const where = paneWhere(server, tab.pane, tab);
   // 3. Shell: at its prompt, nothing else in the foreground, before anything is typed.
   const until = Date.now() + pace.shellMs;
@@ -654,6 +663,9 @@ export class PaneSession implements HarnessSession {
   private declared = '';
   private declaredNativeId = '';
   private reportedModel: string | undefined;
+  private titleCandidate?: ReturnType<typeof claudeTitle>;
+  private titleSettled = false;
+  private titleChecked = false;
   private lastStatus: 'busy' | 'idle' | undefined;
   private provedTranscriptPath: string | undefined;
   /** The tab (absent before a start again opened one), its shell pid, its pane id now (a move gives a new one), its terminal. */
@@ -909,6 +921,18 @@ export class PaneSession implements HarnessSession {
   /** The pane, in `ObservePane`'s shape (none before a start again opened its tab). */
   pane(): { mux: 'herdr'; server: string; id: string } | undefined {
     return this.tab ? { mux: 'herdr', server: this.server.name, id: this.paneId } : undefined;
+  }
+
+  private managedLabelId(): string | undefined {
+    if (!this.tab || this.followed?.hand || this.closing || this.done || this.phase !== 'ready') return undefined;
+    return this.o.opt.hooks.labelId?.(this.server.name, this.paneId, this.terminal);
+  }
+
+  /** The current harness process still holds the conversation this binding named. */
+  async confirmsLabel(id: string, nativeId: string): Promise<boolean> {
+    if (this.managedLabelId() !== id || this.uuid !== nativeId) return false;
+    const proof = await this.refreshProof();
+    return proof?.nativeId === nativeId && this.managedLabelId() === id && this.uuid === nativeId;
   }
 
   /** `started` once the terminal UI is up, `waiting` at a startup screen, `pending` before its launch (or while it starts). */
@@ -1328,6 +1352,13 @@ export class PaneSession implements HarnessSession {
 
   /** Events of one transcript line: the cursor restarts at a line read between turns and at the line that opens a turn. */
   private line(l: TailLine): void {
+    if (this.kind === 'claude-code' && !this.titleChecked && !this.replaying && this.uuid && this.managedLabelId()) {
+      const candidate = claudeTitle(l.value, this.uuid);
+      if (candidate && (!this.titleCandidate?.custom || candidate.custom)) {
+        this.titleCandidate = candidate;
+        if (this.titleSettled) queueMicrotask(() => this.reportTitle());
+      }
+    }
     const parser = this.parser!;
     const reader = this.reader!;
     const prevOpen = parser.turnOpen;
@@ -1381,6 +1412,7 @@ export class PaneSession implements HarnessSession {
     const keys = this.takesCards();
     const extra = this.command?.note ? ` (${this.command.note})` : '';
     const hand = this.followed?.hand === true;
+    const labelId = this.managedLabelId();
     const why = hand ? ` (running without agents-io's settings: model, environment)` : extra;
     const pane = this.pane();
     // What its terminal takes from here (model, effort, plan, compact), as for every terminal typed into; read only, its efforts.
@@ -1398,6 +1430,7 @@ export class PaneSession implements HarnessSession {
       ...(pane ? { pane } : {}),
       // Started by agents-io in its tab; one another hand started says no origin (step 1c).
       ...(hand ? {} : { origin: 'pane' as const }),
+      ...(labelId ? { labelId } : {}),
       ...(caps ? { paneCaps: caps } : {}),
       ...(this.waiting && this.phase !== 'ready' ? { starting: true, note: `answer the screen in ${this.where} first` } : { note: input ? `messages are typed into ${this.where}${why}` : `type in ${this.where}${why}` }),
     };
@@ -1871,8 +1904,32 @@ export class PaneSession implements HarnessSession {
     this.out({ ts: Date.now(), level: 'debug', audience: 'internal', durability: 'durable', body: { t: 'session.ready', nativeId: this.uuid!, model } });
   }
 
+  /** Resolve one native name after the first settled turn. A late Claude title is picked up by
+   * the existing tail. This metadata has no transcript cursor and needs no additional poll. */
+  private reportTitle(): void {
+    const labelId = this.managedLabelId();
+    const nativeId = this.uuid;
+    if (!nativeId || !labelId || this.titleChecked || !this.titleSettled) return;
+    const report = (title?: string) => {
+      if (!title || this.uuid !== nativeId || this.managedLabelId() !== labelId) return;
+      this.push({ ts: Date.now(), level: 'debug', audience: 'internal', durability: 'durable',
+        body: { t: 'session.ready', nativeId, nativeTitle: { labelId, title } } });
+    };
+    if (this.kind === 'codex' && this.tail) {
+      this.titleChecked = true;
+      void codexTitle(this.configDirs, this.tail.path, nativeId).then(report);
+    } else if (this.titleCandidate) {
+      this.titleChecked = true;
+      report(this.titleCandidate.title);
+    }
+  }
+
   /** Push one event, noting the first message's turn: mapped (its `turn.started`), ended (its `turn.completed`). */
   private track(e: HarnessEvent): void {
+    if (!this.titleSettled && !this.replaying && !this.followReplaying && e.body.t === 'turn.completed' && this.managedLabelId()) {
+      this.titleSettled = true;
+      queueMicrotask(() => this.reportTitle());
+    }
     const h = this.hostTurn;
     if (h && !h.done && e.turnId === h.turnId) {
       if (e.body.t === 'turn.started') h.mapped = h.turnId;

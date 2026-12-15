@@ -83,7 +83,7 @@ describe('session.create on the executors side', () => {
     const link = new FakeLink(h.host, machineId);
     link.connect(hello({ exec: { ...QUERY, features: ['query', 'pane'] }, inventory: [inv('claude', 'claude-code')], defaults: { cwd: '~' } }));
     const kernel = { db: h.db, events: h.log.events, log: () => {} } as unknown as KernelContext;
-    const a = placedAdapter(kernel, 'box-a', 'claude', () => '~/src/app', (k) => (k === 'p1' ? { label: 'Fix the README' } : undefined));
+    const a = placedAdapter(kernel, 'box-a', 'claude', () => '~/src/app', (k) => (k === 'p1' ? { label: 'Fix the README' } : k === 'p2' ? undefined : {}));
     const openOf = async (key: string) => {
       const opening = a.open({ sessionKey: key, generation: 1, cwd: '/ignored', run: { harness: '@box-a/claude', model: '', profile: 'default' } });
       let cmd: Record<string, any> | undefined;
@@ -94,6 +94,10 @@ describe('session.create on the executors side', () => {
     };
     expect((await openOf('p1')).pane).toEqual({ start: 'turn', label: 'Fix the README' });
     expect(await openOf('p2')).not.toHaveProperty('pane');
+    expect((await openOf('p3')).pane).toEqual({ start: 'turn', label: 'Untitled' }); // older executor
+    const hint = { labelId: 'managed', seq: 4, server: 'default', pane: 'w1:p2', label: 'First question' };
+    h.host.paneLabel('box-a', 'p3', '@box-a/claude', hint);
+    expect(link.frames('pane.label')).toEqual([]);
 
     const asked = queryMachine(h.host, 'box-a', 'place.check', { target: 'claude', pane: true });
     const q = link.frames('q').at(-1)!;
@@ -106,5 +110,18 @@ describe('session.create on the executors side', () => {
     older.connect(hello({ jid: `j_${'d'.repeat(26)}`, exec: QUERY }));
     await expect(queryMachine(h.host, 'box-b', 'place.check', { pane: true })).rejects.toMatchObject({ code: 'pane_unsupported', detail: { reason: 'executor_too_old' } });
     expect(older.frames('q')).toEqual([]);
+
+    const features = ['query', 'pane', 'pane.label'];
+    Object.assign(link, { features });
+    h.host.sync(link, hello({ exec: { ...QUERY, features }, inventory: [inv('claude', 'claude-code')] }));
+    const managed = await openOf('p4');
+    expect(managed.pane).toEqual({ start: 'turn' });
+    h.host.paneLabel('box-b', 'p4', '@box-a/claude', hint);
+    h.host.paneLabel('box-a', 'p4', 'wrong-instance', hint);
+    h.host.paneLabel('box-a', 'p4', '@box-a/claude', hint);
+    link.close(1001, 'gone');
+    h.host.paneLabel('box-a', 'p4', '@box-a/claude', { ...hint, seq: 5 });
+    expect(link.frames('pane.label')).toEqual([{ t: 'pane.label', bid: managed.bid, ...hint }]);
+    expect(older.frames('pane.label')).toEqual([]);
   });
 });

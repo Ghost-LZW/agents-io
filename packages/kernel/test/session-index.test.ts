@@ -699,3 +699,69 @@ describe('session index', () => {
     expect(rebuilt.files('s')).toEqual(expected);
   });
 });
+
+describe('standalone question selection', () => {
+  it('waits for a genuine submitted question, honors edits and cancellation, and survives a trimmed rebuild #SI-2 #PL-6', () => {
+    const db = new DatabaseSync(':memory:');
+    const log = new MemorySessionLog({ retain: 4 });
+    let idx = new SessionIndex(db, sources(log));
+    const add = (body: HarnessEvent['body']) => {
+      const event = log.append('direct', { ...ev(100 + log.head('direct'), body), harness: 'cc' });
+      idx.fold(event);
+      return event.seq;
+    };
+    const admit = (id: string, text: string, kind: 'agent' | 'system' | 'peer' | 'human', queued = false, edited = false) => add({
+      t: 'input.admitted', inputId: id, disposition: queued ? 'queued' : 'new_turn', ...(edited ? { edited: true } : {}),
+      input: {
+        inputId: id, origin: { kind, principal: null, via: 'local', adapter: 'test', evidence: 'device_only' },
+        content: [{ type: 'text', text }], replyRoute: { channel: 'local', account: 'local', conversationId: 'direct' },
+        ...(kind === 'peer' ? { cause: { peer: 'test', basis: 'none' } } : {}), channelContext: { client: 'test' },
+      },
+    });
+    add({ t: 'session.placed', autoTitle: true, machine: 'local', agent: 'helper' });
+    admit('a', 'Launch instructions', 'agent');
+    admit('b', 'Background wake', 'system');
+    admit('c', 'helper', 'human');
+    admit('d', 'password=example', 'human');
+    add({ t: 'item.completed', item: { itemId: 'echo', type: 'user_message', title: 'Do not use a transcript echo', status: 'completed' } });
+    admit('e', 'A draft', 'human', true);
+    add({ t: 'input.cancelled', inputIds: ['e'], reason: 'withdrawn' });
+    admit('f', 'Mistyped question', 'peer', true);
+    admit('f', 'Explain the parser error', 'peer', true, true);
+    expect(idx.get('direct')?.firstLine).toBeUndefined();
+    idx = new SessionIndex(db, sources(log));
+    const seq = add({ t: 'turn.started', turnId: 'turn', inputIds: ['e', 'f'], replyRoute: null });
+    expect(idx.get('direct')).toMatchObject({ firstLine: 'Explain the parser error', autoTitleSeq: seq });
+    for (let i = 0; i < 6; i++) admit('later-' + i, 'Another heading', 'human');
+    db.exec('UPDATE session_index SET dirty = 1');
+    const restored = new SessionIndex(db, sources(log));
+    expect(restored.get('direct')).toMatchObject({ firstLine: 'Explain the parser error', autoTitleSeq: seq });
+    expect(restored.get('direct')?.renamedTitle).toBeUndefined();
+    db.close();
+  });
+
+  it('leaves historical, role and attached session identity alone #SI-2 #PL-10', () => {
+    const db = new DatabaseSync(':memory:');
+    const log = new MemorySessionLog();
+    const idx = new SessionIndex(db, sources(log));
+    const add = (key: string, body: HarnessEvent['body']) =>
+      idx.fold(log.append(key, { ...ev(101 + log.head(key), body), harness: 'cc' }));
+    const observe = { input: 'none' as const, answers: 'none' as const, interrupt: 'none' as const,
+      fidelity: 'transcript' as const, pane: { mux: 'herdr', server: 'default', id: 'p' }, labelId: 'owned' };
+    for (const key of ['legacy', 'role', 'attached']) {
+      add(key, { t: 'session.placed', machine: 'local', agent: 'helper', ...(key !== 'legacy' ? { autoTitle: true } : {}) });
+      add(key, { t: 'input.admitted', inputId: 'in', disposition: 'new_turn', input: {
+        inputId: 'in', origin: { kind: 'human', principal: null, evidence: 'device_only', via: 'local', adapter: 'test' },
+        content: [{ type: 'text', text: 'Start here' }], replyRoute: null, channelContext: {},
+      } });
+      if (key === 'role') add(key, { t: 'session.role', role: 'Reviewer', by: 'person' });
+      add(key, { t: 'session.bound', nativeId: 'id', observe: key === 'attached' ? observe : { ...observe, origin: 'pane' } });
+      add(key, { t: 'session.ready', nativeId: 'id', nativeTitle: { labelId: 'owned', title: 'Unrelated native suggestion' } });
+      expect(idx.get(key)?.nativeTitle).toBeUndefined();
+      expect(idx.get(key)?.firstLine).toBe('Start here');
+    }
+    expect(idx.get('legacy')?.autoTitleSeq).toBeUndefined();
+    expect(idx.get('role')?.role).toBe('Reviewer');
+    db.close();
+  });
+});

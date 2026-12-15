@@ -360,8 +360,8 @@ export type ObservePane = Static<typeof ObservePane>;
  * `fidelity` `transcript` | `appserver`; `where` one line; `pane` when it runs in a pane; `note` the
  * line a client shows (e.g. why it is read only). It is the same for a terminal agents-io started and
  * one a person did (decision 68). An executor still marks the binding it launched itself with
- * `origin: "pane"` (older hosts read it); that marker is no part of this shape, and a client never
- * branches on it.
+ * `origin: "pane"` (older hosts read it). A host may echo the opaque `labelId` only on that
+ * binding. Client presentation never depends on either value.
  */
 export const ObserveDeclaration = Type.Object(
   {
@@ -373,6 +373,8 @@ export const ObserveDeclaration = Type.Object(
     client: Type.Optional(Type.Literal('codex-app')),
     where: Type.Optional(Type.String()),
     pane: Type.Optional(ObservePane),
+    /** Opaque identity of an executor-created, initially neutral tab. Absent for hand-opened or explicitly labelled tabs. */
+    labelId: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
     note: Type.Optional(Type.String()),
     /** A pane-hosted session at a startup screen the person answers in the tab (§5.2 step 6); absent once it is up. */
     starting: Type.Optional(Type.Boolean()),
@@ -684,6 +686,8 @@ export const Body = Type.Union([
     kind: Type.Optional(Type.String()),
     instance: Type.Optional(Type.String()),
     title: Type.Optional(Type.String()),
+    /** Only a new independent session may choose its own automatic title. Never inferred on migration. */
+    autoTitle: Type.Optional(Type.Literal(true)),
   }),
   /**
    * What the session's next turns run was changed (feature `session.config`, INVARIANTS PL-4): by
@@ -735,7 +739,7 @@ export const Body = Type.Union([
    * is the cleaned 1..200 character title, or `null` when cleared; `titleSource` is `explicit` when
    * set, or after a clear the source it fell back to (absent when none). `by`: the principal that
    * renamed (`config.changed.by`). Written by the daemon only (the lane drops one an adapter sends);
-   * once per change (same title again writes none). Moves no time (`lastAt`), does not place or
+   * once per change of title or ownership (a person adopting a self-name). Moves no time (`lastAt`), does not place or
    * unarchive the session. Durable, card tier, never withheld.
    */
   T('session.titled', {
@@ -847,7 +851,14 @@ export const Body = Type.Union([
    * CLI run; a session opened for the turn has booted by then). With the turn's id when one runs.
    * Hosts time a turn's start by it; the native event stays for operators (HC-6).
    */
-  T('session.ready', { nativeId: Type.Optional(Type.String()), model: Type.Optional(Type.String()), version: Type.Optional(Type.String()) }),
+  T('session.ready', {
+    nativeId: Type.Optional(Type.String()), model: Type.Optional(Type.String()), version: Type.Optional(Type.String()),
+    /** One verified name from the bound pane's own harness, never a screen or a transcript body. */
+    nativeTitle: Type.Optional(Type.Object({
+      labelId: Type.String({ minLength: 1, maxLength: 64 }),
+      title: Type.String({ minLength: 1, maxLength: 80 }),
+    })),
+  }),
   /**
    * The turn's model was switched within the turn: by the harness itself (Claude Code's
    * `model_fallback`, a refusal fallback) or by agents-io's own deadlines (`first_byte_timeout`,

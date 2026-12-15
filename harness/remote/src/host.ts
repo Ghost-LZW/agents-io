@@ -23,6 +23,7 @@ import {
   type ExecEph,
   type ExecEv,
   type ExecHello,
+  type ExecPaneLabel,
   type ExecHostFrame,
   type ExecInventoryEntry,
   type ExecInventoryFrame,
@@ -2374,6 +2375,18 @@ export class ExecutorHost {
     if (!r) return false;
     this.own(r, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'session_ended', message: `forgotten: this session no longer follows the terminal agent on ${machineName}` } });
     return true;
+  }
+
+  /** A best-effort hint to the executor currently holding this exact binding. Never enqueue it
+   * across a disconnect or resolve a pane by its display name or the machine name alone. */
+  paneLabel(machine: string, sessionKey: string, instance: string, change: Omit<ExecPaneLabel, 't' | 'bid'>): void {
+    const m = this.machine(machine);
+    if (!m || m.state !== 'approved') return;
+    const link = this.links.get(m.machine_id);
+    if (!link?.live || !link.features?.includes(EXEC_FEATURES.paneLabel)) return;
+    const row = this.bindingOf(sessionKey, instance);
+    if (!row?.esid || row.machine_id !== m.machine_id) return;
+    link.send({ ...change, t: 'pane.label', bid: row.bid });
   }
 
   /** The binding of a session on an instance, if it has one. */

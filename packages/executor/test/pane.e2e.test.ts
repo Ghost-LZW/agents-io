@@ -1,5 +1,5 @@
 import type { ChildProcess } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -353,3 +353,37 @@ describe('aio new --pane on another machine (session-placement §5, step 1a)', (
     expect(calls).not.toContain('tab create');
   }, 90_000);
 });
+
+it('carries a standalone title from the host through the executor and respects an external tab rename #PL-9 #SI-2', async () => {
+  await setHerdr({ running: true, workspaces: [{ workspace_id: 'w1' }], tabFail: false });
+  const input = 'Fix download timeouts';
+  const first = await cli(['new', '--on', 'box-a', '--cwd', join(work, 'app'), '--model', 'instance:claude', '--pane-required', '--timeout', '60s', input]);
+  expect(first.code, first.err + logs()).toBe(0);
+  const key = first.out.trim().split(/\s+/)[0]!;
+  const pane = herdr().panes!.at(-1)!.pane;
+  const tab = pane.replace(':p', ':t');
+  const label = () => herdr().panes!.find(p => p.pane === pane)!.label;
+  const calls = () => herdr().calls!.filter(c => c[0] === 'tab' && c[1] === 'rename' && c[2] === tab);
+  const info = async () => (JSON.parse((await cli(['sessions', '--json'])).out) as SessionInfo[]).find(s => s.sessionKey === key)!;
+  expect(herdr().calls!.filter(c => c[0] === 'tab' && c[1] === 'create').at(-1)).toContain('Untitled');
+  await waitFor('the first question on its own tab', () => label() === input, 10_000, logs);
+  const hosted = await info();
+  expect(hosted).toMatchObject({ title: input, titleSource: 'first_message' });
+  const sessionId = hosted.placement!.nativeId!;
+  const folder = starts().at(-1)!.cwd.replace(/[^A-Za-z0-9-]/g, '-');
+  const transcript = join(claudeDir, 'projects', folder, sessionId + '.jsonl');
+  const native = 'Download reliability';
+  appendFileSync(transcript, JSON.stringify({ type: 'ai-title', sessionId, aiTitle: native }) + '\n');
+  await waitFor('the late native title on the tab', () => label() === native, 10_000, logs);
+  expect(await info()).toMatchObject({ title: native, titleSource: 'native' });
+  expect((await cli(['rename', key, 'Personal label'])).code).toBe(0);
+  await waitFor('the personal name', () => label() === 'Personal label', 10_000, logs);
+  const reads = () => herdr().calls!.filter(c => c[0] === 'tab' && c[1] === 'list').length;
+  const before = reads();
+  await setHerdr({ panes: herdr().panes!.map(p => p.pane === pane ? { ...p, label: 'Custom in herdr' } : p) });
+  expect((await cli(['rename', key, 'Final name'])).code).toBe(0);
+  await waitFor('a fresh ownership check', () => reads() > before, 10_000, logs);
+  expect(await info()).toMatchObject({ title: 'Final name', titleSource: 'explicit' });
+  expect(label()).toBe('Custom in herdr');
+  expect(calls().map(c => c[3])).toEqual([input, native, 'Personal label']);
+}, 90_000);

@@ -28,6 +28,10 @@
           "type": "string"
         },
         {
+          "const": "native",
+          "type": "string"
+        },
+        {
           "const": "first_message",
           "type": "string"
         }

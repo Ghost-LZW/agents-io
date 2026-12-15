@@ -6,6 +6,7 @@ import {
   STEER_RESULTS,
   canonicalHarnessKind,
   EXEC_FEATURES,
+  UNTITLED_TAB,
   EXEC_LIMITS,
   EXEC_RUN_FIELDS,
   execCid,
@@ -352,7 +353,9 @@ export class RemoteHarness implements HarnessAdapter {
             pane: {
               start: 'turn',
               ...(pane.server ? { server: pane.server } : {}),
-              ...(pane.label ? { label: pane.label.slice(0, 40) } : {}),
+              // An older executor would invent a fixed instance name if we omitted the label.
+              ...(pane.label ? { label: pane.label.slice(0, 40) }
+                : host.execInfo(m.machine_id)?.features?.includes(EXEC_FEATURES.paneLabel) ? {} : { label: UNTITLED_TAB }),
               ...(pane.startupPolicy && (host.execInfo(m.machine_id)?.features ?? []).includes(EXEC_FEATURES.paneStartupPolicy)
                 ? { startupPolicy: pane.startupPolicy }
                 : {}),
@@ -831,9 +834,9 @@ export class RemoteSession implements HarnessSession, BindingSession {
       }
       if (ev.x <= r.pulledX) continue; // already handed to the lane in this process
       r.pulledX = ev.x;
-      const rawBody = ev.e.body as { t?: unknown; requestId?: unknown; requireHuman?: unknown; observe?: { pane?: unknown }; turnId?: unknown };
+      const rawBody = ev.e.body as { t?: unknown; nativeTitle?: unknown; requestId?: unknown; requireHuman?: unknown; observe?: { pane?: unknown }; turnId?: unknown };
       const bodyType = typeof rawBody.t === 'string' ? rawBody.t : '';
-      if (ev.e.confirmOnly && (ev.gen !== this.gen || ev.esid !== (this.boundEsid ?? r.esid) ||
+      if ((ev.e.confirmOnly || (bodyType === 'session.ready' && rawBody.nativeTitle !== undefined)) && (ev.gen !== this.gen || ev.esid !== (this.boundEsid ?? r.esid) ||
           this.supersededEsids.has(ev.esid) || r.supersededEsids.has(ev.esid))) {
         this.host.droppedX(this.bid, ev.x);
         continue;

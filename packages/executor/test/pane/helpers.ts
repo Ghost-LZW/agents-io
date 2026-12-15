@@ -137,9 +137,14 @@ export function fakeHerdr(over: Partial<FakeHerdrState> = {}): { exec: PaneHerdr
         const ws = state.workspaces ?? [{ workspace_id: 'w1', label: 'default' }];
         return ok({ id: '1', result: { workspaces: ws } });
       }
-      case 'tab rename':
-        state.tabs.at(-1)!.label = args[3]!;
+      case 'tab list':
+        return ok({ result: { tabs: state.tabs.flatMap((t, i) => t.server === server ? [{ tab_id: `w1:t${i + 3}`, label: t.label }] : []) } });
+      case 'tab rename': {
+        const tab = state.tabs.find((t, i) => t.server === server && args[2] === `w1:t${i + 3}`);
+        if (!tab) return { ok: false, missing: false, timedOut: false };
+        tab.label = args[3]!;
         return ok({});
+      }
       case 'workspace create':
       case 'tab create': {
         if (verb === 'workspace create') state.workspaces = [{ workspace_id: 'w1', label: 'default' }];

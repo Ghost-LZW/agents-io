@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { ClientResultFrame, SessionCreateAnswer, errors, type Decision, type HarnessAdapter, type HarnessEvent, type HarnessOpenArgs, type HarnessPlace, type HarnessSession, type KernelContext, type ModuleManifest, type ObserveDeclaration, type Origin, type PaneStartupPolicy, type PlacementMachine, type PlacementPane } from '@agents-io/protocol';
+import { ClientResultFrame, SessionCreateAnswer, errors, type Decision, type ExecPaneLabel, type HarnessAdapter, type HarnessEvent, type HarnessOpenArgs, type HarnessPlace, type HarnessSession, type KernelContext, type ModuleManifest, type ObserveDeclaration, type Origin, type PaneStartupPolicy, type PlacementMachine, type PlacementPane } from '@agents-io/protocol';
 import { FakeChannel, FakeHarness, type FakeTurnScript } from '@agents-io/testkit';
 import { clientKeyOrigin, FEATURES, ModuleRegistry, placementColumn, whereLine } from '@agents-io/kernel';
 import { builtinModules } from '../src/bundle.js';
@@ -51,12 +51,14 @@ function boxA(
     onClose?: () => Promise<void>;
     closeValue?: Record<string, unknown>;
     pendingFirst?: boolean;
+    managed?: boolean;
     onBrief?: FakeTurnScript;
     /** The executor's `applyRun` (feature `run.apply`): absent = answers `applied`; `off` = an older executor (no such command); an Error = refuses. */
     applyRun?: 'off' | 'deferred' | Error;
   } = {},
 ) {
   const asked: Record<string, unknown>[] = [];
+  const labels: Array<Omit<ExecPaneLabel, 't' | 'bid'> & { machine: string; key: string; instance: string }> = [];
   const closed: Array<{ machine: string; sessionKey: string; instance: string; opts: unknown }> = [];
   const applied: Array<{ machine: string; sessionKey: string; instance: string; run: unknown }> = [];
   let kernel: KernelContext | undefined;
@@ -76,6 +78,7 @@ function boxA(
         where: 'herdr w1:p3',
         pane: PANE,
         origin: 'pane',
+        ...(o.managed && pane.label === undefined ? { labelId: 'owned-tab' } : {}),
         ...(o.paneCaps ? { paneCaps: o.paneCaps } : {}),
         ...(o.attachments ? { attachments: o.attachments } : {}),
         ...(mode === 'waiting' ? { starting: true, note: 'answer the screen in herdr w1:p3 first' } : { note: 'type in herdr w1:p3; input from here comes next' }),
@@ -133,6 +136,8 @@ function boxA(
     setup: (k) => ((kernel = k), {
       placement: {
         machines: () => [machine],
+        paneLabel: (machine: string, key: string, instance: string, change: Omit<ExecPaneLabel, 't' | 'bid'>) =>
+          labels.push({ machine, key, instance, ...change }),
         adapterFor: (m: string, target: string, x: { cwdOf(key: string): string | undefined; paneOf?(key: string): { label?: string } | undefined }): HarnessAdapter => ({
           id: `@${m}/${target}`,
           probe: () => fake.probe(),
@@ -186,7 +191,7 @@ function boxA(
       },
     }),
   };
-  return { module, asked, closed, applied, opened, machine, fake, kernel: () => kernel! };
+  return { module, asked, labels, closed, applied, opened, machine, fake, kernel: () => kernel! };
 }
 
 async function frame(c: { exchange(f: Record<string, unknown>): Promise<ClientResultFrame> }, f: Record<string, unknown>): Promise<ClientResultFrame> {
@@ -493,7 +498,7 @@ describe('session.pane step 1b: placement, the default, the grant, local, chat',
     expect(machines.machines.find((m) => m.name === 'box-a')!.pane).toEqual({ ...READY, default: 'pane' });
     const d = (await frame(c, { type: 'session.create', opId: 'd-1', machine: 'box-a', declares: ['session.pane'], input: hi })).value as SessionCreateAnswer;
     expect(d).toMatchObject({ hosting: 'pane', paneStart: { state: 'started', pane: PANE } });
-    expect(box.opened.at(-1)!.pane).toEqual({ label: 'coder' });
+    expect(box.opened.at(-1)!.pane).toEqual({});
     // Without declares:['session.pane'], SessionCreateAnswer omits hosting/paneStart/paneSkipped for backward compatibility,
     // while the session ITSELF is placed in a pane following box-a's pane.default === 'pane'.
     const askedBefore = box.asked.filter((q) => q.pane === true).length;
@@ -502,7 +507,7 @@ describe('session.pane step 1b: placement, the default, the grant, local, chat',
     for (const k of ['hosting', 'paneStart', 'paneSkipped']) expect(n).not.toHaveProperty(k);
     await until(() => box.opened.length > opens);
     expect(box.asked.filter((q) => q.pane === true).length).toBe(askedBefore + 1);
-    expect(box.opened.at(-1)!.pane).toEqual({ label: 'coder' });
+    expect(box.opened.at(-1)!.pane).toEqual({});
     expect(w.gw.placement(n.sessionKey)).toMatchObject({ machine: 'box-a', hosting: 'pane' });
     // No machine named on local without local pane: headless, no new field.
     const none = (await frame(c, { type: 'session.create', opId: 'd-3', declares: ['session.pane'] })).value as SessionCreateAnswer;
@@ -524,7 +529,7 @@ describe('session.pane step 1b: placement, the default, the grant, local, chat',
     const implicit = (await frame(cRemote, { type: 'session.create', opId: 'd-5', input: hi })).value as SessionCreateAnswer;
     for (const k of ['hosting', 'paneStart', 'paneSkipped']) expect(implicit).not.toHaveProperty(k);
     await until(() => remoteDefault.opened.length >= 1);
-    expect(remoteDefault.opened.at(-1)!.pane).toEqual({ label: 'coder' });
+    expect(remoteDefault.opened.at(-1)!.pane).toEqual({});
     expect(wRemote.gw.placement(implicit.sessionKey)).toMatchObject({ machine: 'box-a', hosting: 'pane' });
     // aio new declares it: no flag on such a machine opens a tab.
     const cliNew = await cli(['new', '--socket', w.config.socketPath, '--on', 'box-a', 'hi']);
@@ -1845,5 +1850,125 @@ describe('decision 68: one hosting and one running for every terminal UI, whoeve
     box.machine.observed = [];
     expect(w.gw.placement(a.sessionKey)).toMatchObject({ hosting: 'pane', running: false });
     expect(w.gw.placement(a.sessionKey)).not.toHaveProperty('pane');
+  });
+});
+
+describe('standalone session titles #SI-2 #PL-9', () => {
+  const input = (text: string) => ({ content: [{ type: 'text' as const, text }] });
+  const setup = async (dir?: string) => {
+    const box = boxA({ mode: 'input', pane: { ...READY, default: 'pane' }, managed: true, pendingFirst: true });
+    const w = await daemon({
+      dir,
+      raw: { ...raw(), agents: { coder: { harness: 'cc' }, xm: { harness: 'cc' }, assistant: { harness: 'cc' } } },
+      moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]),
+    });
+    const c = await w.client();
+    const info = (key: string) => w.gw.sessions().find(s => s.sessionKey === key);
+    const settled = async (key: string, n = 1) => until(() =>
+      w.gw.hub.log.read(key, 0).filter(e => e.body.t === 'turn.completed').length >= n && info(key)?.state === 'idle');
+    return { w, c, box, info, settled };
+  };
+
+  it('keeps a new generic tab neutral through setup, then persists the first real question and a single verified native title through restart #SI-2 #PL-9', async () => {
+    const { w, c, box, info, settled } = await setup();
+    const { sessionKey: key } = await c.createSession({ agent: 'xm', machine: 'box-a', pane: true });
+    expect(info(key)?.title).toBeUndefined();
+    expect(box.opened).toHaveLength(0);
+    await c.input(key, 'You are a release helper.\nReview private notes');
+    await settled(key);
+    expect(box.opened[0]!.pane).toEqual({});
+    expect(info(key)?.title).toBeUndefined();
+    expect(box.labels).toEqual([]);
+    await c.input(key, '  Why do downloads stop?\nsecond line');
+    await settled(key, 2);
+    const first = { title: 'Why do downloads stop?', titleSource: 'first_message' };
+    expect(info(key)).toMatchObject(first);
+    expect(await c.sessionInfo({ sessionKey: key })).toMatchObject(first);
+    expect(box.labels[0]).toMatchObject({ key, machine: 'box-a', instance: '@box-a/claude', server: 'default', pane: PANE.id, labelId: 'owned-tab', label: first.title });
+    const bound = w.gw.hub.log.read(key, 0).findLast(e => e.body.t === 'session.bound' && e.body.observe?.labelId)!;
+    const report = (title: string, labelId = 'owned-tab', nativeId = 'uuid-on-box-a', generation = bound.generation) =>
+      w.gw.hub.append(key, { ts: Date.now(), level: 'debug', audience: 'internal', durability: 'durable', harness: bound.harness, generation,
+        body: { t: 'session.ready', nativeId, nativeTitle: { labelId, title } } });
+    const before = info(key)?.lastAt;
+    report('Other tab', 'old-tab');
+    report('Other thread', 'owned-tab', 'wrong-uuid');
+    report('Old generation', 'owned-tab', 'uuid-on-box-a', bound.generation - 1);
+    report('xm');
+    report('⠏ Working…');
+    expect(info(key)).toMatchObject(first);
+    const native = { title: 'Download timeouts', titleSource: 'native' };
+    report(native.title);
+    report('Later observation');
+    expect(info(key)).toMatchObject({ ...native, lastAt: before });
+    expect((await c.sessionsPast({ declares: ['session.rename'] })).sessions.find(s => s.hosted?.sessionKey === key)).toMatchObject(native);
+    expect(box.labels.at(-1)?.label).toBe(native.title);
+    const n = box.labels.length;
+    await c.sessions();
+    await c.sessionInfo({ sessionKey: key });
+    expect(box.labels).toHaveLength(n);
+    await w.stop();
+    const second = await setup(w.dir);
+    expect(second.info(key)).toMatchObject(native);
+    expect(second.box.labels).toEqual([]);
+    await second.c.renameSession(key, 'Personal title');
+    await second.c.renameSession(key, 'Personal title');
+    expect(second.info(key)).toMatchObject({ title: 'Personal title', titleSource: 'explicit' });
+    expect(second.box.labels.map(x => x.label)).toEqual(['Personal title']);
+    expect(await second.c.renameSession(key, null)).toMatchObject(native);
+    expect(second.box.labels.map(x => x.label)).toEqual(['Personal title', native.title]);
+  });
+
+  it('preserves explicit agent-name and worker labels, and gives a human rename precedence over later self-names #SI-2 #PL-9', async () => {
+    const { w, c, box, info, settled } = await setup();
+    for (const title of ['xm', 'assistant', 'Review task', 'Untitled']) {
+      const { sessionKey } = await c.createSession({ agent: title === 'assistant' ? title : 'xm', machine: 'box-a', pane: true, title, input: input('Task details') });
+      await settled(sessionKey);
+      expect(box.opened.at(-1)?.pane).toEqual({ label: title });
+      expect(info(sessionKey)).toMatchObject({ title, titleSource: 'session' });
+      await c.renameSession(sessionKey, 'Owner title');
+      expect(await c.renameSession(sessionKey, null)).toMatchObject({ title, titleSource: 'session' });
+    }
+    expect(box.labels).toEqual([]);
+    const { sessionKey: key } = await c.createSession({ agent: 'assistant', machine: 'box-a', pane: true, input: input('Fix cache expiry') });
+    await settled(key);
+    expect(box.opened.at(-1)?.pane).toEqual({});
+    expect(info(key)).toMatchObject({ title: 'Fix cache expiry', titleSource: 'first_message' });
+    const self = (title: string) => w.gw.renameSession(key, title, w.gw.localOrigin(key), { self: true });
+    expect(self('Cache review').ok).toBe(true);
+    await c.renameSession(key, 'Cache review'); // same letters, now owned by the user
+    self('Another self-name');
+    expect(info(key)?.title).toBe('Cache review');
+    await c.renameSession(key, 'assistant');
+    self('Worker suggestion');
+    expect(info(key)).toMatchObject({ title: 'assistant', titleSource: 'explicit' });
+    const count = box.labels.length;
+    const bound = w.gw.hub.log.read(key, 0).findLast(e => e.body.t === 'session.bound' && e.body.observe?.labelId)!;
+    w.gw.hub.append(key, { ts: Date.now(), level: 'debug', audience: 'internal', durability: 'durable', harness: bound.harness, generation: bound.generation,
+      body: { t: 'session.ready', nativeId: 'uuid-on-box-a', nativeTitle: { labelId: 'owned-tab', title: 'Stale suggestion' } } });
+    expect(box.labels).toHaveLength(count);
+    expect(await c.renameSession(key, null)).toMatchObject({ title: 'Fix cache expiry', titleSource: 'first_message' });
+    expect(box.labels.at(-1)?.label).toBe('Fix cache expiry');
+  });
+
+  it('handles an event-started default pane and a headless first message without touching an attached or changed server #SI-2 #PL-9', async () => {
+    const box = boxA({ mode: 'input', pane: { ...READY, default: 'pane' }, managed: true });
+    const w = await daemon({
+      raw: { ...raw(), harnesses: { remote: { use: 'remote', machine: 'box-a', target: 'claude' } }, agents: { coder: { harness: 'remote' } } },
+      moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]),
+    });
+    const c = await w.client();
+    const key = 'coder:direct';
+    await c.input(key, 'Why do retries hang?');
+    await until(() => w.gw.hub.log.read(key, 0).some(e => e.body.t === 'turn.completed'));
+    expect(box.opened[0]?.pane).toEqual({});
+    expect(box.labels.at(-1)).toMatchObject({ key, label: 'Why do retries hang?' });
+    const n = box.labels.length;
+    const other = await c.createSession({ pane: true, machine: 'box-a', paneServer: 'other', input: input('A different server') });
+    await until(() => w.gw.hub.log.read(other.sessionKey, 0).some(e => e.body.t === 'turn.completed'));
+    await c.renameSession(other.sessionKey, 'Keep it local');
+    const plain = await c.createSession({ pane: false, machine: 'box-a', input: input('Explain local caching') });
+    await until(() => w.gw.hub.log.read(plain.sessionKey, 0).some(e => e.body.t === 'turn.completed'));
+    expect(await c.sessionInfo({ sessionKey: plain.sessionKey })).toMatchObject({ title: 'Explain local caching', titleSource: 'first_message' });
+    expect(box.labels).toHaveLength(n);
   });
 });

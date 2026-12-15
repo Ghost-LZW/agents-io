@@ -90,7 +90,8 @@ export type JournalRecord =
    */
   | { k: 'tab'; bid: string; cid: string; kind?: string }
   /** `label` and `at` (§5.7: the clean-up's listing), `serverId` herdr's identity of that server then, when it says one. */
-  | { k: 'tab.done'; bid: string; cid: string; server: string; tab: string; pane: string; terminal?: string; label?: string; serverId?: string; at?: number; kind?: string }
+  | { k: 'tab.done'; bid: string; cid: string; server: string; tab: string; pane: string; terminal?: string; label?: string; labelId?: string; serverId?: string; at?: number; kind?: string }
+  | { k: 'tab.label'; bid: string; cid: string; seq: number; label?: string }
   /** §5.7: the tab of that start found again (its process, after a herdr restart that renumbered): its pane and terminal now. */
   | { k: 'tab.moved'; bid: string; cid: string; pane: string; terminal?: string }
   /**
@@ -217,6 +218,9 @@ export interface TabRecord {
   pane: string;
   terminal?: string;
   label?: string;
+  /** Only a tab we created without a requested label. Never re-acquired by matching a name. */
+  labelId?: string;
+  labelSeq?: number;
   at?: number;
   /** The process launched in it (`launch`): the shell's pid, `exec`ed into the launcher, then the harness. */
   pid?: number;
@@ -1648,7 +1652,7 @@ export class Journal {
       case 'launch': {
         const p = this.panes.get(rec.bid);
         const base: PaneRecord = p && p.cid === rec.cid ? p : { bid: rec.bid, cid: rec.cid, step: 'tab' };
-        const { k, launchId: _l, label: _lb, serverId: _s, at: _a, ...rest } = rec as typeof rec & { launchId?: string; label?: string; serverId?: string; at?: number };
+        const { k, launchId: _l, label: _lb, labelId: _id, serverId: _s, at: _a, ...rest } = rec as typeof rec & { launchId?: string; label?: string; labelId?: string; serverId?: string; at?: number };
         this.panes.set(rec.bid, { ...base, ...rest, step: k });
         const key = tabKey(rec.bid, rec.cid);
         if (rec.k === 'tab.done') {
@@ -1673,7 +1677,10 @@ export class Journal {
         const tabCid = rec.cid ?? p?.cid;
         if (tabCid !== undefined) {
           const t = this.tabs.get(tabKey(rec.bid, tabCid));
-          if (t) t.uuid = rec.uuid;
+          if (t) {
+            if (t.uuid !== undefined && t.uuid !== rec.uuid) delete t.labelId;
+            t.uuid = rec.uuid;
+          }
         }
         const b = this.bindings.get(rec.bid);
         if (b) b.nativeId = rec.uuid;
@@ -1686,9 +1693,19 @@ export class Journal {
         if (t) t.humanTyped = true;
         return;
       }
+      case 'tab.label': {
+        const t = this.tabs.get(tabKey(rec.bid, rec.cid));
+        if (t?.labelId && rec.seq > (t.labelSeq ?? 0)) {
+          t.labelSeq = rec.seq;
+          if (rec.label === undefined) delete t.labelId;
+          else t.label = rec.label;
+        }
+        return;
+      }
       case 'tab.moved': {
         const t = this.tabs.get(tabKey(rec.bid, rec.cid));
         if (t) {
+          delete t.labelId;
           t.pane = rec.pane;
           if (rec.terminal !== undefined) t.terminal = rec.terminal;
         }

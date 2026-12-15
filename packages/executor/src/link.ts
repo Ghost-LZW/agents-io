@@ -15,6 +15,7 @@ import {
   ExecBlobPutAck,
   ExecBye,
   ExecCmd,
+  ExecPaneLabel,
   ExecPing,
   ExecQuery,
   ExecRack,
@@ -829,6 +830,9 @@ export class Dialer {
         rt.command(f);
         return;
       }
+      case 'pane.label':
+        if (this.state === 'live' && check(ExecPaneLabel, f)) rt.paneLabel(f, port);
+        return;
       case 'q':
         // A host's query (feature `query`): read only, answered on this link; one that fails its schema is ignored.
         if (this.state === 'live' && check(ExecQuery, f)) rt.query(f, port);

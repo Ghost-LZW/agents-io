@@ -147,7 +147,7 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
   });
 
   it('the frames of each direction and the close codes; a frame of the other direction is refused #PR-1', () => {
-    expect(EXEC_HOST_FRAMES).toEqual(['welcome', 'resume', 'ack', 'rack', 'cmd', 'q', 'rpc.res', 'update.offer', 'update.prestage', 'update.apply', 'update.chunk', 'blob.chunk', 'blob.put.ack', 'skills.set', 'ping', 'pong', 'bye']);
+    expect(EXEC_HOST_FRAMES).toEqual(['welcome', 'resume', 'ack', 'rack', 'cmd', 'pane.label', 'q', 'rpc.res', 'update.offer', 'update.prestage', 'update.apply', 'update.chunk', 'blob.chunk', 'blob.put.ack', 'skills.set', 'ping', 'pong', 'bye']);
     expect(EXEC_EXECUTOR_FRAMES).toEqual(['starting', 'hello', 'capacity', 'ev', 'eph', 'res', 'qr', 'observed', 'rpc', 'rpc.cancel', 'update.chunk.get', 'update.status', 'blob.chunk.get', 'blob.put', 'skills.status', 'ping', 'pong', 'bye']);
     expect(errors(ExecExecutorFrame, { t: 'starting', stage: 'replaying', bytesDone: 1024, bytesTotal: 4096, records: 42, segmentsDone: 1, segmentsTotal: 2 })).toEqual([]);
     expect(check(ExecExecutorFrame, { t: 'starting', stage: 'bogus' })).toBe(false);
@@ -158,7 +158,7 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
   });
 
   it('session-placement additions (docs/design/session-placement §2.3): q and qr, the query feature, a refusal with detail; a q is no executor frame #PR-1 #PL-5', () => {
-    expect(wire.EXEC_FEATURES).toEqual({ query: 'query', pane: 'pane', paneStartupPolicy: 'pane.startupPolicy', models: 'models', respond: 'respond', respondDriven: 'respond.driven', steerDriven: 'steer.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', itemFull: 'item.full', workspace: 'workspace', checkpoint: 'workspace.checkpoint', agentRpc: 'agent.rpc', update: 'update', updatePrestage: 'update.prestage', observeReliable: 'observe.reliable', observeChoose: 'observe.choose', observePanes: 'observe.panes', aliases: 'run.aliases', settings: 'run.settings', providers: 'providers', harnessManage: 'harness.manage', acpHistory: 'acp.history', activity: 'session.activity', providerCandidates: 'providers.candidates', provider: 'run.provider', skills: 'skills', applyRun: 'run.apply', resumeCarry: 'resume.carry' });
+    expect(wire.EXEC_FEATURES).toEqual({ query: 'query', pane: 'pane', paneStartupPolicy: 'pane.startupPolicy', models: 'models', respond: 'respond', respondDriven: 'respond.driven', steerDriven: 'steer.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', paneLabel: 'pane.label', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', itemFull: 'item.full', workspace: 'workspace', checkpoint: 'workspace.checkpoint', agentRpc: 'agent.rpc', update: 'update', updatePrestage: 'update.prestage', observeReliable: 'observe.reliable', observeChoose: 'observe.choose', observePanes: 'observe.panes', aliases: 'run.aliases', settings: 'run.settings', providers: 'providers', harnessManage: 'harness.manage', acpHistory: 'acp.history', activity: 'session.activity', providerCandidates: 'providers.candidates', provider: 'run.provider', skills: 'skills', applyRun: 'run.apply', resumeCarry: 'resume.carry' });
     expect(wire.EXEC_QUERY_OPS).toEqual({ 'place.check': 'query', 'models.list': 'models', 'past.list': 'past', 'past.info.get': 'past.info', 'pane.tabs': 'pane.close', 'pane.screen.check': 'listen.line', 'session.item.diff': 'item.diff', 'session.diff.file': 'item.diff', 'session.item.full': 'item.full', 'session.item.children': 'item.full', 'session.activity': 'session.activity', 'workspace.checkpoint': 'workspace.checkpoint', 'workspace.git.status': 'workspace', 'workspace.git.diff': 'workspace', 'workspace.fs.list': 'workspace', 'workspace.fs.read': 'workspace', 'workspace.fs.find': 'workspace', 'observe.choose': 'observe.choose', 'providers.list': 'providers', 'providers.add': 'providers', 'providers.remove': 'providers', 'harness.manage': 'harness.manage', 'providers.candidates': 'providers.candidates' });
     // Feature `past` (§4.5 step 2): this machine's own sessions, a page at most 100, titles a line long.
     expect(wire.EXEC_PAST_LIMITS).toEqual({ maxLimit: 100, titleChars: 200, cwdChars: 4096, idChars: 256, messageChars: 1024, answerBytes: 512 * 1024, versionChars: 64, modelChars: 128, clientChars: 64 });
@@ -181,6 +181,12 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
     expect(check(ExecHostFrame, { ...open, pane: { start: 'now', label: 'x'.repeat(41) } })).toBe(false);
     expect(wire.EXEC_OPEN_FIELDS).toContain('pane');
     expect(wire.EXEC_PANE_FIELDS).toEqual(['server', 'label', 'start', 'startupPolicy']);
+    const hint = { t: 'pane.label', bid: open.bid, labelId: 'issued-id', seq: 4, server: 'dev', pane: 'w1:p3', label: 'Parser work' };
+    expect(errors(ExecHostFrame, hint)).toEqual([]);
+    expect(check(ExecExecutorFrame, hint)).toBe(false);
+    expect(check(ExecHostFrame, { ...hint, seq: 0 })).toBe(false);
+    expect(check(ExecHostFrame, { ...hint, label: 'x'.repeat(41) })).toBe(false);
+    expect(check(ExecHostFrame, { ...hint, labelId: '' })).toBe(false);
     const value = { esid: `e_${'a'.repeat(26)}`, mode: 'opened', hosting: 'pane', pane: { mux: 'herdr', server: 'default', id: 'w1:p3' }, cwd: '~/src/app', paneStart: { state: 'pending' } };
     expect(check(wire.ExecOpenValue, value)).toBe(true);
     expect(check(wire.ExecOpenValue, { ...value, paneStart: { state: 'failed', error: { code: 'pane_start_failed', message: 'x', retryable: false, detail: { step: 'tab' } } } })).toBe(true);

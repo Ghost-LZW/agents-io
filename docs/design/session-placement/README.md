@@ -240,8 +240,8 @@ every rebind that changes one of its fields (a harness switch, a view turned int
   stored preset).
 - **Trimming.** A log trimmed by retention keeps its index row: trimming never deletes index rows, and
   a rebuild only fills rows that are missing. So `createdAt` and `title` survive a trim.
-- `title` is the topic's title (`packages/protocol/src/topic.ts:25`), else `session.placed.title`,
-  else none.
+- `title` follows the single session title rule (SI-2). The source is `explicit`, `topic`,
+  `session`, `native`, or `first_message`, in that order, and is omitted when no title is known.
 
 **1.2.3 Machines, for the "where" of a create dialog.** One new client frame:
 
@@ -1714,8 +1714,7 @@ these differences and the choices the design left open:
   of each log (a trimmed log from what is left); `listed_seq` says how far they are folded, so a
   row an older daemon moved on after a rollback is caught up at the next open. The entry's place is `SessionInfo.placement`'s
   (a closed local session's directory is where a lane would open now, PL-1), else what
-  `session.placed` said; its title the topic's (`topic`), else `session.placed.title`
-  (`session`), else the first input's first line (`first_message`); the agent the lane's or pin's,
+  `session.placed` said. Its title follows SI-2, including any explicit rename. The agent is the lane's or pin's,
   else `session.placed.agent`, else the one its key leads to. Task runs (`run:…`) and keys with
   only topic bookkeeping (never placed) are not listed.
 - **Deduplication**: every native id a session was ever bound to (a new `bound_json` column,
@@ -1917,7 +1916,8 @@ answers `pane_unsupported`.
 2. **Tab.** Journal the step `tab` (fsync), then `herdr [--session <server>] tab create --cwd <the
    checked cwd> --label <label> --no-focus [--workspace <id>]`, with its own timeout (10 s) and outside
    the read-only scan client's 1 s / 2 s budget; journal `tab.done` with the tab, pane and terminal
-   ids. The label is the session's title (40 characters) else the agent's name. The workspace is the
+   ids. An explicit label stays fixed, including a label identical to the agent's name. A new
+   untitled standalone tab starts as `Untitled` (see below). The workspace is the
    one labelled `pane.workspace` when that is set and exists, else herdr's choice **(check which
    workspace `tab.create` without one picks when no client is attached)**. Never `--env`, `--machine`
    or `--remote`; never `--focus`. An error or a timeout from `tab create` may still have opened a
@@ -2048,6 +2048,37 @@ just opened; it never mirrors the screen or passes keystrokes.
 `launch_not_allowed`). Input to the session and answers to its cards: owners (`Policy.control`), as
 for observed sessions (`terminal_owner_only`, observe-only §5.5): it types into a terminal on
 someone's screen (§9).
+
+#### Automatic titles and owned tab labels
+
+New standalone user sessions opt in through `session.placed.autoTitle`. An existing conversation
+never opts in by matching an agent name or tab string. Topic and channel naming, supplied worker
+titles, roles and hand-opened terminal sessions keep their existing paths. The index folds the
+first useful heading from a direct human input. It waits for a queued draft to be used, taking
+edits and cancellations into account. A setup message, command, transcript echo, progress indicator
+or likely credential cannot supply the heading. No model, history query or periodic job is needed.
+
+The first verified name from the bound harness can replace this fallback once. Claude Code supplies
+`ai-title` or `custom-title` for that same native id in the existing tail. Codex uses a single read
+of at most 64 KiB from the matching rollout home's thread index at turn settlement. Without such
+evidence the fallback remains. A person can override either and clear back to the automatic name.
+These names use the existing `title` and `titleSource` fields. A session's role and the agent's
+own name stay separate.
+
+For an unlabeled new tab the executor journals a random `labelId` in `tab.done` and declares it on
+the live `session.bound`. A verified `session.ready.nativeTitle` is tied to that identity, generation
+and native id. On an older executor the host supplies a fixed neutral label. Only an executor that
+advertises `pane.label` receives a one-way label hint, with the title event sequence and a maximum
+of 40 UTF-16 units. A disconnect never queues an operation. The next live declaration can carry the
+current title again. Listing, opening history and reading session info perform no label writes.
+
+The executor serializes a write with other tab operations on that server. It checks the live link,
+binding, launch, server identity when available, native conversation, process start, root shell pid,
+terminal, pane and tab. A split, move or custom label relinquishes ownership. A fresh `tab list`
+must show exactly the previous journaled label before `tab rename`. A successful change records
+both label and sequence in `tab.label`. Duplicate and superseded changes do no work. A timed-out
+rename relinquishes ownership. Other clients can still race the last read and the write because
+the two herdr CLI operations are separate.
 
 ### 5.3 Wire, config and seams (additive)
 

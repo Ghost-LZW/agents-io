@@ -3156,6 +3156,11 @@
                             }
                           }
                         },
+                        "labelId": {
+                          "minLength": 1,
+                          "maxLength": 64,
+                          "type": "string"
+                        },
                         "note": {
                           "type": "string"
                         },
@@ -3259,6 +3264,10 @@
                     },
                     "title": {
                       "type": "string"
+                    },
+                    "autoTitle": {
+                      "const": true,
+                      "type": "boolean"
                     }
                   }
                 },
@@ -3814,6 +3823,25 @@
                     },
                     "version": {
                       "type": "string"
+                    },
+                    "nativeTitle": {
+                      "type": "object",
+                      "required": [
+                        "labelId",
+                        "title"
+                      ],
+                      "properties": {
+                        "labelId": {
+                          "minLength": 1,
+                          "maxLength": 64,
+                          "type": "string"
+                        },
+                        "title": {
+                          "minLength": 1,
+                          "maxLength": 80,
+                          "type": "string"
+                        }
+                      }
                     }
                   }
                 },

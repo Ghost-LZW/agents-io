@@ -505,7 +505,7 @@ describe('open with pane, through aio-exec run #PL-9', () => {
   it('opens one new tab in the checked directory, waits for its shell, then the first turn launches Claude Code there on the executor uuid and the model, with the executor environment; it binds and becomes ready; its first turn is the host turn (consumed once); a second input is typed into the pane #OV-4', async () => {
     const t = await start();
     const hello = await t.host.hello();
-    expect(hello.exec?.features).toEqual(['query', 'pane', 'pane.startupPolicy', 'models', 'respond', 'respond.driven', 'steer.driven', 'past', 'pane.close', 'origin', 'pane.tab', 'listen.line', 'past.info', 'item.diff', 'item.diff.outside', 'item.full', 'workspace', 'acp.history', 'session.activity', 'workspace.checkpoint', 'agent.rpc', 'update', 'update.prestage', 'observe.reliable', 'run.aliases', 'run.settings', 'providers', 'providers.candidates', 'harness.manage', 'run.provider', 'skills', 'run.apply', 'resume.carry']);
+    expect(hello.exec?.features).toEqual(['query', 'pane', 'pane.startupPolicy', 'pane.label', 'models', 'respond', 'respond.driven', 'steer.driven', 'past', 'pane.close', 'origin', 'pane.tab', 'listen.line', 'past.info', 'item.diff', 'item.diff.outside', 'item.full', 'workspace', 'acp.history', 'session.activity', 'workspace.checkpoint', 'agent.rpc', 'update', 'update.prestage', 'observe.reliable', 'run.aliases', 'run.settings', 'providers', 'providers.candidates', 'harness.manage', 'run.provider', 'skills', 'run.apply', 'resume.carry']);
     const opened = await t.host.cmd({ ...paneOpen(1, 1), cwd: t.app });
     expect(opened).toMatchObject({ ok: true, value: { mode: 'opened', hosting: 'pane', pane: { mux: 'herdr', server: 'default', id: 'w1:p2' }, cwd: realpathSync(t.app), paneStart: { state: 'pending' } } });
     expect(t.herdr.tabs).toEqual([{ server: 'default', cwd: realpathSync(t.app), label: 'Fix the README', pane: 'w1:p2' }]);
@@ -1883,7 +1883,7 @@ describe('closing what it opened (session-placement §5.7; PL-9 as amended) #PL-
 
   it('pane.tabs lists the tabs its journal says it opened with their state now, read only; hello lists pane.close', async () => {
     const t = await up();
-    expect((await t.host.hello()).exec?.features).toEqual(['query', 'pane', 'pane.startupPolicy', 'models', 'respond', 'respond.driven', 'steer.driven', 'past', 'pane.close', 'origin', 'pane.tab', 'listen.line', 'past.info', 'item.diff', 'item.diff.outside', 'item.full', 'workspace', 'acp.history', 'session.activity', 'workspace.checkpoint', 'agent.rpc', 'update', 'update.prestage', 'observe.reliable', 'run.aliases', 'run.settings', 'providers', 'providers.candidates', 'harness.manage', 'run.provider', 'skills', 'run.apply', 'resume.carry']);
+    expect((await t.host.hello()).exec?.features).toEqual(['query', 'pane', 'pane.startupPolicy', 'pane.label', 'models', 'respond', 'respond.driven', 'steer.driven', 'past', 'pane.close', 'origin', 'pane.tab', 'listen.line', 'past.info', 'item.diff', 'item.diff.outside', 'item.full', 'workspace', 'acp.history', 'session.activity', 'workspace.checkpoint', 'agent.rpc', 'update', 'update.prestage', 'observe.reliable', 'run.aliases', 'run.settings', 'providers', 'providers.candidates', 'harness.manage', 'run.provider', 'skills', 'run.apply', 'resume.carry']);
     const ask = async (qid: string) => {
       t.host.send({ t: 'q', qid, op: 'pane.tabs', args: {} });
       return (await t.host.waitFor(() => t.host.link.frames.find((f) => f.t === 'qr' && f.qid === qid))).value.tabs;
@@ -2343,4 +2343,64 @@ describe('a conversation switch in a Codex tab (decision 68) #PL-9', () => {
     expect(ended).toEqual([['switched', { newNativeId: b }]]);
     expect(JSON.stringify(got)).not.toContain('on B');
   });
+});
+
+describe('owned pane title', () => {
+  it('opens neutral, reports a late genuine harness title, mirrors once through the link and keeps manual precedence across executor restart', async () => {
+    let path = '';
+    let native = '';
+    const t = await start({
+      alive: pid => pid === process.pid,
+      proc: () => ({ startSec: 123, command: '/opt/bin/claude' }),
+      herdr: { paneTabs: { 'w1:p2': 'w1:t3' }, servers: [{ name: 'work', default: false, id: 'server-1' }] },
+      stub: (launch, state) => {
+        native = flag(launch.argv, '--session-id')!;
+        const dir = launch.env.CLAUDE_CONFIG_DIR!;
+        writeRegistry(dir, state.shellPid, native, launch.cwd);
+        path = writeTurn(dir, launch.cwd, native, launch.argv.at(-1)!, 'body never used as a name');
+      },
+    });
+    const cmd = { ...paneOpen(1, 1), cwd: t.app, pane: { start: 'turn', server: 'work' } };
+    expect(await t.host.cmd(cmd)).toMatchObject({ ok: true });
+    expect(t.herdr.tabs[0]).toMatchObject({ label: 'Untitled', server: 'work' });
+    expect(await t.host.cmd(turn(2, 'turn_1', 'Fix slow navigation'))).toMatchObject({ ok: true });
+    await t.host.waitFor(() => bodies(t.host).some(e => e.t === 'turn.completed'));
+    const tab = [...t.exec.runtimes.get(HOST_ID)!.journal.tabs.values()][0]!;
+    expect(tab.labelId).toBeTruthy();
+    const labelId = tab.labelId!;
+    expect(bodies(t.host)).toContainEqual(expect.objectContaining({ t: 'session.bound', nativeId: native, observe: expect.objectContaining({ labelId }) }));
+    const change = { t: 'pane.label' as const, bid: B, labelId, server: 'work', pane: 'w1:p2', seq: 1, label: 'Fix slow navigation' };
+    t.host.send({ ...change, labelId: 'old-tab', seq: 99 });
+    t.host.send({ ...change, server: 'default', seq: 99 });
+    t.host.send({ ...change, pane: 'w1:p9', seq: 99 });
+    t.host.send(change);
+    await t.host.waitFor(() => tab.labelSeq === 1);
+    expect(t.herdr.tabs[0]?.label).toBe(change.label);
+    appendFileSync(path, [
+      { type: 'summary', summary: 'private context', sessionId: native },
+      { type: 'custom-title', customTitle: 'another conversation', sessionId: 'unrelated' },
+      { type: 'ai-title', aiTitle: '⠇ Working…', sessionId: native },
+      { type: 'ai-title', aiTitle: 'Navigation work', sessionId: native },
+      { type: 'custom-title', customTitle: 'Navigation latency', sessionId: native },
+    ].map(row => JSON.stringify(row)).join('\n') + '\n');
+    const report = await t.host.waitFor(() => bodies(t.host).find(e => e.t === 'session.ready' && e.nativeTitle));
+    expect(report).toMatchObject({ nativeId: native, nativeTitle: { labelId, title: 'Navigation latency' } });
+    t.host.send({ ...change, seq: 2, label: 'Navigation latency' });
+    await t.host.waitFor(() => tab.labelSeq === 2);
+    const again = await restartExec(t);
+    const currentTab = [...again.runtimes.get(HOST_ID)!.journal.tabs.values()][0]!;
+    expect(currentTab).toMatchObject({ labelSeq: 2, labelId, label: 'Navigation latency' });
+    await t.host.waitFor(() => t.host.link.frames.some(f => f.t === 'ev' && f.e?.body?.t === 'session.bound'));
+    t.host.send(change);
+    t.host.send({ ...change, seq: 2, label: 'Duplicate' });
+    t.host.send({ ...change, seq: 3, label: 'My name' });
+    await t.host.waitFor(() => currentTab.labelSeq === 3);
+    expect(t.herdr.tabs[0]?.label).toBe('My name');
+    expect(t.herdr.verbs.filter(v => v === 'tab rename')).toHaveLength(3);
+    t.herdr.tabs[0]!.label = 'External name';
+    t.host.send({ ...change, seq: 4, label: 'Do not replace' });
+    await t.host.waitFor(() => currentTab.labelId === undefined);
+    expect(t.herdr.tabs[0]?.label).toBe('External name');
+    expect(t.herdr.verbs.filter(v => v === 'tab rename')).toHaveLength(3);
+  }, 25_000);
 });

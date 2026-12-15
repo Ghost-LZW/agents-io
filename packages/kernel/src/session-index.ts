@@ -4,6 +4,7 @@ import { posix } from 'node:path';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import {
   WORKSPACE_LIMITS,
+  automaticTitle,
   nextBoundDeclaration,
   normalizeScopedRecordPath,
   paginateDiffFiles,
@@ -13,6 +14,7 @@ import {
   type BodyOf,
   type CapturedItemDiff,
   type ContextUsage,
+  type InputRecord,
   type ObserveDeclaration,
   type ObservePane,
   type RestoreFailure,
@@ -21,7 +23,7 @@ import {
   type SessionFileEntry,
   type SessionFilesAnswer,
 } from '@agents-io/protocol';
-import { planSetsModel } from './session-caps.js';
+import { launchedHere, planSetsModel } from './session-caps.js';
 
 /*
  * The session index (feature `session.placement`, INVARIANTS PL-6; docs/design/session-placement
@@ -105,6 +107,9 @@ export interface IndexRow {
   kind?: string;
   title?: string;
   firstLine?: string;
+  /** Opt-in on a new, independent session only. Zero until its first title change. */
+  autoTitleSeq?: number;
+  nativeTitle?: string;
   createdAt?: number;
   lastAt?: number;
   /** Feature `session.archive`: when it was put away (the `session.archived` event's `ts`); absent when it is not. */
@@ -169,7 +174,7 @@ const ARCHIVE_COLUMNS = ['archived_at INTEGER', 'archived_seq INTEGER'] as const
 const LAUNCH_COLUMNS = ['launch_json TEXT'] as const;
 
 /** Columns added for session rename (feature `session.rename`, SI-2): added to an older table at open, empty (no older log has the event). */
-const RENAME_COLUMNS = ['renamed_title TEXT', 'renamed_seq INTEGER', 'renamed_by TEXT'] as const;
+const RENAME_COLUMNS = ['renamed_title TEXT', 'renamed_seq INTEGER', 'renamed_by TEXT', 'auto_title_seq INTEGER', 'native_title TEXT', 'queued_titles_json TEXT'] as const;
 
 /** Columns added for session roles (feature `session.role`, SI-11): added to an older table at open, empty (no older log has the event). */
 const ROLE_COLUMNS = ['role TEXT', 'role_by TEXT'] as const;
@@ -1149,6 +1154,15 @@ export class SessionIndex {
       this.q.dropOutside.run(key);
       this.buildRow(key, false);
     } else {
+      // The placement and first question can both precede the retained suffix. Never reinterpret
+      // a later transcript as a new session's first question during recovery.
+      if (typeof old.auto_title_seq === 'number') {
+        this.q.touch.run(key, 0);
+        this.update(key, {
+          auto_title_seq: old.auto_title_seq, first_line: old.first_line ?? null, native_title: old.native_title ?? null,
+          agent: old.agent ?? null, queued_titles_json: old.queued_titles_json ?? null,
+        });
+      }
       this.buildRow(key, true);
     }
     const now = this.raw(key)!;
@@ -1305,6 +1319,7 @@ export class SessionIndex {
         break;
       case 'session.titled':
         this.update(key, { renamed_title: b.title, renamed_seq: b.title !== null ? e.seq : null, renamed_by: b.title !== null ? (b.by ?? null) : null });
+        this.advanceTitle(key, e.seq);
         break;
       case 'session.bound': {
         const row = this.raw(key);
@@ -1344,6 +1359,20 @@ export class SessionIndex {
       }
       // What the harness reports running: the latest report wins (and confirms the wire model id).
       case 'session.ready':
+        if (b.nativeTitle && b.nativeId && !b.nativeId.startsWith('pending:')) {
+          const r = this.raw(key);
+          const bound = parse<ObserveDeclaration>(r?.observe_json);
+          if (r && r.auto_title_seq != null && r.first_line && !r.native_title && !r.renamed_title && !r.title &&
+              !r.last_route && !r.role && r.observe_gen === e.generation && r.observe_native === b.nativeId &&
+              parse<Record<string, string>>(r.natives_json)?.[e.harness] === b.nativeId &&
+              bound?.labelId === b.nativeTitle.labelId && bound.pane?.mux === 'herdr' && launchedHere(bound) && !bound.starting) {
+            const title = automaticTitle(b.nativeTitle.title, typeof r.agent === 'string' ? r.agent : undefined, true);
+            if (title) {
+              this.update(key, { native_title: title });
+              this.advanceTitle(key, e.seq);
+            }
+          }
+        }
         if (b.model) this.update(key, { model_id: b.model, model_harness: e.harness, model_confirmed: b.model });
         break;
       case 'model.fallback':
@@ -1394,11 +1423,20 @@ export class SessionIndex {
     // An idle binding released by end-and-archive emits its own durable notice before the
     // archive event. Neither changes the conversation's position, including on log replay.
     const archiveRelease = b.t === 'notice' && b.code === 'runtime_restart' && b.message === 'harness binding released: end and archive';
-    const bookkeeping = b.t === 'session.archived' || b.t === 'session.titled' || b.t === 'session.role' || b.t === 'session.started' || archiveRelease;
+    const bookkeeping = b.t === 'session.archived' || b.t === 'session.titled' || b.t === 'session.role' || b.t === 'session.started' || (b.t === 'session.ready' && b.nativeTitle && !b.model && !b.version) || archiveRelease;
     const ts = !bookkeeping && typeof e.ts === 'number' && Number.isFinite(e.ts) ? Math.floor(e.ts) : null;
     this.q.times.run(ts, key, e.seq);
     if (b.t === 'session.placed') {
-      const sets: Record<string, string> = { machine: b.machine };
+      const sets: Record<string, string | number | null> = { machine: b.machine };
+      if (b.autoTitle && b.title === undefined) {
+        const r = this.raw(key);
+        if (r?.auto_title_seq == null) {
+          // A direct first input can precede the placement event (and the configured agent name).
+          const first = typeof r?.first_line === 'string' ? automaticTitle(r.first_line, b.agent) : undefined;
+          sets.first_line = first ?? null;
+          sets.auto_title_seq = first || r?.renamed_title ? e.seq : 0;
+        }
+      }
       if (b.agent !== undefined) sets.agent = b.agent;
       if (b.kind !== undefined) sets.kind = b.kind;
       if (b.title !== undefined) sets.title = b.title;
@@ -1410,13 +1448,52 @@ export class SessionIndex {
         const bound = parse<string[]>(this.raw(key)?.bound_json) ?? [];
         if (!bound.includes(b.nativeId)) this.update(key, { bound_json: JSON.stringify([...bound, b.nativeId]) });
       }
-    } else {
-      const line = promptFirstLine(e);
-      if (line !== undefined) {
-        const r = this.raw(key);
-        if (r?.first_line === null || r?.first_line === undefined) this.update(key, { first_line: line, first_line_seq: null });
+    } else if (b.t === 'input.admitted' || b.t === 'input.cancelled' || b.t === 'input.rejected' || b.t === 'input.consumed' ||
+               b.t === 'turn.started' || (b.t === 'item.completed' && b.item.type === 'user_message')) {
+      const r = this.raw(key);
+      if (!r || r.first_line != null) return;
+      if (r.auto_title_seq != null || (!r.placed && !r.observe_json && !r.last_route && b.t === 'input.admitted' && standaloneInput(b.input))) {
+        this.foldQuestion(e, r);
+      } else {
+        const line = promptFirstLine(e);
+        if (line !== undefined) this.update(key, { first_line: line, first_line_seq: null });
       }
     }
+  }
+
+  private advanceTitle(key: string, seq: number): void {
+    const prior = this.raw(key)?.auto_title_seq;
+    if (typeof prior === 'number' && seq > prior) this.update(key, { auto_title_seq: seq });
+  }
+
+  /** Only the admitted person's message can supply the fallback. A queued draft can be edited
+   * or withdrawn, so wait for its turn. Never use the transcript echo, harness preface or tools. */
+  private foldQuestion(e: SessionEvent, r: Raw): void {
+    const b = e.body;
+    const key = e.sessionKey;
+    const agent = typeof r.agent === 'string' ? r.agent : undefined;
+    let line: string | undefined;
+    if (b.t === 'input.admitted' && b.disposition !== 'observe_only' && standaloneInput(b.input)) {
+      line = automaticTitle(b.input.content.flatMap(c => c.type === 'text' ? [c.text] : []).join('\n'), agent);
+      if (b.disposition === 'queued') {
+        if (!line && !r.queued_titles_json) return;
+        const queued = new Map(parse<[string, string][]>(r.queued_titles_json));
+        if (line) queued.set(b.inputId, line);
+        else queued.delete(b.inputId);
+        this.update(key, { queued_titles_json: queued.size ? JSON.stringify([...queued]) : null });
+        return;
+      }
+    } else if (r.queued_titles_json && (b.t === 'turn.started' || b.t === 'input.consumed' || b.t === 'input.cancelled' || b.t === 'input.rejected')) {
+      const queued = new Map(parse<[string, string][]>(r.queued_titles_json));
+      for (const id of b.inputIds) {
+        if (b.t !== 'input.cancelled' && b.t !== 'input.rejected') line ??= automaticTitle(queued.get(id) ?? '', agent);
+        queued.delete(id);
+      }
+      if (!line) this.update(key, { queued_titles_json: queued.size ? JSON.stringify([...queued]) : null });
+    }
+    if (!line) return;
+    this.update(key, { first_line: line, first_line_seq: null, queued_titles_json: null });
+    if (!r.renamed_title && !r.title && !r.native_title) this.advanceTitle(key, e.seq);
   }
 
   /**
@@ -2070,6 +2147,8 @@ export class SessionIndex {
     put('kind', s('kind'));
     put('title', s('title'));
     put('firstLine', s('first_line'));
+    put('nativeTitle', s('native_title'));
+    put('autoTitleSeq', typeof r.auto_title_seq === 'number' ? r.auto_title_seq : undefined);
     put('createdAt', typeof r.created_at === 'number' ? r.created_at : undefined);
     put('lastAt', typeof r.last_at === 'number' ? r.last_at : undefined);
     put('archivedAt', typeof r.archived_at === 'number' ? r.archived_at : undefined);
@@ -2119,6 +2198,15 @@ export function archiveChange(e: SessionEvent): boolean | undefined {
 }
 
 const SYNTHETIC_USER_TITLES = new Set(['a background task finished', 'a message from another agent', 'a system prompt']);
+
+/** A local person or a hub user's direct message. Exclude channel routes, timers and agent work. */
+export function standaloneInput(input: InputRecord | undefined): input is InputRecord {
+  if (!input || input.channelRef || (input.replyRoute && input.replyRoute.channel !== 'local') ||
+      input.wakeStanding || input.correlation || input.delegationChain || input.channelContext?.nativeCommand) return false;
+  const source = input.source?.kind;
+  if (input.origin?.kind === 'human') return !input.cause && (!source || source === 'owner_device' || source === 'owner_voice');
+  return input.origin?.kind === 'peer' && (!source || source === 'a2a') && (!input.cause || input.cause.basis === 'none');
+}
 
 /**
  * First-line summary from either a host-admitted input or an observed transcript `user_message` item
