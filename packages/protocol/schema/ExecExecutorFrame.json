@@ -1377,6 +1377,10 @@
             "body"
           ],
           "properties": {
+            "confirmOnly": {
+              "const": true,
+              "type": "boolean"
+            },
             "ts": {
               "type": "number"
             },
@@ -6950,6 +6954,10 @@
             "body"
           ],
           "properties": {
+            "confirmOnly": {
+              "const": true,
+              "type": "boolean"
+            },
             "ts": {
               "type": "number"
             },

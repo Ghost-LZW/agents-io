@@ -48,6 +48,10 @@
         }
       ]
     },
+    "confirmOnly": {
+      "const": true,
+      "type": "boolean"
+    },
     "ts": {
       "type": "number"
     },
