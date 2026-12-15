@@ -684,10 +684,13 @@ export class KernelListen {
     const text = body ? `${line}\n${body}` : line;
     const replyMode = f.expect === 'quiet' ? f.expect : undefined;
     const eventId = `reply:${itemId}:${replyMode ? 'quiet:' : ''}${askKey(f.clientId === undefined ? 'text' : 'client', f.clientId ?? text)}`;
-    if (!this.d.waits.dispatcher.answerAsk(this.manager.legacyAskWait(itemId) ?? askWaitId(itemId), item.target, line, eventId, body, replyMode)) {
+    const waitId = this.manager.legacyAskWait(itemId) ?? askWaitId(itemId);
+    if (!this.d.waits.dispatcher.answerAsk(waitId, item.target, line, eventId, body, replyMode)) {
       return fail('bad_state', 'this question is no longer waiting for an answer');
     }
-    return ok({ delivery: 'delivered', itemId, ...(replyMode ? { reason: replyMode } : {}) } satisfies SessionTellResult);
+    // The remote io commits asynchronously. Confirm only our own durable acceptance here.
+    const linked = replyMode && this.d.waits.dispatcher.registry.get(waitId)?.ask?.far;
+    return ok({ delivery: linked ? 'queued' : 'delivered', itemId, ...(replyMode ? { reason: replyMode } : {}) } satisfies SessionTellResult);
   }
 
   /**
@@ -1114,7 +1117,11 @@ export class KernelListen {
         // A quiet reply has no wake or separate notification. Never retire its outbox record
         // on a temporary outage. Reuse the same client ID even if an acknowledgement was lost.
         const delay = FAR_ANSWER_RETRY_MS[i] ?? (call.kind === 'quietAnswer' ? FAR_ANSWER_RETRY_MS.at(-1) : undefined);
-        if (out.ok || out.retryable !== true || delay === undefined) {
+        // A rolling deployment can reject a well-formed quiet event because only one end
+        // knows the new verb. Keep the original pending. Permission refusals remain terminal.
+        const upgrading = call.kind === 'quietAnswer' && !out.ok &&
+          (out.code === 'unknown_method' || out.code === 'unsupported' || out.code === 'bad_request');
+        if (out.ok || (out.retryable !== true && !upgrading) || delay === undefined) {
           if (w.ask) this.d.waits.dispatcher.registry.ackAskDelivery(w.id, d.eventId);
           const reason = !out.ok ? out.code : out.value.delivery === 'unknown_recipient' ? 'unknown_recipient' : undefined;
           try {
@@ -1125,7 +1132,9 @@ export class KernelListen {
           if (!out.ok) this.d.log('warn', `listen: the answer of ${w.child.sessionKey} to ${far.target}@${far.link} was not delivered (${out.code}: ${out.message})`);
           return;
         }
-        this.retryAfter(delay, () => attempt(i + 1));
+        const after = out.detail?.retryAfterMs;
+        const minDelay = typeof after === 'number' && Number.isFinite(after) ? Math.min(after, 3_600_000) : 0;
+        this.retryAfter(Math.max(delay, minDelay), () => attempt(i + 1));
       });
     };
     attempt(0);

@@ -669,6 +669,9 @@ it('retains one quiet answer beyond the normal retry window, even when the remot
   const registry = w.gw.waits.dispatcher.registry;
   w.gw.listen.setFarRelay({ send: async (_, answer) => {
     attempts.push(answer);
+    if (attempts.length === 1) return { ok: false, code: 'bad_request', message: 'unrecognized answer event' };
+    if (attempts.length === 2) return { ok: false, code: 'unknown_method', message: 'restarting relay' };
+    if (attempts.length === 3) return { ok: false, code: 'rate_limited', message: 'later', retryable: true, detail: { retryAfterMs: 45_000 } };
     if (attempts.length >= 7) {
       const received = await w.gw.listen.receiveFar('back', answer);
       if (attempts.length === 8) return received;
@@ -676,10 +679,12 @@ it('retains one quiet answer beyond the normal retry window, even when the remot
     return { ok: false, code: 'unavailable', message: 'disconnected', retryable: true };
   } });
   try {
-    await worker.tell({ target: question!.replyTo!, line: 'checked', body: 'report', expect: 'quiet' });
+    const outcome = await worker.tell({ target: question!.replyTo!, line: 'checked', body: 'report', expect: 'quiet' });
+    expect(outcome).toMatchObject({ delivery: 'queued', reason: 'quiet' });
     await until(() => registry.pendingAskDeliveries().length === 0);
-    expect(delays).toEqual([2000, 10000, 30000, 60000, 120000, 120000, 120000]);
+    expect(delays).toEqual([2000, 10000, 45000, 60000, 120000, 120000, 120000]);
     expect(attempts).toEqual(Array(8).fill(attempts[0]));
+    expect(attempts[0]).toMatchObject({ kind: 'quietAnswer', requestId: call.requestId });
     expect(inputs(w, from)).toHaveLength(0);
     expect(await answers(admin, from)).toMatchObject([{ replyMode: 'quiet', requestId: call.requestId, body: 'report' }]);
     expect(await answers(admin, from)).toHaveLength(0);
