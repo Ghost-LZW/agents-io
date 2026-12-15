@@ -17,6 +17,7 @@ import {
   type InputRecord,
   type ObserveDeclaration,
   type ObservePane,
+  type Origin,
   type RestoreFailure,
   type SessionCounts,
   type SessionEvent,
@@ -24,7 +25,7 @@ import {
   type SessionFilesAnswer,
 } from '@agents-io/protocol';
 import { OWNER_LABEL } from '@agents-io/session';
-import { launchedHere, planSetsModel } from './session-caps.js';
+import { heldByTerminal, launchedHere, planSetsModel } from './session-caps.js';
 
 /*
  * The session index (feature `session.placement`, INVARIANTS PL-6; docs/design/session-placement
@@ -1175,6 +1176,11 @@ export class SessionIndex {
           renamed_title: old.renamed_title ?? null, renamed_seq: old.renamed_seq ?? null, renamed_by: old.renamed_by ?? null,
           role: old.role ?? null, role_by: old.role_by ?? null,
         });
+      } else if (old.first_line || old.queued_titles_json) {
+        // A plain conversation can also have a first line or an unconsumed draft before
+        // the retained suffix. Restore those without seeding native title eligibility.
+        this.q.touch.run(key, 0);
+        this.update(key, { first_line: old.first_line ?? null, queued_titles_json: old.queued_titles_json ?? null, agent: old.agent ?? null });
       }
       this.buildRow(key, true);
     }
@@ -1452,8 +1458,9 @@ export class SessionIndex {
       if (b.autoTitle && b.title === undefined) {
         const r = this.raw(key);
         if (r?.auto_title_seq == null) {
-          // A direct first input can precede the placement event (and the configured agent name).
-          const first = typeof r?.first_line === 'string' ? automaticTitle(r.first_line, b.agent) : undefined;
+          // A direct first input can precede placement. Only a submitted owner input can
+          // carry its heading into a later opt-in, never a peer's display-only line.
+          const first = r?.title_input_seq != null && typeof r.first_line === 'string' ? automaticTitle(r.first_line, b.agent) : undefined;
           sets.first_line = first ?? null;
           sets.auto_title_seq = first || r?.renamed_title ? e.seq : 0;
         }
@@ -1473,8 +1480,12 @@ export class SessionIndex {
                b.t === 'turn.started' || (b.t === 'item.completed' && b.item.type === 'user_message')) {
       const r = this.raw(key);
       if (!r || r.first_line != null) return;
-      if (r.auto_title_seq != null || (!r.placed && !r.observe_json && !r.last_route &&
-          (r.title_input_seq || r.queued_titles_json || (b.t === 'input.admitted' && standaloneInput(b.input))))) {
+      // Plain local conversations use the same safe heading and draft rules as opted-in
+      // sessions. Keep channel routes and hand-opened transcripts on their own paths.
+      const local = b.t === 'input.admitted' && localInput(b.input);
+      const echo = b.t === 'item.completed' && (r.placed || r.title_input_seq);
+      if (r.auto_title_seq != null || r.queued_titles_json ||
+          ((local || echo) && !r.last_route && !heldByTerminal(parse<ObserveDeclaration>(r.observe_json)))) {
         this.foldQuestion(e, r);
       } else {
         const line = promptFirstLine(e);
@@ -1494,23 +1505,26 @@ export class SessionIndex {
     const b = e.body;
     const key = e.sessionKey;
     const agent = typeof r.agent === 'string' ? r.agent : undefined;
-    let line: string | null | undefined;
+    let line: SubmittedHeading | undefined;
     if (b.t === 'input.admitted' && b.disposition !== 'observe_only') {
-      if (standaloneInput(b.input)) line = submittedHeading(b.input, key, agent, r.title_input_seq != null);
+      if (standaloneInput(b.input)) line = submittedHeading(b.input, key, agent, r);
       if (b.disposition === 'queued') {
         if (line === undefined && !r.queued_titles_json) return;
-        const queued = new Map(parse<[string, string | null][]>(r.queued_titles_json));
+        const queued = new Map(parse<[string, SubmittedHeading][]>(r.queued_titles_json));
         if (line !== undefined) queued.set(b.inputId, line);
         else queued.delete(b.inputId);
         this.update(key, { queued_titles_json: queued.size ? JSON.stringify([...queued]) : null });
         return;
       }
     } else if (r.queued_titles_json && (b.t === 'turn.started' || b.t === 'input.consumed' || b.t === 'input.cancelled' || b.t === 'input.rejected')) {
-      const queued = new Map(parse<[string, string | null][]>(r.queued_titles_json));
+      const queued = new Map(parse<[string, SubmittedHeading][]>(r.queued_titles_json));
       for (const id of b.inputIds) {
         const candidate = queued.get(id);
         if (candidate !== undefined && (b.t === 'turn.started' || b.t === 'input.consumed')) {
-          line ??= automaticTitle(candidate ?? '', agent) ?? null;
+          if (candidate && typeof candidate === 'object') {
+            const display = r.auto_title_seq == null && automaticTitle(candidate.display, agent);
+            if (display) line ??= { display };
+          } else line ??= automaticTitle(candidate ?? '', agent) ?? null;
         }
         queued.delete(id);
       }
@@ -1519,6 +1533,10 @@ export class SessionIndex {
     if (line === undefined) return;
     if (line === null) {
       if (r.title_input_seq == null) this.update(key, { title_input_seq: e.seq });
+      return;
+    }
+    if (typeof line === 'object') {
+      this.update(key, { first_line: line.display, first_line_seq: null, queued_titles_json: null });
       return;
     }
     this.update(key, { title_input_seq: r.title_input_seq ?? e.seq, first_line: line, first_line_seq: null, queued_titles_json: null });
@@ -2229,9 +2247,13 @@ export function archiveChange(e: SessionEvent): boolean | undefined {
 
 const SYNTHETIC_USER_TITLES = new Set(['a background task finished', 'a message from another agent', 'a system prompt']);
 
+function localInput(input: InputRecord | undefined): input is InputRecord {
+  return !!input && !input.channelRef && (!input.replyRoute || input.replyRoute.channel === 'local');
+}
+
 /** A local person or a hub user's direct message. Exclude channel routes, timers and agent work. */
 export function standaloneInput(input: InputRecord | undefined): input is InputRecord {
-  if (!input || input.channelRef || (input.replyRoute && input.replyRoute.channel !== 'local') ||
+  if (!localInput(input) ||
       input.wakeStanding || input.correlation || input.delegationChain || input.channelContext?.nativeCommand) return false;
   const source = input.source?.kind;
   if (input.origin?.kind === 'human') return !input.cause && (!source || source === 'owner_device' || source === 'owner_voice');
@@ -2240,22 +2262,34 @@ export function standaloneInput(input: InputRecord | undefined): input is InputR
 
 // A dispatch or setup preface can arrive through a local client with the same origin as a
 // person. Unlike a command, path or attachment, it must not enable a later harness title.
-const WORKER_MESSAGE = /^(?:\[(?:from (?:agent|worker)|worker|dispatch|agents-io (?:wake|peer message)|aio (?:notice|request)|muster)\b|from (?:agent|worker) \S+\s*:|task notification|a background task finished|a system prompt|a message from another agent)/i;
-const WORKER_BRIEF = /^(?:#+\s*(?:task|brief)\b|(?:#{1,6}\s*)?(?:agents\.md|facts at dispatch|the brief\b|how to answer\b|(?:worker task|assigned task|task brief|critical rules|instructions|system(?: prompt)?|assistant|developer|user|tool|task|role|context)\s*[:：]))/i;
-const WORKER_SETUP = /^(?:#{1,6}\s*)?(?:you (?:are|will act as|have been (?:assigned|dispatched|tasked))|follow these instructions|do not respond to this message|act as|your (?:role|task) is|you continue the work of session|你是|你的角色|请扮演|あなたは)/i;
+const WORKER_MESSAGE = /^(?:\[(?:from (?:agent|worker)|worker|dispatch|agents-io (?:wake|peer message)|aio (?:notice|request)|muster)\b|from (?:agent|worker) \S+\s*:|<?task[- ]notification\b|a background task finished|a system prompt|a message from another agent)/i;
+const WORKER_BRIEF = /^(?:#+\s*(?:task|brief|job|role)\b|(?:#{1,6}\s*)?(?:agents\.md|facts at dispatch|the brief\b|how to answer\b|(?:worker task|assigned task|task brief|job(?: instructions)?|critical rules|instructions|system(?: prompt)?|assistant|developer|user|tool|task|role|context)\s*[:：]))/i;
+const WORKER_SETUP = /^(?:#{1,6}\s*)?(?:you (?:are|will act as|have been (?:assigned|dispatched|tasked))|follow these instructions|do not respond to this message|act as|your (?:role|task|job) is|you continue the work of session|你是|你的角色|请扮演|あなたは)/i;
 
-function submittedHeading(input: InputRecord, key: string, agent: string | undefined, opened: boolean): string | null | undefined {
+/** Only an owner's independent conversation can opt in to native titles and tab mirroring.
+ * HX-13 also admits the person typing at the session's own terminal without a named principal. */
+export function titleOwnerOrigin(origin: Origin, key: string): boolean {
+  if (origin.kind !== 'human' || origin.self) return false;
+  return origin.principal ? origin.principal.labels.includes(OWNER_LABEL) :
+    origin.evidence === 'device_only' || (origin.adapter === 'terminal' && origin.via === `terminal:${key}`);
+}
+
+// Preserve the original string/null queue entries for qualifying inputs. A display-only
+// draft must never establish a submitted owner input, even across placement or restart.
+type SubmittedHeading = string | null | { display: string };
+
+function submittedHeading(input: InputRecord, key: string, agent: string | undefined, row: Raw): SubmittedHeading | undefined {
   const { origin } = input;
   if (origin.self || input.channelContext?.listenPaneLine || input.content.some(c => c.type === 'event')) return;
-  // A hub message can supply a heading once the owner opened the conversation. HX-13 also
-  // admits the person typing at the session's own terminal without a named principal.
-  const owner = origin.principal ? origin.principal.labels.includes(OWNER_LABEL) :
-    origin.evidence === 'device_only' || (origin.adapter === 'terminal' && origin.via === `terminal:${key}`);
-  if (origin.kind === 'peer' ? !opened : !owner) return;
+  const owner = titleOwnerOrigin(origin, key);
+  // In an opted-in session a peer can only follow an owner's submitted input.
+  if (row.auto_title_seq != null && (origin.kind === 'peer' ? row.title_input_seq == null : !owner)) return;
   const text = input.content.flatMap(c => c.type === 'text' ? [c.text] : []).join('\n');
   const heading = titleLine(text.slice(0, 4096)) ?? '';
   if (WORKER_MESSAGE.test(heading) || WORKER_BRIEF.test(heading) || WORKER_SETUP.test(heading)) return;
-  return automaticTitle(text, agent) ?? null;
+  const line = automaticTitle(text, agent);
+  if (row.auto_title_seq == null && (row.placed || !owner)) return line ? { display: line } : undefined;
+  return line ?? null;
 }
 
 /**

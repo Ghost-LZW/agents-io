@@ -514,7 +514,7 @@ import { runCommand, type CommandHost, type CommandReply, type CommandTable } fr
 import { ownerAgentActivity } from './agent-activity.js';
 import { capsLine, deriveSessionCaps, heldByTerminal, launchedHere } from './session-caps.js';
 import { LOCAL_MACHINE, formatContextUsage, readGitBranchSync, resolveSessionState, resumeCommandFor, shortenHome, whereLine } from './placement.js';
-import { SessionIndex, archiveChange, foldEventsToSessionFiles, standaloneInput, type IndexPosition, type IndexRow, type IndexedStart } from './session-index.js';
+import { SessionIndex, archiveChange, foldEventsToSessionFiles, standaloneInput, titleOwnerOrigin, type IndexPosition, type IndexRow, type IndexedStart } from './session-index.js';
 import { resolveSessionDiffFile, resolveSessionItemDiff } from './item-diff.js';
 import { RefHandles } from './refs.js';
 import { PAST_LIMIT_DEFAULT, PAST_LIMIT_MAX, PAST_REMOTE_BUDGET, decodePastCursor, encodePastCursor, expandHome, hostedPastId, inPastDir, mergePast, nativeBefore, nativePastId, pastAfter, type PastItem, type PastPos, type PastSource } from './sessions-past.js';
@@ -1512,7 +1512,7 @@ export class Gateway {
       const agent = e.body.t !== 'session.placed' && e.body.t !== 'topic.changed' && e.body.t !== 'config.changed' && e.body.t !== 'session.archived' && e.body.t !== 'session.titled' && e.body.t !== 'session.role' && e.body.t !== 'session.started' ? this.unplaced.get(e.sessionKey) : undefined;
       if (agent) {
         this.unplaced.delete(e.sessionKey);
-        const direct = b.t === 'input.admitted' && standaloneInput(b.input);
+        const direct = b.t === 'input.admitted' && standaloneInput(b.input) && titleOwnerOrigin(b.input.origin, e.sessionKey);
         queueMicrotask(() => this.placeOnFirstOpen(e.sessionKey, agent, direct));
       }
       if (back && b.t === 'input.admitted') {
@@ -18128,7 +18128,7 @@ ${a.summary}` }],
         args.title,
         principal,
         args.title === undefined && !opts?.branch && !args.dispatcher && bySession === undefined &&
-          clientId === undefined && (origin.kind === 'human' || origin.kind === 'peer'),
+          clientId === undefined && titleOwnerOrigin(origin, sessionKey),
       );
       if (bySession !== undefined || origin.kind === 'agent') {
         const byPrincipal = origin.principal?.id;

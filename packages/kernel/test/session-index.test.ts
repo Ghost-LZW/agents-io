@@ -890,4 +890,124 @@ describe('standalone question selection', () => {
     expect(idx.get('role')?.role).toBe('Reviewer');
     db.close();
   });
+
+  it('keeps an unowned chat heading provisional through edits and restart, without qualifying for native naming #SI-2 #PL-6', () => {
+    const db = new DatabaseSync(':memory:');
+    const log = new MemorySessionLog();
+    let idx = new SessionIndex(db, sources(log));
+    const key = 'display:room';
+    const add = (body: HarnessEvent['body']) =>
+      idx.fold(log.append(key, { ...ev(100 + log.head(key), body), harness: 'cc', generation: 1 }));
+    const origin: Origin = { kind: 'peer', principal: { id: 'external:display', labels: ['external'] },
+      evidence: 'device_only', via: 'display', adapter: 'display' };
+    const queue = (inputId: string, text: string, edited = false) => add({
+      t: 'input.admitted', inputId, disposition: 'queued', ...(edited ? { edited: true } : {}),
+      input: { inputId, origin, source: { kind: 'a2a' }, content: [{ type: 'text', text }],
+        replyRoute: { channel: 'local', account: 'local', conversationId: key }, channelContext: {} },
+    });
+    add({ t: 'session.placed', machine: 'local', agent: 'helper' });
+    queue('withdrawn', 'A cancelled draft');
+    add({ t: 'input.cancelled', inputIds: ['withdrawn'], reason: 'withdrawn' });
+    queue('rejected', 'A rejected draft');
+    add({ t: 'input.rejected', inputIds: ['rejected'], reason: 'start_failed' });
+    queue('private', 'An abandoned idea');
+    queue('private', 'password=example', true);
+    queue('accepted', 'A typo');
+    const line = 'Explain the delay in the search results and suggest a fix for each slow step';
+    queue('accepted', `  ${line}\nDetails`, true);
+    idx = new SessionIndex(db, sources(log));
+    expect(idx.get(key)?.firstLine).toBeUndefined();
+    add({ t: 'input.consumed', turnId: 't', inputIds: ['withdrawn', 'rejected', 'private', 'accepted'] });
+    add({ t: 'session.bound', nativeId: 'id', observe: { input: 'pane', answers: 'none', interrupt: 'none', origin: 'pane',
+      fidelity: 'transcript', pane: { mux: 'herdr', server: 'default', id: 'p' }, labelId: 'owned' } });
+    add({ t: 'session.ready', nativeId: 'id', nativeTitle: { labelId: 'owned', title: 'Unexpected suggestion' } });
+    const replay = new DatabaseSync(':memory:');
+    for (const index of [idx, new SessionIndex(replay, sources(log))]) {
+      expect(index.get(key)?.firstLine).toBe(line);
+      expect(index.get(key)?.autoTitleSeq).toBeUndefined();
+      expect(index.get(key)?.nativeTitle).toBeUndefined();
+    }
+    expect(db.prepare('SELECT title_input_seq, queued_titles_json FROM session_index').get()).toMatchObject({
+      title_input_seq: null, queued_titles_json: null,
+    });
+    replay.close();
+    db.close();
+  });
+
+  it('skips control messages and transcript echoes before a plain or opted-in first question #SI-2 #PL-6', () => {
+    const db = new DatabaseSync(':memory:');
+    const log = new MemorySessionLog();
+    const idx = new SessionIndex(db, sources(log));
+    for (const key of ['plain', 'owner']) {
+      const add = (body: HarnessEvent['body']) => idx.fold(log.append(key, { ...ev(100 + log.head(key), body), harness: 'cc' }));
+      const origin: Origin = { kind: 'human', principal: { id: key, labels: key === 'owner' ? ['owner'] : [] },
+        evidence: 'device_only', via: 'local', adapter: 'local' };
+      const admit = (text: string, from = origin) => {
+        const inputId = `i${log.head(key)}`;
+        add({ t: 'input.admitted', inputId, disposition: 'new_turn', input: {
+          inputId, origin: from, content: [{ type: 'text', text }], replyRoute: null, channelContext: {},
+        } });
+      };
+      add({ t: 'session.placed', machine: 'local', ...(key === 'owner' ? { autoTitle: true } : {}) });
+      admit('Launch the worker', { ...origin, kind: 'agent' });
+      admit('Check the notification', { ...origin, kind: 'system' });
+      admit('Rename this chat', { ...origin, self: true });
+      for (const text of ['a background task finished', '<task-notification>', '# Job: dispatch', 'Role: reviewer', 'Your job is to read the brief']) {
+        admit(text + '\nDo not use the body');
+      }
+      expect(db.prepare('SELECT title_input_seq FROM session_index WHERE session_key = ?').get(key)).toMatchObject({ title_input_seq: null });
+      admit('git status --short');
+      admit('API key is example');
+      add({ t: 'item.completed', item: { itemId: 'echo', type: 'user_message', title: 'Echoed setup', status: 'completed' } });
+      expect(idx.get(key)?.firstLine).toBeUndefined();
+      const heading = 'Why are the latest results missing?';
+      admit(heading);
+      admit('Another question');
+      expect(idx.get(key)?.firstLine).toBe(heading);
+      if (key === 'plain') expect(idx.get(key)?.autoTitleSeq).toBeUndefined();
+      else expect(idx.get(key)?.autoTitleSeq).toBeGreaterThan(0);
+    }
+    db.close();
+  });
+
+  it('retains a plain pending or submitted heading across log trims without promoting it at placement #SI-2 #PL-6', () => {
+    const db = new DatabaseSync(':memory:');
+    const log = new MemorySessionLog({ retain: 2 });
+    let idx = new SessionIndex(db, sources(log));
+    const add = (key: string, body: HarnessEvent['body']) =>
+      idx.fold(log.append(key, { ...ev(100 + log.head(key), body), harness: 'cc' }));
+    const admit = (key: string, text: string, queued = false, kind: 'peer' | 'human' = 'peer') => {
+      const inputId = `i${log.head(key)}`;
+      add(key, { t: 'input.admitted', inputId, disposition: queued ? 'queued' : 'new_turn',
+        input: { inputId, origin: { kind, principal: null, evidence: 'device_only', via: 'display', adapter: 'display' },
+          content: [{ type: 'text', text }], replyRoute: null, channelContext: {} },
+      });
+      return inputId;
+    };
+    const rebuild = () => {
+      db.exec("UPDATE session_index SET dirty = 1 WHERE session_key = 'plain'");
+      idx = new SessionIndex(db, sources(log));
+    };
+    add('plain', { t: 'session.placed', machine: 'local' });
+    const first = admit('plain', 'First question', true);
+    for (let i = 0; i < 3; i++) add('plain', { t: 'notice', code: 'other', message: 'progress' });
+    rebuild();
+    expect(idx.get('plain')?.firstLine).toBeUndefined();
+    add('plain', { t: 'turn.started', turnId: 't', inputIds: [first], replyRoute: null });
+    expect(idx.get('plain')?.firstLine).toBe('First question');
+    for (let i = 0; i < 3; i++) admit('plain', `Later question ${i}`);
+    rebuild();
+    expect(idx.get('plain')?.firstLine).toBe('First question');
+    expect(idx.get('plain')?.autoTitleSeq).toBeUndefined();
+
+    admit('early', 'Before placement');
+    expect(idx.get('early')?.firstLine).toBe('Before placement');
+    add('early', { t: 'session.placed', machine: 'local', autoTitle: true });
+    expect(idx.get('early')?.autoTitleSeq).toBe(0);
+    expect(idx.get('early')?.firstLine).toBeUndefined();
+    admit('direct', 'From the owner', false, 'human');
+    add('direct', { t: 'session.placed', machine: 'local', autoTitle: true });
+    expect(idx.get('direct')).toMatchObject({ firstLine: 'From the owner', autoTitleSeq: 2 });
+    db.close();
+  });
 });

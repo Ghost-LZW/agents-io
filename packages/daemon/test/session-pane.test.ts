@@ -2007,4 +2007,37 @@ describe('standalone session titles #SI-2 #PL-9', () => {
     expect(await c.sessionInfo({ sessionKey: plain.sessionKey })).toMatchObject({ title: 'Explain local caching', titleSource: 'first_message' });
     expect(box.labels).toHaveLength(n);
   });
+
+  it('lists a hub peer’s whole first heading without opting a created or input-started session into tab updates #SI-2 #PL-9', async () => {
+    const box = boxA({ mode: 'input', pane: READY, managed: true });
+    const sessionParams = { cwdRoots: ['work'], envKeys: [], machines: ['box-a'], panes: true };
+    const w = await daemon({
+      raw: { ...raw(), agents: { coder: { harness: 'cc', sessionParams } } },
+      moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]),
+    });
+    const k = box.kernel();
+    const origin: Origin = { kind: 'peer', principal: { id: 'external:xm-hub', labels: ['external'] },
+      evidence: 'device_only', via: 'xm-hub:hub', adapter: 'xm-hub' };
+    const heading = 'Check every confirmation screen before publishing the new release';
+    const created = 'xm-hub:hub:created';
+    expect(await k.sessions.create({ opId: 'xm:c', sessionKey: created, agent: 'coder', machine: 'box-a', pane: true }, origin)).toMatchObject({ ok: true });
+    expect(w.gw.titleOf(created)).toBeUndefined();
+    for (const key of [created, 'xm-hub:hub:direct']) {
+      await k.lanes.open(key, 'coder');
+      expect(await k.lanes.input(key, {
+        inputId: `xm:${key}`, origin, ...input(`  ${heading}\nMore details`),
+        replyRoute: { channel: 'local', account: 'local', conversationId: key },
+        cause: { peer: origin.via, basis: 'none' }, channelContext: { channel: origin.adapter, client: 'hub' },
+      }, 'queue')).toMatchObject({ ok: true });
+      const events = () => w.gw.hub.log.read(key, 0);
+      await until(() => events().some(e => e.body.t === 'turn.completed'));
+      expect(events().find(e => e.body.t === 'input.admitted')?.body).toMatchObject({ input: { origin, source: { kind: 'a2a' } } });
+      const placement = events().find(e => e.body.t === 'session.placed')!.body;
+      expect(placement).not.toHaveProperty('autoTitle');
+      expect(w.gw.titleOf(key)).toEqual({ title: heading, titleSource: 'first_message' });
+      expect(k.sessions.list().find(s => s.sessionKey === key)?.firstLine).toBe(heading);
+    }
+    expect(box.opened[0]?.pane).toEqual({ label: 'coder' });
+    expect(box.labels).toEqual([]);
+  });
 });
