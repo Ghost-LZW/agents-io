@@ -317,33 +317,66 @@ export interface Where {
   tabLabel?: string;
 }
 
-/** The detached server started by PaneHerdr.startNamed keeps the executor as its parent until
- * the executor exits. That parent runs the multiplexer, not the programs inside its terminals. */
-function namedHerdrServer(command: string): boolean {
-  return /^\S+\s+--session\s+\S+\s+server$/.test(command) && programOf(command) === 'herdr';
+/** PaneHerdr.startNamed spawns this executable and exactly these arguments. An app bundle's
+ * display name (programOf), a shell command or another program with the same flags is insufficient. */
+const NAMED_SERVER_ARGS = /^\s+--session\s+(?!default\s)[^-\s]\S*\s+server$/;
+function namedHerdrServer(command: string, path = 'herdr'): boolean {
+  if (!command.endsWith('server')) return false;
+  if (path.includes('/')) return command.startsWith(path) && NAMED_SERVER_ARGS.test(command.slice(path.length));
+  const end = command.search(/\s/);
+  return end > 0 && basename(command.slice(0, end)) === path && NAMED_SERVER_ARGS.test(command.slice(end));
+}
+
+/** The executor entry point can also be installed as the `aio exec` launcher. */
+function isPaneExecutor(command: string): boolean {
+  const argv = command.split(/\s+/);
+  const runtime = WRAPPERS.test(basename(argv[0]!));
+  const entry = runtime ? scriptOf(argv) : argv[0];
+  if (!entry) return false;
+  const name = basename(entry);
+  if (name === 'aio') return argv[argv.indexOf(entry) + 1] === 'exec';
+  return name === 'aio-exec' || (runtime && /(^|\/)(packages|@agents-io)\/executor\/(dist|src)\/main\.[jt]s$/.test(entry));
 }
 
 /** Walk up at most 30 parents: an agents-io ancestor, the first multiplexer, the first terminal, and any same-kind harness ancestor. */
-export function ancestry(row: PsRow, byPid: ReadonlyMap<number, PsRow>): { agentsIo: boolean; where: Where; parentSame: boolean; parentHarnessPid?: number } {
+export function ancestry(row: PsRow, byPid: ReadonlyMap<number, PsRow>, herdrPath?: string): { agentsIo: boolean; where: Where; parentSame: boolean; parentHarnessPid?: number } {
   const kind = harnessOf(row.command);
   let mux: string | undefined;
   let terminal: string | undefined;
   let agentsIo = false;
   let parentSame = false;
   let parentHarnessPid: number | undefined;
+  let topLevel = true;
+  let outsideServer = false;
   let p = byPid.get(row.ppid);
-  for (let i = 0; p && i < 30; i++) {
+  for (let i = 0; p && i < 30; i++, p = byPid.get(p.ppid)) {
     if (isAgentsIo(p.command)) agentsIo = true;
+    // A named server always ends pane attribution. Ownership can still come from above it.
+    if (outsideServer) {
+      if (agentsIo || p.ppid === p.pid) break;
+      continue;
+    }
     const pKind = harnessOf(p.command);
-    if (kind !== undefined && pKind === kind) {
+    const sameKind = kind !== undefined && pKind === kind;
+    if (sameKind) {
       parentSame = true;
       if (parentHarnessPid === undefined) parentHarnessPid = p.pid;
     }
-    const prog = programOf(p.command);
+    const server = namedHerdrServer(p.command, herdrPath);
+    const prog = server ? 'herdr' : programOf(p.command);
     if (!mux && MUX[prog]) mux = MUX[prog];
     else if (!terminal && !SHELLS.has(prog) && !MUX[prog] && !ROOTS.has(prog) && pKind === undefined) terminal = TERMINALS[prog] ?? prog;
-    if (p.ppid === p.pid || namedHerdrServer(p.command)) break;
-    p = byPid.get(p.ppid);
+    if (p.ppid === p.pid) break;
+    if (server) {
+      // Ignore only the direct executor parent of a top-level pane client. A service below
+      // the server can allocate another tty or share its parent's pane.
+      const launcher = byPid.get(p.ppid);
+      if (topLevel && launcher && isPaneExecutor(launcher.command)) break;
+      outsideServer = true;
+    } else if (!SHELLS.has(prog) && !(sameKind && WRAPPERS.test(prog))) {
+      // Keep a runtime wrapper and its native binary together for open-rollout lookup.
+      topLevel = false;
+    }
   }
   return { agentsIo, where: { mux: mux ?? 'none', ...(terminal ? { terminal } : {}) }, parentSame, ...(parentHarnessPid !== undefined ? { parentHarnessPid } : {}) };
 }
@@ -975,6 +1008,7 @@ export class Discovery {
     for (const owner of [...this.codexSawOpenRollout]) if (!this.hasLiveOwner(owner)) this.codexSawOpenRollout.delete(owner);
     let outside = 0;
     const byPid = new Map(rows.map((r) => [r.pid, r]));
+    const lineage = (row: PsRow) => ancestry(row, byPid, this.o.herdrPath);
     // What the harnesses' own session hooks said: per harness process (owner) and per Codex app-server, newest first.
     const hooks = this.hookRecordsOf(byPid, now);
     const procs: BindProc[] = [];
@@ -985,10 +1019,10 @@ export class Discovery {
       if (row.tty === null) return false;
       const kind = harnessOf(row.command);
       return !!kind && (!nativeKind(kind) || !this.o.kinds || this.o.kinds.includes(kind));
-    }).map((row) => ({ row, anc: ancestry(row, byPid) }));
+    }).map((row) => ({ row, anc: lineage(row) }));
     const inHerdr = agents.filter((a) => !a.anc.parentSame && !a.anc.agentsIo && a.anc.where.mux === 'herdr').map((a) => a.row.pid);
     const herdrAnswer = inHerdr.length && this.herdr
-      ? await this.herdr.scan(inHerdr, (pid) => chainOf(pid, byPid), (pid) => byPid.get(pid)?.startSec)
+      ? await this.herdr.scan(inHerdr, (pid) => chainOf(pid, byPid, this.o.herdrPath), (pid) => byPid.get(pid)?.startSec)
       : undefined;
     // A copy: the panes kept from herdr's last word below are this scan's, never written into herdr's answer.
     const herdr = herdrAnswer ? { ...herdrAnswer, byPid: new Map(herdrAnswer.byPid) } : undefined;
@@ -1015,7 +1049,7 @@ export class Discovery {
     const codexAgents = agents.filter((a) => !a.anc.agentsIo && harnessOf(a.row.command) === 'codex');
     const codexNonTty = rows
       .filter((row) => row.tty === null && harnessOf(row.command) === 'codex')
-      .map((row) => ({ row, anc: ancestry(row, byPid) }))
+      .map((row) => ({ row, anc: lineage(row) }))
       .filter((a) => !a.anc.agentsIo && a.anc.parentHarnessPid !== undefined);
     const codexByPid = new Map([...codexAgents, ...codexNonTty].map((a) => [a.row.pid, a]));
     const ttyCodexOuter = new Set(codexAgents.filter((a) => !a.anc.parentSame).map((a) => a.row.pid));
@@ -1077,7 +1111,7 @@ export class Discovery {
     const serverRollouts = new Map<number, ServerRollout[]>();
     const serverEntered = new Map<number, Map<string, number>>();
     const needy = codexRawOpen ? [...codexTreePids].filter(([outer]) => !codexOpenMap.get(outer)?.files.length) : [];
-    const serverRows = needy.length ? rows.filter((row) => isCodexAppServer(row.command) && !ancestry(row, byPid).agentsIo) : [];
+    const serverRows = needy.length ? rows.filter((row) => isCodexAppServer(row.command) && !lineage(row).agentsIo) : [];
     if (serverRows.length) {
       let links = new Map<number, number[]>();
       try {
@@ -1537,7 +1571,7 @@ export class Discovery {
     // their ids too, by their argv or a live registry file (PL-7): never listed, but a start again counts them.
     for (const row of rows) {
       if (row.tty !== null || harnessOf(row.command) === undefined) continue;
-      const anc = ancestry(row, byPid);
+      const anc = lineage(row);
       if (anc.parentSame) continue;
       const kind = harnessOf(row.command)!;
       const found = kind === 'claude-code' ? this.registry(row.pid, row.startSec) : undefined;
@@ -2479,11 +2513,11 @@ function applyPaneCwd(p: BindProc, pane: HerdrMatch | undefined): void {
 }
 
 /** A pid and its ancestors inside its server. An outer pane may contain the executor itself. */
-function chainOf(pid: number, byPid: ReadonlyMap<number, PsRow>): number[] {
+function chainOf(pid: number, byPid: ReadonlyMap<number, PsRow>, herdrPath?: string): number[] {
   const out: number[] = [];
   let p = byPid.get(pid);
   for (let i = 0; p && i < 31; i++) {
-    if (namedHerdrServer(p.command)) break;
+    if (namedHerdrServer(p.command, herdrPath)) break;
     out.push(p.pid);
     if (p.ppid === p.pid) break;
     p = byPid.get(p.ppid);
