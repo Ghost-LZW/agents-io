@@ -1,6 +1,7 @@
 export * from './session-key-cli.js';
 export * from './common.js';
 export * from './attachment.js';
+export * from './mentions.js';
 export * from './address.js';
 export * from './inbound.js';
 export * from './run.js';

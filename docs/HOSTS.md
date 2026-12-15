@@ -2250,7 +2250,7 @@ session here holds now, stays local.
 | `aio git (status <sessionKey> \| diff <sessionKey> <path>) […] [--json]` | `session.git.status` / `session.git.diff` (§4.38); exits 65 refused, 69 older daemon, 75 away, 77 not allowed |
 | `aio fs (ls <sessionKey> [<path>] \| read <sessionKey> <path> \| find <sessionKey>) […] [--json]` | `session.fs.list` / `session.fs.read` / `session.fs.find` (§4.38); exits 65 refused, 69 older daemon, 75 away, 77 not allowed |
 | `aio machines` / `aio features` | `machines` / `client.features`（§4.18） |
-| `aio send --route <json> --operation-id <id> < message.json` | `deliver` |
+| `aio send --route <json> --operation-id <id> [--mention <id[=name]> …] < message.json` | [`deliver` 和提及](#send-mentions) |
 | `aio send --update --route <json> --operation-id <id> --provider-message-id <id> --sequence <n> [--final]` | `deliver.update` |
 | `aio run cancel <runId> [--reason <文字>]` | `run.cancel`；已经结束的运行退出 0（`cancelled: false`），不认识的 65 |
 | `aio message-ack --route <json> --message-id <id> --state working\|done\|failed\|none` / `aio conversation create …` | `message.ack` / `conversation.create` |
@@ -2286,6 +2286,22 @@ session here holds now, stays local.
 管理员看、清某个后端的积压：`aio tail --consumer backend:<id>`、`aio ack --consumer backend:<id> <cursor>`（用宿主 token；§4.12）。
 
 每个命令的退出码是同一张表（`aio help`、`aio <命令> --help` 都印出它；packages/daemon/README.md "CLI"）：0 完成（包括无事可做，如没有在跑的轮次时 `aio stop`）、1 失败（运行或轮次失败、找不到、没答上、没生效）、2 用法/配置错误、3 `aio run` 结果不明（ambiguous）、10 `aio wait` 要你处理、65 守护进程拒绝了某个值（stderr 第一个词是它的代码）、69 守护进程未运行、没有 token 文件或版本太旧、70 herdr 标签页没起来或没关掉、75 稍后再试（机器不在、等待太多、会话忙）、77 不允许（策略或 token 错误）、124 超时、130 被取消（Ctrl-C）。会给人看的输出都有 `--json`（或逐行 JSON），不带时输出不变。
+
+<a id="send-mentions"></a>
+### 在 `aio send` 里提及成员
+
+在宿主机上，给飞书群发送消息时可以直接写 `@姓名`。同名或无法读取群成员时会保留原文，可以用 `--mention ID=姓名` 指定具体成员。每位成员传一次参数，`--at` 是同一参数的简写。正文没有写到的目标会补在开头。
+
+```sh
+route='{"channel":"lark-bot","account":"me","conversationId":"oc_example"}'
+aio send --route "$route" --operation-id demo-1 --text '请 @小李 看看'
+aio send --route "$route" --operation-id demo-2 --mention ou_example=小李 --text '请 @小李 看看'
+```
+
+- 飞书机器人支持 `@ou_…`、`@on_…`、`@所有人` 和 `@all`。姓名后用空格或标点分隔。正文里的邮箱、链接、代码和转义的 `\@` 按原文处理。自动生成的回答和引用记录默认不开启姓名匹配。
+- `--file` 或标准输入接受 `{"text":"请 @_user_1 看看","mentions":[{"id":"ou_example","name":"小李","key":"@_user_1"}]}`。直接回复一条飞书消息时，可以用原消息里的占位符。它只在那条消息和对应群里有效。
+- 回复、`--update` 和 `--final` 沿用以上写法。更新会保留提及格式，是否重新通知由平台决定。复制原文时可在 JSON 中设置 `"resolveMentions":false`，关闭自动识别。
+- 直接调用 `deliver` 或 `deliver.update` 时，在 `message` 上设置 `resolveMentions: true`，需要指定 ID 时附带 [中立提及数据](CHANNELS.md#中立键建议进协议)。不支持提及的通道照常显示文本。
 
 ## 6. x-work-os 怎样用（例子）
 

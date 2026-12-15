@@ -627,7 +627,7 @@ aio-dev watch remove team-digest
 |---|---|
 | `agents-io/choice` | `{ choiceId, question, options[], multi }`；按钮的 action id 为 `choice:<choiceId>:<n>`（1 起），多选表单提交为 `choice:<choiceId>:form` |
 | `agents-io/question` | `{ actionId, title, questions[] }`；原生问题的独立表单，提交后 resolve 同一轮次里的请求 |
-| `agents-io/mentions` | `{ targets: [{ id, name? }], text }`；`text` 是去掉 @ 之后的正文，`RenderedMessage.text` 是 `@名字 … 正文` 的退化形式 |
+| `agents-io/mentions` | `{ targets: [{ id, name?, key? }], text }`，`text` 是去掉备用前缀的正文。`RenderedMessage.text` 保留可读的备用文本。设置 `RenderedMessage.resolveMentions` 后，适配器按正文位置解析提及，并用 `key` 对应本条消息内的占位符。[命令行示例](HOSTS.md#send-mentions) |
 | `agents-io/output` | `{ tool }`：这条消息出自哪个输出工具 |
 
 建议的协议改动：`RenderedMessage.mentions`、`RenderedMessage.choice`（或 `actions[].group` + `multi`）、一个 `output.sent` 事件类型代替 `native agents-io.output`、`InputRecord` 带消息里的 `mentions`，让 agent 也能 @ 只被别人 @ 过、自己没说过话的人（说过话的人已经在参与者里，靠 `channelContext.senderId`）。

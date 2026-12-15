@@ -8,12 +8,7 @@ import type { BlobStore } from '@agents-io/protocol';
  * shows `text`, which always carries a readable fallback.
  */
 
-/** `channelData[MENTIONS_KEY]`: people to @-mention. `text` is the message without the mentions. */
-export const MENTIONS_KEY = 'agents-io/mentions';
-export interface MentionsData {
-  targets: { id: string; name?: string }[];
-  text: string;
-}
+export { MENTIONS_KEY, type MentionsData } from '@agents-io/protocol';
 
 /** `channelData[CHOICE_KEY]`: an ask_choice question. Buttons carry `choiceActionId(choiceId, n)`. */
 export const CHOICE_KEY = 'agents-io/choice';

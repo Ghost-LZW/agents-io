@@ -148,12 +148,20 @@ export interface LarkReactionApi {
   delete(payload: { path: { message_id: string; reaction_id: string } }): Promise<LarkApiResponse<unknown>>;
 }
 
+/** im.v1.chatMembers.get: one page of human members, in this bot's open_id namespace. */
+export interface LarkChatMembersApi {
+  get(payload: {
+    path: { chat_id: string };
+    params: { member_id_type: 'open_id'; page_size: number; page_token?: string };
+  }): Promise<LarkApiResponse<{ items?: { member_id?: string; name?: string }[]; has_more?: boolean; page_token?: string }>>;
+}
+
 export interface LarkClientLike {
   /**
    * `messageResource` is optional so narrow test clients need not provide it (media then keep `lark-file:` refs).
    * `file` / `image` upload host blobs for outbound attachments; absent → such attachments fail to send.
    */
-  im: { v1: { message: LarkMessageApi; messageResource?: LarkMessageResourceApi; file?: LarkFileApi; image?: LarkImageApi; messageReaction?: LarkReactionApi } };
+  im: { v1: { message: LarkMessageApi; chatMembers?: LarkChatMembersApi; messageResource?: LarkMessageResourceApi; file?: LarkFileApi; image?: LarkImageApi; messageReaction?: LarkReactionApi } };
   /** Contact lookups for sender names; absent → names stay unset. */
   contact?: { v3: { user: LarkContactUserApi } };
   /** CardKit. Absent on a client that predates it: process cards then use message patch. */

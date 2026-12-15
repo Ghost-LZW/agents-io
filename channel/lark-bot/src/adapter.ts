@@ -23,6 +23,7 @@ import { resolveConfig, unknownChatProcess, type LarkBotConfig, type ProcessMode
 import { CotBubble, closeOpenBubble, type OpenBubble } from './cot.js';
 import { InboundEnricher } from './enrich.js';
 import { HistoryFetcher } from './history.js';
+import { inlineMentions } from './mentions.js';
 import { CHANNEL_ID, mapCardAction, mapMessageEvent, senderId } from './inbound.js';
 import {
   EL,
@@ -689,7 +690,12 @@ export class LarkBotAdapter implements ChannelAdapter {
     } else if (needsCard(msg)) {
       const hasBody = (msg.sections ?? []).some((s) => s.kind === 'body');
       const chunks = hasBody ? [msg.text] : splitText(msg.text, this.cfg.maxChars);
-      chunks.slice(0, -1).forEach((c) => parts.push({ out: textMessage(c), kind: 'text' }));
+      for (const chunk of chunks.slice(0, -1)) {
+        // A long card's earlier parts go through message.create as text/post, not card Markdown.
+        const text = msg.resolveMentions ? chunk.replace(/<at id=([\w.-]+)><\/at>/g, '<at user_id="$1"></at>') : chunk;
+        const out = textMessage(text);
+        parts.push({ out, kind: out.msg_type === 'post' ? 'post' : 'text' });
+      }
       const last = chunks[chunks.length - 1] ?? '';
       parts.push({ out: cardMessage(fitCard(msg, hasBody ? '' : last, this.cfg.maxCardBytes)), kind: 'card' });
     } else {
@@ -734,7 +740,11 @@ export class LarkBotAdapter implements ChannelAdapter {
       }
       const res = await (process
         ? this.sendProcess(route, msg, op)
-        : this.doSend(route, plain ? { text: shown.text, ...(msg.attachments ? { attachments: msg.attachments } : {}) } : shown, op));
+        : this.doSend(route, plain ? {
+          text: shown.text,
+          ...(msg.attachments && { attachments: msg.attachments }),
+          ...(shown.resolveMentions && { resolveMentions: true, channelData: shown.channelData }),
+        } : shown, op));
       const person = await this.personOf(route.conversationId);
       return person ? { ...res, providerPerson: person } : res;
     })();
@@ -748,7 +758,8 @@ export class LarkBotAdapter implements ChannelAdapter {
   }
 
   private async doSend(route: ReplyRoute, input: RenderedMessage, op: SendOp): Promise<SendResult> {
-    const msg = await this.uploadAttachments(input);
+    const uploaded = await this.uploadAttachments(input);
+    const msg = await this.withMentions(route, uploaded, needsCard(uploaded) || isLarkCard(uploaded.channelData));
     const { parts, primary } = this.plan(msg);
     let providerMessageId: string | undefined;
     let providerThreadId: string | undefined;
@@ -791,9 +802,25 @@ export class LarkBotAdapter implements ChannelAdapter {
     return run;
   }
 
-  private async patch(id: string, msg: RenderedMessage): Promise<void> {
-    const kind = this.kinds.get(id) ?? 'card';
+  private withMentions(route: ReplyRoute, msg: RenderedMessage, card: boolean) {
+    return inlineMentions(msg, route, this.client, card, (user) => this.openIdOf(user), (warning) => this.log('warn', warning));
+  }
+
+  private async patch(route: ReplyRoute, id: string, input: RenderedMessage): Promise<void> {
     const api = this.client.im.v1.message;
+    let kind = this.kinds.get(id);
+    // After a restart the outgoing id can be known to the outbox but not to this adapter.
+    if (!kind && input.resolveMentions) {
+      try {
+        const result = await this.api('message.get', () => api.get({ path: { message_id: id } }));
+        const type = result.data?.items?.find((i) => i.message_id === id)?.msg_type;
+        if (type === 'text' || type === 'post') kind = type;
+      } catch {
+        this.log('warn', 'Cannot read the outgoing message type. Trying the existing card edit path.');
+      }
+    }
+    kind ??= 'card';
+    const msg = await this.withMentions(route, input, kind === 'card' || kind === 'cardkit');
     if (kind === 'card' || kind === 'cardkit') {
       const question = neutral<QuestionData>(msg, QUESTION_KEY);
       const card = question?.questions?.length && question.actionId ? questionFormCard(question)
@@ -819,7 +846,7 @@ export class LarkBotAdapter implements ChannelAdapter {
         if (last !== undefined && op.sequence <= last) return; // stale or duplicate edit
         bounded(this.lastSeq, providerMessageId, op.sequence);
         if (proc) await this.editProcess(route, providerMessageId, msg, false);
-        else await this.patch(providerMessageId, this.flat(route, msg));
+        else await this.patch(route, providerMessageId, this.flat(route, msg));
       },
       gap,
     );
@@ -828,7 +855,7 @@ export class LarkBotAdapter implements ChannelAdapter {
   async finalize(route: ReplyRoute, providerMessageId: string, msg: RenderedMessage): Promise<void> {
     this.ownRoute('finalize', route);
     const proc = this.isProcessMessage(route, providerMessageId, msg);
-    await this.serial(providerMessageId, () => (proc ? this.editProcess(route, providerMessageId, msg, true) : this.patch(providerMessageId, this.flat(route, msg))));
+    await this.serial(providerMessageId, () => (proc ? this.editProcess(route, providerMessageId, msg, true) : this.patch(route, providerMessageId, this.flat(route, msg))));
     this.forget(providerMessageId);
   }
 
@@ -846,7 +873,7 @@ export class LarkBotAdapter implements ChannelAdapter {
             path: { message_id: providerMessageId },
           }),
         );
-      } else await this.patch(providerMessageId, { text: outcome });
+      } else await this.patch(route, providerMessageId, { text: outcome });
     });
     this.forget(providerMessageId);
   }

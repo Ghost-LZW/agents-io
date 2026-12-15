@@ -27,6 +27,7 @@ import {
   LETTER_KINDS,
   LISTEN_CHANNELS,
   LISTEN_KINDS,
+  MENTIONS_KEY,
   READ_PAGE_LIMIT_DEFAULT,
   SESSION_HISTORY_LIMIT_MAX,
   defaultExecStateDir,
@@ -426,8 +427,9 @@ host commands (authenticate with the token file next to the socket; docs/HOSTS.m
                                                                        and the answer as one object)
   aio run       cancel <run id> [--reason <text>]                     (stops a run, a --detach'ed one too; prints {runId, cancelled}; one that
                                                                        ended already: exit 0, cancelled false; 65 unknown_run)
-  aio send      --route <route json> --operation-id <id> [--file message.json|-] [--text <text>]
-  aio send      --update --route <route json> --operation-id <id> --provider-message-id <id> --sequence <n> [--final] [--file …|--text …]
+  aio send      --route <route json> --operation-id <id> [--file message.json|-] [--text <text>] [--mention <id[=name]> …]
+                                                                      (Lark resolves inline @name in the destination group and @ou_… / @on_…; --at is an alias for --mention)
+  aio send      --update --route <route json> --operation-id <id> --provider-message-id <id> --sequence <n> [--final] [--file …|--text …] [--mention <id[=name]> …]
                                                                       (edits a message aio send sent: deliver.update; exit 1 when not applied)
   aio message-ack --route <route json> --message-id <id> --state working|done|failed|none
                                                                       (the channel's mark on a message, e.g. a reaction; 65 unsupported)
@@ -569,7 +571,8 @@ const EXAMPLES: Record<string, string[]> = {
   fs: ['aio fs ls s:coder:abc123 src', 'aio fs read s:coder:abc123 src/app.ts --start-line 1 --max-lines 80', 'aio fs find s:coder:abc123 --glob "*.ts" --json'],
   close: ['aio close s:coder:abc123 --dry-run', 'aio close s:coder:abc123 --force --json'],
   run: ['aio run --agent exec --run-id fix-1 --cwd ~/src/app --json -- "run the tests and fix what fails"', 'aio run --agent exec --detach -- "nightly cleanup"', 'aio run cancel fix-1'],
-  send: ['aio send --route \'{"channel":"lark-bot","account":"me","conversationId":"oc_123"}\' --operation-id op-1 --text "done"'],
+  send: ['aio send --route \'{"channel":"lark-bot","account":"me","conversationId":"oc_123"}\' --operation-id op-1 --text "done"',
+    'aio send --route \'{"channel":"lark-bot","account":"me","conversationId":"oc_123"}\' --operation-id op-2 --mention ou_123=Lin --text "Thanks @Lin"'],
   tail: ['aio tail --consumer worker --once'],
   ack: ['aio ack --consumer worker 42 --json'],
   history: ['aio history 42 --scope chat --limit 20'],
@@ -793,6 +796,7 @@ export function parseCli(argv: string[]): CliArgs {
         final: { type: 'boolean' },
         description: { type: 'string' },
         member: { type: 'string', multiple: true },
+        mention: { type: 'string', multiple: true },
         target: { type: 'string' },
         via: { type: 'string' },
         body: { type: 'string' },
@@ -872,6 +876,11 @@ export function parseCli(argv: string[]): CliArgs {
   // `aio <command> --help`: that command's usage (`rest` keeps the command's name for it).
   if (values.latest && (cmd !== 'listen' || !values.summary || values.once)) throw new ConfigError('--latest requires aio listen --summary');
   if (values.help) return { cmd: 'help', values, rest: positionals };
+  if (cmd === 'send') {
+    // --at is a single timestamp for scheduling commands and a repeatable target here.
+    const mentions = parsed.tokens.flatMap((t) => t.kind === 'option' && (t.name === 'mention' || t.name === 'at') && t.value !== undefined ? [t.value] : []);
+    if (mentions.length) values.mention = mentions;
+  }
   if (cmd === 'items') {
     const originalIds = cliOriginalIds(parsed.tokens);
     if (!originalIds) throw new ConfigError(commandHelp('items')!);
@@ -6715,12 +6724,66 @@ async function runCmd(a: CliArgs): Promise<number> {
   }
 }
 
+/** Keep a readable body for every channel. Only an explicit send asks Lark to resolve
+ * inline names: quoting a person in a transcript or progress update must not ping them. */
+async function sendMessage(a: CliArgs, route: ReplyRoute): Promise<RenderedMessage> {
+  const text = str(a, 'text');
+  const file = str(a, 'file');
+  const flags = list(a, 'mention');
+  let msg: RenderedMessage & { mentions?: unknown[] };
+  if (text !== undefined) msg = { text };
+  else {
+    const input = !file && flags.length && process.stdin.isTTY ? '' : await readInput(file);
+    msg = !file && flags.length && !input.trim() ? { text: '' } : json(input, 'the message');
+  }
+  if (!msg || typeof msg.text !== 'string') throw new ConfigError('the message needs a text string');
+  const { mentions = [], ...body } = msg;
+  if (!Array.isArray(mentions)) throw new ConfigError('mentions must be an array of ids or {id, name} entries');
+  const targets = [...flags, ...mentions].map((entry) => {
+    const obj = typeof entry === 'string' ? undefined : entry as Record<string, unknown> | null;
+    const match = typeof entry === 'string' ? /^([^=]+)(?:=(.+))?$/.exec(entry.trim()) : undefined;
+    // Event payloads wrap open_id in id, message.get and the local JSON form use a flat id.
+    const ids = obj?.id && typeof obj.id === 'object' ? obj.id as Record<string, unknown> : obj;
+    const raw = match?.[1] ?? ids?.open_id ?? ids?.union_id ?? ids?.user_id ?? ids?.userId ?? ids?.id;
+    const name = match?.[2] ?? obj?.name;
+    const key = obj?.key;
+    if (typeof raw !== 'string' || !raw.trim() || (name != null && typeof name !== 'string') || (key != null && typeof key !== 'string')) {
+      throw new ConfigError('use --mention ID or --mention ID=Name');
+    }
+    const value = raw.trim().replace(/^@/, '');
+    const id = value.startsWith(route.channel + ':') ? value.slice(route.channel.length + 1) : value;
+    if (!id || /[\s<>"']/.test(id)) throw new ConfigError('expected a channel user id for --mention');
+    return { id, ...(name?.trim() ? { name: name.trim() } : {}), ...(key?.trim() ? { key: key.trim() } : {}) };
+  });
+  const hasAt = (s: string) => /[@＠]|<at\s/i.test(s);
+  if (!targets.length) {
+    const rich = body.channelData as Record<string, unknown> | undefined;
+    const candidates = hasAt(body.text) || body.sections?.some((s) => hasAt(s.text)) || (rich && (rich[MENTIONS_KEY] || hasAt(JSON.stringify(rich))));
+    if (body.resolveMentions === false || !candidates) return body;
+    // Keep channelData untouched. Some adapters interpret its mere presence as a native card.
+    return { ...body, resolveMentions: true };
+  }
+  const data = body.channelData as Record<string, unknown> | undefined;
+  if (data && (typeof data !== 'object' || Array.isArray(data))) return body;
+  if (data?.[MENTIONS_KEY]) {
+    const m = data[MENTIONS_KEY] as { text?: string; targets?: unknown[] };
+    if (typeof m.text !== 'string' || !Array.isArray(m.targets)) return body;
+    return { ...body, resolveMentions: true, channelData: { ...data, [MENTIONS_KEY]: { ...m, targets: [...m.targets, ...targets] } } };
+  }
+  const fallback = targets.filter((t) => ![t.key, '@' + t.id, t.name && '@' + t.name].some((s) => s && body.text.includes(s))).map((t) => '@' + (t.name || t.id));
+  return {
+    ...body,
+    text: [...fallback, body.text].filter(Boolean).join(' '),
+    resolveMentions: true,
+    channelData: { ...data, [MENTIONS_KEY]: { targets, text: body.text } },
+  };
+}
+
 async function send(a: CliArgs): Promise<number> {
   if (a.values.update === true) return sendUpdate(a);
   const route = json<ReplyRoute>(need(a, 'route'), '--route');
   const operationId = need(a, 'operation-id');
-  const text = str(a, 'text');
-  const message: RenderedMessage = text !== undefined ? { text } : json<RenderedMessage>(await readInput(str(a, 'file')), 'the message');
+  const message = await sendMessage(a, route);
   const client = await hostClient(a);
   try {
     const r = await client.deliver({ operationId, route, message });
@@ -7706,8 +7769,7 @@ async function sendUpdate(a: CliArgs): Promise<number> {
   const operationId = need(a, 'operation-id');
   const providerMessageId = need(a, 'provider-message-id');
   const sequence = Number(need(a, 'sequence'));
-  const text = str(a, 'text');
-  const message: RenderedMessage = text !== undefined ? { text } : json<RenderedMessage>(await readInput(str(a, 'file')), 'the message');
+  const message = await sendMessage(a, route);
   const client = await hostClient(a);
   try {
     const r = await client.deliverUpdate({ operationId, route, providerMessageId, message, sequence, ...(a.values.final ? { final: true } : {}) });

@@ -1030,8 +1030,8 @@ aio topic switch <conversation> (<topic id> | --new [--title <t>]) [--op-id <id>
 aio events [--session <key>] [--tier full|card|headline|final] [--from <seq>] [--follow]
 aio machines [--json] | aio features [--json]
 aio run cancel <run id> [--reason <text>]
-aio send --route <route json> --operation-id <id> [--file message.json|-] [--text <text>]
-aio send --update --route <route json> --operation-id <id> --provider-message-id <id> --sequence <n> [--final] [--file …|--text …]
+aio send --route <route json> --operation-id <id> [--file message.json|-] [--text <text>] [--mention <id[=name]> …]
+aio send --update --route <route json> --operation-id <id> --provider-message-id <id> --sequence <n> [--final] [--file …|--text …] [--mention <id[=name]> …]
 aio message-ack --route <route json> --message-id <id> --state working|done|failed|none
 aio conversation create --operation-id <id> --channel <c> --account <a> --title <name> [--description <d>] [--owner <id>] [--member <id> …]
 aio tail --consumer <name> [--from <cursor>] [--once]
@@ -1228,6 +1228,10 @@ aio exec join <invite link> [--no-run] | run | status [--json] | observe [--foll
     `aio scopes [<scope>]` (`scopes.list` / `scopes.channels`), `aio message-ack` (`message.ack`),
     `aio send --update` (`deliver.update`; exit 1 unless `delivered`) and `aio conversation create`
     (`conversation.create`). Each prints the frame's answer as JSON.
+- With Lark, `aio send --text 'Could @Lin check this?'` resolves a unique name in the destination
+  group. Use `--mention ou_example=Lin` (alias `--at`) for a specific ID, repeating the flag for more
+  people. A supplied target missing from the message is added at the start. The same options work
+  on replies and updates. [JSON and examples](../../docs/HOSTS.md#send-mentions).
 - `--json` was added where a command printed only for a person: `aio input` (one object; with
   `--wait` also the turn's `status` and `answer`), `aio new` (the create's answer, with `turn` when
   its first turn was followed), `aio run` (the `run.ended` frame with `answer`; `--detach`: `runId`,

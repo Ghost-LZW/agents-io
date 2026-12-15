@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { RenderedMessage } from '@agents-io/protocol';
+import type { MentionsData, RenderedMessage } from '@agents-io/protocol';
 
 export interface OutMessage {
   msg_type: 'text' | 'post' | 'interactive' | 'image' | 'file' | 'audio';
@@ -11,7 +11,17 @@ export function uuidFor(account: string, operationId: string, part = 0): string 
   return createHash('sha256').update(`${account}\0${operationId}\0${part}`).digest('hex').slice(0, 50);
 }
 
-/** Split on paragraph, then line, then hard boundaries so every chunk is <= max chars. */
+/** Avoid cutting a tag in half, even on the space before its id. */
+function beforeMention(text: string, cut: number, keepFirst = false): number {
+  const start = text.lastIndexOf('<at ', cut - 1);
+  if (start >= 0 && start > text.lastIndexOf('</at>', cut - 5)) {
+    const end = text.indexOf('</at>', start);
+    if (end >= 0 && cut < end + 5) return !start && keepFirst ? end + 5 : start;
+  }
+  return cut;
+}
+
+/** Split on paragraph, then line, then hard boundaries. A single tag is indivisible. */
 export function splitText(text: string, max: number): string[] {
   if (max <= 0 || text.length <= max) return [text];
   const out: string[] = [];
@@ -21,6 +31,7 @@ export function splitText(text: string, max: number): string[] {
     if (cut < max / 2) cut = rest.lastIndexOf('\n', max);
     if (cut < max / 2) cut = rest.lastIndexOf(' ', max);
     if (cut < max / 2) cut = max;
+    cut = beforeMention(rest, cut, true);
     out.push(rest.slice(0, cut).trimEnd());
     rest = rest.slice(cut).replace(/^\s+/, '');
   }
@@ -108,7 +119,7 @@ export function buildCard(msg: RenderedMessage, text: string = msg.text): Record
 /** Shrink all text until the serialised card fits `maxBytes` (a card over the platform limit is rejected outright). */
 export function fitCard(msg: RenderedMessage, text: string, maxBytes: number): Record<string, unknown> {
   let factor = 1;
-  const shrink = (t: string) => (factor === 1 || t.length <= 16 ? t : `${t.slice(0, Math.floor(t.length * factor))}…`);
+  const shrink = (t: string) => (factor === 1 || t.length <= 16 ? t : `${t.slice(0, beforeMention(t, Math.floor(t.length * factor)))}…`);
   let card = buildCard(msg, text);
   while (Buffer.byteLength(JSON.stringify(card)) > maxBytes && factor > 0.01) {
     factor *= 0.8;
@@ -141,7 +152,7 @@ export function outcomeCard(outcome: string): Record<string, unknown> {
  * Neutral `channelData` keys from the host output tools (`@agents-io/host-mcp`
  * neutral.ts). Duplicated as strings so this adapter does not depend on the host package.
  */
-export const MENTIONS_KEY = 'agents-io/mentions';
+export { MENTIONS_KEY, type MentionsData } from '@agents-io/protocol';
 export const CHOICE_KEY = 'agents-io/choice';
 /** From the session compositor: a native Codex / Claude Code question awaiting this user's answer. */
 export const QUESTION_KEY = 'agents-io/question';
@@ -151,10 +162,6 @@ export interface TopicCardData {
   title: string;
 }
 
-export interface MentionsData {
-  targets: { id: string; name?: string }[];
-  text: string;
-}
 export interface ChoiceData {
   choiceId: string;
   question: string;

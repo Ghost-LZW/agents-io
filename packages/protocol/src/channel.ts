@@ -185,6 +185,9 @@ export const RenderedMessage = Type.Object({
   spokenText: Type.Optional(Type.String()),
   /** Structured process of the turn this message renders, for native process UIs. */
   progress: Type.Optional(ProgressView),
+  /** Bind @ references in an explicitly composed body when the channel supports it.
+   * Absent on generated replies and transcripts, which can quote arbitrary text. */
+  resolveMentions: Type.Optional(Type.Boolean()),
   /** Escape hatch for native rich content (e.g. a full card JSON). */
   channelData: Type.Optional(Type.Unknown()),
 });

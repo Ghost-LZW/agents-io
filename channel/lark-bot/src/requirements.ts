@@ -45,7 +45,7 @@ export const TENANT_SCOPES: readonly ScopeRequirement[] = [
   {
     name: 'im:chat:readonly',
     tier: 'optional',
-    why: 'tell a DM from a group (im.v1.chat.get) for a reaction in a chat no message of which arrived since the start; without it such reactions are dropped',
+    why: 'tell a DM from a group (im.v1.chat.get) for a reaction when no chat message has arrived yet, and resolve @name in aio send (im.v1.chatMembers.get, also granted by im:chat.members:read); explicit mention ids work without it',
   },
   {
     name: 'cardkit:card:write',
