@@ -320,3 +320,47 @@ it('leaves duplicate, previously answered and foreign-adapter ids alone on the i
   expect(withdrawn).toEqual(old);
   expect(session.responses).toEqual([]);
 });
+
+it('a confirmation cannot replace, open or replay a settled screen question #RS-7', async () => {
+  const { session, pending, events, turnId, live, stop, start } = await fixture(pane, 'codex', true);
+  session.push(card(live), { turnId });
+  await until(() => pending().includes(live));
+  await stop();
+  const recovered = start();
+  await recovered.lane.open();
+  const s = recovered.harness.session!;
+  const push = (body = card(live), turn = turnId) => s.push(body, { turnId: turn, confirmOnly: true });
+  push(card(live), 'different');
+  push({ ...card(live), title: 'different' });
+  push(card('no-binding'));
+  s.push({ t: 'notice', code: 'other', message: 'checked guards' });
+  await until(() => events().some(e => e.body.t === 'notice' && e.body.message === 'checked guards'));
+  expect(pending()).toEqual([live]);
+  expect(recovered.lane.pendingRequest(live)).toMatchObject({ confirmed: false, turnId });
+  s.push({ t: 'request.resolved', requestId: live, by: 'runtime_cancelled', decision: null }, { turnId });
+  await until(() => !pending().includes(live));
+  push();
+  s.push({ t: 'notice', code: 'other', message: 'checked withdrawal' });
+  await until(() => events().some(e => e.body.t === 'notice' && e.body.message === 'checked withdrawal'));
+  expect(pending()).toEqual([]);
+  expect(events().filter(e => e.body.t === 'request.opened' && e.body.requestId === live)).toHaveLength(1);
+  expect(s.responses).toEqual([]);
+});
+
+it('a terminal proof arms only the owner wait and cannot trigger a new decision or pass-up #RS-7', async () => {
+  const { append, events, stop, start, turnId, live } = await fixture(observer, 'codex', true);
+  await stop();
+  const appointed = id(22, observer, 'v2:');
+  append(turnId, { ...card(appointed), resolver: { kind: 'agent', sessionKey: 'delegate', appointedBy: 'fake:alice',
+    appointmentId: 'original', timeoutMs: 5000, kinds: ['question'], maxRisk: 'medium' }, riskLevel: 'low' });
+  append(turnId, { ...card(live), resolver: human, riskLevel: 'low' });
+  const recovered = start();
+  await recovered.lane.open();
+  const s = recovered.harness.session!;
+  const before = events().filter(e => e.body.t.startsWith('request.'));
+  for (const requestId of [appointed, live]) s.push(card(requestId), { turnId, confirmOnly: true });
+  await until(() => recovered.lane.pendingRequest(live)?.confirmed === true);
+  expect(recovered.lane.pendingRequest(appointed)).toMatchObject({ confirmed: false, appointmentId: 'original' });
+  expect(events().filter(e => e.body.t.startsWith('request.'))).toEqual(before);
+  expect(s.responses).toEqual([]);
+});

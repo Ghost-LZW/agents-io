@@ -775,6 +775,12 @@ export class PaneSession implements HarnessSession {
     this.cards = new PaneCards({
       ...(port?.requestTurn ? { requestTurn: port.requestTurn } : {}),
       drainQuestions: () => this.drain(),
+      canReoffer: () => {
+        const cursor = this.followed?.cursor;
+        const owner = this.owner;
+        return this.parser instanceof CodexTranscriptParser && !this.parser.restoringQuestions &&
+          (!cursor?.questions?.some(q => q.state === 'pending') || (!!cursor.owner && !!owner && ownersMatch(cursor.owner, owner)));
+      },
       questions: () => this.parser instanceof CodexTranscriptParser ? this.parser.asyncQueue : undefined,
       kind: this.kind,
       pane: () => (this.takesCards() ? paneHandle() : undefined),
@@ -1016,8 +1022,8 @@ export class PaneSession implements HarnessSession {
   }
 
   /** A host rebound this binding: its pending Codex questions again, once the transcript has proved them (`PaneCards.reofferQuestions`). */
-  reofferQuestions(): void {
-    if (this.parser instanceof CodexTranscriptParser && !this.parser.restoringQuestions) this.cards.reofferQuestions();
+  reofferQuestions(turns?: ReadonlyMap<string, string>): void {
+    if (this.kind === 'codex') this.cards.reofferQuestions(turns);
   }
 
   /** A card's answer as the menu's keys (step 3, OV-5); a choiceless request has nothing to press. */
@@ -1309,6 +1315,11 @@ export class PaneSession implements HarnessSession {
   /** Events no line gave: between turns the restart point moves past what was read; within one it stays at the turn's start. */
   private signal(events: HarnessEvent[]): void {
     if (!events.length) return;
+    // A confirmation already names the host turn. It advances no transcript cursor.
+    if (events.every(e => e.confirmOnly)) {
+      for (const e of events) this.push(e);
+      return;
+    }
     if (!this.parser?.turnOpen) {
       this.turnStart = this.tail?.offset ?? this.turnStart;
       this.turnKey = undefined;

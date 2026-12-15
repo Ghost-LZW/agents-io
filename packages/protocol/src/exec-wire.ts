@@ -1451,7 +1451,7 @@ export const EXEC_FEATURES = { query: 'query', pane: 'pane', paneStartupPolicy: 
  * `blob.put`: the host takes blobs the executor pushes (`ExecBlobPut`: an image in a prompt typed in a
  * terminal, HX-13) into its store; an executor pushes none to a host that does not list it.
  */
-export const EXEC_HOST_FEATURES = { inventory: 'inventory', respond: 'respond', respondDriven: 'respond.driven', launchMaterial: 'launch.material', observed512: 'observed.512', compacted: 'session.compacted', agentRpc: 'agent.rpc', agentRpcAs: 'agent.rpc.as', agentRpcRules: 'agent.rpc.rules', update: 'update', blobs: 'blobs', blobPut: 'blob.put', closingIdle: 'closing.idle', taskReceipt: 'task.receipt', agyWake: 'agy.wake', eph: 'eph', skills: 'skills' } as const;
+export const EXEC_HOST_FEATURES = { questionConfirm: 'question.confirm', inventory: 'inventory', respond: 'respond', respondDriven: 'respond.driven', launchMaterial: 'launch.material', observed512: 'observed.512', compacted: 'session.compacted', agentRpc: 'agent.rpc', agentRpcAs: 'agent.rpc.as', agentRpcRules: 'agent.rpc.rules', update: 'update', blobs: 'blobs', blobPut: 'blob.put', closingIdle: 'closing.idle', taskReceipt: 'task.receipt', agyWake: 'agy.wake', eph: 'eph', skills: 'skills' } as const;
 
 /**
  * The query ops and the executor feature each needs. `models` (docs/design/session-placement

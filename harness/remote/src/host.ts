@@ -1457,6 +1457,7 @@ export class ExecutorHost {
       limits: { maxFrame: this.limits.maxFrame, window: { ...this.limits.window } },
       features: [
         EXEC_HOST_FEATURES.respond,
+        EXEC_HOST_FEATURES.questionConfirm,
         EXEC_HOST_FEATURES.respondDriven,
         EXEC_HOST_FEATURES.launchMaterial,
         EXEC_HOST_FEATURES.inventory,

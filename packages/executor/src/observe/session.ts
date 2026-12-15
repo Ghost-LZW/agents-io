@@ -710,6 +710,12 @@ export class ObserveSession implements HarnessSession {
         form: () => (interactiveKind === 'opencode' || interactiveKind === 'gemini') && this.parser instanceof NativeParser ? this.parser.form : undefined,
         ...(port?.requestTurn ? { requestTurn: port.requestTurn } : {}),
         drainQuestions: () => this.drain(),
+        canReoffer: () => {
+          const cursor = this.o.cursor;
+          const owner = this.target?.owner;
+          return this.parser instanceof CodexTranscriptParser && !this.parser.restoringQuestions &&
+            (!cursor?.questions?.some(q => q.state === 'pending') || (!!cursor.owner && !!owner && ownersMatch(cursor.owner, owner)));
+        },
         questions: () => this.parser instanceof CodexTranscriptParser ? this.parser.asyncQueue : undefined,
         kind: interactiveKind,
         pane: () => (this.takesCards() ? this.inputPane() : undefined),
@@ -1024,8 +1030,8 @@ export class ObserveSession implements HarnessSession {
   }
 
   /** A host rebound this binding: its pending Codex questions again, once the transcript has proved them (`PaneCards.reofferQuestions`). */
-  reofferQuestions(): void {
-    if (this.parser instanceof CodexTranscriptParser && !this.parser.restoringQuestions) this.cards?.reofferQuestions();
+  reofferQuestions(turns?: ReadonlyMap<string, string>): void {
+    if (this.o.kind === 'codex') this.cards?.reofferQuestions(turns);
   }
 
   async close(_reason: string): Promise<void> {
@@ -1190,6 +1196,11 @@ export class ObserveSession implements HarnessSession {
    */
   private signal(events: HarnessEvent[]): void {
     if (!events.length) return;
+    // A confirmation already names the host turn. It advances no transcript cursor.
+    if (events.every(e => e.confirmOnly)) {
+      for (const e of events) this.push(e);
+      return;
+    }
     // Between turns the restart point moves past what was read; within one it stays at the turn's start.
     if (!this.parser.turnOpen) {
       this.turnStart = this.tail?.offset ?? this.turnStart;

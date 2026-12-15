@@ -424,6 +424,16 @@ export function filterExecutorEvent(ev: ExecEv, jid: string, ctx: FilterContext)
       break;
     }
   }
+  // A terminal confirmation is never a new ask or a reason to resend/deny a decision.
+  // Look up its original turn even when the current projection is idle or on another turn.
+  if (e.confirmOnly) {
+    if (!(ctx.observe || ctx.pane) || b.t !== 'request.opened' || b.kind !== 'question' ||
+        typeof b.requestId !== 'string' || !/^m:[^:]+:question:v2:[a-f0-9]{16}$/.test(b.requestId) || !e.turnId ||
+        b.turnId !== undefined || b.requireHuman || !ctx.turns.opened(e.turnId) ||
+        ctx.turns.settled(e.turnId) !== undefined || ctx.turns.resolvedRequest?.(b.requestId, e.turnId) ||
+        !ctx.turns.openRequests?.().some(r => r.requestId === b.requestId && r.turnId === e.turnId)) return { effects };
+    return { event: e, effects };
+  }
   const rawTurnId = typeof b.turnId === 'string' ? b.turnId : e.turnId;
   const turnId = rawTurnId ?? (b.t === 'request.opened' || b.t === 'request.resolved' ? ctx.turns.activeTurn?.() : undefined);
   if (turnId === undefined) {

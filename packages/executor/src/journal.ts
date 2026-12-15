@@ -64,7 +64,7 @@ export type JournalRecord =
    * observed terminal agent that exited, decision 68) gets one here, under the cid `again:<esid>`,
    * with `hand` the pane it ran in when herdr answered for one.
    */
-  | { k: 'bind'; bid: string; esid: string; gen: number; he: number; harness: string; open: OpenBody; nativeId?: string; paneAgain?: true; hand?: HandPaneRecord }
+  | { k: 'bind'; bid: string; esid: string; gen: number; he: number; harness: string; open: OpenBody; nativeId?: string; followQuestions?: true; paneAgain?: true; hand?: HandPaneRecord }
   | { k: 'gen'; bid: string; gen: number; he: number }
   | { k: 'native'; bid: string; nativeId: string }
   | { k: 'ev'; bid: string; esid: string; gen: number; x: number; cls: EventClass; e: HarnessEvent; task?: ExecEv['task']; agyWake?: ExecEv['agyWake']; closed?: { reason: string }; obs?: ObsRecordCursor }
@@ -1598,7 +1598,12 @@ export class Journal {
           Object.assign(b, { esid: rec.esid, gen: rec.gen, he: rec.he, harness: rec.harness, open: rec.open });
           if (rec.nativeId !== undefined) b.nativeId = rec.nativeId;
           delete b.ended;
-          if (changedEsid) b.openRequests.clear();
+          if (changedEsid) {
+            // An explicit re-follow mints a new esid. Keep only the old turn references
+            // for this binding's pending questions until transcript reconciliation.
+            const pending = rec.followQuestions ? new Set(b.obs?.questions?.filter(q => q.state === 'pending').map(q => q.requestId)) : undefined;
+            for (const [id, req] of b.openRequests) if (!pending?.has(id) || !req.turnId || req.proxy) b.openRequests.delete(id);
+          }
           if (pre) for (const c of pre) b.keyed.add(c);
         } else {
           const wm = this.forgotWatermarks.get(rec.bid);
@@ -1771,7 +1776,7 @@ export class Journal {
             idx.openTurns.delete(t.turnId);
           }
           for (const [id, r] of [...b.openRequests]) if (r.turnId === body.turnId) b.openRequests.delete(id);
-        } else if (body.t === 'request.opened') {
+        } else if (body.t === 'request.opened' && !rec.e.confirmOnly) {
           let activeTurn = rec.e.turnId;
           if (activeTurn === undefined) {
             const firstOpen = idx.openTurns.values().next().value;

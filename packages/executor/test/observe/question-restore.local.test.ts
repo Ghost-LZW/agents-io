@@ -1,11 +1,20 @@
 import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
-import type { HarnessEvent } from '@agents-io/protocol';
+import { EXEC_HOST_FEATURES, EXEC_LIMITS, type ExecEv, type ExecHello, type HarnessEvent } from '@agents-io/protocol';
 import { Journal } from '../../src/journal.js';
-import { bid, run } from '../helpers.js';
+import { DatabaseSync } from 'node:sqlite';
+import { Hub, Lane, SqliteSessionLog } from '@agents-io/session';
+import { origin, policy, until } from '../../../session/test/helpers.js';
+import { FakeLink, enrolled } from '../../../../harness/remote/test/helpers.js';
+import { RemoteHarness } from '../../../../harness/remote/src/session.js';
+import { HostRuntime, type LinkPort } from '../../src/bindings.js';
+import type { Instance } from '../../src/config.js';
+import { PANE_OPTION, PaneHarness } from '../../src/pane/session.js';
+import { fakeHerdr } from '../pane/helpers.js';
+import { bid, run, quietLog, HOST_ID } from '../helpers.js';
 import { Observer } from '../../src/observe/observer.js';
-import { INPUT_OPTION, OBSERVE_CURSOR_OPTION, OBSERVE_REOPEN_OPTION, ObserveHarness, isObsCursor, type ObsCursor } from '../../src/observe/session.js';
+import { INPUT_OPTION, OBSERVE_CURSOR_OPTION, OBSERVE_REOPEN_OPTION, ObserveHarness, ObserveSession, isObsCursor, type ObsCursor } from '../../src/observe/session.js';
 import { PaneHerdr } from '../../src/pane/herdr.js';
 import { psText, tmp } from './helpers.js';
 
@@ -55,11 +64,15 @@ function machine() {
       default: return '{}';
     }
   };
-  async function start(cursor?: ObsCursor, reopen = true) {
+  function terminal() {
     const observer = new Observer({ claudeConfigDirs: [], codexHomes: [home], ps, herdrExec: fake, input: 'pane' });
     const herdr = new PaneHerdr({ exec: async (p, args) => ({ ok: true, stdout: await fake(p, args) }) });
     const harness = new ObserveHarness({ name: 'observe-codex', observer, herdr, alive: () => true,
       pace: { runningMs: 5, idleMs: 5, scanMs: 1000 }, cardsPace: { readEveryMs: 0, stableMs: 40, quietMs: 100 } });
+    return { observer, harness };
+  }
+  async function start(cursor?: ObsCursor, reopen = true) {
+    const { harness } = terminal();
     stops.push(() => harness.dispose());
     const before = state.reads;
     const session = await harness.open({ sessionKey: 'fixture', generation: 1, cwd: '/', resume: id,
@@ -82,7 +95,7 @@ function machine() {
       },
     };
   }
-  return { state, write, append, start };
+  return { state, write, append, start, terminal, home, path };
 }
 
 it('keeps the original answer target through three independent cold observer replays and a re-follow #OV-5 #OV-6', async () => {
@@ -455,4 +468,335 @@ it('keeps a different native session out of owner cancellation and restore', asy
   const next = await m.start(cursor);
   expect(next.events.filter(e => e.body.t === 'request.resolved')).toEqual([]);
   expect(next.opened()[0]!.requestId).not.toBe(cursor.questions![0]!.requestId);
+});
+
+// Real open/outbox, executor journal and remote lane. Only the transport, terminal,
+// earlier executor's missing hook and the clock of the due rule are synthetic.
+it.each(['follow first', 'resume first', 'cold explicit open', 'cold concurrent open'])('recovers one existing ask on the first reconnect (%s) #RS-7', async order => {
+  const m = machine();
+  const dir = tmp();
+  const file = join(tmp(), 'host.db');
+  const log = new SqliteSessionLog();
+  const hub = new Hub(log);
+  const sessionKey = 'question-recovery';
+  const events = (key = sessionKey, from = 0) => log.read(key, from);
+  const target = 'observe-codex';
+  const fired: number[] = [];
+  const since = Date.now() - 7_380_000;
+  const hostSide = () => {
+    const db = new DatabaseSync(file);
+    const harness = new RemoteHarness({ name: 'remote', launch: { machine: 'box-a', target }, kernel: { db, events }, log: quietLog(), openDeadlineMs: 2000 });
+    const host = harness.host;
+    host.publicUrl = 'http://fixture.invalid';
+    return { db, host, harness };
+  };
+  const original = hostSide();
+  const { machineId } = await enrolled(original.host);
+  original.host.adoptObserved({ sessionKey, machineId, nativeId: id, harness: target, by: 'test' });
+  const laneFor = (harness: RemoteHarness, recovery: boolean) => new Lane({
+    sessionKey, hub, harness, observable: true, resume: machineId + '/' + id,
+    policy: policy({ resolve: async () => ({ kind: 'human', principals: ['fake:alice'], routes: [] }) }),
+    ...(recovery ? {
+      initialWaitState: () => ({ state: 'reminded' as const, waitingSince: since, reminderStage: 1, remindedAt: [since + 30_000], expiresAt: since + 86_400_000 }),
+      requestScheduler: {
+        nextMilestone: q => q.reminderStage < 2
+          ? { action: 'deliver_steps' as const, at: q.waitingSince + 7_200_000, meta: { nextAction: 'remind' as const, nextActionAt: q.waitingSince + 7_200_000, nextReminderIndex: 2, expiresAt: since + 86_400_000 } }
+          : { action: 'expire_park' as const, at: since + 86_400_000 },
+        fireSteps: async q => {
+          fired.push(q.reminderStage);
+          return { delivered: true, state: 'reminded' as const, reminderStage: 2, remindedAt: [since + 30_000, Date.now()] };
+        },
+      },
+    } : {}),
+  });
+  let releaseFollow!: () => void;
+  const following = new Promise<void>(resolve => { releaseFollow = resolve; });
+  let inFollow = false;
+  const executor = (waitObserverReady?: () => Promise<void>, delayFollow = false) => {
+    const { observer, harness } = m.terminal();
+    if (delayFollow) {
+      const open = harness.open.bind(harness);
+      harness.open = async args => {
+        inFollow = true;
+        await following;
+        return open(args);
+      };
+    }
+    const instance: Instance = { name: target, kind: 'codex', mode: 'observe', run: {}, module: {} as never,
+      env: {}, profiles: {}, options: {}, adapter: () => harness };
+    const rt = new HostRuntime({ hostId: original.host.hostId, journal: Journal.open(dir), observer, waitObserverReady, log: quietLog(),
+      config: { path: join(dir, 'config.json'), hosts: {}, instances: new Map([[target, instance]]), cwdRoots: [dir], defaultCwd: dir } });
+    rt.settleOrphans();
+    return rt;
+  };
+  async function connect({ host }: ReturnType<typeof hostSide>, rt: HostRuntime) {
+    const link = new FakeLink(host, machineId);
+    const welcome = host.register(link);
+    if (welcome.t !== 'welcome') throw Error('expected welcome');
+    if (host === original.host) welcome.features = welcome.features.filter(f => f !== EXEC_HOST_FEATURES.questionConfirm);
+    const frames: ExecEv[] = [];
+    let hello!: ExecHello;
+    const port: LinkPort = {
+      send(frame) {
+        if (frame.t === 'hello') hello = frame;
+        if (frame.t === 'ev') { frames.push(frame); host.event(link, frame); }
+        if (frame.t === 'res') host.answer(link, frame);
+      },
+      close: (code, reason) => link.close(code, reason),
+    };
+    await rt.welcome(port, welcome);
+    link.jid = hello.jid;
+    link.instanceId = hello.instanceId;
+    const resume = host.sync(link, hello)!;
+    link.live = true;
+    await rt.resume(resume);
+    const send = link.send.bind(link);
+    link.send = frame => {
+      send(frame);
+      if (frame.t === 'cmd') rt.command(frame);
+      if (frame.t === 'ack') rt.ack(frame);
+      if (frame.t === 'rack') rt.rack(frame);
+    };
+    host.becameLive(link);
+    host.pump();
+    return { link, frames, resume, disconnect() {
+      host.flush();
+      rt.detach(port);
+      link.close(1000, 'fixture handover');
+    } };
+  }
+  let rt = executor();
+  let side = original;
+  let connection = await connect(side, rt);
+  let lane = laneFor(side.harness, false);
+  const spec = { ...run, harness: 'remote' };
+  let resumeScan!: () => void;
+  const scan = new Promise<void>(resolve => { resumeScan = resolve; });
+  const old = vi.spyOn(ObserveSession.prototype, 'reofferQuestions').mockImplementation(() => {});
+  try {
+    await lane.open(spec);
+    const asks = () => events().filter(e => e.body.t === 'request.opened');
+    await until(() => asks().length === 1);
+    const ask = asks()[0]!;
+    if (ask.body.t !== 'request.opened') throw Error('missing ask');
+    const requestId = ask.body.requestId;
+    const turnId = ask.turnId!;
+    expect(turnId).toBe('o:t1');
+    const binding = connection.frames.find(f => f.e.body.t === 'request.opened')!;
+    const record = () => rt.journal.bindings.get(binding.bid)!;
+    expect(record().openRequests.get(requestId)?.turnId).toBe(turnId);
+    expect(record().obs?.questions).toMatchObject([{ requestId, state: 'pending' }]);
+    lane.detach();
+    await side.harness.detach();
+    connection.disconnect();
+    // The adopted turn is still open in the index, but no longer the foreground turn.
+    const envelope = { harness: 'remote', generation: binding.gen, turnId, ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable' } as const;
+    hub.append(sessionKey, { ...envelope, body: { t: 'turn.adopted', turnId, inputIds: [] } });
+    hub.append(sessionKey, { ...envelope, body: { t: 'session.state', state: 'idle' } });
+    hub.append(sessionKey, { ...envelope, turnId: 'B', body: { t: 'turn.started', turnId: 'B', inputIds: [], replyRoute: null } });
+    hub.append(sessionKey, { ...envelope, turnId: 'B', body: { t: 'turn.completed', turnId: 'B', status: 'completed' } });
+    expect(hub.snapshot(sessionKey).turn).toBeNull();
+    side = hostSide();
+    if (!order.startsWith('cold')) {
+      connection = await connect(side, rt);
+      lane = laneFor(side.harness, true);
+      await lane.open(spec);
+      expect(old).toHaveBeenCalledOnce();
+      expect(record().gen).toBeGreaterThan(binding.gen);
+      expect(record().he).toBe(side.host.hostEpoch);
+      expect(connection.frames.filter(f => f.e.body.t === 'request.opened')).toHaveLength(0);
+      expect(lane.isRequestAnswerable(requestId)).toBe(true);
+      expect(lane.pendingRequest(requestId)).toMatchObject({ confirmed: false, turnId, waitingSince: since });
+      expect(fired).toEqual([]);
+      connection.disconnect();
+    }
+    old.mockRestore();
+    await rt.stop({ handover: true });
+    const concurrent = order === 'cold concurrent open';
+    rt = executor(order === 'follow first' || concurrent ? undefined : () => scan, concurrent);
+    expect(record().openRequests.get(requestId)?.turnId).toBe(turnId);
+    if (order === 'follow first') {
+      await rt.reopenObserved();
+      expect(record().events.filter(e => e.x > binding.x && e.e.body.t === 'request.opened')).toEqual([]);
+    }
+    connection = await connect(side, rt);
+    expect(connection.resume.bindings[binding.bid]).toBe('keep');
+    if (order.startsWith('cold')) {
+      if (concurrent) await until(() => inFollow);
+      lane = laneFor(side.harness, true);
+      const opening = lane.open(spec);
+      if (concurrent) {
+        await until(() => connection.link.frames('cmd').some(c => c.op === 'open'));
+        releaseFollow();
+      }
+      await opening;
+      if (concurrent) expect(record().esid).toBe(binding.esid);
+      else expect(record().esid).not.toBe(binding.esid);
+    } else {
+      expect(connection.link.frames('cmd')).toEqual([]);
+      expect(record().esid).toBe(binding.esid);
+    }
+    resumeScan();
+    await until(() => fired.length > 0);
+    const proofs = connection.frames.filter(f => f.e.body.t === 'request.opened');
+    expect(proofs).toHaveLength(1);
+    expect(proofs[0]).toMatchObject({ gen: record().gen, esid: record().esid, e: { turnId, confirmOnly: true, body: binding.e.body } });
+    expect(lane.pendingRequest(requestId)).toMatchObject({ confirmed: true, openedAt: ask.ts, turnId, waitingSince: since });
+    expect(lane.activeTurn()).toBeUndefined();
+    expect(fired).toEqual([1]);
+    expect(asks()).toHaveLength(1);
+    expect(m.state.keys).toEqual([]);
+    side.host.flush();
+    expect(record().ackX).toBeGreaterThanOrEqual(proofs[0]!.x);
+    const answer = () => lane.resolveRequest(requestId, { kind: 'answer', answers: { answer: option } }, origin('fake:alice'));
+    expect(await answer()).toMatchObject({ ok: true });
+    await until(() => m.state.keys.length > 0 && !record().openRequests.has(requestId));
+    expect(await answer()).toMatchObject({ ok: false });
+    expect(m.state.keys).toEqual(['enter']);
+    expect(connection.link.frames('cmd').filter(c => c.op === 'respond')).toHaveLength(1);
+    expect(asks()).toHaveLength(1);
+    expect(fired).toEqual([1]);
+  } finally {
+    releaseFollow();
+    resumeScan();
+    old.mockRestore();
+    lane.detach();
+    await side.harness.detach();
+    connection.disconnect();
+    await rt.stop({ handover: true });
+    if (side !== original) side.db.close();
+    original.db.close();
+    log.close();
+  }
+}, 10000);
+
+it('defers a pane rebind before its reader exists until replay and a verified editor #RS-7', async () => {
+  const m = machine();
+  const first = await m.start();
+  const cursor = await first.stop();
+  const entry = cursor.questions![0]!;
+  const requestId = entry.requestId = entry.requestId.replace(cursor.fileKey, id);
+  const pane = 'w1:p3';
+  let reads = 0;
+  let ready = false;
+  const fake = fakeHerdr({
+    shellPid: 300,
+    agents: () => [{ pane_id: pane, agent: 'codex', agent_status: 'blocked', agent_session: { kind: 'path', value: m.path, agent: 'codex' } }],
+    screen: () => { reads++; return ready ? editor : editor.replace(option, 'unverified'); },
+  });
+  let start!: () => void;
+  const gate = new Promise<void>(resolve => { start = resolve; });
+  const harness = new PaneHarness('pane:codex', {
+    settings: { herdr: 'auto', kinds: ['codex'], startTimeoutMs: 1000, default: 'headless', codexHomes: [m.home], closeExitedMs: false, closeWaitMs: 1000, closeIdleMs: false, maxOpenTabs: false },
+    herdr: new PaneHerdr({ exec: async (p, args, timeout) => { await gate; return fake.exec(p, args, timeout); } }),
+    launcher: {} as never, env: {}, alive: () => true, proc: () => ({ startSec: 1796000002, command: 'codex' }),
+    held: async () => [], pace: { pollMs: 5, herdrMs: 10, runningMs: 5, idleMs: 5 }, cardsPace: { readEveryMs: 0, stableMs: 5000 },
+  });
+  stops.push(() => harness.dispose());
+  const instance: Instance = { name: 'codex', kind: 'codex', env: {}, profiles: {}, options: {}, run: {}, launch: { codexHome: m.home }, module: {} as never, adapter: () => harness };
+  const session = await harness.open({ sessionKey: 'pane-fixture', generation: 2, cwd: m.home, run: { ...run, harness: 'codex' },
+    options: { [PANE_OPTION]: { pane: { start: 'turn' }, instance, hooks: {},
+      follow: { cursor, nativeId: id, pid: 300, startSec: 1796000002, server: 'default', pane },
+      input: { step() {}, key() {}, keyed: () => false, cards: () => true, requestTurn: (key: string) => key === requestId ? 'earlier-host-turn' : undefined } } },
+  });
+  const events: HarnessEvent[] = [];
+  const pump = (async () => { for await (const e of session.events) events.push(e); })();
+  reoffer({ session });
+  reoffer({ session });
+  expect(reads).toBe(0);
+  start();
+  await until(() => reads >= 3);
+  const requests = () => events.filter(e => e.body.t.startsWith('request.'));
+  expect(requests()).toEqual([]);
+  ready = true;
+  await until(() => requests().length > 0);
+  await session.close('shutdown');
+  await pump;
+  expect(requests()).toMatchObject([{ confirmOnly: true, turnId: 'earlier-host-turn', body: { t: 'request.opened', requestId } }]);
+  expect(fake.state.keys).toEqual([]);
+});
+
+it.each(['silent', 'unbound', 'keyed', 'owner', 'missing owner', 'file', 'call', 'turn', 'reply'])('guards a cold rebind with %s evidence #RS-7', async control => {
+  const m = machine();
+  const cursor = await (await m.start()).stop();
+  const old = cursor.questions![0]!.requestId;
+  if (control === 'unbound') m.state.turn = undefined;
+  if (control === 'keyed') m.state.keyed = 'r:' + old;
+  if (control === 'owner') cursor.owner = 'pid:301:1796000002';
+  if (control === 'missing owner') delete cursor.owner;
+  if (control === 'file') {
+    cursor.questions![0]!.requestId = old.replace(cursor.fileKey, 'different');
+    cursor.fileKey = 'different';
+  }
+  if (control === 'call') m.write(...turn('t1'), ...ask('other'));
+  if (control === 'turn') m.write(...turn('t2'), ...ask());
+  if (control === 'reply') m.append(reply);
+  if (['keyed', 'owner', 'file', 'call', 'turn', 'reply'].includes(control)) m.state.screen = '• Working (2s • esc to interrupt)\n› Ask Codex to do anything';
+  const cold = await m.start(cursor);
+  const reads = m.state.reads;
+  if (control !== 'silent') reoffer(cold);
+  await until(() => m.state.reads > reads + 2);
+  expect(cold.events.filter(e => e.confirmOnly)).toEqual([]);
+  expect(cold.opened()).toEqual([]);
+  expect(m.state.keys).toEqual([]);
+});
+
+it('joins pane follow to a kept binding after compaction and ignores transport reconnects #RS-7', async () => {
+  const m = machine();
+  const first = await m.start();
+  const body = first.opened()[0]!;
+  const obs = await first.stop();
+  const requestId = body.requestId.replace(obs.fileKey, id);
+  obs.questions![0]!.requestId = requestId;
+  const dir = tmp();
+  const binding = bid('q');
+  const pane = 'w1:p3';
+  const esid = 'e_' + 'a'.repeat(26);
+  const seed = Journal.open(dir);
+  seed.append({ k: 'launch', bid: binding, cid: 'original', uuid: id, server: 'default', pane, pid: 300, start: 1796000002, launchId: 'fixture', kind: 'codex' });
+  seed.append({ k: 'bind', bid: binding, esid, gen: 1, he: 1, nativeId: id, harness: 'codex', open: { harness: 'codex', run, pane: { start: 'turn' } } });
+  seed.append({ k: 'ev', bid: binding, esid, gen: 1, x: 1, cls: 'A', obs, e: { ts: Date.now(), turnId: 'issuer-A', level: 'primary', audience: 'status', durability: 'durable', body: { ...body, requestId } } });
+  seed.append({ k: 'gen', bid: binding, gen: 4, he: 2 });
+  seed.append({ k: 'ack', bid: binding, x: 1 });
+  seed.compact();
+  seed.close();
+  let reads = 0;
+  const fake = fakeHerdr({ shellPid: 300, screen: () => { reads++; return editor; },
+    agents: () => [{ pane_id: pane, agent: 'codex', agent_status: 'blocked', agent_session: { kind: 'path', value: m.path, agent: 'codex' } }] });
+  const instance: Instance = { name: 'codex', kind: 'codex', mode: 'pane', env: {}, profiles: {}, options: {}, run: {},
+    launch: { codexHome: m.home, bin: '/fixture/codex' }, module: {} as never, adapter: () => m.terminal().harness };
+  const rt = new HostRuntime({ hostId: HOST_ID, journal: Journal.open(dir), log: quietLog(),
+    config: { path: join(dir, 'fixture'), hosts: {}, cwdRoots: [m.home], defaultCwd: m.home, instances: new Map([['codex', instance]]),
+      pane: { herdr: 'auto', kinds: ['codex'], startTimeoutMs: 1000, default: 'headless', codexHomes: [m.home], closeExitedMs: false, closeWaitMs: 1000, closeIdleMs: false, maxOpenTabs: false } },
+    pane: { herdr: new PaneHerdr({ exec: fake.exec }), launcher: {} as never, env: {}, alive: () => true,
+      proc: () => ({ startSec: 1796000002, command: '/fixture/codex' }), held: async () => [], cardsPace: { readEveryMs: 0 },
+      pace: { runningMs: 5, idleMs: 5, herdrMs: 20 } },
+  });
+  const proofs: ExecEv[] = [];
+  const port: LinkPort = { send(f) { if (f.t === 'ev' && f.e.body.t === 'request.opened') proofs.push(f); }, close() {} };
+  const reconnect = async (n: number, keep: boolean) => {
+    rt.detach(port);
+    await rt.welcome(port, { t: 'welcome', hostId: HOST_ID, v: 1, hostEpoch: 2, linkEpoch: n,
+      features: ['respond', EXEC_HOST_FEATURES.questionConfirm], limits: { maxFrame: EXEC_LIMITS.maxFrame, window: EXEC_LIMITS.window } });
+    await rt.resume({ t: 'resume', syncN: n, jidKnown: true, bindings: keep ? { [binding]: 'keep' } : {},
+      acks: { [binding]: rt.journal.bindings.get(binding)!.lastX }, racks: {} });
+  };
+  try {
+    rt.settleOrphans();
+    await reconnect(1, false);
+    await until(() => reads >= 3);
+    expect(proofs).toEqual([]);
+    await reconnect(2, true);
+    await until(() => proofs.length > 0);
+    expect(proofs).toMatchObject([{ gen: 4, esid, e: { confirmOnly: true, turnId: 'issuer-A', body: { requestId } } }]);
+    await reconnect(3, true);
+    const before = reads;
+    await until(() => reads > before + 3);
+    expect(proofs).toHaveLength(1);
+    expect(fake.state.keys).toEqual([]);
+    expect(fake.state.tabs).toEqual([]);
+  } finally {
+    rt.detach(port);
+    await rt.stop({ handover: true });
+  }
 });

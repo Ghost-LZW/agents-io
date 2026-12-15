@@ -1265,6 +1265,11 @@ export class HostRuntime {
     if (!this.durableX.has(bid)) this.durableX.set(bid, nb.lastX);
     if (this.synced && !this.sentX.has(bid)) this.sentX.set(bid, nb.ackX);
     this.opened(nb);
+    const live = this.live.get(bid);
+    if (sameProcess && live) {
+      if (o.defer) this.reofferQuestions(nb, live);
+      else this.resumeQuestions(nb);
+    }
     this.launchOutcome(nb, launch);
     if (how.follow?.hand && finalNative !== undefined) this.log('info', `pane binding ${bid}: following conversation ${finalNative} in herdr ${how.follow.pane}, started there by another hand`);
     return {
@@ -1379,6 +1384,31 @@ export class HostRuntime {
       const detail = (err as { detail?: Record<string, unknown> }).detail;
       return this.result(b, c, { ok: false, error: execError(code === 'input_unavailable' ? 'input_unavailable' : 'agent_blocked', err instanceof Error ? err.message : String(err), detail) });
     }
+  }
+
+  /** A host that already rebound the old process sends only resume to its replacement.
+   * Join that keep verdict with startup follow in either order, once per live session.
+   * A newer host epoch instead confirms through open, after its generation handoff. */
+  private readonly keptQuestions = new WeakSet<BindingState>();
+  private readonly offeredQuestions = new WeakSet<Live>();
+
+  private resumeQuestions(b: BindingState): void {
+    const live = this.live.get(b.bid);
+    if (!this.synced || !live || this.opening.has(b.bid) || b.ended || b.he !== this.journal.seenEpoch ||
+        !this.keptQuestions.has(b) || this.offeredQuestions.has(live) ||
+        !(this.isObserve(b.harness) || this.paneInstances.has(live.instance))) return;
+    this.reofferQuestions(b, live);
+  }
+
+  private reofferQuestions(b: BindingState, live: Live): void {
+    this.offeredQuestions.add(live);
+    const turns = new Map<string, string>();
+    for (const q of b.obs?.questions ?? []) {
+      const req = b.openRequests.get(q.requestId);
+      if (q.state === 'pending' && req?.turnId && !req.proxy) turns.set(q.requestId, req.turnId);
+    }
+    const session = (this.paneSessionOf(b.bid) ?? (this.retained.get(b.bid) ?? this.servers.get(live.instance))?.server.sessionOf(b.bid)) as { reofferQuestions?: (turns: ReadonlyMap<string, string>) => void } | undefined;
+    session?.reofferQuestions?.(turns);
   }
 
   /** The live pane session of a binding, if this process follows one. */
@@ -2282,11 +2312,22 @@ export class HostRuntime {
         [OBSERVE_REOPEN_OPTION]: true,
         [INPUT_OPTION]: this.inputPort(b.bid, pending),
       };
-      const opened = await this.openSession(b.bid, b.gen, inst, { cwd: '/', run: runFor(b.open.run, inst), resume: b.nativeId, options });
-      if (opened.ok) {
-        this.opened(b);
-        continue;
-      }
+      // Like pane follow, serialize question restore with a concurrent host open.
+      // Otherwise two readers can replace each other while sharing the opening buffer.
+      const follow = async () => {
+        if (this.stopped || this.draining || this.journal.bindings.get(b.bid) !== b || b.ended ||
+            this.live.has(b.bid) || this.opening.has(b.bid)) return;
+        const result = await this.openSession(b.bid, b.gen, inst, { cwd: '/', run: runFor(b.open.run, inst), resume: b.nativeId, options });
+        if (result.ok) {
+          this.opened(b);
+          this.resumeQuestions(b);
+        }
+        return result;
+      };
+      const opened = cursor?.questions?.some(q => q.state === 'pending')
+        ? await this.onChain(b.bid, follow)
+        : await follow();
+      if (!opened || opened.ok) continue;
       if (this.observer?.failed || opened.error.code === 'observe_unavailable') {
         pendingRetry = true;
         this.log('warn', `observed session ${b.bid} could not be reopened right now (${opened.error.message}); will retry`);
@@ -2731,6 +2772,13 @@ export class HostRuntime {
     this.pruneEndedBindings(true);
     void this.journal.maybeCompact();
     this.synced = true;
+    for (const b of this.journal.bindings.values()) {
+      if (r.jidKnown && r.bindings[b.bid] === 'keep' && this.hostFeatures.has(EXEC_HOST_FEATURES.questionConfirm) &&
+          b.obs?.questions?.some(q => q.state === 'pending' && b.openRequests.get(q.requestId)?.turnId)) {
+        this.keptQuestions.add(b);
+        this.resumeQuestions(b);
+      } else this.keptQuestions.delete(b);
+    }
     this.pump();
     this.sendObserved();
     this.emitCapacityIfChanged();
@@ -3487,10 +3535,7 @@ export class HostRuntime {
         this.emit(b, reqEv);
       }
       // A followed terminal's Codex questions are held by its session, not `openRequests`: it re-offers the proven ones.
-      if (followed) {
-        const session = (this.paneSessionOf(b.bid) ?? (this.retained.get(b.bid) ?? this.servers.get(live.instance))?.server.sessionOf(b.bid)) as { reofferQuestions?: () => void } | undefined;
-        session?.reofferQuestions?.();
-      }
+      if (followed) this.reofferQuestions(b, live);
       return this.result(b, c, {
         ok: true,
         value: {
@@ -3579,11 +3624,15 @@ export class HostRuntime {
       else this.resolved.delete(c.bid);
       const esid = randomId('e');
       // The journal keeps the open as sent: the model's name, never its settings (PL-2).
-      this.journal.append({ k: 'bind', bid: c.bid, esid, gen: c.gen, he: c.he, harness: plan.value.instance.name, open: openBodyOf(c), ...(opened.nativeId !== undefined ? { nativeId: opened.nativeId } : {}) });
+      const followQuestions = refollow && sameHarness && !b.ended && opened.nativeId === b.nativeId && b.obs?.owner &&
+        b.obs.nativeId === b.nativeId && b.obs.questions?.some(q => q.state === 'pending' && b.openRequests.get(q.requestId)?.turnId);
+      this.journal.append({ k: 'bind', bid: c.bid, esid, gen: c.gen, he: c.he, ...(followQuestions ? { followQuestions: true } : {}), harness: plan.value.instance.name, open: openBodyOf(c), ...(opened.nativeId !== undefined ? { nativeId: opened.nativeId } : {}) });
       const nb = this.journal.bindings.get(c.bid)!;
       if (!this.durableX.has(c.bid)) this.durableX.set(c.bid, nb.lastX);
       if (this.synced && !this.sentX.has(c.bid)) this.sentX.set(c.bid, nb.ackX);
       this.opened(nb);
+      const followedLive = this.live.get(c.bid);
+      if (followQuestions && followedLive) this.reofferQuestions(nb, followedLive);
       if (resolution) this.warnModel(nb, resolution);
       this.launchOutcome(nb, lm.outcome);
       const safeStarted = opened.started
@@ -4896,6 +4945,10 @@ export function evFrame(e: EvRecord, hostFeatures: ReadonlySet<string>): ExecEv 
  */
 function forHost(e: HarnessEvent, hostFeatures: ReadonlySet<string>): HarnessEvent {
   const body = e.body as { t: string; code?: string; state?: string; status?: string; rev?: string; reason?: string; error?: string; why?: string };
+  if (e.confirmOnly && !hostFeatures.has(EXEC_HOST_FEATURES.questionConfirm)) {
+    // A rollback must not interpret an unacked proof as an ordinary open.
+    return { ts: e.ts, level: 'debug', audience: 'internal', durability: 'durable', body: { t: 'notice', code: 'other', message: 'terminal question confirmation unsupported' } };
+  }
   if (body.t === 'session.closing' && body.why === 'idle' && !hostFeatures.has(EXEC_HOST_FEATURES.closingIdle)) {
     return { ...e, body: { ...(e.body as Record<string, unknown>), why: 'clean' } } as HarnessEvent;
   }
