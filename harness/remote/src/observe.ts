@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { restoreDetached, restoreEach, type ChatAvailability, type KernelContext, type ModuleCliArgs, type SessionAdoptAnswer, type SessionAdoptArgs } from '@agents-io/protocol';
 import { EnrollError } from './enroll.js';
-import { isObservedSubagent, UNTRUSTED_OBSERVE_WARNING, type ExecutorHost, type ObservedView } from './host.js';
+import { isObservedSubagent, observationIssue, UNTRUSTED_OBSERVE_WARNING, type ExecutorHost, type ObservedView } from './host.js';
 import { adoptedSessionKey, placedAdapterId } from './ids.js';
 import type { ObserveRow } from './tables.js';
 
@@ -162,6 +162,15 @@ export function adoptabilityOf(
       detail: { reason: 'subagent' },
     };
   }
+  const issue = observationIssue(e);
+  if (issue) {
+    const message = issue === 'stale' ? 'terminal observation is stale' : 'terminal identity is inconsistent';
+    return {
+      ok: false, status: 'not_readable', code: 'unbound', reason: issue,
+      message: `${e.ref} on ${e.machine}: ${message}`, displayMessage: message,
+      detail: { machine: e.machine, ref: e.ref, reason: issue },
+    };
+  }
   const trusted = e.trusted ?? (opts.host ? opts.host.isObserveTrusted(e.machineId) : e.observeWarning === undefined);
   if (!trusted) {
     const warn = e.observeWarning ?? UNTRUSTED_OBSERVE_WARNING;
@@ -259,7 +268,6 @@ const inFlightAdoptions = new WeakMap<KernelContext, Map<string, Promise<Session
 interface AutoAdoptCandidate {
   key: string;
   machineId: string;
-  machineName: string;
   ref: string;
   nativeId: string;
 }
@@ -292,11 +300,14 @@ const autoAdoptStates = new WeakMap<KernelContext, AutoAdoptState>();
  * recorded from its first event (decision 68). One that a session already owns is followed again by
  * that same session.
  */
-function shouldAutoAdopt(host: ExecutorHost, e: ObservedView): boolean {
-  if (!e.live || e.stale) return false;
-  const v = adoptabilityOf(e, { host });
-  if (!v.ok || v.status !== 'adoptable') return false;
-  return !host.isForgottenNative(e.machineId, v.nativeId);
+function shouldAutoAdopt(e: ObservedView): e is ObservedView & { nativeId: string } {
+  const v = adoptabilityOf(e);
+  return v.ok && v.status === 'adoptable' && !e.forgotten;
+}
+
+function drivenCandidate(e: ObservedView): e is ObservedView & { nativeId: string; drivenSession: string } {
+  return e.machineLive && e.trusted !== false && !e.forgotten && e.bound && e.nativeId !== undefined &&
+    e.where.mux === 'herdr' && !!e.where.pane && e.drivenSession !== undefined && !e.drivenLive && !observationIssue(e);
 }
 
 function drainAutoAdopt(kernel: KernelContext, state: AutoAdoptState): void {
@@ -310,21 +321,9 @@ function drainAutoAdopt(kernel: KernelContext, state: AutoAdoptState): void {
       const nextDriven = state.drivenQueued.values().next().value;
       if (!nextDriven) return;
       state.drivenQueued.delete(nextDriven.sessionKey);
-      const stillEligible = state.host
-        .observedLists(nextDriven.machineName)
-        .some(
-          (e) =>
-            e.machineId === nextDriven.machineId &&
-            e.machineLive &&
-            e.live &&
-            !e.stale &&
-            e.bound &&
-            e.nativeId === nextDriven.nativeId &&
-            e.where.mux === 'herdr' &&
-            e.drivenSession === nextDriven.sessionKey &&
-            !e.drivenLive,
-        );
-      if (!stillEligible || state.host.hasDrivenPendingOpen(nextDriven.machineId, nextDriven.nativeId)) continue;
+      const current = state.host.findLiveObservedByMachineId(nextDriven.machineId, nextDriven.ref, nextDriven.nativeId);
+      if (!current || !drivenCandidate(current) || current.drivenSession !== nextDriven.sessionKey ||
+          state.host.hasDrivenPendingOpen(nextDriven.machineId, nextDriven.nativeId)) continue;
       state.drivenAttempted.set(nextDriven.sessionKey, nextDriven.stamp);
       state.drivenActive.add(nextDriven.sessionKey);
       void kernel
@@ -348,13 +347,10 @@ function drainAutoAdopt(kernel: KernelContext, state: AutoAdoptState): void {
     const next = state.queued.values().next().value;
     if (!next) return;
     state.queued.delete(next.key);
-    const matches = state.host
-      .observedLists(next.machineName)
-      .filter((e) => e.machineId === next.machineId && e.nativeId === next.nativeId && shouldAutoAdopt(state.host, e));
-    const fresh = matches.find((e) => e.ref === next.ref) ?? matches[0];
-    if (!fresh) continue;
+    const fresh = state.host.findLiveObservedByMachineId(next.machineId, next.ref, next.nativeId);
+    if (!fresh || !shouldAutoAdopt(fresh)) continue;
     const startGen = state.host.machineLiveGen(fresh.machineId);
-    const refollow = state.host.observeSessionForNative(fresh.machineId, fresh.nativeId!) !== undefined;
+    const refollow = state.host.observeSessionForNative(fresh.machineId, fresh.nativeId) !== undefined;
     state.active.add(next.key);
     void adoptObservedSession(kernel, state.host, {
       ref: fresh.ref,
@@ -365,12 +361,12 @@ function drainAutoAdopt(kernel: KernelContext, state: AutoAdoptState): void {
       .then((r) => {
         if (state.stopped || kernel.stopping?.()) return;
         if (r.ok) {
-          state.host.clearAdoptError(fresh.machineId, fresh.nativeId!);
+          state.host.clearAdoptError(fresh.machineId, fresh.nativeId);
           if (!r.value.alreadyAdopted) {
             kernel.log?.('info', `observe: auto-adopt ${fresh.machine}/${fresh.ref} -> ${r.value.sessionKey}`);
           }
         } else if (state.host.machineLiveGen(fresh.machineId) === startGen) {
-          state.host.recordAdoptError(fresh.machineId, fresh.nativeId!, r.code, r.message);
+          state.host.recordAdoptError(fresh.machineId, fresh.nativeId, r.code, r.message);
           kernel.log?.('warn', `observe: auto-adopt ${fresh.machine}/${fresh.ref} (${fresh.nativeId}): ${r.code}: ${r.message}`);
         }
       })
@@ -378,7 +374,7 @@ function drainAutoAdopt(kernel: KernelContext, state: AutoAdoptState): void {
         if (state.stopped || kernel.stopping?.()) return;
         if (state.host.machineLiveGen(fresh.machineId) === startGen) {
           const msg = err instanceof Error ? err.message : String(err);
-          state.host.recordAdoptError(fresh.machineId, fresh.nativeId!, 'failed', msg);
+          state.host.recordAdoptError(fresh.machineId, fresh.nativeId, 'failed', msg);
           kernel.log?.('warn', `observe: auto-adopt ${fresh.machine}/${fresh.ref} (${fresh.nativeId}): ${msg}`);
         }
       })
@@ -420,23 +416,18 @@ export function reconcileAutoAdopt(kernel: KernelContext, host: ExecutorHost, ma
   } else {
     state.host = host;
   }
-  const list = host.observedLists();
+  const machine = machineId === undefined ? undefined : host.enroll.machineById(machineId);
+  if (machineId !== undefined && !machine) return;
+  const list = host.observedLists(machine?.name);
   for (const e of list) {
     if (machineId !== undefined && e.machineId !== machineId) continue;
     if (
       kernel.reopenDrivenPane &&
-      e.machineLive &&
-      e.live &&
-      !e.stale &&
-      e.bound &&
-      e.nativeId !== undefined &&
-      e.where.mux === 'herdr' &&
-      e.drivenSession !== undefined &&
-      !e.drivenLive &&
+      drivenCandidate(e) &&
       !host.hasDrivenPendingOpen(e.machineId, e.nativeId)
     ) {
       const liveGen = host.machineLiveGen(e.machineId);
-      const stamp = `${liveGen}:${e.ref}:${e.nativeId}`;
+      const stamp = JSON.stringify([liveGen, e.ref, e.nativeId, e.where.server ?? 'default', e.where.pane]);
       if (!state.drivenActive.has(e.drivenSession) && state.drivenAttempted.get(e.drivenSession) !== stamp) {
         state.drivenQueued.set(e.drivenSession, {
           sessionKey: e.drivenSession,
@@ -450,15 +441,14 @@ export function reconcileAutoAdopt(kernel: KernelContext, host: ExecutorHost, ma
       }
       continue;
     }
-    if (!shouldAutoAdopt(host, e)) continue;
-    const key = `${e.machineId}/${e.nativeId!}`;
+    if (!shouldAutoAdopt(e)) continue;
+    const key = `${e.machineId}/${e.nativeId}`;
     if (state.active.has(key)) continue;
     state.queued.set(key, {
       key,
       machineId: e.machineId,
-      machineName: e.machine,
       ref: e.ref,
-      nativeId: e.nativeId!,
+      nativeId: e.nativeId,
     });
   }
   drainAutoAdopt(kernel, state);

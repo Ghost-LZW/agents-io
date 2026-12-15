@@ -233,6 +233,28 @@ describe('session.create with pane', () => {
     expect(await w.gw.createSession(req, launcher)).toMatchObject({ ok: true, value: { hosting: 'pane' } });
     expect(box.asked.at(-1)).toMatchObject({ pane: true, server: 'muster' });
     expect(box.opened.at(-1)?.pane).toMatchObject({ server: 'muster' });
+    // Even when the binding and scan agree on a default-server pane, neither
+    // can override the server selected by the authenticated create.
+    const key = box.opened[0]!.args.sessionKey;
+    await until(() => w.gw.hub.log.read(key, 0).some((e) => e.body.t === 'turn.completed'));
+    const holder = {
+      ref: 'd_worker', kind: 'claude-code', startedAt: 1, state: 'idle', bound: true,
+      sessionKey: key, nativeId: 'uuid-on-box-a', pane: PANE, where: { mux: 'herdr', server: 'default', pane: PANE.id },
+    };
+    box.machine.observed = [holder];
+    const conflicting = w.gw.placement(key);
+    for (const field of ['running', 'pane', 'tab']) expect(conflicting).not.toHaveProperty(field);
+    const pane = { ...PANE, server: 'muster' };
+    box.machine.observed = [{ ...holder, pane, where: { ...holder.where, server: pane.server } }];
+    box.fake.sessions[0]!.queue.push({
+      ts: Date.now(), level: 'detail', audience: 'status', durability: 'durable',
+      body: { t: 'session.bound', nativeId: holder.nativeId, observe: {
+        origin: 'pane', input: 'pane', answers: 'screen', interrupt: 'keys', fidelity: 'transcript', pane,
+      } },
+    });
+    await until(() => w.gw.placement(key).pane?.server === pane.server);
+    expect(w.gw.placement(key)).toMatchObject({ running: true, pane, nativeId: holder.nativeId });
+    box.machine.observed = [];
     await w.gw.createSession({ ...req, paneServer: 'other' }, launcher);
     expect(box.opened).toHaveLength(1);
     await w.gw.createSession({ ...req, opId: 'route-2', paneServer: 'other' }, launcher);
@@ -1844,6 +1866,18 @@ describe('decision 68: one hosting and one running for every terminal UI, whoeve
     expect(gw.lanes.get(a.sessionKey)?.harnessOpen() ?? false).toBe(false);
     // The agent still runs in its tab: the executor's pane scan says so, not the lane.
     expect(w.gw.placement(a.sessionKey)).toMatchObject({ hosting: 'pane', running: true, pane: PANE });
+    // A native-id join on a different server cannot reopen the driven binding.
+    const current = box.machine.observed[0]!;
+    box.machine.observed = [{ ...current, pane: { ...PANE, server: 'muster' }, where: { ...current.where, server: 'muster' } }];
+    const conflict = w.gw.placement(a.sessionKey);
+    expect(conflict).not.toHaveProperty('running');
+    expect(conflict).not.toHaveProperty('pane');
+    expect(conflict).not.toHaveProperty('tab');
+    expect(await box.kernel().reopenDrivenPane!(a.sessionKey)).toBe(false);
+    expect(box.opened).toHaveLength(1);
+    box.machine.observed = [current];
+    expect(await box.kernel().reopenDrivenPane!(a.sessionKey)).toBe(true);
+    expect(box.opened).toHaveLength(2);
     // Matched by its conversation too, before the host joined the entry to its key.
     box.machine.observed = [{ ...listed(a.sessionKey, 'uuid-on-box-a', PANE, 'd_aaaaaaaaaa'), sessionKey: undefined }];
     expect(w.gw.placement(a.sessionKey).running).toBe(true);

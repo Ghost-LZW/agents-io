@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
 import {
+  authoritativeConversationId,
+  canonicalHarnessKind,
   compareSemver,
   EXEC_BLOB_LIMITS,
   EXEC_CLOSE,
@@ -131,6 +133,32 @@ export interface ObservedView extends ExecObserved {
   observeWarning?: string;
   /** Its executor takes a person's choice among `candidates` (feature `observe.choose`). */
   choose?: boolean;
+}
+
+/** A retained snapshot is useful to diagnose a terminal, but cannot identify its current holder.
+ * Check both ids before any normalization can hide a different machine or conversation. */
+export function observationIssue(e: ObservedView): 'stale' | 'identity_conflict' | undefined {
+  if (!e.live || e.stale || e.herdrStale) return 'stale';
+  if (!e.bound) return undefined;
+  if (e.harnessKind !== undefined && canonicalHarnessKind(e.harnessKind, HARNESS_KIND_ALIASES) !== canonicalHarnessKind(e.kind, HARNESS_KIND_ALIASES)) return 'identity_conflict';
+  const conversation = (raw?: string) => {
+    const prefix = raw && /^(m_[a-z2-7]{20})\//.exec(raw.trim());
+    return prefix && prefix[1] !== e.machineId ? undefined : authoritativeConversationId(raw, e.machineId);
+  };
+  const id = conversation(e.nativeId);
+  if (!id || (e.conversationId !== undefined && conversation(e.conversationId) !== id)) return 'identity_conflict';
+  return undefined;
+}
+
+interface ObservedSnapshot {
+  entries: ObservedView[];
+  /** Separate current lists, including empty ones, for placement and queued ownership checks. */
+  current: Map<string, ObservedView[]>;
+}
+
+/** The host keys bindings by bare native id. A foreign prefix must stay visible. */
+function observedNativeId(machineId: string, raw: string): string {
+  return raw.startsWith(`${machineId}/`) ? raw.slice(machineId.length + 1) : raw;
 }
 
 /** Defense-in-depth (EX-9): subagents are never standalone observed agents, never auto-adopted, and never take a binding. */
@@ -338,7 +366,7 @@ export class ExecutorHost {
    * `inventoryOf`/`execInfo` each query and parse a machine row. The caches are rebuilt only when
    * a write or a link transition changes their inputs (see the `invalidate*` call sites).
    */
-  private observedSnapshot: ObservedView[] | undefined;
+  private observedSnapshot: ObservedSnapshot | undefined;
   /** The statements this host runs, each prepared once (`statements`). */
   private readonly q: (sql: string) => KernelStatement;
   private readonly machineReadCache = new Map<string, { inventory: ExecInventoryEntry[]; exec: { defaultCwd?: string; features?: string[]; pane?: ExecPaneInfo; version?: string; impl?: string; agentTools?: ExecAgentTools; limits?: ExecLimitsInfo; helloAt?: number } | undefined }>();
@@ -2056,7 +2084,8 @@ export class ExecutorHost {
         'INSERT INTO module_executors_observed (tenant, machine_id, rev, list_json, at, stale_json, scanned_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (tenant, machine_id) DO UPDATE SET rev = excluded.rev, list_json = excluded.list_json, at = excluded.at, stale_json = excluded.stale_json, scanned_at = excluded.scanned_at',
       )
       .run(TENANT, machineId, rev, JSON.stringify(filtered), Date.now(), o.stale ? JSON.stringify({ since: o.stale.since, reason: o.stale.reason }) : null, o.scannedAt ?? null);
-    const present = new Set(filtered.flatMap((e) => (e.bound && e.nativeId !== undefined ? [`${machineId}/${e.nativeId}`] : [])));
+    const present = new Set(filtered.flatMap((e) => e.bound && e.nativeId !== undefined
+      ? [`${machineId}/${observedNativeId(machineId, e.nativeId)}`] : []));
     for (const k of [...this.adoptErrors.keys()]) if (k.startsWith(`${machineId}/`) && !present.has(k)) this.adoptErrors.delete(k);
     this.invalidateObserved();
     const m = this.enroll.machineById(machineId);
@@ -2065,13 +2094,22 @@ export class ExecutorHost {
     }
   }
 
+  /** Even an empty list can be stale. Track scan coverage alongside the cached rows. */
+  hasCurrentObservedList(machineId: string): boolean {
+    return (this.observedSnapshot ??= this.buildObservedLists()).current.has(machineId);
+  }
+
   /** Every approved machine's last list, machines by name, each list in the executor's order.
    *  The aggregate scan (two table queries plus every list's JSON parse) is cached until a write
    *  or link transition changes its inputs; the optional machine filter applies to the snapshot.
    *  `machineLive` is overlaid on every read from the live link map, so a link whose `live` flag
    *  flips without a cache invalidation (e.g. during SYNC, before `becameLive`) is still current. */
   observedLists(machineName?: string): ObservedView[] {
-    const snapshot = this.observedSnapshot ?? (this.observedSnapshot = this.buildObservedLists());
+    const { entries } = this.observedSnapshot ??= this.buildObservedLists();
+    return this.observedViews(machineName === undefined ? entries : entries.filter((e) => e.machine === machineName));
+  }
+
+  private observedViews(snapshot: ObservedView[]): ObservedView[] {
     // Preload forgotten native ids once per call (avoids per-entry SQLite/JSON scans).
     const forgottenByMachine = new Map<string, Set<string>>();
     for (const r of this.q('SELECT machine_id, native_ids FROM module_executors_observe WHERE tenant = ? AND forgotten_at IS NOT NULL').all(TENANT) as {
@@ -2093,7 +2131,7 @@ export class ExecutorHost {
     // Whether a machine's list is trusted: once per machine, not once per entry (it reads the machine's row).
     const trust = new Map<string, boolean>();
     const chooses = new Map<string, boolean>();
-    const all = snapshot.map((e) => {
+    return snapshot.map((e) => {
       const machineLive = this.isLive(e.machineId);
       let trusted = trust.get(e.machineId);
       if (trusted === undefined) trust.set(e.machineId, (trusted = this.isObserveTrusted(e.machineId)));
@@ -2111,36 +2149,41 @@ export class ExecutorHost {
         ...(choose && !e.bound && e.candidates?.length ? { choose: true } : {}),
       };
     });
-    return machineName === undefined ? all : all.filter((e) => e.machine === machineName);
   }
 
   /**
    * Look up a live, bound, non-forgotten observed entry by `machineId` (never by machine name),
    * verifying the machine link itself is live (`machineLive: true`). Used to validate `ExecRpc.as`
-   * witnesses (`RF-19`) on the host side.
+   * witnesses (`RF-19`) and recheck queued observations before opening a lane. Neither
+   * an ambiguous holder nor a retained pane is current evidence.
    */
   findLiveObservedByMachineId(machineId: string, ref: string, nativeId: string): ObservedView | undefined {
-    if (this.enroll.machineById(machineId)?.state !== 'approved') return undefined;
-    if (!this.isLive(machineId)) return undefined;
-    if (this.isForgottenNative(machineId, nativeId)) return undefined;
-    return this.observedLists().find(
-      (e) =>
-        e.machineId === machineId &&
-        e.ref === ref &&
-        e.nativeId === nativeId &&
-        e.bound === true &&
-        e.live === true &&
-        e.machineLive === true,
-    );
+    const machine = this.enroll.machineById(machineId);
+    if (machine?.state !== 'approved' || !this.isLive(machineId)) return undefined;
+    const list = (this.observedSnapshot ??= this.buildObservedLists()).current.get(machineId);
+    if (!list) return undefined;
+    const hit = list.find((e) => e.ref === ref && e.nativeId === nativeId && e.bound && !observationIssue(e));
+    if (!hit) return undefined;
+    const w = hit.where;
+    // Only read binding state for possible rivals on this machine. Forgotten and
+    // unbound duplicates cannot claim another entry's binding.
+    const matches = list.filter((e) => e.bound &&
+      (e.ref === ref || e.nativeId === nativeId ||
+        (w.pane && e.where.mux === w.mux && e.where.pane === w.pane && (e.where.server ?? 'default') === (w.server ?? 'default'))) &&
+      !observationIssue(e));
+    const eligible = this.observedViews(matches).filter((e) => e.machineLive && !e.forgotten);
+    const first = eligible[0];
+    return eligible.length === 1 && first?.ref === ref && first.nativeId === nativeId ? first : undefined;
   }
 
-  private buildObservedLists(): ObservedView[] {
+  private buildObservedLists(): ObservedSnapshot {
     const rows = this.db.prepare('SELECT * FROM module_executors_observed WHERE tenant = ?').all(TENANT) as { machine_id: string; rev: number; list_json: string; at: number; stale_json?: string | null; scanned_at?: number | null }[];
     const adopted = new Map<string, string>();
     for (const r of this.db.prepare('SELECT * FROM module_executors_observe WHERE tenant = ? AND ended_at IS NULL AND forgotten_at IS NULL').all(TENANT) as unknown as ObserveRow[]) {
       for (const id of JSON.parse(r.native_ids) as string[]) adopted.set(`${r.machine_id}/${id}`, r.session_key);
     }
     const out: ObservedView[] = [];
+    const current = new Map<string, ObservedView[]>();
     const machines = rows
       .map((r) => ({ r, m: this.enroll.machineById(r.machine_id) }))
       .filter((x): x is { r: (typeof rows)[number]; m: MachineRow } => !!x.m && x.m.state === 'approved')
@@ -2149,7 +2192,11 @@ export class ExecutorHost {
       let list: ExecObserved[] = [];
       try {
         list = JSON.parse(r.list_json) as ExecObserved[];
-      } catch {}
+        if (!Array.isArray(list)) continue;
+      } catch {
+        continue;
+      }
+      const start = out.length;
       let stale: ExecObservedStale | undefined;
       try {
         stale = r.stale_json ? (JSON.parse(r.stale_json) as ExecObservedStale) : undefined;
@@ -2157,13 +2204,15 @@ export class ExecutorHost {
       const scannedAt = typeof r.scanned_at === 'number' ? r.scanned_at : undefined;
       for (const e of list) {
         if (isObservedSubagent(e)) continue;
+        const nativeId = e.nativeId !== undefined ? observedNativeId(m.machine_id, e.nativeId) : undefined;
         // Only bound entries own a conversation key; unbound duplicate panes sharing a nativeId must
         // never inherit a bound sibling's adopted `session` or `adoptError`.
-        const key = e.bound && e.nativeId !== undefined ? `${m.machine_id}/${e.nativeId}` : undefined;
+        const key = e.bound && nativeId !== undefined ? `${m.machine_id}/${nativeId}` : undefined;
         const session = key !== undefined ? adopted.get(key) : undefined;
         const err = session === undefined && key !== undefined ? this.adoptErrors.get(key) : undefined;
         out.push({
           ...e,
+          ...(nativeId !== undefined ? { nativeId } : {}),
           machine: m.name,
           machineId: m.machine_id,
           machineLive: this.isLive(m.machine_id),
@@ -2175,8 +2224,9 @@ export class ExecutorHost {
           ...(err ? { adoptError: { code: err.code, message: err.message } } : {}),
         });
       }
+      if (!r.stale_json) current.set(m.machine_id, out.slice(start));
     }
-    return out;
+    return { entries: out, current };
   }
 
   observeRow(sessionKey: string): ObserveRow | undefined {
@@ -2189,8 +2239,8 @@ export class ExecutorHost {
    * directory does not depend on. A listing asks it once per session.
    */
   observedCwd(sessionKey: string, machineName: string): string | undefined {
-    const snapshot = this.observedSnapshot ?? (this.observedSnapshot = this.buildObservedLists());
-    return snapshot.find((e) => e.session === sessionKey && e.machine === machineName)?.cwd;
+    const { entries } = this.observedSnapshot ??= this.buildObservedLists();
+    return entries.find((e) => e.session === sessionKey && e.machine === machineName)?.cwd;
   }
 
   /** The adopted sessions to keep open (not ended, not forgotten). */

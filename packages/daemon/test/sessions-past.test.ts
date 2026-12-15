@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { SessionsPastAnswer, errors, type HarnessAdapter, type SessionEvent, type KernelContext, type ModuleManifest, type NativePast, type Origin, type PastSession } from '@agents-io/protocol';
+import { SessionsPastAnswer, errors, type HarnessAdapter, type SessionEvent, type KernelContext, type ModuleManifest, type NativePast, type Origin, type PastSession, type PlacementObserved } from '@agents-io/protocol';
 import type { FakeTurnScript } from '@agents-io/testkit';
 import { FEATURES, ModuleRegistry, PAST_REMOTE_BUDGET, shortenHome } from '@agents-io/kernel';
 import { claudePastSessions, claudeProjectSlug } from '@agents-io/harness-claude-code';
@@ -280,19 +280,21 @@ describe('sessions.past', () => {
     const pos = (n: NativePast) => ({ lastAt: n.lastAt, id: `${n.kind}:${n.nativeId}` });
     const afterPos = (a: { lastAt: number; id: string }, b: { lastAt: number; id: string }) => a.lastAt < b.lastAt || (a.lastAt === b.lastAt && a.id > b.id);
     const observed = (ref: string, nativeId: string, pane?: string) => ({ ref, kind: 'claude-code', startedAt: 1, where: { mux: pane ? 'herdr' : 'none' }, ...(pane ? { pane: { mux: 'herdr', server: 'default', id: pane } } : {}), nativeId, state: 'idle', input: 'none', bound: true });
+    const entries: PlacementObserved[] = [observed('d_live', 'r2', 'w1:p1')];
     const box: ModuleManifest<undefined> = {
       id: 'box',
       kind: 'feature',
       setup: () => ({
         placement: {
           machines: () => [
-            { name: 'box-a', self: false, state: 'ready', kinds: ['claude-code', 'codex'], defaultCwd: '~', features: ['query', 'past'], instances: [], observed: [observed('d_live', 'r2', 'w1:p1')] },
+            { name: 'box-a', self: false, state: 'ready', kinds: ['claude-code', 'codex'], defaultCwd: '~', features: ['query', 'past', 'past.info'], instances: [], observed: entries },
             { name: 'box-b', self: false, state: 'ready', kinds: ['claude-code'], features: ['query', 'models'], instances: [], observed: [] },
             { name: 'box-c', self: false, state: 'away', kinds: ['claude-code'], features: ['query', 'past'], instances: [], observed: [] },
           ],
           query: async (machine: string, op: string, args: Record<string, unknown>) => {
             asked.push({ machine, op, args });
             if (fail) throw fail;
+            if (op === 'past.info.get') return remote.find((r) => r.nativeId === args.nativeId);
             const b = args.before as { lastAt: number; id: string } | undefined;
             const want = remote.filter((n) => (!b || afterPos(pos(n), b)) && (args.kind === undefined || n.kind === args.kind) && (args.cwd === undefined || n.cwd === args.cwd));
             const page = want.slice(0, args.limit as number);
@@ -334,6 +336,22 @@ describe('sessions.past', () => {
     expect(there.sessions.map((s) => s.nativeId)).toEqual(['r1', 'r2']);
     expect(there.partial).toBeUndefined();
     expect(asked.map((a) => a.args)).toEqual([{ cwd: '~/src/app', under: false, kind: 'claude-code', limit: 30 }]);
+    // An incomplete scan can still confirm r2, but says nothing about the missing r1.
+    const earlier = { machine: 'box-a', kind: 'claude-code', nativeId: 'r1' };
+    expect((await c.sessionInfo(earlier)).running).toBe(false);
+    entries.push({
+      ref: 'd_retained', kind: 'claude-code', startedAt: 1, where: { mux: 'herdr' }, state: 'unknown',
+      bound: false, chat: { status: 'not_readable', reason: 'stale', message: 'terminal observation is stale' },
+    });
+    const partial = await c.sessionsPast({ machine: 'box-a' });
+    expect(partial.sessions[0]).not.toHaveProperty('running');
+    expect(partial.sessions[0]!.native).not.toHaveProperty('live');
+    expect(partial.sessions[1]).toMatchObject({ running: true, native: { live: { ref: 'd_live', pane: { id: 'w1:p1' } } } });
+    const unknown = await c.sessionInfo(earlier);
+    expect(unknown).not.toHaveProperty('running');
+    expect(unknown.resolvedState).toMatchObject({ phase: 'unknown', reason: 'unconfirmed' });
+    expect((await c.sessionInfo({ ...earlier, nativeId: 'r2' })).running).toBe(true);
+    entries.pop();
     expect((await c.sessionsPast({ machine: 'box-b' })).partial).toEqual([{ machine: 'box-b', reason: 'not_yet', message: expect.any(String) }]);
     // Its executor went away while asked; another error is said as failed.
     fail = Object.assign(new Error('the machine is not connected'), { code: 'machine_away' });

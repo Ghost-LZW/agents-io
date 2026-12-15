@@ -2,7 +2,7 @@ import { mkdirSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { ModuleRegistry } from '@agents-io/kernel';
-import type { ExecExecutorFrame, HarnessPlace, ModuleManifest, PlacementMachine } from '@agents-io/protocol';
+import type { ExecExecutorFrame, HarnessPlace, ModuleManifest, Placement, PlacementMachine } from '@agents-io/protocol';
 import { placementMachines } from '../../../harness/remote/src/feature.js';
 import { enrolled, FakeLink, newHost } from '../../../harness/remote/test/helpers.js';
 import { HostRuntime, type LinkPort } from '../../executor/src/bindings.js';
@@ -16,6 +16,49 @@ import { cleanups, daemon, tmp, until } from './helpers.js';
 const time = 1_790_000_000;
 const id = (n: number) => `11111111-1111-4111-8111-11111111111${n}`;
 const pane = { mux: 'herdr', server: 'work', id: 'w1:p1' };
+
+function expectUnknown(placement: Placement) {
+  expect(placement).toMatchObject({ hosting: 'pane' });
+  expect(placement).not.toHaveProperty('running');
+  expect(placement).not.toHaveProperty('pane');
+  expect(placement).not.toHaveProperty('tab');
+}
+
+it('a live startup screen can precede its transcript but cannot override a conflicting occupant #SI-7 #PL-1', async () => {
+  const machineId = 'm_aaaaaaaaaaaaaaaaaaaa';
+  const startup = { ...pane, server: 'muster' };
+  const elsewhere = {
+    ref: 'd_elsewhere', bound: true, kind: 'codex', startedAt: 1, state: 'idle',
+    where: { mux: 'herdr', pane: pane.id }, pane: { mux: 'herdr', id: pane.id },
+    nativeId: id(3), sessionKey: 'other',
+  };
+  const machine: PlacementMachine = {
+    name: 'box-a', machineId, self: false, state: 'ready', kinds: ['codex'],
+    features: ['observe.panes'], observed: [elsewhere],
+  };
+  const mod: ModuleManifest = {
+    id: 'machines', kind: 'feature', setup: () => ({ placement: { machines: () => [machine] } }),
+  };
+  const w = await daemon({
+    moduleRegistry: new ModuleRegistry([mod]),
+    declares: { placeOf: () => ({ machine: machine.name, machineId, kind: 'codex' }) } as never,
+    script: async (t) => {
+      t.emit({ t: 'session.bound', nativeId: 'pending:launch', observe: {
+        origin: 'pane', starting: true, pane: startup, input: 'none', answers: 'screen', interrupt: 'keys', fidelity: 'transcript',
+      } });
+    },
+  });
+  const client = await w.client();
+  await client.input('waiting', 'hi');
+  await until(() => w.gw.sessions().some((s) => s.sessionKey === 'waiting' && s.state === 'idle'));
+  const placement = () => w.gw.placement('waiting');
+  expect(placement()).toMatchObject({ running: true, pane: startup });
+  expect(placement()).not.toHaveProperty('conversationId');
+  machine.observed = [{ ...elsewhere, pane: startup, where: { ...elsewhere.where, server: startup.server } }];
+  expectUnknown(placement());
+  machine.observed = [];
+  expect(placement()).toMatchObject({ running: true, pane: startup });
+});
 
 it('named herdr workers launched after hello reach machines and session placement through an observed update #OV-9 #SI-7 #PL-1', async () => {
   const home = realpathSync(tmp());
@@ -151,20 +194,31 @@ it('named herdr workers launched after hello reach machines and session placemen
 
   const place: HarnessPlace = { machine: 'box-a', machineId, target: 'cx', kind: 'codex' };
   let override: PlacementMachine | undefined;
+  const otherId = 'm_bbbbbbbbbbbbbbbbbbbb';
+  // The same conversation and pane number on a different executor say nothing about box-a.
+  const other = { ...machine, name: 'box-b', machineId: otherId, observed: [{ ...machine.observed![1]!, sessionKey: 'other' }] };
+  let listings = 0;
   const mod: ModuleManifest = {
     id: 'machines', kind: 'feature',
-    setup: () => ({ placement: { machines: () => override ? [override] : placementMachines(host) } }),
+    setup: () => ({ placement: { machines: () => {
+      listings++;
+      return [other, ...(override ? [override] : placementMachines(host))];
+    } } }),
   };
+  let worker = 0;
   const w = await daemon({
     moduleRegistry: new ModuleRegistry([mod]), declares: { placeOf: () => place } as never,
     script: async (t) => {
-      t.emit({ t: 'session.bound', nativeId: id(1), observe: { origin: 'pane', input: 'pane', answers: 'screen', interrupt: 'keys', fidelity: 'transcript', where: 'herdr work w1:p1', pane } });
+      const current = { ...pane, id: `w1:p${++worker}` };
+      t.emit({ t: 'session.bound', nativeId: id(worker), observe: { origin: 'pane', input: 'pane', answers: 'screen', interrupt: 'keys', fidelity: 'transcript', where: `herdr work ${current.id}`, pane: current } });
       t.emit({ t: 'text.snapshot', text: 'ok', final: true }, { audience: 'answer' });
     },
   });
   const client = await w.client();
-  await client.input('worker-1', 'hi');
-  await until(() => w.gw.sessions().some((s) => s.sessionKey === 'worker-1' && s.state === 'idle'));
+  for (const key of ['worker-1', 'worker-2']) {
+    await client.input(key, 'hi');
+    await until(() => w.gw.sessions().some((s) => s.sessionKey === key && s.state === 'idle'));
+  }
   expect((await client.machines()).find((m) => m.name === 'box-a')?.observed).toHaveLength(3);
   expect((await client.sessions()).find((s) => s.sessionKey === 'worker-1')?.placement).toMatchObject({
     running: true, machine: 'box-a', conversationId: id(1), pane, tab: { server: 'work', id: 'w1:t1', pane: pane.id },
@@ -172,26 +226,89 @@ it('named herdr workers launched after hello reach machines and session placemen
 
   const live = machine.observed![1]!;
   const placement = () => w.gw.placement('worker-1');
+  const onServer = (server: string) => ({
+    ...live, pane: { ...pane, server }, where: { ...live.where, server }, tab: { ...live.tab!, server },
+  });
   for (const mismatch of [
-    { pane: { ...pane, server: 'default' } },
+    onServer('default'),
+    onServer('muster'),
+    { pane: undefined },
+    { where: { ...live.where, server: 'default' } },
+    { tab: { ...live.tab!, server: 'default' } },
+    { tab: { ...live.tab!, pane: 'w1:p2' } },
     { sessionKey: 'worker-2' },
     { nativeId: id(2), conversationId: id(2) },
+    { conversationId: id(2) },
+    { harnessKind: 'agy' },
     { sessionKey: undefined, kind: 'agy', harnessKind: 'agy' },
-    { nativeId: `m_bbbbbbbbbbbbbbbbbbbb/${id(1)}` },
+    { nativeId: `${otherId}/${id(1)}` },
+    { conversationId: `${otherId}/${id(1)}` },
     { sessionKey: undefined, bound: false, nativeId: undefined, conversationId: undefined, state: 'idle' },
   ]) {
     override = { ...machine, observed: [{ ...live, ...mismatch }] };
-    expect(placement()).toMatchObject({ running: false });
-    expect(placement()).not.toHaveProperty('pane');
-    expect(placement()).not.toHaveProperty('tab');
+    expectUnknown(placement());
   }
-  override = { ...machine, machineId: 'm_bbbbbbbbbbbbbbbbbbbb' };
+  override = { ...machine, machineId: otherId };
+  expectUnknown(placement());
+  // Re-enrollment under the old name changes both the adapter and the machine list.
+  place.machineId = otherId;
+  expectUnknown(placement());
+  place.machineId = machineId;
+
+  const reused = {
+    ...live, ref: 'd_replacement', sessionKey: 'replacement', nativeId: id(3), conversationId: id(3),
+    where: { ...live.where, terminal: 'replacement' },
+  };
+  override = { ...machine, observed: [reused] };
+  expectUnknown(placement());
+  expectUnknown((await client.sessions()).find((s) => s.sessionKey === 'worker-1')!.placement!);
+  const moved = {
+    ...live, pane: { ...pane, id: 'w2:p9' }, where: { ...live.where, pane: 'w2:p9', tabId: 'w2:t9' },
+    tab: { ...live.tab!, id: 'w2:t9', pane: 'w2:p9' },
+  };
+  // The exact holder can move while its old pane number is reused on that same server.
+  override = { ...machine, observed: [reused, moved] };
+  expect(placement()).toMatchObject({ running: true, pane: moved.pane, tab: moved.tab });
+  override = { ...machine, observed: [{ ...moved, sessionKey: undefined, nativeId: `${machineId}/${id(1)}`, tab: undefined }] };
+  expect(placement()).toMatchObject({ running: true, pane: moved.pane });
+  expect(placement()).not.toHaveProperty('tab');
+  // Two active claimants are ambiguous, including when both would match by conversation alone.
+  const competing = { ...moved, ref: 'd_competing', where: { ...moved.where, terminal: 'other' } };
+  for (const observed of [
+    [live, competing], [competing, live], [live, reused], [live, { ...competing, sessionKey: 'different' }],
+    [live, { ...machine.observed![2]!, ref: live.ref }],
+    [live, competing].map((e) => ({ ...e, sessionKey: undefined })),
+  ]) {
+    override = { ...machine, observed };
+    expectUnknown(placement());
+  }
+  // A conflict also wins over the legacy fallback to the open lane.
+  override = { ...machine, features: [], observed: [onServer('default')] };
+  expectUnknown(placement());
+  override = { ...machine, observed: [] };
   expect(placement().running).toBe(false);
   override = undefined;
+
+  for (const patch of [
+    { herdrStale: true },
+    { harnessKind: 'agy' },
+    { conversationId: id(2) },
+    { conversationId: `${otherId}/${id(1)}` },
+  ]) {
+    host.observed(remote, { ...update, list: update.list.map((e) => e.nativeId === id(1) ? { ...e, ...patch } : e) });
+    listings = 0;
+    const listed = w.gw.sessions();
+    expect(listings).toBe(1);
+    expectUnknown(listed.find((s) => s.sessionKey === 'worker-1')!.placement!);
+    expect(listed.find((s) => s.sessionKey === 'worker-2')!.placement).toMatchObject({
+      running: true, conversationId: id(2), pane: { ...pane, id: 'w1:p2' }, tab: { server: 'work', id: 'w1:t2' },
+    });
+  }
   host.observed(remote, { ...update, stale: { since: 10, reason: 'ps failed' } });
   expect(host.observedLists()).toHaveLength(3);
-  expect(placement()).not.toHaveProperty('running');
-  expect(placement()).not.toHaveProperty('pane');
+  expectUnknown(placement());
+  host.observed(remote, { ...update, list: [], stale: { since: 10, reason: 'ps failed' } });
+  expectUnknown(placement());
   host.observed(remote, update);
   expect(placement()).toMatchObject({ running: true, pane });
   rows.splice(3);
@@ -203,4 +320,5 @@ it('named herdr workers launched after hello reach machines and session placemen
   host.observed(remote, gone);
   expect(placement().running).toBe(false);
   expect(placement()).not.toHaveProperty('pane');
+  expect(placement()).not.toHaveProperty('tab');
 });

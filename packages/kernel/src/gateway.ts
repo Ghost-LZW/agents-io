@@ -8052,9 +8052,14 @@ ${a.summary}` }],
     if (this.stopped || this.o.restoreOnly || key.startsWith('run:')) return false;
     const place = this.placeRecord(key);
     if (!place?.pane || !parsePlacedInstance(place.instance) || this.index.archivedAt(key) !== undefined) return false;
-    if (this.nativeIdOf(key, place.instance) === undefined) return false;
     const existing = this.lanes.get(key);
     if (existing?.harnessOpen()) return false;
+    // The executor joins by native id. Only the host also knows the original machine,
+    // session and server. Recheck those before re-following a terminal under this key.
+    const row = this.index.get(key);
+    if (!row?.natives[place.instance]) return false;
+    const placement = this.placementOf(key, this.hub.snapshot(key).harness, row);
+    if (placement.running !== true || !placement.pane || !placement.conversationId || placement.harness?.instance !== place.instance) return false;
     const lane = existing ?? this.lane(key);
     const live = await lane.reopenPendingHarness();
     if (live) {
@@ -10846,24 +10851,23 @@ ${a.summary}` }],
   private recordSessionStarted(sessionKey: string, info: { session: HarnessSession; adapter: HarnessAdapter; run: { harness: string; model: string; effort?: string; mode?: string; profile: string }; by?: string }): void {
     if (this.stopped || sessionKey.startsWith('run:')) return;
     const row = this.index.get(sessionKey);
+    const observed = this.heldByTerminal(sessionKey, row);
+    let obsMatch: PlacementObserved | undefined;
     let placement: Placement | undefined;
     try {
-      placement = this.placement(sessionKey);
+      // Take launch metadata from the same verified holder, without a second machine scan.
+      placement = this.placementOf(sessionKey, this.hub.snapshot(sessionKey).harness, row, (e) => {
+        if (observed) obsMatch = e;
+      });
     } catch {
       placement = undefined;
     }
-    const observed = this.heldByTerminal(sessionKey, row);
     const machine = placement?.machine ?? row?.machine ?? LOCAL_MACHINE;
     const place = this.placeRecord(sessionKey);
     const parsedPlaced = parsePlacedInstance(info.adapter.id);
     const kind = placement?.harness?.kind ?? row?.kind ?? this.instanceOf(info.adapter.id)?.kind;
     const target = placement?.harness?.target ?? parsedPlaced?.target;
     const started = info.session.started;
-    const obsMatch = observed
-      ? this.machineList()
-          .find((m) => m.name === machine)
-          ?.observed?.find((o) => o.sessionKey === sessionKey || (row?.observeNative !== undefined && o.nativeId === row.observeNative))
-      : undefined;
     const probeVersion = this.instanceVersion.get(info.adapter.id);
     const hadPriorRun = row !== undefined && ((row.counts?.turns ?? 0) > 0 || Object.keys(row.natives).length > 0);
     const isFirst = row?.origin === undefined && row?.start === undefined && !hadPriorRun;
@@ -11155,9 +11159,10 @@ ${a.summary}` }],
       return refusal(read.code, read.message, { machine, kind: q.kind, nativeId: q.nativeId });
     }
     const meta = read.value;
-    const obsList = m?.observed;
-    const obsHit = obsList?.find((o) => o.kind === q.kind && o.nativeId === q.nativeId);
-    const running = obsHit ? true : obsList !== undefined ? false : undefined;
+    const match = m?.observed && m.observeTrusted !== false
+      ? observedEntryOf(m, { kind: q.kind, nativeId: q.nativeId }) : 'unknown';
+    const obsHit = match === 'unknown' ? undefined : match;
+    const running = match === 'unknown' ? undefined : match !== undefined;
     const launchRecord = buildNativeLaunchRecord(machine, meta, obsHit !== undefined, obsHit?.tab);
     const resumeCommand = resumeCommandFor(
       meta.kind,
@@ -17077,7 +17082,7 @@ ${a.summary}` }],
     // asks them), each session's index row and where its adapter places it (several of its fields ask again). It
     // writes nothing, so what it read at its start is what it answers.
     if (this.listing) return this.listSessions(archived, includeChildren);
-    this.listing = { machines: this.machineList(), places: new Map() };
+    this.listing = { machines: this.machineList(), places: new Map(), observations: new Map() };
     try {
       return this.index.within(() => this.listSessions(archived, includeChildren));
     } finally {
@@ -17086,7 +17091,11 @@ ${a.summary}` }],
   }
 
   /** What one listing (`sessions`) has read already; undefined outside one. */
-  private listing: { machines: PlacementMachine[]; places: Map<string, HarnessPlace | undefined> } | undefined;
+  private listing: {
+    machines: PlacementMachine[];
+    places: Map<string, HarnessPlace | undefined>;
+    observations: Map<PlacementMachine, ObservationIndex>;
+  } | undefined;
 
   private listSessions(archived: ArchivedFilter, includeChildren: boolean): SessionInfo[] {
     const ctx = this.childrenContext();
@@ -17431,7 +17440,7 @@ ${a.summary}` }],
    * first open chose (`session.placed`); the model fields from what is set for the session
    * (`run:<key>`; a preset no longer given is not said), what the harness reported from the index.
    */
-  private placementOf(sessionKey: string, boundHarness: string, row: IndexRow | undefined): Placement {
+  private placementOf(sessionKey: string, boundHarness: string, row: IndexRow | undefined, onObserved?: (entry: PlacementObserved) => void): Placement {
     // A task run's session: what it was bound to (its agent and overrides are the run's, not what `sessionRun` would pick).
     const taskRun = sessionKey.startsWith('run:');
     const placeBox = { value: this.placeRecord(sessionKey) };
@@ -17495,28 +17504,32 @@ ${a.summary}` }],
     // SI-7: every terminal UI runs while its machine's latest `observed` list (the executor's pane scan) has it.
     const source = tui && !fallback && state !== 'away' && !(observed && row?.endedAt !== undefined)
       ? this.machineList().find((m) => m.name === machine) : undefined;
-    const match = source && source.state !== 'away' && source.observeTrusted !== false
+    const match = source && source.state !== 'away' && source.observeTrusted !== false && !takeover
       ? observedEntryOf(source, {
-          sessionKey, machineId: place?.machineId, nativeId: row?.observeNative ?? nativeId, kind: flavor ?? kind,
-          pane: row?.pane, requestedServer: placeBox.value?.pane?.server,
-        })
+          sessionKey, machineId: place?.machineId, nativeId, kind: flavor ?? kind, row, place: placeBox.value,
+        }, this.listing?.observations)
       : undefined;
     // A live startup screen precedes the transcript and therefore the executor's first
     // observed entry. Only the active binding can vouch for that pane during this gap.
-    const starting = laneOpen && row?.observe?.starting === true && row.pane !== undefined && !fallback && state !== 'away';
-    const running = starting || this.runningOf(sessionKey, { tui, observed, launched: launchedHere(row?.observe) || placedInPane, state, fallback, machine, source, matched: match !== undefined, endedAt: row?.endedAt });
-    const liveObsEntry = running === true ? match : undefined;
+    const starting = laneOpen && row?.observe?.starting === true && row.pane !== undefined && !fallback && state !== 'away' && source?.state !== 'away';
+    const running = match === 'unknown' ? undefined : starting || this.runningOf(sessionKey, {
+      tui, observed, launched: launchedHere(row?.observe) || placedInPane, state, fallback, machine, source,
+      matched: match !== undefined, endedAt: row?.endedAt,
+    });
+    const liveObsEntry = match !== 'unknown' && running === true ? match : undefined;
+    if (liveObsEntry) onObserved?.(liveObsEntry);
     // PL-1: a pane is said only while the terminal runs there (herdr may have given its id to another tab since); the live
     // entry's first, so a moved pane shows at once.
-    const unknownPane = running === undefined && (laneOpen || !placedInPane) && (!source || source.observed !== undefined);
-    const paneShown = liveObsEntry?.pane ?? (running === true || unknownPane ? row?.pane : undefined);
+    const recordedPane = running === true || (source?.observeTrusted === false && source.observed !== undefined && !placedInPane && !launchedHere(row?.observe));
+    const paneShown = liveObsEntry ? liveObsEntry.pane : recordedPane && !takeover ? row?.pane : undefined;
     const hosting: Placement['hosting'] = takeover ? 'terminal' : !tui ? 'headless' : paneShown || row?.pane || placedInPane || row?.observe?.pane ? 'pane' : 'terminal';
     let tabShown: Placement['tab'];
     if (running === true) {
       // Live observation is authoritative (including when it has no tab: never resurrect a stale recorded tab).
       if (liveObsEntry) {
         if (liveObsEntry.tab) tabShown = { ...liveObsEntry.tab };
-      } else if (hosting === 'pane' && row?.start?.tab && (paneShown === undefined || row.start.tab.pane === undefined || row.start.tab.pane === paneShown.id)) {
+      } else if (paneShown && row?.start?.tab && row.start.tab.mux === paneShown.mux && row.start.tab.server === (paneShown.server ?? 'default') &&
+                 (row.start.tab.pane === undefined || row.start.tab.pane === paneShown.id)) {
         tabShown = { ...row.start.tab };
       }
     }
@@ -17581,12 +17594,12 @@ ${a.summary}` }],
       // executor lists only live ones, those it started in a tab too. Use the same match for liveness and location.
       const m = o.source;
       if (o.matched) return true;
+      if (m === undefined || m.state === 'away' || m.observed === undefined || m.observeTrusted === false) return undefined;
       // An executor older than `observe.panes` lists none of the tabs it started: for one of those, its lane here says, as before.
       if (o.launched && !((o.machine === LOCAL_MACHINE ? this.execFeaturesOf(LOCAL_MACHINE) : m?.features) ?? []).includes(EXEC_FEATURES.observePanes)) {
         return this.lanes.get(sessionKey)?.harnessOpen() === true;
       }
-      if (m === undefined || m.state === 'away' || m.observed === undefined) return undefined;
-      return m.observeTrusted === false ? undefined : false;
+      return false;
     }
     // Headless: the lane that drives it, here (a remote session's lane is this host's too: its adapter holds the binding).
     // A lane closed by its idle timeout is false.
@@ -19986,44 +19999,33 @@ ${a.summary}` }],
    * observe child's under `local`): its `ref`, and its pane when it runs in one.
    */
   private pastLive(machines: PlacementMachine[]): (e: PastSession) => PastSession {
-    const held = new Map<string, { ref: string; pane?: ObservePane; adopted: boolean; runningChildren?: number }>();
-    // Features `sessions.where` and `session.running` (SI-1, SI-7): only a machine that sent an
-    // `observed` list can say that nothing holds a native session there. One that sent none (no
-    // observe, or away) leaves `running` out rather than guessing `false`.
-    const readable = new Set<string>();
+    // Use the same evidence for native and hosted sessions. A partial list can
+    // confirm a fresh holder, but cannot establish that a missing one exited.
+    const readable = new Map<string, PlacementMachine>();
+    const observations = new Map<PlacementMachine, ObservationIndex>();
     for (const m of machines) {
-      if (m.state === 'away') continue;
-      if (m.observed !== undefined && m.observeTrusted !== false) readable.add(m.name);
-      for (const o of m.observed ?? []) {
-        if (o.nativeId !== undefined) {
-          const rc = o.runningChildren ?? (o.children ? o.children.filter((c) => c.state === 'running').length : undefined);
-          held.set(`${m.name}\n${o.kind}\n${o.nativeId}`, {
-            ref: o.ref,
-            ...(o.pane ? { pane: o.pane } : {}),
-            adopted: o.sessionKey !== undefined,
-            ...(rc !== undefined && rc > 0 ? { runningChildren: rc } : {}),
-          });
-        }
-      }
+      if (m.state !== 'away' && m.observed !== undefined && m.observeTrusted !== false) readable.set(m.name, m);
     }
     return (e) => {
       if (!e.native) return e;
-      const hit = e.nativeId !== undefined ? held.get(`${e.machine}\n${e.kind ?? ''}\n${e.nativeId}`) : undefined;
+      const m = readable.get(e.machine);
+      const hit = m && e.nativeId !== undefined ? observedEntryOf(m, { kind: e.kind, nativeId: e.nativeId }, observations) : undefined;
+      if (hit === 'unknown') return { ...e, hosting: 'unknown', chat: { status: 'not_readable', reason: 'unconfirmed', message: 'terminal observation is unconfirmed' } };
       // A native entry is never badged `headless`: nothing read what started it (that is `session.info`'s).
       if (hit) {
-        const { adopted, runningChildren, ...live } = hit;
+        const runningChildren = hit.runningChildren ?? hit.children?.filter((c) => c.state === 'running').length;
         return {
           ...e,
-          native: { ...e.native, live },
+          native: { ...e.native, live: { ref: hit.ref, ...(hit.pane ? { pane: hit.pane } : {}) } },
           // Decision 68: a terminal UI in a pane is `pane`, whoever started it.
-          hosting: live.pane ? 'pane' : 'terminal',
+          hosting: hit.pane ? 'pane' : 'terminal',
           running: true,
-          chat: { status: adopted ? 'adopted' : 'adoptable' },
+          chat: { status: hit.sessionKey !== undefined ? 'adopted' : 'adoptable' },
           ...(runningChildren !== undefined ? { runningChildren } : {}),
         };
       }
       const chat = { status: 'not_readable' as const, reason: 'not_running', message: 'earlier native session (not running; resume to open)' };
-      return readable.has(e.machine) ? { ...e, hosting: 'unknown', running: false, chat } : { ...e, hosting: 'unknown', chat };
+      return { ...e, hosting: 'unknown', ...(m ? { running: false } : {}), chat };
     };
   }
 
@@ -21585,37 +21587,89 @@ function principalKind(by: string | undefined, owners: readonly string[]): strin
   return 'holder';
 }
 
-/** Pane numbers can be reused, and can move within a server. Match the live holder of the
- * conversation on this machine and server, preferring the host's join to its session key. */
+type ObservationMatch = PlacementObserved | 'unknown' | undefined;
+type ObservationIndex = ReturnType<typeof indexObservations>;
+
+function paneKey(pane: ObservePane): string {
+  return JSON.stringify([pane.mux, pane.server ?? 'default', pane.id]);
+}
+
+/** Index only the requested machine, once per listing. A second holder makes a join
+ * ambiguous regardless of list order. A retained row cannot prove absence either. */
+function indexObservations(m: PlacementMachine, machineId?: string) {
+  const refs = new Map<string, ObservationMatch>();
+  const sessions = new Map<string, ObservationMatch>();
+  const conversations = new Map<string, ObservationMatch>();
+  const panes = new Map<string, ObservationMatch>();
+  let partial = false;
+  const add = (map: Map<string, ObservationMatch>, key: string, e: PlacementObserved) => {
+    map.set(key, map.has(key) ? 'unknown' : e);
+  };
+  for (const e of m.observed ?? []) {
+    if (e.chat?.reason === 'stale' || e.chat?.reason === 'identity_conflict') {
+      partial = true;
+      continue;
+    }
+    add(refs, e.ref, e);
+    if (e.sessionKey !== undefined) add(sessions, e.sessionKey, e);
+    if (e.pane) add(panes, paneKey(e.pane), e);
+    const native = authoritativeConversationId(e.nativeId, machineId);
+    const conversation = authoritativeConversationId(e.conversationId, machineId);
+    if (native !== undefined) add(conversations, native, e);
+    if (conversation !== undefined && conversation !== native) add(conversations, conversation, e);
+  }
+  return { refs, sessions, conversations, panes, partial };
+}
+
+/** A clean miss is distinct from conflicting evidence. A pane can move within its
+ * server, so a reused coordinate alone can neither identify the holder nor prove exit. */
 function observedEntryOf(m: PlacementMachine, scope: {
-  sessionKey: string; machineId?: string; nativeId?: string; kind?: string; pane?: ObservePane; requestedServer?: string;
-}): PlacementObserved | undefined {
-  const { machineId, nativeId, sessionKey, pane } = scope;
-  if (machineId && m.machineId && machineId !== m.machineId) return undefined;
-  const machine = m.machineId ?? machineId;
+  sessionKey?: string; machineId?: string; nativeId?: string; kind?: string; row?: IndexRow; place?: PlaceRecord;
+}, cache?: Map<PlacementMachine, ObservationIndex>): ObservationMatch {
+  const { row, place, sessionKey } = scope;
+  const machineId = m.machineId ?? scope.machineId ?? row?.origin?.machineId ?? row?.start?.machineId;
+  if ([scope.machineId, row?.origin?.machineId, row?.start?.machineId].some((id) => id !== undefined && id !== machineId) ||
+      [place?.machine, row?.origin?.machine, row?.start?.machine, row?.machine].some((name) => name !== undefined && name !== m.name)) return 'unknown';
+  const pane = row?.pane;
+  const requested = place?.pane?.server;
+  const server = pane ? pane.server ?? 'default' : requested ?? row?.start?.tab?.server;
+  if (requested !== undefined && server !== requested) return 'unknown';
   const conversation = (raw?: string) => {
     // Normalization alone strips even a different machine's prefix.
-    if (machine && raw && /^m_[a-z2-7]{20}\//.test(raw) && !raw.startsWith(`${machine}/`)) return undefined;
-    return authoritativeConversationId(raw, machine);
+    const prefix = raw && /^(m_[a-z2-7]{20})\//.exec(raw.trim());
+    return prefix && prefix[1] !== machineId ? undefined : authoritativeConversationId(raw, machineId);
   };
-  const id = conversation(nativeId);
-  if (nativeId !== undefined && id === undefined) return undefined;
-  const server = pane ? pane.server ?? 'default' : scope.requestedServer;
-  const harness = canonicalHarnessKind(scope.kind);
-  let byId: PlacementObserved | undefined;
-  for (const e of m.observed ?? []) {
-    if (!e.bound || (e.sessionKey !== undefined && e.sessionKey !== sessionKey)) continue;
-    if (server !== undefined && (!e.pane || (e.pane.server ?? 'default') !== server || e.pane.mux !== (pane?.mux ?? 'herdr'))) continue;
-    const current = conversation(e.conversationId ?? e.nativeId);
-    if (current === undefined || (id !== undefined && current !== id)) continue;
-    if (e.nativeId !== undefined && e.conversationId !== undefined && conversation(e.nativeId) !== current) continue;
-    // A driven adapter can expose a different kind than its terminal client. Without
-    // the host's session key, require the observed kind to agree as well as the id.
-    if (e.sessionKey === sessionKey) return e;
-    if (harness && canonicalHarnessKind(e.harnessKind ?? e.kind) !== harness) continue;
-    if (current === id) byId ??= e;
+  const raw = row?.observeNative ?? scope.nativeId;
+  const id = conversation(raw);
+  if ((raw !== undefined && id === undefined) || (scope.nativeId !== undefined && conversation(scope.nativeId) !== id)) return 'unknown';
+
+  let index = cache?.get(m);
+  if (!index) {
+    index = indexObservations(m, machineId);
+    cache?.set(m, index);
   }
-  return byId;
+  const keyed = sessionKey !== undefined ? index.sessions.get(sessionKey) : undefined;
+  const held = id !== undefined ? index.conversations.get(id) : undefined;
+  if (keyed && held && keyed !== held) return 'unknown';
+  const e = keyed ?? held;
+  if (!e) return index.partial || (pane && index.panes.has(paneKey(pane))) ? 'unknown' : undefined;
+  if (e === 'unknown' || !e.bound || index.refs.get(e.ref) !== e ||
+      (sessionKey !== undefined && e.sessionKey !== undefined && e.sessionKey !== sessionKey)) return 'unknown';
+  const current = conversation(e.conversationId ?? e.nativeId);
+  if (current === undefined || (id !== undefined && id !== current) ||
+      (e.nativeId !== undefined && conversation(e.nativeId) !== current)) return 'unknown';
+  const kind = canonicalHarnessKind(scope.kind);
+  if (kind && canonicalHarnessKind(e.harnessKind ?? e.kind) !== kind) return 'unknown';
+  const live = e.pane;
+  if (server !== undefined && (!live || (live.server ?? 'default') !== server || live.mux !== (pane?.mux ?? 'herdr'))) return 'unknown';
+  if (live && (!live.id || index.panes.get(paneKey(live)) !== e ||
+      (e.where.mux !== undefined && e.where.mux !== live.mux) ||
+      (e.where.server !== undefined && e.where.server !== (live.server ?? 'default')) ||
+      (e.where.pane !== undefined && e.where.pane !== live.id))) return 'unknown';
+  if (e.tab && (!live || e.tab.mux !== live.mux || e.tab.server !== (live.server ?? 'default') ||
+      (e.tab.pane !== undefined && e.tab.pane !== live.id) ||
+      (e.where.tabId !== undefined && e.where.tabId !== e.tab.id))) return 'unknown';
+  return e;
 }
 
 /** Infer `hosting` for a never-hosted native session from its live flag and `client` (`entrypoint`/`source`). */

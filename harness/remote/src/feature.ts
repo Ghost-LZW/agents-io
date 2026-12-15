@@ -1184,7 +1184,13 @@ export function listMachines(host: ExecutorHost): MachineListEntry[] {
  * A machine named `local` is the host's own (`self`): the kernel merges its agents into its own entry.
  */
 export function placementMachines(host: ExecutorHost): PlacementMachine[] {
-  const observed = host.observedLists();
+  const observed = new Map<string, ObservedView[]>();
+  for (const e of host.observedLists()) {
+    if (!e.live) continue;
+    const entries = observed.get(e.machineId);
+    if (entries) entries.push(e);
+    else observed.set(e.machineId, [e]);
+  }
   const wsUrl = host.publicUrl ? wsUrlOf(host.publicUrl) : undefined;
   return host.enroll
     .list()
@@ -1204,7 +1210,7 @@ export function placementMachines(host: ExecutorHost): PlacementMachine[] {
       const observeTrusted = isLocal || host.isObserveTrusted(m.machineId);
       const limits = info?.limits;
       const activeHarnesses = host.activeHarnessesOf(m.machineId);
-      const entries = observed.filter((e) => e.machineId === m.machineId && e.live);
+      const entries = observed.get(m.machineId) ?? [];
       return {
         name: m.name,
         machineId: m.machineId,
@@ -1221,9 +1227,8 @@ export function placementMachines(host: ExecutorHost): PlacementMachine[] {
         instances: driven.map((i) => ({ target: i.name, kind: i.kind, ...(i.native ? { native: i.native } : {}), ...(i.flavor ? { flavor: i.flavor } : {}) })),
         // Feature `session.pane`: it can open an agent in a new herdr tab (as its executor said at its last hello).
         ...(info?.pane ? { pane: { mux: 'herdr', state: info.pane.state, ...(info.pane.servers ? { servers: [...info.pane.servers] } : {}), default: info.pane.default, kinds: [...info.pane.kinds] } } : {}),
-        // A retained list after a failed scan or restart remains available to `aio observe`
-        // with its stale marker. Placement has no such marker, so it cannot assert liveness.
-        ...(entries.some((e) => e.stale) ? {} : { observed: entries.map(observedEntry) }),
+        // A retained list (even an empty one) is diagnostic only until a successful scan.
+        ...(host.hasCurrentObservedList(m.machineId) ? { observed: entries.map(observedEntry) } : {}),
         ...(version !== undefined ? { version } : {}),
         ...(versionRelation !== undefined ? { versionRelation } : {}),
         ...(update ? { update } : {}),
@@ -1240,6 +1245,16 @@ export function placementMachines(host: ExecutorHost): PlacementMachine[] {
 /** One terminal agent of a machine's list, as `machines` gives it: only these fields, whatever else the executor sent. */
 function observedEntry(e: ObservedView): PlacementObserved {
   const w = e.where;
+  const v = adoptabilityOf(e);
+  // A partial scan can retain one pane while other terminals are current. Keep the gap
+  // visible so a miss cannot prove exit. Only `aio observe` gets the old coordinates.
+  if (!v.ok && (v.reason === 'stale' || v.reason === 'identity_conflict')) {
+    return {
+      ref: e.ref, kind: e.kind, startedAt: e.startedAt, where: { mux: w.mux },
+      bound: false, state: 'unknown', input: 'none',
+      chat: { status: v.status, reason: v.reason, message: v.displayMessage },
+    };
+  }
   const pane = w.mux !== 'none' && w.pane ? { mux: w.mux, ...(w.server ? { server: w.server } : {}), id: w.pane } : undefined;
   const modelId = (e as { modelId?: unknown }).modelId;
   const tab =
@@ -1254,7 +1269,6 @@ function observedEntry(e: ObservedView): PlacementObserved {
           ...(typeof w.tabLabel === 'string' && w.tabLabel ? { label: w.tabLabel } : {}),
         }
       : undefined;
-  const v = adoptabilityOf(e);
   // The session it is listed under: the one that adopted it, else the session whose conversation it holds (one agents-io
   // started in a tab, or resumed by hand), so every terminal UI joins its session the same way (decision 68).
   const session = e.session ?? (!v.ok && v.code === 'native_in_use' ? e.drivenSession : undefined);
