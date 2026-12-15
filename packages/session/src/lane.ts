@@ -4605,6 +4605,16 @@ export class Lane {
     const path = this.answerPath(b);
     const reqTurnId = e.turnId ?? this.turn?.turnId;
     const fp = fingerprintOf(b, e.itemId);
+    if (e.confirmOnly) {
+      // A terminal proof can race a manual answer or withdrawal. It carries no authority
+      // to replay a decision, replace an entry, or create one (including on a reused id).
+      const p = this.requests.get(b.requestId);
+      if (!p || p.confirmed !== false || !p.screen || p.inTerminal || !this.isDurableBinding() ||
+          (p.resolver.kind !== 'human' && p.resolver.kind !== 'host') ||
+          b.kind !== 'question' || !e.turnId || p.turnId !== e.turnId ||
+          this.replayableResolved.has(turnReqKey(e.turnId, b.requestId)) ||
+          !sameRequestFingerprint(fingerprintOf(p.body, p.itemId), fp)) return;
+    }
     const key = turnReqKey(reqTurnId, b.requestId);
     // Replay a logged decision ONLY for the very same request of the same adopting turn/process
     // after a crash between committing `request.resolved` and delivering `respond` (RQ-1, RS-7).

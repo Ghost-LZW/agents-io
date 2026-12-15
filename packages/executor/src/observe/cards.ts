@@ -65,6 +65,8 @@ export interface PaneCardsOptions {
   /** Which terminal UI's screen grammar to read (default `'claude-code'`). */
   kind?: ScreenKind;
   questions?: () => Map<string, PaneQuestion> | undefined;
+  /** False until the owning session has reconciled the transcript and its terminal owner. */
+  canReoffer?: () => boolean;
   requestTurn?: (requestId: string) => string | undefined;
   /** Catch up on replies and replacement calls before each editor action. */
   drainQuestions?: () => void;
@@ -493,12 +495,21 @@ export class PaneCards {
     this.next = now + this.pace.readEveryMs;
     void pane
       .read(SCREEN_LINES)
-      .then((raw) => {
+      .then(async (raw) => {
         if (this.closed || this.answering || raw === undefined) return;
+        const proof = this.reofferPending;
+        const held = proof && this.o.canReoffer?.() && this.pending().some(q => q.requestId) && await pane.holds();
+        if (this.closed || this.answering) return;
+        if (held) this.o.drainQuestions?.();
         this.readOnce = true;
         const queue = this.pending();
         if (!queue.length || hasQuestionEditor(raw)) this.missingQuestionsSince = undefined;
         if (watch && showsQuestions(raw, queue)) {
+          // Only ids already present before this read. Never confirm a card minted below.
+          if (held && proof === this.reofferPending && this.o.canReoffer?.()) {
+            this.confirmQuestions(proof);
+            this.reofferPending = undefined;
+          }
           this.feedback = this.dialogUnrecognized = this.asksNothing = false;
           this.question = this.unrecognized = undefined;
           this.seen(undefined, watch, pane.where());
@@ -648,6 +659,33 @@ export class PaneCards {
       }
     }
     for (const id of missing) this.o.emit([withdrawQuestion(id, this.o.requestTurn?.(id))]);
+  }
+
+  private reofferPending?: { turns?: ReadonlyMap<string, string> };
+
+  /**
+   * A new host rebinding this followed terminal holds its open questions only as hydrated, and
+   * arms their schedule only when the harness re-offers them (RS-7). Re-offer each one still
+   * pending here, unchanged and under its journaled turn, only while it can be answered: a pane,
+   * no key journaled for it and no answer in flight. A host that already holds it ignores this.
+   */
+  reofferQuestions(turns?: ReadonlyMap<string, string>): void {
+    // Pane follow can return before the parser even exists. Let the normal verified
+    // screen read after replay consume the edge, coalescing overlapping rebinds.
+    this.reofferPending = turns?.size === 0 ? undefined : { turns };
+  }
+
+  private confirmQuestions({ turns }: { turns?: ReadonlyMap<string, string> }): void {
+    if (this.closed || this.answering || !this.o.pane() || !this.o.key) return;
+    const events: HarnessEvent[] = [];
+    for (const question of this.pending()) {
+      const requestId = question.requestId;
+      if (!requestId || question.transcriptResolution || this.o.keyed?.(`r:${requestId}`)) continue;
+      const turnId = this.o.requestTurn?.(requestId);
+      if (!turnId || (turns && turns.get(requestId) !== turnId)) continue;
+      events.push({ ts: Date.now(), turnId, confirmOnly: true, level: 'debug', audience: 'internal', durability: 'durable', body: questionCard(requestId, question) });
+    }
+    if (events.length) this.o.emit(events);
   }
 
   private pending(): PaneQuestion[] {

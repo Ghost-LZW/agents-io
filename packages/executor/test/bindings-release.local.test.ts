@@ -62,6 +62,11 @@ class ControllableSession implements HarnessSession {
   }
   async interrupt(): Promise<void> {}
   async respond(): Promise<void> {}
+  /** How often its binding asked it to re-offer its own questions (a host rebind). */
+  reoffers = 0;
+  reofferQuestions(): void {
+    this.reoffers++;
+  }
   async close(): Promise<void> {
     this.exit();
   }
@@ -471,6 +476,25 @@ describe('exited bindings release and live-only maxBindings limit', () => {
     const dres = await waitFor(() => link.res(driven.cid));
     expect(dres).toMatchObject({ ok: true, value: { mode: 'rebuilt' } });
     expect((dres.value as { followed?: unknown }).followed).toBeUndefined();
+  });
+
+  it('asks a live followed terminal session, and no driven one, to re-offer its own questions on each host rebind (RS-7)', async () => {
+    const { rt, obsCodex, drive } = makeRuntime();
+    const link = await connect(rt);
+    const rebindTwice = async (b: string, harness: string, extra: Record<string, unknown>) => {
+      const first = openCmd(b, 1, harness, extra);
+      rt.command(first);
+      const esid = ((await waitFor(() => link.res(first.cid))).value as { esid: string }).esid;
+      for (const n of [2, 3]) {
+        const again: ExecCmd = { ...openCmd(b, n, harness, { ...extra, esid }), cid: execCid.open(b, 1, n), gen: n };
+        rt.command(again);
+        expect(await waitFor(() => link.res(again.cid))).toMatchObject({ ok: true, value: { mode: 'rebound', esid } });
+      }
+    };
+    await rebindTwice(bid('q'), 'observe-codex', { resume: 'nat-q' });
+    expect(obsCodex.opened.get(bid('q'))!.reoffers).toBe(2);
+    await rebindTwice(bid('t'), 'drive-claude', {});
+    expect(drive.opened.get(bid('t'))!.reoffers).toBe(0);
   });
 
   it('never discards unacked offline ended observe bindings, and bounds settled ended non-observe bindings to max((maxBindings ?? 64) * 2, 128)', async () => {

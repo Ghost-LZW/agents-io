@@ -821,6 +821,11 @@ export class RemoteSession implements HarnessSession, BindingSession {
       r.pulledX = ev.x;
       const rawBody = ev.e.body as { t?: unknown; requestId?: unknown; requireHuman?: unknown; observe?: { pane?: unknown }; turnId?: unknown };
       const bodyType = typeof rawBody.t === 'string' ? rawBody.t : '';
+      if (ev.e.confirmOnly && (ev.gen !== this.gen || ev.esid !== (this.boundEsid ?? r.esid) ||
+          this.supersededEsids.has(ev.esid) || r.supersededEsids.has(ev.esid))) {
+        this.host.droppedX(this.bid, ev.x);
+        continue;
+      }
       const isBindingLifecycle = bodyType === 'session.bound' || bodyType === 'session.closing' || ev.closed !== undefined;
       if (isBindingLifecycle && !this.isBindingEventCurrent(ev, bodyType)) {
         // Stale binding-lifecycle event (older generation or non-current compute binding):

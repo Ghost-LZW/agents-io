@@ -565,6 +565,11 @@ export class CodexTranscriptParser {
     if (entries?.length) this.restoring = new Map(entries.map(q => [q.fp, q]));
   }
 
+  /** Restored ids are not proved against the transcript until its replay finishes. */
+  get restoringQuestions(): boolean {
+    return this.restoring !== undefined;
+  }
+
   questionCursor(): QuestionCursor[] {
     const entries = [...(this.restoring?.values() ?? []), ...this.completedQuestions];
     for (const q of this.asyncQueue.values()) {

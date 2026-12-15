@@ -470,3 +470,23 @@ describe('proxy filter (host-executor §6.7)', () => {
     });
   });
 });
+
+it.each(['answered', 'withdrawn', 'settled'])('a system confirmation is inert for an %s question #RS-7', state => {
+  const log = new FakeLog();
+  const requestId = 'm:abcdefgh:question:v2:1234567890abcdef';
+  const turnId = 'A';
+  const proof = ev(5, { turnId, confirmOnly: true, body: { t: 'request.opened', requestId, kind: 'question', title: 'Choose',
+    risk: {}, allowedDecisions: ['answer'], defaultDeny: false, allowAlways: false } });
+  const filter = (frame = proof) => filterExecutorEvent(frame, JID, { ...ctx(log), pane: true });
+  log.append(KEY, ev(1, { turnId, body: started(turnId) }).e);
+  expect(filter()).toEqual({ effects: {} });
+  log.append(KEY, ev(2, { turnId, body: proof.e.body }).e);
+  log.append(KEY, ev(3, { turnId: 'B', body: started('B') }).e);
+  expect(filter({ ...proof, e: { ...proof.e, turnId: 'B' } })).toEqual({ effects: {} });
+  expect(filter()).toMatchObject({ event: { confirmOnly: true, turnId } });
+  log.append(KEY, ev(4, { turnId, body: state === 'settled' ? completed(turnId) : {
+    t: 'request.resolved', requestId, by: state === 'answered' ? { kind: 'human', where: 'terminal' } : 'runtime_cancelled',
+    decision: state === 'answered' ? { kind: 'answer', answers: { answer: 'A' } } : null,
+  } }).e);
+  expect(filter()).toEqual({ effects: {} });
+});

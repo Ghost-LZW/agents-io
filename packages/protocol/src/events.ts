@@ -1111,6 +1111,8 @@ export type Audience = Static<typeof Audience>;
 
 /** What a harness adapter emits. The session layer adds `seq` and `sessionKey`. */
 export const HarnessEvent = Type.Object({
+  /** A re-offered request may only confirm an identical hydrated entry. Never open or answer it. */
+  confirmOnly: Type.Optional(Type.Literal(true)),
   ts: Type.Number(),
   turnId: Type.Optional(Type.String()),
   itemId: Type.Optional(Type.String()),

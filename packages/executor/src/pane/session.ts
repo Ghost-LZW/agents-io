@@ -775,6 +775,12 @@ export class PaneSession implements HarnessSession {
     this.cards = new PaneCards({
       ...(port?.requestTurn ? { requestTurn: port.requestTurn } : {}),
       drainQuestions: () => this.drain(),
+      canReoffer: () => {
+        const cursor = this.followed?.cursor;
+        const owner = this.owner;
+        return this.parser instanceof CodexTranscriptParser && !this.parser.restoringQuestions &&
+          (!cursor?.questions?.some(q => q.state === 'pending') || (!!cursor.owner && !!owner && ownersMatch(cursor.owner, owner)));
+      },
       questions: () => this.parser instanceof CodexTranscriptParser ? this.parser.asyncQueue : undefined,
       kind: this.kind,
       pane: () => (this.takesCards() ? paneHandle() : undefined),
@@ -1013,6 +1019,11 @@ export class PaneSession implements HarnessSession {
   /** Cards and stop here: once up (or at a startup screen), keys journaled, and a host that takes them (`InputOption.cards`: its `welcome` lists `respond`). */
   private takesCards(): boolean {
     return (this.phase === 'ready' || (this.phase === 'starting' && this.waiting)) && this.o.opt.input?.key !== undefined && this.o.opt.input.cards?.() === true;
+  }
+
+  /** A host rebound this binding: its pending Codex questions again, once the transcript has proved them (`PaneCards.reofferQuestions`). */
+  reofferQuestions(turns?: ReadonlyMap<string, string>): void {
+    if (this.kind === 'codex') this.cards.reofferQuestions(turns);
   }
 
   /** A card's answer as the menu's keys (step 3, OV-5); a choiceless request has nothing to press. */
@@ -1304,6 +1315,11 @@ export class PaneSession implements HarnessSession {
   /** Events no line gave: between turns the restart point moves past what was read; within one it stays at the turn's start. */
   private signal(events: HarnessEvent[]): void {
     if (!events.length) return;
+    // A confirmation already names the host turn. It advances no transcript cursor.
+    if (events.every(e => e.confirmOnly)) {
+      for (const e of events) this.push(e);
+      return;
+    }
     if (!this.parser?.turnOpen) {
       this.turnStart = this.tail?.offset ?? this.turnStart;
       this.turnKey = undefined;
