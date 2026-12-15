@@ -96,8 +96,8 @@ produces an update for that item only. Use `{personalInbox:true}` or
 `aio items --personal-inbox --json` for items with any personal record.
 Existing filters, descending order and `nextCursor` apply (default 50, max
 500). This filter selects inbound items only and cannot accompany `askId`
-or a `li:` original. Session callers get no routing data and receive
-`forbidden` for the personal filter or inbound originals.
+or a `li:` original. Session callers get no inbound summary, body fields or
+routing data and receive `forbidden` for the personal filter or inbound originals.
 
 Use `{originalId:"in:<inputId>"}` for one item. When `hasBody:true`, the
 owner receives a redacted text projection in `body`. Blocks appear in order,
@@ -111,15 +111,37 @@ set to the returned `bodyNext` until omitted (up to 49152 UTF-16 units per
 page). Invalid offsets get `bad_request`. The CLI joins pages with
 `aio items --original in:<inputId> --json`. Reads never claim the input.
 The first receipt pins the source cursor. Before a receipt, the earliest
-retained copy supplies the original. Text stays in the existing queue, whose
-acked items are normally eligible for pruning after 24 hours of age.
-A pruned original leaves an item without body fields. Receipts expire with
-the route explanation (default seven days, swept every 1000 records).
+retained copy supplies the original.
+
+### Original retention
+
+Acknowledged queue items normally become eligible for pruning after 24 hours
+of age. The local router keeps one copy of the redacted owner text projection
+when any current operation has `personalInbox: true` or a nonblank `handler`.
+An assignment qualifies immediately, including queued or pending operations.
+Status and `receiptRef` alone never qualify. A skipped operation with a null
+handler and no personal flag therefore keeps no text.
+
+The decision uses the accepted operations after merging each successful batch.
+Removing the last qualifying selection removes the copy. A later selection
+can copy only the first pinned queue item, even if another revision or target
+has the same input ID. On upgrade the router makes this same check once for
+existing receipts before queue pruning. If the pinned item is already gone
+and no copy exists, the owner item has no body fields.
+
+The copy expires when the router removes or replaces the explanation
+(default seven days, swept every 1000 records). Updating an explanation in
+place keeps the original pin. Forgetting the pinned backend removes its copy.
+The projection adds no queue history, backend access, reply or media grants.
+Only an authorized original lookup loads the saved text. Lists and streams
+still omit bodies.
+
 Each operation retains its own cursor and backend with the explanation.
 After queue pruning, only existing operations on that exact copy can be
 corrected. Forgetting a backend removes these links. Older receipts can be
 linked on upgrade only when a single routed backend and the queue's retained
 cursor reference agree. If the explanation expired first, an unacked queue
 item can still receive a receipt. The daemon reconstructs limited metadata
-from the queue, retaining the original timestamp and no message body.
+from the queue, retaining the original timestamp. The explanation itself
+contains no body. The same selection rule applies to the new receipt.
 An expired explanation for an already acknowledged item stays expired.

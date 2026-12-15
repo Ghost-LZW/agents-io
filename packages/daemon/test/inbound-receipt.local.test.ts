@@ -135,7 +135,7 @@ it('uses the CLI receipt before ack and fails closed for malformed, missing and 
   await expect(h.inboundReceipt('backend:beta', 1, [role])).rejects.toMatchObject({ code: 'forbidden' });
   const after = (await h.itemsList({ originalId: 'in:' + inputId })).items[0]!;
   expect(after.routing).toEqual([personal, updated]);
-  expect(after).not.toHaveProperty('body');
+  expect(after.body).toBe('Daily report updated. No reply needed.');
   w.gw.router.explanationDb.exec('DELETE FROM router_explain');
   expect(await record(updated)).toEqual({ code: 65, out: '{"recorded":false,"code":"not_found"}\n', err: '' });
   await expect(ack(w, payload)).rejects.toMatchObject({ code: 'not_found' });
@@ -228,6 +228,7 @@ it('keeps a webhook visible only to the owner with a receipt, and recovers expir
   const scoped = w.gw.ioItems.listOfSession('s:viewer', { topic: 'job' });
   expect(scoped).toMatchObject({ ok: true, value: { items: [{ inputId }] } });
   if (scoped.ok) {
+    expect(scoped.value.items[0]).not.toHaveProperty('summary');
     expect(scoped.value.items[0]).not.toHaveProperty('routing');
     expect(scoped.value.items[0]).not.toHaveProperty('hasBody');
     expect(scoped.value.items[0]).not.toHaveProperty('body');
@@ -315,7 +316,7 @@ it('pages mixed originals in source order with redaction and no private block me
   w.gw.hostQueue.db.exec('UPDATE host_inbound SET at = 0');
   expect(w.gw.hostQueue.prune()).toBe(1);
   const late = (await h.itemsList({ originalId, bodyOffset: first.bodyNext })).items[0]!;
-  expect(late).not.toHaveProperty('body');
+  expect(late.body).toBe(second.body);
   expect(late).not.toHaveProperty('bodyNext');
 });
 
@@ -420,7 +421,10 @@ it('upgrades an unambiguous legacy pin after pruning and invalidates it on forge
   const delivered = { ...role, status: 'delivered' as const };
   await expect(host.inboundReceipt('backend:beta', 1, [role])).rejects.toMatchObject({ code: 'forbidden' });
   expect(await host.inboundReceipt(consumer, 1, [delivered])).toEqual({ recorded: true, inputId });
+  const originalId = 'in:' + inputId;
+  expect((await host.itemsList({ originalId })).items[0]?.body).toBe('Daily report updated. No reply needed.');
   await host.backendsForget('alpha');
+  expect((await host.itemsList({ originalId })).items[0]).not.toHaveProperty('hasBody');
   await expect(host.inboundReceipt(consumer, 1, [delivered])).rejects.toMatchObject({ code: 'not_found' });
   expect((await host.itemsList({ originalId: 'in:' + inputId })).items[0]?.routing).toEqual([delivered]);
 });

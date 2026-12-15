@@ -572,6 +572,116 @@ function originalBlock(block: ContentBlock): string {
   }
 }
 
+function selected(records: InboundRoutingRecord[]): boolean {
+  return records.some(r => r?.personalInbox === true || (typeof r?.handler === 'string' && !!r.handler.trim()));
+}
+
+function originalText(source: InboundItem): string {
+  return redactLine(source.envelope.content.map(originalBlock).join('\n'));
+}
+
+/** Only the router writes here. The queue may be on a different connection or database. */
+class RoutedOriginals {
+  private readonly queued: StatementSync;
+  private readonly linked: StatementSync;
+  private readonly present: StatementSync;
+  private readonly read: StatementSync;
+  private readonly insert: StatementSync;
+  private readonly remove: StatementSync;
+
+  constructor(db: DatabaseSync, queue: DatabaseSync) {
+    this.queued = queue.prepare('SELECT target, json FROM host_inbound WHERE cursor = ?');
+    this.linked = db.prepare('SELECT input_id, target FROM routing_sources WHERE cursor = ? LIMIT 1');
+    const upgrade = !hasTable(db, 'routing_originals');
+    // Table creation is the migration marker. Roll it back with any failed backfill.
+    if (upgrade) db.exec('SAVEPOINT init_originals');
+    try {
+      if (upgrade) db.exec(`
+        CREATE TABLE routing_originals (
+          input_id TEXT PRIMARY KEY, cursor INTEGER NOT NULL, target TEXT NOT NULL, body_json TEXT NOT NULL
+        );
+        CREATE TRIGGER delete_original AFTER DELETE ON router_explain
+          BEGIN DELETE FROM routing_originals WHERE input_id = OLD.input_id; END;
+        -- SQLite REPLACE can skip delete triggers. Ordinary Router.record upserts
+        -- update at/json in place and intentionally keep the first receipt pin.
+        CREATE TRIGGER replace_original AFTER INSERT ON router_explain
+          BEGIN DELETE FROM routing_originals WHERE input_id = NEW.input_id; END;
+        CREATE TRIGGER unpin_original AFTER UPDATE OF input_id, routing_cursor ON router_explain
+          WHEN OLD.input_id IS NOT NEW.input_id OR OLD.routing_cursor IS NOT NEW.routing_cursor
+          BEGIN DELETE FROM routing_originals WHERE input_id = OLD.input_id; END;
+      `);
+      this.present = db.prepare('SELECT 1 FROM routing_originals WHERE input_id = ? AND cursor = ?');
+      this.read = db.prepare('SELECT body_json FROM routing_originals WHERE input_id = ? AND cursor = ?');
+      this.insert = db.prepare('INSERT INTO routing_originals (input_id, cursor, target, body_json) VALUES (?, ?, ?, ?)');
+      this.remove = db.prepare('DELETE FROM routing_originals WHERE input_id = ?');
+      if (upgrade) {
+        const pins = db.prepare(`
+          SELECT input_id, routing_cursor, routing FROM router_explain
+          WHERE routing_cursor IS NOT NULL AND routing IS NOT NULL
+            AND CASE WHEN json_valid(json) THEN json_extract(json, '$.inputId') END = input_id
+        `);
+        for (const row of pins.iterate()) {
+          const records = safeJson<InboundRoutingRecord[]>(String(row.routing), []);
+          if (Array.isArray(records) && selected(records)) this.keep(String(row.input_id), Number(row.routing_cursor));
+        }
+      }
+    } catch (e) {
+      if (upgrade) db.exec('ROLLBACK TO init_originals');
+      throw e;
+    } finally {
+      if (upgrade) db.exec('RELEASE init_originals');
+    }
+  }
+
+  has(id: string, cursor: number): boolean {
+    return !!this.present.get(id, cursor);
+  }
+
+  matches(id: string, cursor: number, target: unknown): boolean {
+    if (typeof target !== 'string' || !target) return false;
+    // Legacy pins can lack operation links. Never create authority from a body.
+    const link = this.linked.get(cursor);
+    return !link || (link.input_id === id && link.target === target);
+  }
+
+  get(id: string, cursor: number): string | undefined {
+    const row = this.read.get(id, cursor);
+    if (row) {
+      const text = safeJson<unknown>(String(row.body_json), undefined);
+      return typeof text === 'string' ? text : undefined;
+    }
+    const queued = this.queued.get(cursor);
+    if (!queued) return undefined;
+    const source = this.source(id, queued);
+    return source && originalText(source);
+  }
+
+  sync(id: string, cursor: number, records: InboundRoutingRecord[]): void {
+    if (selected(records)) this.keep(id, cursor);
+    else if (!this.remove.run(id).changes && this.has(id, cursor)) {
+      throw new Error('inbound original was not removed');
+    }
+  }
+
+  private source(id: string, row: { json?: unknown; target?: unknown }): InboundItem | undefined {
+    const source = safeJson<InboundItem | undefined>(String(row.json), undefined);
+    if (source?.input?.inputId !== id || (source.to ?? null) !== row.target || !Array.isArray(source.envelope?.content)) return;
+    return source;
+  }
+
+  private keep(id: string, cursor: number): void {
+    if (this.has(id, cursor)) return;
+    const row = this.queued.get(cursor);
+    if (!row || typeof row.target !== 'string') return;
+    const source = this.source(id, row);
+    if (!source || !this.matches(id, cursor, row.target)) return;
+    // JSON preserves embedded NULs and UTF-16 code units through SQLite TEXT.
+    if (this.insert.run(id, cursor, row.target, JSON.stringify(originalText(source))).changes !== 1) {
+      throw new Error('inbound original was not stored');
+    }
+  }
+}
+
 function splitsPair(text: string, offset: number): boolean {
   const before = text.charCodeAt(offset - 1);
   const after = text.charCodeAt(offset);
@@ -584,6 +694,7 @@ export class IoItemStore {
   private readonly listeners = new Set<(item: IoItemRecord) => void>();
   private writeCount = 0;
   private readonly inboundCursor?: StatementSync;
+  private readonly originals?: RoutedOriginals;
   private readonly pinnedCursor?: StatementSync;
   private readonly dirtyListenIds = new Set<string>();
 
@@ -601,10 +712,13 @@ export class IoItemStore {
     this.retentionMs = d.retentionMs ?? DEFAULT_RETENTION_MS;
     this.initSchema();
     if (d.inboundDb) {
+      if (hasTable(d.routerDb, 'router_explain')) this.originals = new RoutedOriginals(d.routerDb, d.inboundDb);
       // Also covers pre-upgrade items. Never load the envelope for a list or stream.
       const key = "CASE WHEN json_valid(json) THEN json_extract(json, '$.input.inputId') END";
       d.inboundDb.exec(`CREATE INDEX IF NOT EXISTS host_inbound_input ON host_inbound (${key})`);
-      this.pinnedCursor = d.inboundDb.prepare('SELECT 1 FROM host_inbound WHERE cursor = ?');
+      this.pinnedCursor = d.inboundDb.prepare(`
+        SELECT target FROM host_inbound INDEXED BY host_inbound_input WHERE ${key} = ? AND cursor = ?
+      `);
       this.inboundCursor = d.inboundDb.prepare(`SELECT cursor FROM host_inbound WHERE ${key} = ? ORDER BY cursor LIMIT 1`);
     }
     const p = (sql: string) => d.recordsDb.prepare(sql);
@@ -786,7 +900,17 @@ export class IoItemStore {
 
   /** Keep owner observations but drop the backend's authority to amend them. */
   forgetRoutingSources(target: string): void {
-    this.d.routerDb.prepare('DELETE FROM routing_sources WHERE target = ?').run(target);
+    const db = this.d.routerDb;
+    db.exec('SAVEPOINT forget_sources');
+    try {
+      if (this.originals) db.prepare('DELETE FROM routing_originals WHERE target = ?').run(target);
+      db.prepare('DELETE FROM routing_sources WHERE target = ?').run(target);
+    } catch (e) {
+      db.exec('ROLLBACK TO forget_sources');
+      throw e;
+    } finally {
+      db.exec('RELEASE forget_sources');
+    }
   }
 
   /** Subscribe to live item changes (strictly owner / host only). */
@@ -983,17 +1107,23 @@ export class IoItemStore {
           ...(next.error !== undefined ? { error: redactLine(next.error).slice(0, 1024) } : {}),
         });
       }
-      const routing = JSON.stringify([...records.values()]);
+      const merged = [...records.values()];
+      const routing = JSON.stringify(merged);
       if (records.size > ROUTING_LIMIT || Buffer.byteLength(routing) > 16384) {
         return { ok: false as const, code: 'too_large', message: 'routing exceeds per-source limit' };
       }
       if (routing !== row.routing) {
-        const personal = [...records.values()].some(r => r.personalInbox);
+        const personal = merged.some(r => r.personalInbox);
         const write = db.prepare(`
           UPDATE router_explain SET routing = ?, personal = ?, routing_cursor = COALESCE(routing_cursor, ?)
           WHERE input_id = ?
         `).run(routing, Number(personal), cursor, inputId);
         if (write.changes !== 1) return { ok: false as const, code: 'internal', message: 'receipt was not stored' };
+        try {
+          this.originals!.sync(inputId, row.routing_cursor ?? cursor, merged);
+        } catch {
+          return { ok: false as const, code: 'internal', message: 'inbound original was not updated' };
+        }
         changed = { ...explanation, at: row.at };
       }
       db.exec('COMMIT');
@@ -1011,7 +1141,10 @@ export class IoItemStore {
     if (row.routing) item.routing = JSON.parse(row.routing);
     const cursor = row.routing_cursor ?? this.inboundCursor?.get(item.inputId!)?.cursor;
     if (typeof cursor !== 'number') return;
-    if (row.routing_cursor && !this.pinnedCursor?.get(cursor)) return;
+    if (row.routing_cursor !== null && !this.originals?.has(item.inputId!, cursor)) {
+      const queued = this.pinnedCursor?.get(item.inputId!, cursor);
+      if (!this.originals?.matches(item.inputId!, cursor, queued?.target)) return;
+    }
     item.hasBody = true;
     this.sourceCursors.set(item, cursor);
   }
@@ -1138,11 +1271,9 @@ export class IoItemStore {
       text = this.reading.text;
     } else if (id.startsWith('in:')) {
       if (cursor === undefined) return false;
-      const row = this.d.inboundDb!.prepare('SELECT json FROM host_inbound WHERE cursor = ?').get(cursor);
-      if (!row) return false;
-      const source = JSON.parse(row.json as string) as InboundItem;
-      if (source.input.inputId !== item.inputId) return false;
-      text = redactLine(source.envelope.content.map(originalBlock).join('\n'));
+      const original = this.originals?.get(item.inputId!, cursor);
+      if (original === undefined) return false;
+      text = original;
     } else {
       const sent = id.startsWith('li:sent_');
       // Read as bytes so SQLite TEXT containing U+0000 survives the JS binding.
@@ -1377,6 +1508,7 @@ export class IoItemStore {
           if (!parsed) continue;
           const item = explanationToIoItem({ ...parsed, inputId: row.input_id, at: row.at });
           if (owner) this.enrichInbound(item, row);
+          else delete item.summary; // A route summary can preview the inbound text.
           stream.buffer.push(item);
         }
         const last = rows[rows.length - 1];
