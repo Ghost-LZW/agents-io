@@ -23,6 +23,7 @@ import {
   type SessionFileEntry,
   type SessionFilesAnswer,
 } from '@agents-io/protocol';
+import { OWNER_LABEL } from '@agents-io/session';
 import { launchedHere, planSetsModel } from './session-caps.js';
 
 /*
@@ -116,11 +117,13 @@ export interface IndexRow {
   archivedAt?: number;
   /** When the session ended (epoch ms of its `notice { code: 'session_ended' }`, cleared on a new `session.bound`); absent while not ended. */
   endedAt?: number;
-  /** Feature `session.rename` (SI-2): the person's title from the latest `session.titled`, and its event seq. */
+  /** Feature `session.rename` (SI-2): the explicit conversation title and its event seq. */
   renamedTitle?: string;
   renamedSeq?: number;
-  /** Who set it (`session.titled.by`): `session:<key>` when the session named its own work (`aio rename me`). */
+  /** Who set it (`session.titled.by`): `session:<key>` when the session named its own work. */
   renamedBy?: string;
+  /** The agent's own description (`aio rename me`), even while another title owns the conversation. */
+  selfTitle?: string;
   /** Feature `session.role` (SI-11): the owner's role from the latest `session.role`, and who set it. */
   role?: string;
   roleBy?: string;
@@ -173,8 +176,8 @@ const ARCHIVE_COLUMNS = ['archived_at INTEGER', 'archived_seq INTEGER'] as const
 /** The column added for launch material (PL-12): added to an older table at open, empty (no older log has the event). */
 const LAUNCH_COLUMNS = ['launch_json TEXT'] as const;
 
-/** Columns added for session rename (feature `session.rename`, SI-2): added to an older table at open, empty (no older log has the event). */
-const RENAME_COLUMNS = ['renamed_title TEXT', 'renamed_seq INTEGER', 'renamed_by TEXT', 'auto_title_seq INTEGER', 'native_title TEXT', 'queued_titles_json TEXT'] as const;
+/** Explicit conversation titles, agent self-names and standalone automatic titles (SI-2). */
+const RENAME_COLUMNS = ['renamed_title TEXT', 'renamed_seq INTEGER', 'renamed_by TEXT', 'self_title TEXT', 'auto_title_seq INTEGER', 'title_input_seq INTEGER', 'native_title TEXT', 'queued_titles_json TEXT'] as const;
 
 /** Columns added for session roles (feature `session.role`, SI-11): added to an older table at open, empty (no older log has the event). */
 const ROLE_COLUMNS = ['role TEXT', 'role_by TEXT'] as const;
@@ -772,6 +775,12 @@ export class SessionIndex {
     if (existed && archiveMissing.length) this.db.exec('UPDATE session_index SET archived_seq = seq');
     for (const c of LAUNCH_COLUMNS) if (!have.has(c.split(' ')[0]!)) this.db.exec(`ALTER TABLE session_index ADD COLUMN ${c}`);
     for (const c of RENAME_COLUMNS) if (!have.has(c.split(' ')[0]!)) this.db.exec(`ALTER TABLE session_index ADD COLUMN ${c}`);
+    if (existed && !have.has('self_title')) {
+      this.db.exec("UPDATE session_index SET self_title = renamed_title WHERE renamed_by = 'session:' || session_key");
+    }
+    if (existed && !have.has('title_input_seq')) {
+      this.db.exec('UPDATE session_index SET title_input_seq = auto_title_seq WHERE auto_title_seq IS NOT NULL AND first_line IS NOT NULL');
+    }
     for (const c of ROLE_COLUMNS) if (!have.has(c.split(' ')[0]!)) this.db.exec(`ALTER TABLE session_index ADD COLUMN ${c}`);
     for (const c of ROUTE_COLUMNS) if (!have.has(c.split(' ')[0]!)) this.db.exec(`ALTER TABLE session_index ADD COLUMN ${c}`);
     for (const c of INFO_COLUMNS) if (!have.has(c.split(' ')[0]!)) this.db.exec(`ALTER TABLE session_index ADD COLUMN ${c}`);
@@ -1159,8 +1168,12 @@ export class SessionIndex {
       if (typeof old.auto_title_seq === 'number') {
         this.q.touch.run(key, 0);
         this.update(key, {
-          auto_title_seq: old.auto_title_seq, first_line: old.first_line ?? null, native_title: old.native_title ?? null,
+          auto_title_seq: old.auto_title_seq, title_input_seq: old.title_input_seq ?? null,
+          first_line: old.first_line ?? null, native_title: old.native_title ?? null,
           agent: old.agent ?? null, queued_titles_json: old.queued_titles_json ?? null,
+          // A report in the retained suffix may have been ignored under an earlier rename or role.
+          renamed_title: old.renamed_title ?? null, renamed_seq: old.renamed_seq ?? null, renamed_by: old.renamed_by ?? null,
+          role: old.role ?? null, role_by: old.role_by ?? null,
         });
       }
       this.buildRow(key, true);
@@ -1189,11 +1202,14 @@ export class SessionIndex {
     if (typeof old.archived_at === 'number' && now.archived_at === null && !retained.some((e) => archiveChange(e) !== undefined)) sets.archived_at = old.archived_at;
     // Ended: the old row's when the log it still has holds neither `session_ended` nor a later `session.bound`.
     if (typeof old.ended_at === 'number' && now.ended_at === null && !retained.some((e) => e.body.t === 'session.bound' || (e.body.t === 'notice' && e.body.code === 'session_ended'))) sets.ended_at = old.ended_at;
-    // Renamed title (SI-2): the old row's when the log it still has holds no `session.titled` (its rename was trimmed away).
-    if (typeof old.renamed_title === 'string' && now.renamed_title === null && !retained.some((e) => e.body.t === 'session.titled')) {
+    // A trimmed conversation rename and a trimmed self-name survive independently, unless cleared.
+    if (typeof old.renamed_title === 'string' && now.renamed_title === null && !retained.some((e) => e.body.t === 'session.titled' && e.visibility !== 'internal')) {
       sets.renamed_title = old.renamed_title;
       if (typeof old.renamed_seq === 'number') sets.renamed_seq = old.renamed_seq;
       if (typeof old.renamed_by === 'string') sets.renamed_by = old.renamed_by;
+    }
+    if (typeof old.self_title === 'string' && now.self_title === null && !retained.some((e) => e.body.t === 'session.titled' && e.body.by === `session:${key}`)) {
+      sets.self_title = old.self_title;
     }
     // Role (SI-11): the old row's when the log it still has holds no `session.role` (it was trimmed away).
     if (typeof old.role === 'string' && now.role === null && !retained.some((e) => e.body.t === 'session.role')) {
@@ -1318,6 +1334,10 @@ export class SessionIndex {
         this.update(key, { role: b.role, role_by: b.role !== null ? b.by : null });
         break;
       case 'session.titled':
+        if (b.by === `session:${key}`) this.update(key, { self_title: b.title });
+        // An internal self-name changes agents.list only. Replay must make the same decision
+        // even when the original topic, supplied title or person's rename has been trimmed.
+        if (e.visibility === 'internal') break;
         this.update(key, { renamed_title: b.title, renamed_seq: b.title !== null ? e.seq : null, renamed_by: b.title !== null ? (b.by ?? null) : null });
         this.advanceTitle(key, e.seq);
         break;
@@ -1362,8 +1382,9 @@ export class SessionIndex {
         if (b.nativeTitle && b.nativeId && !b.nativeId.startsWith('pending:')) {
           const r = this.raw(key);
           const bound = parse<ObserveDeclaration>(r?.observe_json);
-          if (r && r.auto_title_seq != null && r.first_line && !r.native_title && !r.renamed_title && !r.title &&
-              !r.last_route && !r.role && r.observe_gen === e.generation && r.observe_native === b.nativeId &&
+          if (r && typeof r.auto_title_seq === 'number' && e.seq > r.auto_title_seq && e.seq === r.seq &&
+              typeof r.title_input_seq === 'number' && e.seq > r.title_input_seq && !r.native_title && !r.renamed_title && !r.title &&
+              !r.last_route && !r.role && r.ended_at == null && r.observe_gen === e.generation && r.observe_native === b.nativeId &&
               parse<Record<string, string>>(r.natives_json)?.[e.harness] === b.nativeId &&
               bound?.labelId === b.nativeTitle.labelId && bound.pane?.mux === 'herdr' && launchedHere(bound) && !bound.starting) {
             const title = automaticTitle(b.nativeTitle.title, typeof r.agent === 'string' ? r.agent : undefined, true);
@@ -1452,7 +1473,8 @@ export class SessionIndex {
                b.t === 'turn.started' || (b.t === 'item.completed' && b.item.type === 'user_message')) {
       const r = this.raw(key);
       if (!r || r.first_line != null) return;
-      if (r.auto_title_seq != null || (!r.placed && !r.observe_json && !r.last_route && b.t === 'input.admitted' && standaloneInput(b.input))) {
+      if (r.auto_title_seq != null || (!r.placed && !r.observe_json && !r.last_route &&
+          (r.title_input_seq || r.queued_titles_json || (b.t === 'input.admitted' && standaloneInput(b.input))))) {
         this.foldQuestion(e, r);
       } else {
         const line = promptFirstLine(e);
@@ -1466,33 +1488,40 @@ export class SessionIndex {
     if (typeof prior === 'number' && seq > prior) this.update(key, { auto_title_seq: seq });
   }
 
-  /** Only the admitted person's message can supply the fallback. A queued draft can be edited
-   * or withdrawn, so wait for its turn. Never use the transcript echo, harness preface or tools. */
+  /** A submitted question can qualify for a native name without supplying a safe heading.
+   * Keep just null for that case in the queue, and nothing for a control message. */
   private foldQuestion(e: SessionEvent, r: Raw): void {
     const b = e.body;
     const key = e.sessionKey;
     const agent = typeof r.agent === 'string' ? r.agent : undefined;
-    let line: string | undefined;
-    if (b.t === 'input.admitted' && b.disposition !== 'observe_only' && standaloneInput(b.input)) {
-      line = automaticTitle(b.input.content.flatMap(c => c.type === 'text' ? [c.text] : []).join('\n'), agent);
+    let line: string | null | undefined;
+    if (b.t === 'input.admitted' && b.disposition !== 'observe_only') {
+      if (standaloneInput(b.input)) line = submittedHeading(b.input, key, agent, r.title_input_seq != null);
       if (b.disposition === 'queued') {
-        if (!line && !r.queued_titles_json) return;
-        const queued = new Map(parse<[string, string][]>(r.queued_titles_json));
-        if (line) queued.set(b.inputId, line);
+        if (line === undefined && !r.queued_titles_json) return;
+        const queued = new Map(parse<[string, string | null][]>(r.queued_titles_json));
+        if (line !== undefined) queued.set(b.inputId, line);
         else queued.delete(b.inputId);
         this.update(key, { queued_titles_json: queued.size ? JSON.stringify([...queued]) : null });
         return;
       }
     } else if (r.queued_titles_json && (b.t === 'turn.started' || b.t === 'input.consumed' || b.t === 'input.cancelled' || b.t === 'input.rejected')) {
-      const queued = new Map(parse<[string, string][]>(r.queued_titles_json));
+      const queued = new Map(parse<[string, string | null][]>(r.queued_titles_json));
       for (const id of b.inputIds) {
-        if (b.t !== 'input.cancelled' && b.t !== 'input.rejected') line ??= automaticTitle(queued.get(id) ?? '', agent);
+        const candidate = queued.get(id);
+        if (candidate !== undefined && (b.t === 'turn.started' || b.t === 'input.consumed')) {
+          line ??= automaticTitle(candidate ?? '', agent) ?? null;
+        }
         queued.delete(id);
       }
       if (!line) this.update(key, { queued_titles_json: queued.size ? JSON.stringify([...queued]) : null });
     }
-    if (!line) return;
-    this.update(key, { first_line: line, first_line_seq: null, queued_titles_json: null });
+    if (line === undefined) return;
+    if (line === null) {
+      if (r.title_input_seq == null) this.update(key, { title_input_seq: e.seq });
+      return;
+    }
+    this.update(key, { title_input_seq: r.title_input_seq ?? e.seq, first_line: line, first_line_seq: null, queued_titles_json: null });
     if (!r.renamed_title && !r.title && !r.native_title) this.advanceTitle(key, e.seq);
   }
 
@@ -2156,6 +2185,7 @@ export class SessionIndex {
     put('renamedTitle', s('renamed_title'));
     put('renamedSeq', typeof r.renamed_seq === 'number' ? r.renamed_seq : undefined);
     put('renamedBy', s('renamed_by'));
+    put('selfTitle', s('self_title'));
     put('role', s('role'));
     put('roleBy', s('role_by'));
     put('lastRoute', s('last_route'));
@@ -2206,6 +2236,26 @@ export function standaloneInput(input: InputRecord | undefined): input is InputR
   const source = input.source?.kind;
   if (input.origin?.kind === 'human') return !input.cause && (!source || source === 'owner_device' || source === 'owner_voice');
   return input.origin?.kind === 'peer' && (!source || source === 'a2a') && (!input.cause || input.cause.basis === 'none');
+}
+
+// A dispatch or setup preface can arrive through a local client with the same origin as a
+// person. Unlike a command, path or attachment, it must not enable a later harness title.
+const WORKER_MESSAGE = /^(?:\[(?:from (?:agent|worker)|worker|dispatch|agents-io (?:wake|peer message)|aio (?:notice|request)|muster)\b|from (?:agent|worker) \S+\s*:|task notification|a background task finished|a system prompt|a message from another agent)/i;
+const WORKER_BRIEF = /^(?:#+\s*(?:task|brief)\b|(?:#{1,6}\s*)?(?:agents\.md|facts at dispatch|the brief\b|how to answer\b|(?:worker task|assigned task|task brief|critical rules|instructions|system(?: prompt)?|assistant|developer|user|tool|task|role|context)\s*[:：]))/i;
+const WORKER_SETUP = /^(?:#{1,6}\s*)?(?:you (?:are|will act as|have been (?:assigned|dispatched|tasked))|follow these instructions|do not respond to this message|act as|your (?:role|task) is|you continue the work of session|你是|你的角色|请扮演|あなたは)/i;
+
+function submittedHeading(input: InputRecord, key: string, agent: string | undefined, opened: boolean): string | null | undefined {
+  const { origin } = input;
+  if (origin.self || input.channelContext?.listenPaneLine || input.content.some(c => c.type === 'event')) return;
+  // A hub message can supply a heading once the owner opened the conversation. HX-13 also
+  // admits the person typing at the session's own terminal without a named principal.
+  const owner = origin.principal ? origin.principal.labels.includes(OWNER_LABEL) :
+    origin.evidence === 'device_only' || (origin.adapter === 'terminal' && origin.via === `terminal:${key}`);
+  if (origin.kind === 'peer' ? !opened : !owner) return;
+  const text = input.content.flatMap(c => c.type === 'text' ? [c.text] : []).join('\n');
+  const heading = titleLine(text.slice(0, 4096)) ?? '';
+  if (WORKER_MESSAGE.test(heading) || WORKER_BRIEF.test(heading) || WORKER_SETUP.test(heading)) return;
+  return automaticTitle(text, agent) ?? null;
 }
 
 /**

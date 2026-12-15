@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
-import type { HarnessEvent } from '@agents-io/protocol';
+import type { HarnessEvent, Origin } from '@agents-io/protocol';
 import { MemorySessionLog, type SessionLog } from '@agents-io/session';
 import { SessionIndex, normalizeSessionPath, type IndexSources } from '../src/session-index.js';
 
@@ -701,6 +701,132 @@ describe('session index', () => {
 });
 
 describe('standalone question selection', () => {
+  it('accepts an empty first prompt before placement and ignores superseded or ended reports #SI-2 #PL-6', () => {
+    const db = new DatabaseSync(':memory:');
+    const log = new MemorySessionLog();
+    const idx = new SessionIndex(db, sources(log));
+    const add = (key: string, body: HarnessEvent['body']) => {
+      const e = log.append(key, { ...ev(100 + log.head(key), body), harness: 'cc', generation: 1 });
+      idx.fold(e);
+      return e;
+    };
+    const ready = { t: 'session.ready', nativeId: 'id', nativeTitle: { labelId: 'tab', title: 'Diagram review' } } as const;
+    for (const key of ['direct', 'ended']) {
+      add(key, { t: 'input.admitted', inputId: 'in', disposition: 'new_turn', input: {
+        inputId: 'in', origin: { kind: 'human', principal: { id: 'person', labels: ['owner'] }, evidence: 'device_only', via: 'local', adapter: 'local' },
+        content: [], replyRoute: null, channelContext: {},
+      } });
+      add(key, { t: 'session.placed', autoTitle: true, machine: 'local' });
+      add(key, { t: 'session.bound', nativeId: 'id', observe: { input: 'pane', answers: 'none', interrupt: 'none', origin: 'pane',
+        fidelity: 'transcript', pane: { mux: 'herdr', server: 'default', id: 'p' }, labelId: 'tab' } });
+      if (key === 'ended') add(key, { t: 'notice', code: 'session_ended', message: 'ended' });
+      add(key, { t: 'session.titled', by: 'person', title: 'My title' });
+      const stale = add(key, ready);
+      add(key, { t: 'session.titled', by: 'person', title: null });
+      idx.fold(stale);
+      expect(idx.get(key)?.nativeTitle).toBeUndefined();
+      add(key, ready);
+    }
+    const replay = new DatabaseSync(':memory:');
+    for (const index of [idx, new SessionIndex(replay, sources(log))]) {
+      expect(index.get('direct')?.firstLine).toBeUndefined();
+      expect(index.get('direct')?.nativeTitle).toBe('Diagram review');
+      expect(index.get('ended')?.nativeTitle).toBeUndefined();
+    }
+    replay.close();
+    db.close();
+  });
+
+  it('requires a submitted owner input for native naming, including a queued edit without a usable line #SI-2 #PL-6', () => {
+    const db = new DatabaseSync(':memory:');
+    const log = new MemorySessionLog({ retain: 4 });
+    let idx = new SessionIndex(db, sources(log));
+    const key = 'direct';
+    const add = (body: HarnessEvent['body'], generation = 2) => {
+      const e = log.append(key, { ...ev(100 + log.head(key), body), harness: 'cc', generation });
+      idx.fold(e);
+      return e;
+    };
+    const owner: Origin = { kind: 'human', principal: { id: 'person', labels: ['owner'] }, evidence: 'device_only', via: 'local', adapter: 'local' };
+    const admit = (id: string, text: string, disposition: 'new_turn' | 'queued' | 'observe_only' = 'new_turn', origin = owner, edited = false) =>
+      add({ t: 'input.admitted', inputId: id, disposition, ...(edited ? { edited: true } : {}),
+        input: { inputId: id, origin, content: [{ type: 'text', text }], replyRoute: null, channelContext: {} } });
+    const report = (title: string, generation = 2) => add({ t: 'session.ready', nativeId: 'id', nativeTitle: { labelId: 'owned', title } }, generation);
+    add({ t: 'session.placed', autoTitle: true, machine: 'local', agent: 'helper' });
+    add({ t: 'session.bound', nativeId: 'id', observe: { input: 'pane', answers: 'none', interrupt: 'none', origin: 'pane',
+      fidelity: 'transcript', pane: { mux: 'herdr', server: 'default', id: 'p' }, labelId: 'owned' } });
+    report('Too early');
+    admit('observed', 'Context only', 'observe_only');
+    admit('external', 'A peer question', 'new_turn', { ...owner, kind: 'peer', principal: { id: 'external', labels: [] } });
+    admit('guest', 'git status', 'new_turn', { ...owner, principal: { id: 'guest', labels: [] } });
+    admit('agent', 'Start the job', 'new_turn', { ...owner, kind: 'agent' });
+    admit('brief', '# Task: review\nPrivate brief');
+    admit('wake', '[agents-io wake: 1 item]');
+    admit('cancel', 'git status', 'queued');
+    admit('reject', 'Another draft', 'queued');
+    admit('control', 'Pending text', 'queued');
+    admit('control', 'Worker task: build', 'queued', owner, true);
+    report('Still pending');
+    add({ t: 'input.cancelled', inputIds: ['cancel'], reason: 'withdrawn' });
+    add({ t: 'input.rejected', inputIds: ['reject'], reason: 'start_failed' });
+    add({ t: 'turn.started', turnId: 't', inputIds: ['control', 'cancel', 'reject'], replyRoute: null });
+    report('Discarded input');
+    expect(idx.get(key)?.nativeTitle).toBeUndefined();
+    expect(idx.get(key)?.firstLine).toBeUndefined();
+    expect(idx.get(key)?.autoTitleSeq).toBe(0);
+
+    admit('image', 'Draft description', 'queued');
+    admit('image', '[Image #1]', 'queued', owner, true);
+    idx = new SessionIndex(db, sources(log));
+    report('Unsubmitted edit');
+    add({ t: 'input.consumed', turnId: 'image-turn', inputIds: ['image'] });
+    for (let i = 0; i < 5; i++) add({ t: 'notice', code: 'other', message: 'progress' });
+    db.exec('UPDATE session_index SET dirty = 1');
+    idx = new SessionIndex(db, sources(log));
+    report('Stale generation', 1);
+    report('API key is example');
+    expect(idx.get(key)?.nativeTitle).toBeUndefined();
+    expect(idx.get(key)?.firstLine).toBeUndefined();
+    const ready = report('Layout feedback');
+    expect(idx.get(key)).toMatchObject({ nativeTitle: 'Layout feedback', autoTitleSeq: ready.seq });
+    admit('next', 'A later question');
+    expect(idx.get(key)).toMatchObject({ firstLine: 'A later question', nativeTitle: 'Layout feedback', autoTitleSeq: ready.seq });
+    db.close();
+  });
+
+  it('keeps self-names separate on upgrade and when either rename is trimmed or cleared #SI-2 #RF-21 #PL-6', () => {
+    const db = new DatabaseSync(':memory:');
+    const log = new MemorySessionLog({ retain: 2 });
+    let idx = new SessionIndex(db, sources(log));
+    const rename = (by: string, title: string | null, internal = false) => idx.fold(log.append('s', {
+      ...ev(100 + log.head('s'), { t: 'session.titled', by, title }), visibility: internal ? 'internal' : 'participants',
+    }));
+    const rebuild = () => {
+      db.exec('UPDATE session_index SET dirty = 1');
+      idx = new SessionIndex(db, sources(log));
+    };
+    rename('session:s', 'Review');
+    db.exec('ALTER TABLE session_index DROP COLUMN self_title');
+    idx = new SessionIndex(db, sources(log));
+    expect(idx.get('s')?.selfTitle).toBe('Review');
+    rename('person', 'Review');
+    rename('session:s', 'Check inputs', true);
+    rename('session:s', 'Check output', true);
+    rebuild();
+    expect(idx.get('s')).toMatchObject({ renamedTitle: 'Review', renamedBy: 'person', renamedSeq: 2, selfTitle: 'Check output' });
+    rename('person', 'My review');
+    rename('person', null);
+    rebuild();
+    expect(idx.get('s')?.renamedTitle).toBeUndefined();
+    expect(idx.get('s')?.selfTitle).toBe('Check output');
+    rename('person', 'Final review');
+    rename('session:s', null, true);
+    rebuild();
+    expect(idx.get('s')?.renamedTitle).toBe('Final review');
+    expect(idx.get('s')?.selfTitle).toBeUndefined();
+    db.close();
+  });
+
   it('waits for a genuine submitted question, honors edits and cancellation, and survives a trimmed rebuild #SI-2 #PL-6', () => {
     const db = new DatabaseSync(':memory:');
     const log = new MemorySessionLog({ retain: 4 });

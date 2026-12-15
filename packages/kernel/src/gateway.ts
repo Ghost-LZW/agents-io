@@ -9991,7 +9991,7 @@ ${a.summary}` }],
   }
 
   /**
-   * The one title function (feature `session.rename`, SI-2): explicit person title (`renamed_title`),
+   * The one title function (feature `session.rename`, SI-2): explicit conversation title (`renamed_title`),
    * else topic title, create title (`session.placed.title`), verified native title, then first question.
    */
   titleOf(key: string, row: IndexRow | undefined = this.index.get(key), opts: { skipExplicit?: boolean } = {}): { title: string; titleSource: SessionTitleSource } | undefined {
@@ -10166,33 +10166,36 @@ ${a.summary}` }],
       const t = this.titleOf(key);
       return { ok: true, value: { sessionKey: key, ...(t ? { title: t.title, titleSource: t.titleSource } : {}) } satisfies SessionRenameAnswer };
     };
-    const sameConv = origin.kind === 'human' && origin.via ? origin.via : undefined;
+    const sameConv = !opts.self && origin.kind === 'human' && origin.via ? origin.via : undefined;
     const row = this.index.get(key);
-    const current = row?.renamedTitle ?? null;
-    const selfNamed = this.selfTitle(key, row) !== undefined;
-    // A later harness self-name cannot take a person's title. A person explicitly choosing
-    // the same name as a self-name takes ownership of it, even though the text stays the same.
-    if (opts.self && ((current !== null && !selfNamed) || row?.title !== undefined || this.topics.bySession(key)?.title !== undefined)) return answer();
+    const selfNamed = row?.renamedBy === `session:${key}`;
+    const current = (opts.self ? row?.selfTitle : row?.renamedTitle) ?? null;
+    // A person choosing the same name as a visible self-name takes ownership of it.
     if (current === cleaned && (opts.self || !selfNamed)) {
       // A `/rename` typed in that conversation still marks `(conversation, title)` allowed for U20.
       if (cleaned !== null && sameConv) this.allowedRenameTitles.add(`${sameConv}\u0000${cleaned}`);
       return answer();
     }
-    const fallback = cleaned === null ? this.titleOf(key, undefined, { skipExplicit: true }) : undefined;
+    // Always keep the agent's purpose for agents.list. Only project it onto the conversation
+    // when neither a person, a supplied label nor a topic owns that title.
+    const metadataOnly = opts.self && ((!selfNamed && (row?.renamedTitle !== undefined || cleaned === null)) ||
+      row?.title !== undefined || this.topics.bySession(key) !== undefined);
+    const fallback = cleaned === null && !metadataOnly ? this.titleOf(key, row, { skipExplicit: true }) : undefined;
     const titleSource = cleaned !== null ? 'explicit' : fallback?.titleSource;
     const res = this.hub.batch(() => {
       const e = this.hub.append(key, {
         ts: Date.now(),
         level: 'detail',
-        audience: 'status',
+        audience: metadataOnly ? 'internal' : 'status',
+        visibility: metadataOnly ? 'internal' : 'participants',
         durability: 'durable',
         body: { t: 'session.titled', title: cleaned, ...(titleSource !== undefined ? { titleSource } : {}), by: opts.self === true ? `session:${key}` : (principal ?? 'local') },
       });
       const out = answer();
       opts.within?.(out, e.seq);
-      return { ...out, seq: e.seq, written: { title: cleaned, seq: e.seq } };
+      return { ...out, seq: e.seq, ...(!metadataOnly ? { written: { title: cleaned, seq: e.seq } } : {}) };
     });
-    if (res.ok && cleaned !== null) {
+    if (res.ok && !metadataOnly && cleaned !== null) {
       // Clear any stale denial for this exact `(conversation, title)` when freshly renamed.
       for (const conv of [this.topics.bySession(key)?.conversation, this.index.get(key)?.lastRoute]) {
         if (conv) this.renameTitleChecks.delete(`${conv}\u0000${cleaned}`);
@@ -17779,18 +17782,9 @@ ${a.summary}` }],
    *   key (no record) while it has an active listener, and always the caller itself (`you: true`).
    * - Owner/host (no `caller`): every session `sessions('exclude', false)` shows, plus any unadopted
    *   observed session with an active listener.
-   * Never includes titles or conversation content (OV-8), never writes to `hub.log`, and caps at
-   * `AGENTS_LIST_LIMIT` rows while preserving the caller's `you: true` row.
+   * Only the agent's own description (`aio rename me`) can supply a title (OV-8, RF-21).
+   * Never writes to `hub.log`, and caps at `AGENTS_LIST_LIMIT` rows while keeping the caller's row.
    */
-  /**
-   * The title a session set for itself (`aio rename me`, SI-2): the one title an agent listing
-   * carries. A person's title, a topic's and a first line never do (OV-8, RF-21): they can be what
-   * someone said; this one is the agent's own word on its work.
-   */
-  private selfTitle(key: string, row: { renamedTitle?: string; renamedBy?: string } | undefined): string | undefined {
-    return row?.renamedTitle && row.renamedBy === `session:${key}` ? row.renamedTitle : undefined;
-  }
-
   agentsList(
     caller?: { session: string; machineId: string | null; harness?: string; observed?: boolean },
     opts: { only?: string } = {},
@@ -17901,7 +17895,7 @@ ${a.summary}` }],
         listening,
         can: canFor(key, reachable),
         ...(isSelf ? { you: true as const } : {}),
-        ...(this.selfTitle(key, row) ? { title: this.selfTitle(key, row) } : {}),
+        ...(row?.selfTitle ? { title: row.selfTitle } : {}),
         ...(row?.role !== undefined ? ((card) => ({ role: row.role!, ...(card ? { roleCard: card } : {}) }))(this.roleCard(row.role)) : {}),
       });
     }
@@ -17969,6 +17963,7 @@ ${a.summary}` }],
         listening,
         can: canFor(target, reachable),
         ...(isSelf ? { you: true as const } : {}),
+        ...(row?.selfTitle ? { title: row.selfTitle } : {}),
         ...(row?.role !== undefined ? ((card) => ({ role: row.role!, ...(card ? { roleCard: card } : {}) }))(this.roleCard(row.role)) : {}),
       });
     }

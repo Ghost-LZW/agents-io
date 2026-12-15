@@ -1866,17 +1866,48 @@ describe('standalone session titles #SI-2 #PL-9', () => {
     const info = (key: string) => w.gw.sessions().find(s => s.sessionKey === key);
     const settled = async (key: string, n = 1) => until(() =>
       w.gw.hub.log.read(key, 0).filter(e => e.body.t === 'turn.completed').length >= n && info(key)?.state === 'idle');
-    return { w, c, box, info, settled };
+    const reporter = (key: string) => {
+      const bound = w.gw.hub.log.read(key, 0).findLast(e => e.body.t === 'session.bound' && e.body.observe?.labelId)!;
+      return (title: string, labelId = 'owned-tab', nativeId = 'uuid-on-box-a', generationOffset = 0) =>
+        w.gw.hub.append(key, { ts: Date.now(), level: 'debug', audience: 'internal', durability: 'durable', harness: bound.harness, generation: bound.generation + generationOffset,
+          body: { t: 'session.ready', nativeId, nativeTitle: { labelId, title } } });
+    };
+    return { w, c, box, info, settled, reporter };
   };
 
+  it('uses a verified harness name after a technical first input with no display heading #SI-2 #PL-9', async () => {
+    const { w, c, box, info, settled, reporter } = await setup();
+    const { sessionKey: key } = await c.createSession({ agent: 'xm', machine: 'box-a', pane: true, input: input('git status --short') });
+    await settled(key);
+    const report = reporter(key);
+    const before = info(key)?.lastAt;
+    report('password=example');
+    report('Loading…');
+    expect(info(key)?.title).toBeUndefined();
+    expect(box.labels).toEqual([]);
+    const native = { title: 'Review local changes', titleSource: 'native' };
+    const event = report(native.title);
+    report('Second suggestion');
+    expect(info(key)).toMatchObject({ ...native, lastAt: before });
+    expect(await c.sessionInfo({ sessionKey: key })).toMatchObject(native);
+    expect(box.labels).toMatchObject([{ key, label: native.title, seq: event.seq }]);
+    expect(w.gw.hub.log.read(key, 0).some(e => e.body.t === 'session.titled')).toBe(false);
+    await w.stop();
+    const again = await setup(w.dir);
+    expect(again.info(key)).toMatchObject(native);
+    expect(again.box.labels).toEqual([]);
+  });
+
   it('keeps a new generic tab neutral through setup, then persists the first real question and a single verified native title through restart #SI-2 #PL-9', async () => {
-    const { w, c, box, info, settled } = await setup();
+    const { w, c, box, info, settled, reporter } = await setup();
     const { sessionKey: key } = await c.createSession({ agent: 'xm', machine: 'box-a', pane: true });
     expect(info(key)?.title).toBeUndefined();
     expect(box.opened).toHaveLength(0);
     await c.input(key, 'You are a release helper.\nReview private notes');
     await settled(key);
     expect(box.opened[0]!.pane).toEqual({});
+    expect(info(key)?.title).toBeUndefined();
+    reporter(key)('Setup instructions');
     expect(info(key)?.title).toBeUndefined();
     expect(box.labels).toEqual([]);
     await c.input(key, '  Why do downloads stop?\nsecond line');
@@ -1885,14 +1916,11 @@ describe('standalone session titles #SI-2 #PL-9', () => {
     expect(info(key)).toMatchObject(first);
     expect(await c.sessionInfo({ sessionKey: key })).toMatchObject(first);
     expect(box.labels[0]).toMatchObject({ key, machine: 'box-a', instance: '@box-a/claude', server: 'default', pane: PANE.id, labelId: 'owned-tab', label: first.title });
-    const bound = w.gw.hub.log.read(key, 0).findLast(e => e.body.t === 'session.bound' && e.body.observe?.labelId)!;
-    const report = (title: string, labelId = 'owned-tab', nativeId = 'uuid-on-box-a', generation = bound.generation) =>
-      w.gw.hub.append(key, { ts: Date.now(), level: 'debug', audience: 'internal', durability: 'durable', harness: bound.harness, generation,
-        body: { t: 'session.ready', nativeId, nativeTitle: { labelId, title } } });
+    const report = reporter(key);
     const before = info(key)?.lastAt;
     report('Other tab', 'old-tab');
     report('Other thread', 'owned-tab', 'wrong-uuid');
-    report('Old generation', 'owned-tab', 'uuid-on-box-a', bound.generation - 1);
+    report('Old generation', 'owned-tab', 'uuid-on-box-a', -1);
     report('xm');
     report('⠏ Working…');
     expect(info(key)).toMatchObject(first);
@@ -1919,11 +1947,13 @@ describe('standalone session titles #SI-2 #PL-9', () => {
   });
 
   it('preserves explicit agent-name and worker labels, and gives a human rename precedence over later self-names #SI-2 #PL-9', async () => {
-    const { w, c, box, info, settled } = await setup();
+    const { w, c, box, info, settled, reporter } = await setup();
     for (const title of ['xm', 'assistant', 'Review task', 'Untitled']) {
       const { sessionKey } = await c.createSession({ agent: title === 'assistant' ? title : 'xm', machine: 'box-a', pane: true, title, input: input('Task details') });
       await settled(sessionKey);
       expect(box.opened.at(-1)?.pane).toEqual({ label: title });
+      w.gw.renameSession(sessionKey, 'Review changes', w.gw.localOrigin(sessionKey), { self: true });
+      expect(w.gw.agentsList().agents.find(a => a.session === sessionKey)?.title).toBe('Review changes');
       expect(info(sessionKey)).toMatchObject({ title, titleSource: 'session' });
       await c.renameSession(sessionKey, 'Owner title');
       expect(await c.renameSession(sessionKey, null)).toMatchObject({ title, titleSource: 'session' });
@@ -1933,21 +1963,27 @@ describe('standalone session titles #SI-2 #PL-9', () => {
     await settled(key);
     expect(box.opened.at(-1)?.pane).toEqual({});
     expect(info(key)).toMatchObject({ title: 'Fix cache expiry', titleSource: 'first_message' });
-    const self = (title: string) => w.gw.renameSession(key, title, w.gw.localOrigin(key), { self: true });
+    const self = (title: string | null) => w.gw.renameSession(key, title, w.gw.localOrigin(key), { self: true });
     expect(self('Cache review').ok).toBe(true);
+    expect(box.labels.at(-1)?.label).toBe('Cache review');
     await c.renameSession(key, 'Cache review'); // same letters, now owned by the user
+    const adopted = box.labels.length;
     self('Another self-name');
     expect(info(key)?.title).toBe('Cache review');
+    expect(box.labels).toHaveLength(adopted);
+    expect(w.gw.agentsList().agents.find(a => a.session === key)?.title).toBe('Another self-name');
     await c.renameSession(key, 'assistant');
     self('Worker suggestion');
     expect(info(key)).toMatchObject({ title: 'assistant', titleSource: 'explicit' });
     const count = box.labels.length;
-    const bound = w.gw.hub.log.read(key, 0).findLast(e => e.body.t === 'session.bound' && e.body.observe?.labelId)!;
-    w.gw.hub.append(key, { ts: Date.now(), level: 'debug', audience: 'internal', durability: 'durable', harness: bound.harness, generation: bound.generation,
-      body: { t: 'session.ready', nativeId: 'uuid-on-box-a', nativeTitle: { labelId: 'owned-tab', title: 'Stale suggestion' } } });
+    reporter(key)('Stale suggestion');
     expect(box.labels).toHaveLength(count);
     expect(await c.renameSession(key, null)).toMatchObject({ title: 'Fix cache expiry', titleSource: 'first_message' });
     expect(box.labels.at(-1)?.label).toBe('Fix cache expiry');
+    const cleared = box.labels.length;
+    self(null);
+    expect(w.gw.agentsList().agents.find(a => a.session === key)).not.toHaveProperty('title');
+    expect(box.labels).toHaveLength(cleared);
   });
 
   it('handles an event-started default pane and a headless first message without touching an attached or changed server #SI-2 #PL-9', async () => {

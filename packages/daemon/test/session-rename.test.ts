@@ -2,10 +2,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { SessionInfo, SessionRenameAnswer, SessionsPastAnswer, errors, type KernelContext, type ModuleManifest, type Origin, type SessionEvent } from '@agents-io/protocol';
+import { SessionInfo, SessionRenameAnswer, SessionsPastAnswer, errors, type AgentsListAnswer, type KernelContext, type ModuleManifest, type Origin, type SessionEvent } from '@agents-io/protocol';
 import { SqliteSessionLog, TOPIC_KEY } from '@agents-io/session';
 import type { FakeTurnScript } from '@agents-io/testkit';
-import { FEATURES, ModuleRegistry, SessionIndex } from '@agents-io/kernel';
+import { FEATURES, LocalClient, ModuleRegistry, SessionIndex } from '@agents-io/kernel';
 import { builtinModules } from '../src/bundle.js';
 import { exitCodeFor } from '../src/cli.js';
 import { cli } from './cli-helpers.js';
@@ -95,6 +95,53 @@ describe('AdminSession from index without whole-log reads (step 1c)', () => {
 });
 
 describe('session.rename', () => {
+  it('keeps reach self-names across restart without taking a supplied, topic or personal title #SI-2 #RF-21', async () => {
+    const asSession = async (w: World, sessionKey: string) => {
+      const { token } = w.gw.sessionTokens.mint({ hostId: 'h_aaaaaaaaaaaaaaaa', sessionKey, agent: 'coder', machineId: null, bid: null });
+      const client = await LocalClient.connect(w.config.socketPath, { token });
+      cleanups.push(() => client.close());
+      return {
+        rename: (title: string | null) => client.call<SessionRenameAnswer>('session.rename', { title }),
+        titles: async () => new Map((await client.call<AgentsListAnswer>('agents.list', {})).agents.map(a => [a.session, a.title])),
+      };
+    };
+    const { w, k } = await world();
+    const owner = await w.client();
+    const { sessionKey: key } = await owner.createSession({ title: 'Build notes' });
+    await w.chat.inject({ ...dm, sender: alice, text: 'Release plan' });
+    const topic = await until(() => w.gw.topics.list({ conversation: 'fake:default:c-alice' })[0]);
+    await settled(w, topic.sessionKey);
+    const build = await asSession(w, key);
+    const release = await asSession(w, topic.sessionKey);
+    const lastAt = () => w.gw.sessions().find(s => s.sessionKey === key)?.lastAt;
+    const before = lastAt();
+    const supplied = { sessionKey: key, title: 'Build notes', titleSource: 'session' };
+    expect(await build.rename('  Check\tbuilds ')).toEqual(supplied);
+    expect(await build.rename('Check builds')).toEqual(supplied);
+    expect(titledEvents(w, key)).toHaveLength(1);
+    expect(lastAt()).toBe(before);
+    expect(await release.rename('Check releases')).toMatchObject({ title: 'Release plan', titleSource: 'topic' });
+    expect(k().topics.siblings(topic.sessionKey).find(t => t.id === topic.id)?.title).toBe('Release plan');
+    expect(await k().topics.setAutoTitle(topic.id, 'Release plan', 'Release schedule')).toBe(true);
+    expect(cardTitles(w)).not.toContain('Check releases');
+    expect((await build.titles()).get(topic.sessionKey)).toBe('Check releases');
+    await owner.renameSession(key, 'My notes');
+    expect((await release.titles()).get(key)).toBe('Check builds');
+    expect(await build.rename('Investigate failures')).toMatchObject({ title: 'My notes', titleSource: 'explicit' });
+    expect(w.gw.hub.log.read(key, 0).at(-1)).toMatchObject({ visibility: 'internal', body: { t: 'session.titled', by: `session:${key}` } });
+    await w.stop();
+
+    const again = await world({ dir: w.dir });
+    const restarted = await asSession(again.w, key);
+    const titles = await restarted.titles();
+    expect(titles.get(key)).toBe('Investigate failures');
+    expect(titles.get(topic.sessionKey)).toBe('Check releases');
+    expect(again.w.gw.titleOf(topic.sessionKey)).toEqual({ title: 'Release schedule', titleSource: 'topic' });
+    expect(await restarted.rename(null)).toMatchObject({ title: 'My notes', titleSource: 'explicit' });
+    expect((await restarted.titles()).get(key)).toBeUndefined();
+    expect(await (await again.w.client()).renameSession(key, null)).toEqual(supplied);
+  });
+
   it('writes one session.titled per change, clears back through fallback order (topic -> session -> first_message -> none), and advertises feature #SI-2', async () => {
     const { w } = await world();
     const c = await w.client();
