@@ -650,6 +650,25 @@ export class PaneCards {
     for (const id of missing) this.o.emit([withdrawQuestion(id, this.o.requestTurn?.(id))]);
   }
 
+  /**
+   * A new host rebinding this followed terminal holds its open questions only as hydrated, and
+   * arms their schedule only when the harness re-offers them (RS-7). Re-offer each one still
+   * pending here, unchanged and under its journaled turn, only while it can be answered: a pane,
+   * no key journaled for it and no answer in flight. A host that already holds it ignores this.
+   */
+  reofferQuestions(): void {
+    if (this.closed || this.answering || !this.o.pane() || !this.o.key) return;
+    const events: HarnessEvent[] = [];
+    for (const question of this.pending()) {
+      const requestId = question.requestId;
+      if (!requestId || question.transcriptResolution || this.o.keyed?.(`r:${requestId}`)) continue;
+      const turnId = this.o.requestTurn?.(requestId);
+      if (!turnId) continue;
+      events.push({ ts: Date.now(), turnId, level: 'primary', audience: 'status', durability: 'durable', body: questionCard(requestId, question) });
+    }
+    if (events.length) this.o.emit(events);
+  }
+
   private pending(): PaneQuestion[] {
     return [...(this.o.questions?.()?.values() ?? [])].filter(question => !question.done);
   }

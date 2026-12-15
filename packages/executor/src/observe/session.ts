@@ -1023,6 +1023,11 @@ export class ObserveSession implements HarnessSession {
     if (this.cards) await this.cards.respond(requestId, decision);
   }
 
+  /** A host rebound this binding: its pending Codex questions again, once the transcript has proved them (`PaneCards.reofferQuestions`). */
+  reofferQuestions(): void {
+    if (this.parser instanceof CodexTranscriptParser && !this.parser.restoringQuestions) this.cards?.reofferQuestions();
+  }
+
   async close(_reason: string): Promise<void> {
     this.closing = true;
     this.input?.close();

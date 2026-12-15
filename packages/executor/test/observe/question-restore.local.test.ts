@@ -37,7 +37,7 @@ function machine() {
   const write = (...rows: unknown[]) => writeFileSync(path, lines([{ type: 'session_meta', payload: { id, cwd: '/work', originator: 'codex-tui' } }, ...rows]));
   const append = (...rows: unknown[]) => appendFileSync(path, lines(rows));
   write(...turn('t1'), ...ask());
-  const state = { screen: editor, keyed: '', keys: [] as string[], reads: 0 };
+  const state = { screen: editor, keyed: '', keys: [] as string[], reads: 0, turn: 'host-original' as string | undefined, cards: true };
   const ps = () => psText([
     { pid: 100, ppid: 1, startSec: 1796000000, command: 'herdr' },
     { pid: 200, ppid: 100, startSec: 1796000001, command: '-zsh' },
@@ -65,7 +65,7 @@ function machine() {
     const session = await harness.open({ sessionKey: 'fixture', generation: 1, cwd: '/', resume: id,
       run: { harness: 'observe-codex', model: '', profile: 'default' },
       options: {
-        [INPUT_OPTION]: { step() {}, key(cid: string) { state.keyed = cid; }, requestTurn: () => 'host-original', cards: () => true, keyed: (cid: string) => state.keyed === cid },
+        [INPUT_OPTION]: { step() {}, key(cid: string) { state.keyed = cid; }, requestTurn: () => state.turn, cards: () => state.cards, keyed: (cid: string) => state.keyed === cid },
         ...(cursor ? { [OBSERVE_CURSOR_OPTION]: JSON.parse(JSON.stringify(cursor)), [OBSERVE_REOPEN_OPTION]: reopen } : {}),
       },
     });
@@ -109,6 +109,64 @@ it('keeps the original answer target through three independent cold observer rep
   const live = await m.start(cursor);
   await live.session.respond!(request.requestId, { kind: 'answer', answers: { answer: option } });
   expect(m.state.keys).toEqual(['enter']);
+});
+
+const reoffer = (live: { session: unknown }) => (live.session as { reofferQuestions(): void }).reofferQuestions();
+const settle = () => new Promise(resolve => setTimeout(resolve, 30));
+
+it('re-offers a proven pending question unchanged under its journaled turn only when a host rebinds, never after its answer', async () => {
+  const m = machine();
+  const first = await m.start();
+  const card = first.events.find(e => e.body.t === 'request.opened')!;
+  const requestId = first.opened()[0]!.requestId;
+  const live = await m.start(await first.stop());
+  // A cold replay stays silent: a host that holds the request is not told again.
+  expect(live.events.filter(e => e.body.t.startsWith('request.'))).toEqual([]);
+  for (const rebind of [1, 2]) {
+    reoffer(live);
+    await vi.waitFor(() => expect(live.opened()).toHaveLength(rebind));
+    expect(live.events.filter(e => e.body.t === 'request.opened').at(-1)).toMatchObject({ turnId: 'host-original', durability: 'durable', body: card.body });
+  }
+  await live.session.respond!(requestId, { kind: 'answer', answers: { answer: option } });
+  expect(m.state.keys).toEqual(['enter']);
+  reoffer(live);
+  await settle();
+  expect(live.opened()).toHaveLength(2);
+  expect(live.events.filter(e => e.body.t === 'request.resolved')).toEqual([]);
+});
+
+it.each(['replied', 'keyed', 'owner', 'file'])('re-offers nothing after a %s change withdrew or settled the question', async control => {
+  const m = machine();
+  const first = await m.start();
+  const old = first.opened()[0]!.requestId;
+  const cursor = await first.stop();
+  m.state.screen = '• Working (2s • esc to interrupt)\n› Ask Codex to do anything';
+  if (control === 'replied') m.append(reply);
+  if (control === 'keyed') m.state.keyed = 'r:' + old;
+  if (control === 'owner') cursor.owner = 'pid:301:1796000002';
+  if (control === 'file') {
+    cursor.questions![0]!.requestId = old.replace(cursor.fileKey, 'different');
+    cursor.fileKey = 'different';
+  }
+  const next = await m.start(cursor);
+  expect(next.events.filter(e => e.body.t === 'request.resolved')).toHaveLength(1);
+  reoffer(next);
+  await settle();
+  expect(next.opened()).toEqual([]);
+});
+
+it.each(['no journaled turn', 'no cards from the host'])('holds a pending question back while there is %s', async control => {
+  const m = machine();
+  const live = await m.start(await (await m.start()).stop());
+  if (control === 'no journaled turn') m.state.turn = undefined;
+  else m.state.cards = false;
+  reoffer(live);
+  await settle();
+  expect(live.events).toEqual([]);
+  m.state.turn = 'host-original';
+  m.state.cards = true;
+  reoffer(live);
+  await vi.waitFor(() => expect(live.opened()).toHaveLength(1));
 });
 
 it('rehydrates before a terminal reply, preserves the replay count, and clears at turn end', async () => {

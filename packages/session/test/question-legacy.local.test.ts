@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import type { BodyOf, Resolver } from '@agents-io/protocol';
-import { type EventDraft, Hub, Lane, SqliteSessionLog } from '../src/index.js';
+import { type EventDraft, Hub, Lane, type LaneOptions, SqliteSessionLog } from '../src/index.js';
 import { ManualHarness, input, origin, policy, until } from './helpers.js';
 
 const human: Resolver = { kind: 'human', principals: ['fake:alice'], routes: [] };
@@ -26,7 +26,7 @@ async function fixture(base = observer, kind = 'codex', overlap = false) {
   const observe = { input: 'pane', answers: 'screen', interrupt: 'keys', fidelity: 'transcript', ...(base === pane ? { origin: 'pane' } : {}) } as const;
   const appointed: Resolver = { kind: 'agent', sessionKey: 'delegate', appointedBy: 'fake:alice',
     appointmentId: 'delegate-1', timeoutMs: 5000, kinds: ['question'], maxRisk: 'medium' };
-  const start = () => {
+  const start = (extra: Partial<LaneOptions> = {}) => {
     const harness = Object.assign(new ManualHarness(), {
       adopts: true, dispatch: 'durable' as const, inner: {
         placeOf: () => ({ machine: 'synthetic', kind }),
@@ -35,6 +35,7 @@ async function fixture(base = observer, kind = 'codex', overlap = false) {
     });
     const lane = new Lane({ sessionKey, harness, hub, observable: true, policy: policy({ resolve: async b => b.requestId === id(21) || b.requestId === id(22, observer, 'v2:') ? appointed : human }),
       onRequestWaitState: update => { if (update.state === 'withdrawn') hub.afterCommit(() => withdrawn.push(update.requestId)); },
+      ...extra,
     });
     const stop = async () => { lane.detach(); await harness.session!.close(); };
     cleanup.push(stop);
@@ -204,6 +205,59 @@ it('recovers one actionable screen on idle remount after overlapping terminal ha
   expect([live, ...old].filter(key => recovered.lane.isRequestAnswerable(key))).toEqual([live]);
   expect(recovered.harness.session!.responses).toEqual([]);
   expect(recovered.harness.session!.interrupts).toEqual([]);
+});
+
+it.each(['catch up', 'on time'])('arms the persisted owner milestones of a hydrated question only once the executor re-offers it (%s)', async when => {
+  const { session, pending, events, turnId, live, stop, start } = await fixture(pane, 'codex', true);
+  session.push(card(live), { turnId });
+  await until(() => pending().includes(live));
+  await stop();
+  // Host replaced: stage 1 was sent at +30s; the reminder (stage 2) is due 2h after the wait began.
+  const hour = 3_600_000;
+  const since = Date.now() - 2 * hour + (when === 'catch up' ? -180_000 : 900);
+  const fired: number[] = [];
+  const requestScheduler = {
+    nextMilestone: (q: { waitingSince: number; reminderStage: number }) => q.reminderStage < 2
+      ? { action: 'deliver_steps' as const, at: q.waitingSince + 2 * hour, meta: { nextAction: 'remind' as const, nextActionAt: q.waitingSince + 2 * hour, nextReminderIndex: 2, expiresAt: q.waitingSince + 24 * hour } }
+      : { action: 'expire_park' as const, at: q.waitingSince + 24 * hour },
+    fireSteps: async (q: { reminderStage: number }) => {
+      fired.push(q.reminderStage);
+      return { delivered: true, state: 'reminded' as const, reminderStage: 2, remindedAt: [since + 30_000, Date.now()] };
+    },
+  };
+  const recovered = start({
+    requestScheduler,
+    initialWaitState: ({ requestId }) => requestId === live
+      ? { state: 'reminded', waitingSince: since, reminderStage: 1, remindedAt: [since + 30_000], expiresAt: since + 24 * hour } : undefined,
+  });
+  await recovered.lane.open();
+  const reopened = recovered.harness.session!;
+  await new Promise(resolve => setTimeout(resolve, 300));
+  // The silent restore: answerable, but nothing is scheduled until a live proof comes.
+  expect(recovered.lane.isRequestAnswerable(live)).toBe(true);
+  expect(recovered.lane.pendingRequest(live)).toMatchObject({ confirmed: false, waitState: 'reminded' });
+  expect(fired).toEqual([]);
+  const opens = () => events().filter(e => e.body.t === 'request.opened' && e.body.requestId === live);
+  for (let i = 0; i < 2; i++) reopened.push(card(live), { turnId });
+  await until(() => recovered.lane.pendingRequest(live)?.confirmed === true);
+  // Due later: armed for its own time, not fired at confirmation.
+  if (when === 'on time') expect(fired).toEqual([]);
+  await until(() => fired.length === 1);
+  await new Promise(resolve => setTimeout(resolve, 300));
+  expect(fired).toEqual([1]);
+  expect(recovered.lane.pendingRequest(live)).toMatchObject({ confirmed: true, openedAt: opens()[0]!.ts, waitingSince: since });
+  expect(opens()).toHaveLength(1);
+  expect(pending()).toEqual([live]);
+  expect(await recovered.lane.resolveRequest(live, { kind: 'answer', answers: { answer: 'A' } }, origin('fake:alice'))).toMatchObject({ ok: true });
+  expect(await recovered.lane.resolveRequest(live, { kind: 'answer', answers: { answer: 'B' } }, origin('fake:alice'))).toMatchObject({ ok: false });
+  reopened.push(card(live), { turnId });
+  reopened.push(card('sentinel'), { turnId });
+  await until(() => pending().includes('sentinel'));
+  expect(pending()).toEqual(['sentinel']);
+  expect(opens()).toHaveLength(1);
+  expect(fired).toEqual([1]);
+  expect(reopened.responses).toHaveLength(1);
+  expect(reopened.interrupts).toEqual([]);
 });
 
 it.each(['missing', 'closed', 'reused', 'wrong adapter', 'wrong envelope', 'before start', 'adopted'])(

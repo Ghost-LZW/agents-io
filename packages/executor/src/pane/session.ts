@@ -1015,6 +1015,11 @@ export class PaneSession implements HarnessSession {
     return (this.phase === 'ready' || (this.phase === 'starting' && this.waiting)) && this.o.opt.input?.key !== undefined && this.o.opt.input.cards?.() === true;
   }
 
+  /** A host rebound this binding: its pending Codex questions again, once the transcript has proved them (`PaneCards.reofferQuestions`). */
+  reofferQuestions(): void {
+    if (this.parser instanceof CodexTranscriptParser && !this.parser.restoringQuestions) this.cards.reofferQuestions();
+  }
+
   /** A card's answer as the menu's keys (step 3, OV-5); a choiceless request has nothing to press. */
   async respond(requestId: string, decision: Decision): Promise<void> {
     this.lastActivityAt = Date.now();

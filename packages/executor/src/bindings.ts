@@ -3486,6 +3486,11 @@ export class HostRuntime {
       for (const reqEv of reofferReqs) {
         this.emit(b, reqEv);
       }
+      // A followed terminal's Codex questions are held by its session, not `openRequests`: it re-offers the proven ones.
+      if (followed) {
+        const session = (this.paneSessionOf(b.bid) ?? (this.retained.get(b.bid) ?? this.servers.get(live.instance))?.server.sessionOf(b.bid)) as { reofferQuestions?: () => void } | undefined;
+        session?.reofferQuestions?.();
+      }
       return this.result(b, c, {
         ok: true,
         value: {
