@@ -170,7 +170,7 @@ describe('the observe scan on a loaded machine', () => {
     expect(obs.scannedAt).toBeGreaterThanOrEqual(since);
   });
 
-  it('herdr that answered for a pane, then times out: the entry keeps its pane, input `pane` and state, marked herdrStale; no rev', async () => {
+  it('a herdr timeout keeps the pane, input and state, notifying once on herdrStale and once on recovery without raising rev', async () => {
     const base = tmp();
     const c = claudeDir(base);
     const SESSION = '5b1e0c2a-1111-4c2d-9e3f-0a1b2c3d4e5f';
@@ -197,9 +197,14 @@ describe('the observe scan on a loaded machine', () => {
     expect(before).toMatchObject({ input: 'pane', where: { mux: 'herdr', pane: 'w1:p1' } });
     expect(before.herdrStale).toBeUndefined();
     const rev = obs.rev;
+    const heard = vi.fn();
+    obs.onChange(heard);
 
     silent = true;
     await obs.scan();
+    expect(heard).toHaveBeenCalledTimes(1);
+    await obs.scan();
+    expect(heard).toHaveBeenCalledTimes(1);
     const during = obs.entries().find((e) => e.nativeId === SESSION)!;
     expect(during).toMatchObject({ input: 'pane', where: { mux: 'herdr', pane: 'w1:p1' }, state: before.state, herdrStale: true });
     expect(during.note).toBe(before.note);
@@ -207,6 +212,9 @@ describe('the observe scan on a loaded machine', () => {
 
     silent = false;
     await obs.scan();
+    expect(heard).toHaveBeenCalledTimes(2);
+    await obs.scan();
+    expect(heard).toHaveBeenCalledTimes(2);
     const after = obs.entries().find((e) => e.nativeId === SESSION)!;
     expect(after.herdrStale).toBeUndefined();
     expect(after).toMatchObject({ input: 'pane', where: { mux: 'herdr', pane: 'w1:p1' } });

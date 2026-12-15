@@ -340,6 +340,7 @@ export class HostRuntime {
   private sentRev = -1;
   /** `stale.since` of the last `observed` this link had (undefined: not stale). */
   private sentStale: number | undefined;
+  private sentHerdrStaleRefs = '';
   private observedTimer: NodeJS.Timeout | undefined;
   private lastObservedAt = 0;
   private unwatch: (() => void) | undefined;
@@ -2256,21 +2257,15 @@ export class HostRuntime {
 
   /**
    * Synchronously flush `{ t: 'observed' }` on the active link ahead of a witnessed `ExecRpc`
-   * whenever `observer.rev` is newer than what was last sent (or `< minRev`), bypassing the 2 s
-   * `sendObserved()` throttle so the host sees the proved entry before `rpc` arrives.
+   * when the link is behind, bypassing the 2 s `sendObserved()` throttle so the host sees
+   * the proved entry and its current freshness before `rpc` arrives.
    */
   flushObservedIfNeeded(minRev?: number): boolean {
     const link = this.link;
-    if (!link || !this.synced || !this.observer) return false;
-    const rev = this.observer.rev;
-    if (!this.observer.known || (rev === this.sentRev && (minRev === undefined || this.sentRev >= minRev))) {
-      return false;
-    }
+    if (!link || !this.synced || !this.observer || !this.observedBehind(minRev)) return false;
     clearTimeout(this.observedTimer);
     this.observedTimer = undefined;
-    this.lastObservedAt = Date.now();
-    this.sentRev = rev;
-    link.send(this.observedFrame(rev));
+    link.send(this.observedFrame());
     return true;
   }
 
@@ -2287,9 +2282,7 @@ export class HostRuntime {
       this.observedTimer.unref();
       return;
     }
-    this.lastObservedAt = Date.now();
-    this.sentRev = this.observer.rev;
-    link.send(this.observedFrame(this.observer.rev));
+    link.send(this.observedFrame());
   }
 
   /** Observed entries capped to the host's advertised limit (`observed.512` or legacy 64) and frame budget. */
@@ -3254,6 +3247,7 @@ export class HostRuntime {
     const obs = this.observer!;
     this.lastObservedAt = Date.now();
     this.sentStale = undefined;
+    this.sentHerdrStaleRefs = obs.herdrStaleRefs;
     if (!obs.known) {
       this.sentRev = -1;
       return { observedState: 'unknown' };
@@ -3264,23 +3258,27 @@ export class HostRuntime {
   }
 
   /** The `observed` frame: the list, the good scan it is from, and whether it is stale. */
-  private observedFrame(rev: number): ExecObservedFrame {
+  private observedFrame(): ExecObservedFrame {
     const obs = this.observer!;
     const stale = obs.stale;
+    this.lastObservedAt = Date.now();
+    this.sentRev = obs.rev;
     this.sentStale = stale?.since;
+    this.sentHerdrStaleRefs = obs.herdrStaleRefs;
     return {
       t: 'observed',
-      rev,
+      rev: obs.rev,
       list: this.observedEntries(false),
       ...(obs.scannedAt !== undefined ? { scannedAt: obs.scannedAt } : {}),
       ...(stale ? { stale: { since: stale.since, reason: stale.reason.slice(0, 512) } } : {}),
     };
   }
 
-  /** Whether this link's last `observed` is behind the observer: its list (`rev`) or whether it is stale. */
-  private observedBehind(): boolean {
+  /** A link may have the current revision but older scan or pane health. */
+  private observedBehind(minRev = 0): boolean {
     const obs = this.observer!;
-    return obs.known && (obs.rev !== this.sentRev || obs.stale?.since !== this.sentStale);
+    return obs.known && (this.sentRev < minRev || obs.rev !== this.sentRev ||
+      obs.stale?.since !== this.sentStale || obs.herdrStaleRefs !== this.sentHerdrStaleRefs);
   }
 
   /** What the config offers, probed once per process; an instance that cannot start is left out (and logged). */

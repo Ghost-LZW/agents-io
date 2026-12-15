@@ -43,6 +43,8 @@ export class Observer {
   private attemptAt = 0;
   private wire = '';
   rev = 0;
+  /** Stale pane refs in wire order. Each link tracks these separately from the list revision. */
+  herdrStaleRefs = '';
   private timer: NodeJS.Timeout | undefined;
   private running = false;
   private inflight: Promise<ObservedLocal[]> | undefined;
@@ -92,7 +94,7 @@ export class Observer {
     return this.delayAfter(this.failures);
   }
 
-  /** Hear every change of the list, and of whether it is stale. */
+  /** Hear changes to the list, whole-scan health and individual pane freshness. */
   onChange(fn: () => void): () => void {
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
@@ -225,14 +227,18 @@ export class Observer {
     this.list = list;
     this.at = Date.now();
     this.scanned = true;
-    // herdr's word missing for one scan (`herdrStale`) is no change of the list: it raises no `rev`.
-    const wire = JSON.stringify(this.entries().map(({ herdrStale: _h, ...e }) => e));
+    // A retained pane and its recovery both need delivery, even when the list revision stays put.
+    const entries = this.entries();
+    const staleRefs = entries.filter((e) => e.herdrStale).map((e) => e.ref).join(',');
+    const freshnessChanged = staleRefs !== this.herdrStaleRefs;
+    this.herdrStaleRefs = staleRefs;
+    const wire = JSON.stringify(entries.map(({ herdrStale: _h, ...e }) => e));
     const changed = wire !== this.wire;
     if (changed) {
       this.wire = wire;
       this.rev += 1;
     }
-    if (changed || recovered) this.notify();
+    if (changed || recovered || freshnessChanged) this.notify();
     return list;
   }
 

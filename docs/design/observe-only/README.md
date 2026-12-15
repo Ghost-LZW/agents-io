@@ -392,8 +392,9 @@ New, `docs/INVARIANTS.md` group **OV** (written with increment 1a):
    without `stale`. Frames carry `scannedAt` (epoch ms of the good scan the list is from). The host
    keeps `stale` and `scannedAt` per machine and shows them on every entry (`aio observe --json`:
    `stale`, `scannedAt`). When herdr does not answer for a pane it answered for before (same
-   `pid:startSec`), the entry keeps that pane, `state` and `input: "pane"` with `herdrStale: true`;
-   that flag alone raises no `rev`.
+   `pid:startSec`), the entry keeps that pane, `state` and `input: "pane"` with `herdrStale: true`.
+   A change to that flag alone sends an `observed` update under the same rate limit without raising
+   `rev`. Unchanged scans send nothing. A reconnecting host gets the current flags in `hello`.
 3. New host → executor frame `{"t":"exclude","nativeIds":["claude-code:5b1e…"]}`: native sessions
    the host drives on that machine through another path (another executor binding); sent after
    `resume` and on change; the executor never lists them (§3.5).

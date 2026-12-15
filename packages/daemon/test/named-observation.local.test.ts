@@ -1,12 +1,15 @@
+import { EventEmitter } from 'node:events';
 import { mkdirSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { ModuleRegistry } from '@agents-io/kernel';
-import type { ExecExecutorFrame, HarnessPlace, ModuleManifest, Placement, PlacementMachine } from '@agents-io/protocol';
+import { EXEC_OBSERVED_LIMITS, type ExecExecutorFrame, type ExecHostFrame, type HarnessPlace, type ModuleManifest, type Placement, type PlacementMachine } from '@agents-io/protocol';
 import { placementMachines } from '../../../harness/remote/src/feature.js';
+import { HostLink } from '../../../harness/remote/src/link.js';
 import { enrolled, FakeLink, newHost } from '../../../harness/remote/test/helpers.js';
 import { HostRuntime, type LinkPort } from '../../executor/src/bindings.js';
 import { Journal } from '../../executor/src/journal.js';
+import type { ObservedLocal } from '../../executor/src/observe/discover.js';
 import { Observer } from '../../executor/src/observe/observer.js';
 import { PaneHerdr } from '../../executor/src/pane/herdr.js';
 import { LaunchServer } from '../../executor/src/pane/launch.js';
@@ -58,6 +61,82 @@ it('a live startup screen can precede its transcript but cannot override a confl
   expectUnknown(placement());
   machine.observed = [];
   expect(placement()).toMatchObject({ running: true, pane: startup });
+});
+
+it('delivers pane freshness changes at the same rev, once per transition, including across reconnect #OV-9', async () => {
+  const home = tmp();
+  const { db, host } = newHost();
+  cleanups.push(() => db.close());
+  const { machineId } = await enrolled(host);
+  const observer = new Observer({ home });
+  let stalePane: number | undefined;
+  observer.discovery.scan = async () => [1, 2].map((n): ObservedLocal => ({
+    pid: n, startSec: time, owner: `pid:${n}:${time}`,
+    entry: {
+      ref: `d_${n}`, harness: 'observe-codex', kind: 'codex', nativeId: id(n), bound: true,
+      live: true, startedAt: time * 1000, state: 'idle', input: 'pane',
+      where: { mux: 'herdr', server: 'work', pane: `w1:p${n}` },
+      ...(n === stalePane ? { herdrStale: true } : {}),
+    },
+  }));
+  const journal = Journal.open(join(home, 'journal'));
+  const runtime = new HostRuntime({
+    hostId: host.hostId, journal, observer, log: () => {},
+    config: { path: join(home, 'config.json'), hosts: {}, instances: new Map(), cwdRoots: [home], defaultCwd: home },
+  });
+  cleanups.push(async () => { observer.stop(); await runtime.stop(); journal.close(); });
+
+  // An in-memory socket lets HostLink parse and validate the actual executor frames.
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+  cleanups.push(() => { vi.useRealTimers(); });
+  const received = vi.spyOn(host, 'observed');
+  const connect = async () => {
+    const replies: ExecHostFrame[] = [];
+    const ws = Object.assign(new EventEmitter(), {
+      OPEN: 1, readyState: 1, send: (raw: string) => replies.push(JSON.parse(raw)),
+    });
+    const remote = new HostLink(ws as never, machineId, host, 'test');
+    const link: LinkPort = { send: (f) => ws.emit('message', JSON.stringify(f), false), close: () => ws.emit('close') };
+    await runtime.welcome(link, replies.find((f) => f.t === 'welcome')!);
+    expect(remote.live).toBe(true);
+    await runtime.resume(replies.find((f) => f.t === 'resume')!);
+    return () => { runtime.detach(link); ws.emit('close'); };
+  };
+  await observer.scan();
+  const rev = observer.rev;
+  let disconnect = await connect();
+  cleanups.push(() => disconnect());
+  const check = (count: number) => {
+    expect(received).toHaveBeenCalledTimes(count);
+    expect(observer.rev).toBe(rev);
+    expect(host.observedLists().map((e) => [e.rev, e.herdrStale])).toEqual(
+      [1, 2].map((n) => [rev, n === stalePane ? true : undefined]),
+    );
+    expect(placementMachines(host)[0]!.observed?.map((e) => e.pane?.id)).toEqual(
+      [1, 2].map((n) => n === stalePane ? undefined : `w1:p${n}`),
+    );
+  };
+  check(0);
+  for (const [stale, count] of [[1, 1], [1, 1], [undefined, 2], [undefined, 2]] as const) {
+    stalePane = stale;
+    await observer.scan();
+    vi.advanceTimersByTime(EXEC_OBSERVED_LIMITS.minMs);
+    check(count);
+  }
+
+  disconnect();
+  stalePane = 1;
+  await observer.scan();
+  disconnect = await connect();
+  check(2); // The new hello already included the retained pane.
+  expect(runtime.flushObservedIfNeeded(rev)).toBe(false);
+  stalePane = 2; // Same stale count, different pane.
+  await observer.scan();
+  expect(received).toHaveBeenCalledTimes(2);
+  expect(runtime.flushObservedIfNeeded(rev)).toBe(true);
+  expect(runtime.flushObservedIfNeeded(rev)).toBe(false);
+  vi.advanceTimersByTime(EXEC_OBSERVED_LIMITS.minMs);
+  check(3);
 });
 
 it('named herdr workers launched after hello reach machines and session placement through an observed update #OV-9 #SI-7 #PL-1', async () => {
