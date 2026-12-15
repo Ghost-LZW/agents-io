@@ -4861,7 +4861,7 @@ export class Gateway {
     const cwd = launch?.cwd ?? pinnedCwd ?? (remote ? remote.remoteCwd : (agent.cwd ?? agentInst?.cwd ?? c.cwd));
 
     const pm = this.modules.placementMachines().find((x) => x.name === machine);
-    if (!pm || pm.state !== 'ready' || pm.pane?.default !== 'pane' || pm.pane.state !== 'ready' || !(pm.features ?? []).includes('pane')) {
+    if (!pm || pm.state !== 'ready' || pm.pane?.default !== 'pane' || (pm.pane.state !== 'ready' && pm.pane.state !== 'no_workspace') || !(pm.features ?? []).includes('pane')) {
       return;
     }
     const kind = remote ? pm.instances?.find((h) => h.target === target)?.kind : agentInst?.kind;
@@ -4873,7 +4873,7 @@ export class Gateway {
     let v: Record<string, unknown>;
     try {
       v = await Promise.race([
-        provider.query(machine, 'place.check', { ...(cwd !== undefined ? { cwd } : {}), target, kind, pane: true }),
+        provider.query(machine, 'place.check', { ...(cwd !== undefined ? { cwd } : {}), target, kind, pane: true, ...(agent.paneServer ? { server: agent.paneServer } : {}) }),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(new Error('place.check timed out')), 2500);
           timer.unref?.();
@@ -4897,7 +4897,7 @@ export class Gateway {
       target,
       ...(cwd !== undefined ? { cwd } : {}),
       ...(shown ? { shown } : {}),
-      pane: { label: agent.name.slice(0, 40) },
+      pane: { ...(agent.paneServer ? { server: agent.paneServer } : {}), label: agent.name.slice(0, 40) },
     };
     this.records.setFlag(placeFlag(sessionKey), JSON.stringify(place));
   }
@@ -18605,6 +18605,11 @@ ${a.summary}` }],
     if (managedHere && child?.state !== 'ready') return refusal('away', this.offlineText(machine), { machine });
     // Feature `session.pane`: what the create asked (`pane`), else the target machine's `pane.default`
     // (`headless` unless its owner set it; a default never fails a create).
+    // The launcher authenticates with a dedicated scoped client key. Neither a title nor
+    // a caller-supplied session key identifies it. Keep this decision on the durable place.
+    const paneServer = args.paneServer ?? agent.paneServer ??
+      (clientId === 'muster' || origin.principal?.id === 'backend:muster' ? 'muster' : undefined);
+    const paneRoute = paneServer ? { server: paneServer } : {};
     let wantPane = args.pane;
     let defaulted = false;
     const targetPane = local ? child?.pane : m.pane;
@@ -18669,7 +18674,7 @@ ${a.summary}` }],
       if (wantPane !== undefined && wantPane !== false && mayPane && 'target' in harness && child?.state === 'ready' && (child.features ?? []).includes('pane') && provider?.query) {
         const cwd = localCwd ?? (agent.configured ? (agent.cwd ?? agentInst?.cwd ?? c.cwd) : c.cwd);
         try {
-          await provider.query(LOCAL_MACHINE, 'place.check', { cwd, target: harness.target, kind: harness.kind, pane: true });
+          await provider.query(LOCAL_MACHINE, 'place.check', { cwd, target: harness.target, kind: harness.kind, pane: true, ...paneRoute });
           paneCwd = cwd;
         } catch (e) {
           const err = e as { code?: string; message: string; detail?: Record<string, unknown> };
@@ -18712,7 +18717,7 @@ ${a.summary}` }],
           const v = await provider.query(machine, 'place.check', {
             ...(remoteCwd !== undefined ? { cwd: remoteCwd } : {}),
             ...('target' in harness ? { target: harness.target, kind: harness.kind } : {}),
-            ...(askPane ? { pane: true } : {}),
+            ...(askPane ? { pane: true, ...paneRoute } : {}),
             ...(catalogName !== undefined ? { namedModel: catalogName } : {}),
           });
           if (typeof v.cwd === 'string') cwdShown = v.cwd;
@@ -18779,7 +18784,7 @@ ${a.summary}` }],
       hosting = { ...(no ? { pane: false as const, skipped: { reason: String(no.detail.reason ?? no.code), message: `${no.message}; started headless` } } : { pane: true as const }), ...(defaulted ? { defaulted: true as const } : {}) };
     }
     const paneLabel = (args.title ?? agent.name).slice(0, 40);
-    const paneSpec: PlaceRecord['pane'] = hosting?.pane ? { label: paneLabel, ...(wantPane === 'required' ? { required: true as const } : {}) } : undefined;
+    const paneSpec: PlaceRecord['pane'] = hosting?.pane ? { ...paneRoute, label: paneLabel, ...(wantPane === 'required' ? { required: true as const } : {}) } : undefined;
     const place: PlaceRecord =
       managedHere && !(hosting?.pane && paneCwd !== undefined)
         ? { machine, instance: placedInstance(machine, harness.target), kind: harness.kind, target: harness.target,

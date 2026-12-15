@@ -63,16 +63,25 @@ export interface HerdrServer {
 /** Runs the binary; `undefined` when it is missing, fails or times out. Tests replace it. */
 export type HerdrExec = (path: string, args: readonly string[], timeoutMs: number) => Promise<string | undefined>;
 
+/** A caller inside another pane can inherit its socket, overriding --session. */
+export function herdrEnv(path?: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, ...(path ? { PATH: path } : {}) };
+  delete env.HERDR_SOCKET_PATH;
+  delete env.HERDR_SESSION;
+  delete env.HERDR_SESSION_NAME;
+  return env;
+}
+
 export const execHerdr: HerdrExec = async (path, args, timeoutMs) => {
   const resolved = await resolveExecutableWithEnv(path);
   const bin = resolved?.path ?? path;
-  const env = resolved?.envPath ? { ...process.env, PATH: resolved.envPath } : undefined;
+  const env = herdrEnv(resolved?.envPath);
   return new Promise((done) => {
     try {
       const child = execFile(
         bin,
         [...args],
-        { encoding: 'utf8', timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 8 * 1024 * 1024, ...(env ? { env } : {}) },
+        { encoding: 'utf8', timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 8 * 1024 * 1024, env },
         (err, stdout) => done(err ? undefined : stdout),
       );
       child.stdin?.end();
@@ -232,7 +241,7 @@ export class HerdrClient {
   }
 
   private async run(server: HerdrServer | undefined, args: string[], deadline = Infinity): Promise<string | undefined> {
-    const argv = [...(server && !server.isDefault ? ['--session', server.name] : []), ...args];
+    const argv = [...(server && server.name !== 'default' ? ['--session', server.name] : []), ...args];
     // OV-9: only this machine's herdr, never forwarded to another machine's.
     if (argv.some((a) => FORWARDING.has(a))) throw new Error('herdr: --machine and --remote are never used');
     const left = deadline - Date.now();

@@ -316,6 +316,8 @@ const SessionCreateFields = {
    * `session.pane`, else headless. The first message is the terminal UI's initial prompt.
    */
   pane: Type.Optional(Type.Union([Type.Boolean(), Type.Literal('required')])),
+  /** Select a herdr session on the executor when hosting in a pane. Does not request a pane. */
+  paneServer: Type.Optional(Type.String({ minLength: 1, maxLength: 128, pattern: '^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$' })),
   /**
    * What this client reads in the answer (feature `session.pane`, step 1b): `session.pane` (it reads
    * `hosting`, `paneStart`, `paneSkipped` and a read-only session's reason) makes a create that names

@@ -827,7 +827,7 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
     // feature `session.create.place`: a session's adapter on one of them, and the questions a create asks first.
     placement: {
       machines: () => (host ? placementMachines(host) : []),
-      adapterFor: (machine: string, target: string, o: { cwdOf(sessionKey: string): string | undefined; paneOf?(sessionKey: string): { label?: string; startupPolicy?: PaneStartupPolicy } | undefined; namedOf?(sessionKey: string): string | undefined }) =>
+      adapterFor: (machine: string, target: string, o: { cwdOf(sessionKey: string): string | undefined; paneOf?(sessionKey: string): { server?: string; label?: string; startupPolicy?: PaneStartupPolicy } | undefined; namedOf?(sessionKey: string): string | undefined }) =>
         placedAdapter(kernel, machine, target, o.cwdOf, o.paneOf, o.namedOf),
       query: (machine: string, op: ExecQueryOp, args: Record<string, unknown>, signal?: AbortSignal) => {
         if (!host) return Promise.reject(Object.assign(new Error('the executors module is not running'), { code: 'unavailable' }));
@@ -904,7 +904,7 @@ export function placedAdapter(
   machine: string,
   target: string,
   cwdOf: (sessionKey: string) => string | undefined,
-  paneOf?: (sessionKey: string) => { label?: string; startupPolicy?: PaneStartupPolicy } | undefined,
+  paneOf?: (sessionKey: string) => { server?: string; label?: string; startupPolicy?: PaneStartupPolicy } | undefined,
   namedOf?: (sessionKey: string) => string | undefined,
 ): RemoteHarness {
   return new RemoteHarness({

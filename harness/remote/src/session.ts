@@ -108,7 +108,7 @@ export interface RemoteHarnessOptions {
    * machine and target, each session's directory the one it was created in (`cwdOf`, as written;
    * absent: the instance's `remoteCwd`, else the machine's default).
    */
-  placed?: { cwdOf(sessionKey: string): string | undefined; paneOf?(sessionKey: string): { label?: string; startupPolicy?: PaneStartupPolicy } | undefined; namedOf?(sessionKey: string): string | undefined };
+  placed?: { cwdOf(sessionKey: string): string | undefined; paneOf?(sessionKey: string): { server?: string; label?: string; startupPolicy?: PaneStartupPolicy } | undefined; namedOf?(sessionKey: string): string | undefined };
   kernel?: HarnessKernel;
   log: HostLog;
   /** Tests: shorter deadlines. */
@@ -351,6 +351,7 @@ export class RemoteHarness implements HarnessAdapter {
         ? {
             pane: {
               start: 'turn',
+              ...(pane.server ? { server: pane.server } : {}),
               ...(pane.label ? { label: pane.label.slice(0, 40) } : {}),
               ...(pane.startupPolicy && (host.execInfo(m.machine_id)?.features ?? []).includes(EXEC_FEATURES.paneStartupPolicy)
                 ? { startupPolicy: pane.startupPolicy }

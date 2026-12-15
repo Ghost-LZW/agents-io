@@ -259,7 +259,7 @@ local ends (as the local principal)
   aio features  [--json]                                              (what this daemon speaks: check one before a newer command)
   aio new       [--agent <a>] [--on <machine>] [--cwd <dir>] [--harness <h>] [--model <name>] [--effort <e>] [--title <t>]
                 [--preset <name>] [--provider <id>] [--alias <role>=<model>]... [--set <key>=<value>]... [--env <NAME>=<value>]... [--env-secret <NAME>=<secret>]...
-                [--by <session>] [--pane | --pane-required | --headless] [--detach] [--timeout 2m] [--json] [<first message…>]
+                [--by <session>] [--pane | --pane-required | --headless] [--pane-server <name>] [--detach] [--timeout 2m] [--json] [<first message…>]
                                                                       (a session there: prints its key and where it runs, then follows
                                                                        the first message's turn as input --wait does (--detach: returns at once);
                                                                        --pane: in a new herdr tab on that machine, the first message as its
@@ -780,6 +780,7 @@ export function parseCli(argv: string[]): CliArgs {
         under: { type: 'boolean' },
         before: { type: 'string' },
         'pane-required': { type: 'boolean' },
+        'pane-server': { type: 'string' },
         headless: { type: 'boolean' },
         purge: { type: 'boolean' },
         allow: { type: 'boolean' },
@@ -1815,6 +1816,11 @@ async function newSession(a: CliArgs): Promise<number> {
   const client = await LocalClient.connect(await socketOf(a));
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
+    // A daemon that ignores the selector could open the terminal on the wrong server.
+    if (str(a, 'pane-server') !== undefined && !(await client.features().catch(() => [] as string[])).includes('session.pane.server')) {
+      console.error('aio new: the daemon does not support --pane-server');
+      return 69;
+    }
     // Feature `session.create.preset`: an older daemon would start the session without it, so it is asked first.
     if (str(a, 'preset') !== undefined && !(await client.features().catch(() => [] as string[])).includes('session.create.preset')) {
       console.error('aio new: this daemon is older: it has no session.create.preset (upgrade it)');
@@ -1840,6 +1846,7 @@ async function newSession(a: CliArgs): Promise<number> {
         ...(text ? { input: { content: [{ type: 'text', text }] } } : {}),
         ...(callerWaits ? { callerWaits: true } : {}),
         ...(pane !== undefined ? { pane } : {}),
+        ...(str(a, 'pane-server') !== undefined ? { paneServer: str(a, 'pane-server')! } : {}),
         // This client prints the pane's answer: a machine's `pane.default` applies to a create that names it without a pane flag.
         declares: ['session.pane'],
       });

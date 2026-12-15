@@ -1,6 +1,6 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { visibleTail } from '../observe/screen.js';
-import { cleanMuxLabel, sessionOf, type HerdrAgentSession, type HerdrStatus } from '../observe/herdr.js';
+import { herdrEnv, cleanMuxLabel, sessionOf, type HerdrAgentSession, type HerdrStatus } from '../observe/herdr.js';
 import { resolveExecutableWithEnv } from '../shell-path.js';
 
 /*
@@ -21,14 +21,16 @@ import { resolveExecutableWithEnv } from '../shell-path.js';
  * journal's terminal id in a fresh `pane list`, and the process it launched there or herdr's word
  * that it exited); herdr closes a tab with its last pane. One close at a time per server (`serial`).
  *
- * Every argv passes `allowed`: a closed list of verbs, never `--env`, `--machine`, `--remote` or
+ * At open only, the dedicated named session can be started with --session NAME server.
+ * Its first workspace supplies the initial shell (workspace create, then tab rename).
+ * Every subsequent API argv passes `allowed`: a closed list of verbs, never `--env`, `--machine`, `--remote` or
  * `--focus`, so no tab or pane is ever moved, resized, split or focused, none is closed but by
  * `pane close <id>`, and herdr is never given an agent to start (`agent start`) or a command to
  * restore (`report-agent-session`).
  */
 
 /** What one run of the binary gave: its stdout, or why not (`missing`: no such binary). */
-export type PaneHerdrResult = { ok: true; stdout: string } | { ok: false; missing: boolean; timedOut: boolean };
+export type PaneHerdrResult = { ok: true; stdout: string } | { ok: false; missing: boolean; timedOut: boolean; noWorkspace?: boolean };
 
 /** Runs the binary. Tests replace it. */
 export type PaneHerdrExec = (path: string, args: readonly string[], timeoutMs: number) => Promise<PaneHerdrResult>;
@@ -36,17 +38,18 @@ export type PaneHerdrExec = (path: string, args: readonly string[], timeoutMs: n
 export const execPaneHerdr: PaneHerdrExec = async (path, args, timeoutMs) => {
   const resolved = await resolveExecutableWithEnv(path);
   const bin = resolved?.path ?? path;
-  const env = resolved?.envPath ? { ...process.env, PATH: resolved.envPath } : undefined;
+  const env = herdrEnv(resolved?.envPath);
   return new Promise((done) => {
     try {
       const child = execFile(
         bin,
         [...args],
-        { encoding: 'utf8', timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 8 * 1024 * 1024, ...(env ? { env } : {}) },
-        (err, stdout) => {
+        { encoding: 'utf8', timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 8 * 1024 * 1024, env },
+        (err, stdout, stderr) => {
           if (!err) return done({ ok: true, stdout });
           const e = err as NodeJS.ErrnoException & { killed?: boolean; signal?: string };
-          done({ ok: false, missing: e.code === 'ENOENT', timedOut: e.killed === true || e.signal === 'SIGKILL' });
+          const error = (resultOf(stderr) ?? resultOf(stdout))?.error as Json | undefined;
+          done({ ok: false, ...(error?.code === 'workspace_not_found' && !e.killed ? { noWorkspace: true } : {}), missing: e.code === 'ENOENT', timedOut: e.killed === true || e.signal === 'SIGKILL' });
         },
       );
       child.stdin?.end();
@@ -57,7 +60,7 @@ export const execPaneHerdr: PaneHerdrExec = async (path, args, timeoutMs) => {
 };
 
 /** The verbs (first two words after an optional `--session <name>`) this client may run. */
-const VERBS = new Set(['session list', 'workspace list', 'tab create', 'pane process-info', 'pane run', 'agent list', 'pane list', 'pane read', 'pane send-text', 'pane send-keys', 'pane close']);
+const VERBS = new Set(['session list', 'workspace list', 'workspace create', 'tab rename', 'tab create', 'pane process-info', 'pane run', 'agent list', 'pane list', 'pane read', 'pane send-text', 'pane send-keys', 'pane close']);
 /** Verbs whose last argument is text herdr types (the launch line, a paste): only the flags before it are checked. */
 const TEXT_VERBS = new Set(['pane run', 'pane send-text']);
 /**
@@ -156,6 +159,8 @@ export interface PaneHerdrOptions {
   /** `observe.herdrPath` (default `herdr` on PATH). */
   path?: string;
   exec?: PaneHerdrExec;
+  /** Only this dedicated named session may be started on demand. */
+  managedServer?: string;
   /** A read (`session list`, `pane process-info`, `agent list`, `pane read`): default 2 s. */
   readMs?: number;
   /** `pane send-text` and `pane send-keys`: default 3 s. */
@@ -170,6 +175,7 @@ export interface PaneHerdrOptions {
 
 export class PaneHerdr {
   readonly path: string;
+  private readonly managedServer: string;
   private readonly exec: PaneHerdrExec;
   private readonly readMs: number;
   private readonly tabMs: number;
@@ -181,6 +187,7 @@ export class PaneHerdr {
 
   constructor(o: PaneHerdrOptions = {}) {
     this.path = o.path ?? 'herdr';
+    this.managedServer = o.managedServer ?? 'muster';
     this.exec = o.exec ?? execPaneHerdr;
     this.readMs = o.readMs ?? 2000;
     this.tabMs = o.tabMs ?? 10_000;
@@ -190,7 +197,7 @@ export class PaneHerdr {
   }
 
   private run(server: PaneServer | undefined, args: string[], ms: number): Promise<PaneHerdrResult> {
-    const argv = [...(server && !server.isDefault ? ['--session', server.name] : []), ...args];
+    const argv = [...(server && server.name !== 'default' ? ['--session', server.name] : []), ...args];
     allowed(argv);
     this.calls.push(argv);
     return this.exec(this.path, argv, ms);
@@ -201,16 +208,43 @@ export class PaneHerdr {
    * one. `not_installed`: no binary; `not_running`: it did not answer, or no server runs;
    * `server_unknown`: servers run, but not that one (or none is the default).
    */
-  async check(want?: string): Promise<{ ok: true; server: PaneServer } | HerdrUnavailable> {
+  async check(want?: string, mode?: 'plan' | 'open'): Promise<{ ok: true; server: PaneServer } | HerdrUnavailable> {
     const r = await this.run(undefined, ['session', 'list', '--json'], this.readMs);
     if (!r.ok) return r.missing ? { ok: false, reason: 'not_installed', message: 'herdr is not installed' } : { ok: false, reason: 'not_running', message: 'herdr is not running' };
     const v = resultOf(r.stdout);
     if (!v || !Array.isArray(v.sessions)) return { ok: false, reason: 'not_running', message: 'herdr is not running' };
     const running = (v.sessions as Json[]).filter((s) => str(s?.name) && s.running !== false).map((s) => ({ name: str(s.name)!, isDefault: s.default === true, ...serverId(s) }));
+    if (mode && want === this.managedServer && want !== 'default' && !running.some((s) => s.name === want)) {
+      // Only a successful session inventory can authorize startup. Planning stays read-only.
+      if (mode === 'plan') return { ok: true, server: { name: want, isDefault: false } };
+      return this.serial(want, () => this.startNamed(want));
+    }
     if (!running.length) return { ok: false, reason: 'not_running', message: 'herdr is not running' };
     const found = want !== undefined ? running.find((s) => s.name === want) : running.find((s) => s.isDefault);
     if (!found) return { ok: false, reason: 'server_unknown', message: want !== undefined ? `herdr has no server ${want}` : 'herdr has no default server running' };
     return { ok: true, server: found };
+  }
+
+  private async startNamed(name: string): ReturnType<PaneHerdr['check']> {
+    const current = await this.check(name);
+    if (current.ok || this.exec !== execPaneHerdr || current.reason === 'not_installed') return current;
+    const resolved = await resolveExecutableWithEnv(this.path);
+    // This persistent server outlives the executor. Never export executor credentials to its shells.
+    const env = Object.fromEntries(Object.entries(herdrEnv(resolved?.envPath)).filter(([k]) =>
+      /^(HOME|USER|LOGNAME|SHELL|PATH|LANG|LC_.*|TMPDIR|XDG_.*|HERDR_CONFIG_PATH)$/.test(k)));
+    const child = spawn(resolved?.path ?? this.path, ['--session', name, 'server'], {
+      detached: true, stdio: 'ignore', env, cwd: env.HOME ?? '/',
+    });
+    let failed = false;
+    child.on('error', () => { failed = true; });
+    child.unref();
+    const deadline = Date.now() + this.tabMs;
+    do {
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      const ready = await this.check(name);
+      if (ready.ok) return ready;
+    } while (!failed && child.exitCode === null && child.signalCode === null && Date.now() < deadline);
+    return { ok: false, reason: 'not_running', message: `herdr server ${name} did not start` };
   }
 
   /**
@@ -261,17 +295,45 @@ export class PaneHerdr {
    * opened one: the caller never asks again for the same open.
    */
   async tabCreate(server: PaneServer, o: { cwd: string; label: string }): Promise<{ ok: true; tab: NewTab } | { ok: false; message: string }> {
-    const r = await this.run(server, ['tab', 'create', '--cwd', o.cwd, '--label', o.label, '--no-focus'], this.tabMs);
-    if (!r.ok) return { ok: false, message: r.timedOut ? `herdr did not answer tab create within ${this.tabMs / 1000} s` : 'herdr refused tab create' };
+    return this.serial(server.name, async () => {
+      const empty = (await this.hasWorkspace(server)) === false;
+      return this.createRoot(server, o, empty);
+    });
+  }
+
+  private async createRoot(server: PaneServer, o: { cwd: string; label: string }, empty: boolean): ReturnType<PaneHerdr['tabCreate']> {
+    const verb = empty ? 'workspace' : 'tab';
+    const r = await this.run(server, [verb, 'create', '--cwd', o.cwd, ...(empty ? [] : ['--label', o.label]), '--no-focus'], this.tabMs);
+    // Older CLIs can lack workspace list. Only a definitive refusal permits a second verb.
+    if (!empty && !r.ok && r.noWorkspace && !r.timedOut) {
+      const current = await this.check(server.name);
+      if (current.ok && current.server.id === server.id && (await this.hasWorkspace(server)) !== true)
+        return this.createRoot(server, o, true);
+    }
+    if (!r.ok) return { ok: false, message: r.timedOut ? `herdr did not answer ${verb} create within ${this.tabMs / 1000} s` : `herdr refused ${verb} create` };
     const v = resultOf(r.stdout);
     const tab = v?.tab as Json | undefined;
-    const root = (v?.root_pane ?? v?.pane) as Json | undefined;
-    const tabId = str(tab?.tab_id) ?? str(tab?.id);
-    const pane = str(root?.pane_id) ?? str(root?.id);
-    if (!pane) return { ok: false, message: 'herdr answered tab create without a pane' };
+    let root = (v?.root_pane ?? v?.pane) as Json | undefined;
+    const workspace = v?.workspace as Json | undefined;
+    const workspaceId = str(workspace?.workspace_id) ?? str(v?.workspace_id);
+    if (empty && workspaceId && !root && !str(v?.root_pane_id)) {
+      // Some versions return just the workspace. Never guess from focus or reuse another workspace.
+      const listed = await this.run(server, ['pane', 'list'], this.readMs);
+      const panes = listed.ok ? resultOf(listed.stdout)?.panes : undefined;
+      const matches = Array.isArray(panes) ? panes.filter((p) => p?.workspace_id === workspaceId) : [];
+      if (matches.length === 1) root = matches[0] as Json;
+    }
+    const tabId = str(tab?.tab_id) ?? str(tab?.id) ?? str(root?.tab_id) ?? str(v?.tab_id);
+    const pane = str(root?.pane_id) ?? str(root?.id) ?? str(v?.root_pane_id);
+    if (!pane) return { ok: false, message: `herdr answered ${verb} create without a pane` };
     const terminal = str(root?.terminal_id);
-    const workspaceLabel = cleanMuxLabel(tab?.workspace_label) ?? cleanMuxLabel(root?.workspace_label);
-    const tabLabel = cleanMuxLabel(tab?.label) ?? cleanMuxLabel(tab?.tab_label) ?? cleanMuxLabel(root?.tab_label);
+    const workspaceLabel = cleanMuxLabel(tab?.workspace_label) ?? cleanMuxLabel(root?.workspace_label) ?? cleanMuxLabel(workspace?.label);
+    let tabLabel = cleanMuxLabel(tab?.label) ?? cleanMuxLabel(tab?.tab_label) ?? cleanMuxLabel(root?.tab_label);
+    // workspace.create has already created the shell. Rename only its returned tab.
+    if (empty && tabId && o.label && !NEVER.has(o.label.split('=')[0]!)) {
+      const rename = await this.run(server, ['tab', 'rename', tabId, o.label], this.readMs);
+      if (rename.ok) tabLabel = cleanMuxLabel(o.label);
+    }
     return {
       ok: true,
       tab: {
@@ -367,11 +429,11 @@ export class PaneHerdr {
     return (await this.run(server, ['pane', 'close', pane], this.closeMs)).ok;
   }
 
-  private readonly closing = new Map<string, Promise<unknown>>();
-  /** One close at a time per herdr server, each after the one before (§5.7): every check lists the panes again. */
+  private readonly pending = new Map<string, Promise<unknown>>();
+  /** Serialize workspace initialization and closes per herdr server (§5.7): every check lists the panes again. */
   serial<T>(server: string, fn: () => Promise<T>): Promise<T> {
-    const run = (this.closing.get(server) ?? Promise.resolve()).then(fn, fn);
-    this.closing.set(
+    const run = (this.pending.get(server) ?? Promise.resolve()).then(fn, fn);
+    this.pending.set(
       server,
       run.then(
         () => undefined,

@@ -226,10 +226,8 @@ export async function paneCheck(
   }
   if (s.herdr === 'off') return { ok: false, error: no('herdr_unavailable', 'herdr is off on this machine (observe.herdr: "off")', { reason: 'off' }) };
   const want = typeof args.server === 'string' && args.server !== '' ? args.server : s.server;
-  const c = await herdr.check(want);
+  const c = await herdr.check(want, 'plan');
   if (!c.ok) return { ok: false, error: no('herdr_unavailable', `${c.message} on this machine`, { reason: c.reason, ...(want !== undefined ? { server: want } : {}) }) };
-  const hasWs = await herdr.hasWorkspace(c.server);
-  if (hasWs === false) return { ok: false, error: no('herdr_unavailable', 'herdr has no workspace on this machine', { reason: 'no_workspace', server: c.server.name }) };
   return { ok: true, value: { state: 'ready', server: c.server.name } };
 }
 

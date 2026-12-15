@@ -58,6 +58,7 @@ describe('herdr, as the executor runs it for a pane #PL-9', () => {
       ['session', 'list', '--json'],
       ['session', 'list', '--json'],
       ['session', 'list', '--json'],
+      ['--session', 'work', 'workspace', 'list'],
       ['--session', 'work', 'tab', 'create', '--cwd', '/w', '--label', 'Fix it', '--no-focus'],
     ]);
     // §5.7: one pane by id, nothing else (never a tab close, never a flag).
@@ -85,6 +86,41 @@ describe('herdr, as the executor runs it for a pane #PL-9', () => {
     ]) expect(() => allowed(bad), bad.join(' ')).toThrow();
     // The launch line is one argument: what it says is not a flag of herdr's.
     expect(() => allowed(['pane', 'run', 'w1:p1', ' exec x --focus'])).not.toThrow();
+  });
+
+  it('handles a legacy workspace-only answer and ignores a disconnected target #PL-9', async () => {
+    const server = { name: 'legacy-qa', isDefault: false };
+    const ok = (v: unknown) => ({ ok: true as const, stdout: JSON.stringify(v) });
+    let connected = true;
+    const h = new PaneHerdr({ exec: async (_, argv) => {
+      if (argv[0] === 'session') return ok({ sessions: [{ name: server.name, running: connected }] });
+      switch (argv.slice(2, 4).join(' ')) {
+        case 'tab create': return { ok: false, missing: false, timedOut: false, noWorkspace: true };
+        case 'workspace create': return ok({ workspace_id: 'w2' });
+        case 'pane list': return ok({ panes: [
+          { workspace_id: 'w1', pane_id: 'old' },
+          { workspace_id: 'w2', pane_id: 'new', tab_id: 't2' },
+        ] });
+        default: return { ok: false, missing: false, timedOut: false };
+      }
+    } });
+    const options = { cwd: '/app', label: 'new' };
+    expect(await h.tabCreate(server, options)).toMatchObject({ ok: true, tab: { pane: 'new', tab: 't2' } });
+    connected = false;
+    expect(await h.tabCreate(server, options)).toMatchObject({ ok: false });
+    expect(h.calls.filter(c => c[2] === 'workspace' && c[3] === 'create')).toHaveLength(1);
+  });
+
+  it('parallel first opens share one workspace and keep both labels on the selected server #PL-9', async () => {
+    const { exec, state } = fakeHerdr({ workspaces: [], servers: [{ name: 'private-qa', default: false }] });
+    const h = new PaneHerdr({ exec });
+    const server = { name: 'private-qa', isDefault: false };
+    const results = await Promise.all(['alpha', 'beta'].map(label => h.tabCreate(server, { cwd: '/app', label })));
+    expect(results.every(r => r.ok)).toBe(true);
+    expect(state.tabs.map(t => t.label)).toEqual(['alpha', 'beta']);
+    expect(new Set(state.tabs.map(t => t.pane)).size).toBe(2);
+    expect(state.verbs).toEqual(['workspace list', 'workspace create', 'tab rename', 'workspace list', 'tab create']);
+    expect(h.calls.every(args => args[0] === '--session' && args[1] === server.name)).toBe(true);
   });
 
   it('not installed, not running, or no such server: why, for herdr_unavailable', async () => {
@@ -838,9 +874,10 @@ describe('open with pane, through aio-exec run #PL-9', () => {
       return t.host.waitFor(() => t.host.link.frames.find((f) => f.t === 'qr' && f.qid === qid));
     };
     expect(await ask({ cwd: t.app, target: 'claude', pane: true })).toMatchObject({ ok: true, value: { target: 'claude', kind: 'claude-code', pane: { state: 'ready', server: 'default' } } });
-    // Running server with zero workspaces reports `herdr_unavailable` (`reason: 'no_workspace'`) without opening a tab.
+    // Opening can initialize an empty server. The query itself changes nothing.
     t.herdr.workspaces = [];
-    expect(await ask({ cwd: t.app, target: 'claude', pane: true })).toMatchObject({ ok: false, error: { code: 'herdr_unavailable', detail: { reason: 'no_workspace', server: 'default', cwd: realpathSync(t.app) } } });
+    expect(await ask({ cwd: t.app, target: 'claude', pane: true })).toMatchObject({ ok: true, value: { pane: { server: 'default' } } });
+    expect(t.herdr.workspaces).toEqual([]);
     t.herdr.workspaces = undefined;
     expect(await ask({ target: 'fake', pane: true })).toMatchObject({ ok: false, error: { code: 'pane_unsupported', detail: { reason: 'kind', kind: 'bridge' } } });
     expect(await ask({ target: 'claude', pane: true, server: 'nope' })).toMatchObject({ ok: false, error: { code: 'herdr_unavailable', detail: { reason: 'server_unknown' } } });
@@ -864,10 +901,11 @@ describe('panes, step 1b: what hello says, the default, pane-only instances, mov
     expect((await missing.host.hello()).pane).toMatchObject({ state: 'not_installed' });
     const noWs = await start({ paneDefault: 'pane', herdr: { workspaces: [] } });
     expect((await noWs.host.hello()).pane).toEqual({ state: 'no_workspace', servers: ['default'], default: 'pane', kinds: ['claude-code', 'codex', 'acp'] });
-    // open with pane on a server with zero workspaces fails with herdr_unavailable (no_workspace) before calling tab create.
-    const openNoWs = await noWs.host.cmd({ ...paneOpen(1, 1), cwd: noWs.app });
-    expect(openNoWs).toMatchObject({ ok: false, error: { code: 'herdr_unavailable', detail: { reason: 'no_workspace', server: 'default' } } });
-    expect(noWs.herdr.tabs).toEqual([]);
+    const open = { ...paneOpen(1, 1), cwd: noWs.app };
+    expect(await noWs.host.cmd(open)).toMatchObject({ ok: true, value: { hosting: 'pane' } });
+    expect(await noWs.host.cmd(open)).toMatchObject({ ok: true });
+    expect(noWs.herdr.tabs).toHaveLength(1);
+    expect(noWs.herdr.verbs).not.toContain('tab create');
   }, 30_000);
 
   it('aio exec pane default writes pane.default into this machine\'s config (every other key kept) and says it; hello reads it again at the next connection; a bad value is a usage error', async () => {

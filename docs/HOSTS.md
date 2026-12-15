@@ -959,6 +959,10 @@ unscoped) is unchanged.
 
 ### 4.21 在 herdr 新标签页里新建会话：另一台机器或本机（feature `session.pane`；INVARIANTS PL-9）
 
+For a new pane, feature `session.pane.server` adds `session.create.paneServer`. The selector (`aio new --pane-server NAME`) selects a herdr session on the target executor. It does not enable pane hosting or change its permissions. Selection order is the request, `agents.<name>.paneServer`, the dedicated Muster launcher's authenticated client ID `muster` (server `muster`), then the executor's `pane.server` and finally herdr's default. Use `default` to select the default server explicitly. For example, `aio new --on build --pane-required --pane-server review` targets an existing session named `review`.
+
+Placement checks are read-only. At first open the executor can start the reserved session with `herdr --session muster server`. Other missing sessions remain unavailable. An empty running server can report `no_workspace` in its hello. Opening the first tab uses the new workspace's own shell. Older executors can still refuse an empty or missing session.
+
 `docs/design/session-placement/` §5 的第 1a 步（§5.6）：主人新建会话时可以要它在那台机器上的一个**新** herdr 标签页里跑 harness 自己的终端界面（Claude Code），由 agents-io 在那台机器上的执行端打开标签页、用这个会话选的模型名和执行端自己定的会话 id 启动它；会话的轮次照常进这里的日志，所有客户端看到的是同一段对话。第 1a、1b 步里会话**从这里是只读的**：人在那个标签页里打字；第 2 步起从这里的输入也打进那个窗格（本节末「第 2 步」）。显示工具的节点只开普通终端，从不启动 agent；agents-io 只开那个新标签页，从不移动、改大小、分割、聚焦或关闭标签页与窗格，也从不让 herdr 替它运行命令（PL-9）。不需要任何显示工具：那台机器上有 herdr 和 agents-io 就够。
 
 ```jsonc

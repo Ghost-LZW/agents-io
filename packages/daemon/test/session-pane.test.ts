@@ -2,7 +2,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { ClientResultFrame, SessionCreateAnswer, errors, type Decision, type HarnessAdapter, type HarnessEvent, type HarnessOpenArgs, type HarnessPlace, type HarnessSession, type KernelContext, type ModuleManifest, type ObserveDeclaration, type Origin, type PaneStartupPolicy, type PlacementMachine, type PlacementPane } from '@agents-io/protocol';
 import { FakeChannel, FakeHarness, type FakeTurnScript } from '@agents-io/testkit';
-import { FEATURES, ModuleRegistry, placementColumn, whereLine } from '@agents-io/kernel';
+import { clientKeyOrigin, FEATURES, ModuleRegistry, placementColumn, whereLine } from '@agents-io/kernel';
 import { builtinModules } from '../src/bundle.js';
 import { paneColumn } from '../src/cli.js';
 import { cli } from './cli-helpers.js';
@@ -198,6 +198,47 @@ async function frame(c: { exchange(f: Record<string, unknown>): Promise<ClientRe
 const hi = { content: [{ type: 'text' as const, text: 'hi' }] };
 
 describe('session.create with pane', () => {
+  it('negotiates the pane server selector before CLI creation #PL-9', async () => {
+    const box = boxA();
+    const w = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
+    const r = await cli(['new', '--socket', w.config.socketPath, '--on', 'box-a', '--pane-required', '--pane-server', 'review']);
+    expect(r.code, r.err).toBe(0);
+    expect(box.asked.at(-1)).toMatchObject({ server: 'review' });
+  });
+
+  it('checks and opens on the configured local agent server while headless makes no pane query #PL-9', async () => {
+    const child = boxA({ name: 'local', pane: READY });
+    const config = { ...raw(), agents: { coder: { harness: 'cc', paneServer: 'build' } } };
+    const w = await daemon({ raw: config, moduleRegistry: new ModuleRegistry([...builtinModules.modules, child.module]) });
+    const c = await w.client();
+    await c.createSession({ pane: false, paneServer: 'other' });
+    expect(child.asked).toHaveLength(0);
+    await c.createSession({ pane: 'required', input: hi });
+    expect(child.asked.at(-1)).toMatchObject({ pane: true, server: 'build' });
+    expect(child.opened.at(-1)?.pane).toMatchObject({ server: 'build' });
+  });
+
+  it('routes the authenticated launcher through check and open, retaining overrides across retries #PL-9', async () => {
+    const box = boxA({ pane: { ...READY, default: 'pane' } });
+    const config = { ...raw(), agents: { coder: { harness: 'cc', sessionParams: { cwdRoots: ['work'], envKeys: [], machines: ['box-a'], panes: true } } } };
+    const w = await daemon({ raw: config, moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
+    w.gw.clientKeys.issue('muster', { scopes: ['sessions:create', 'sessions:read'] });
+    const launcher = clientKeyOrigin('muster');
+    const req = { opId: 'route-1', machine: 'box-a', input: hi, declares: ['session.pane'] };
+    expect(await w.gw.createSession(req, launcher)).toMatchObject({ ok: true, value: { hosting: 'pane' } });
+    expect(box.asked.at(-1)).toMatchObject({ pane: true, server: 'muster' });
+    expect(box.opened.at(-1)?.pane).toMatchObject({ server: 'muster' });
+    await w.gw.createSession({ ...req, paneServer: 'other' }, launcher);
+    expect(box.opened).toHaveLength(1);
+    await w.gw.createSession({ ...req, opId: 'route-2', paneServer: 'other' }, launcher);
+    expect(box.opened.at(-1)?.pane).toMatchObject({ server: 'other' });
+    const c = await w.client();
+    await c.createSession({ ...req, title: 'muster' });
+    expect(box.opened.at(-1)?.pane).not.toHaveProperty('server');
+    await c.createSession({ ...req, opId: 'route-3', paneServer: 'qa' });
+    expect(box.opened.at(-1)?.pane).toMatchObject({ server: 'qa' });
+  });
+
   it('pane: true where herdr runs: the executor is asked, the first open asks for the tab, the answer says started with the pane; placement has the pane and the model; read only from here with the reason #PL-9', async () => {
     const box = boxA();
     const w = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });

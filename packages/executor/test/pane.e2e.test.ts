@@ -312,12 +312,13 @@ describe('aio new --pane on another machine (session-placement §5, step 1a)', (
     expect(herdr().panes).toHaveLength(1);
 
     await setHerdr({ running: true, workspaces: [] });
-    const noWsReq = await cli(['new', '--on', 'box-a', '--model', 'instance:claude', '--pane-required', 'x']);
-    expect(noWsReq.code, noWsReq.out + noWsReq.err).toBe(65);
-    expect(noWsReq.err).toMatch(/^herdr_unavailable: box-a: herdr has no workspace on this machine/);
-    const noWsSoft = await cli(['new', '--on', 'box-a', '--model', 'instance:claude', '--pane']);
-    expect(noWsSoft.code, noWsSoft.out + noWsSoft.err).toBe(0);
-    expect(noWsSoft.out.split('\n')[0]).toMatch(/ {2}headless \(box-a: herdr has no workspace on this machine\)$/);
+    // No input yet. Both modes accept an empty server and defer creation until first open.
+    for (const mode of ['--pane-required', '--pane']) {
+      const pending = await cli(['new', '--on', 'box-a', '--model', 'instance:claude', mode, '--json']);
+      expect(pending.code, pending.out + pending.err).toBe(0);
+      expect(JSON.parse(pending.out).hosting).toBe('pane');
+    }
+    expect(herdr().panes).toHaveLength(1);
 
     await setHerdr({ running: true, workspaces: [{ workspace_id: 'w1', label: 'default' }], tabFail: true });
     const failed = await cli(['new', '--on', 'box-a', '--model', 'instance:claude', '--pane-required', 'x']);
@@ -338,4 +339,17 @@ describe('aio new --pane on another machine (session-placement §5, step 1a)', (
     const fbInfo = (JSON.parse((await cli(['sessions', '--json'])).out) as SessionInfo[]).find((x) => x.sessionKey === fbKey)!;
     expect(fbInfo.placement).toMatchObject({ machine: 'box-a', hosting: 'headless' });
   }, 150_000);
+
+  it('opens the initial workspace shell through the remote adapter on the named server #PL-9', async () => {
+    await setHerdr({ running: true, named: 'private-qa', workspaces: [], tabFail: false });
+    const before = herdr().panes?.length ?? 0;
+    const r = await cli(['new', '--on', 'box-a', '--model', 'instance:claude', '--pane-required', '--pane-server', 'private-qa', '--title', 'First task', 'hello']);
+    expect(r.code, r.err + logs()).toBe(0);
+    const h = herdr();
+    expect(h.panes).toHaveLength(before + 1);
+    expect(h.panes!.at(-1)).toMatchObject({ server: 'private-qa', label: 'First task' });
+    const calls = h.calls!.filter(c => c[0] === '--session' && c[1] === 'private-qa').map(c => c.slice(2, 4).join(' '));
+    expect(calls).toEqual(expect.arrayContaining(['workspace create', 'tab rename', 'pane run']));
+    expect(calls).not.toContain('tab create');
+  }, 90_000);
 });

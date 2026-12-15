@@ -264,7 +264,7 @@ export class PaneHarness implements HarnessAdapter {
     if (opt.follow) {
       // Step 1c: the same terminal UI (or one another hand started on its id), followed again: no tab, no launch.
       const f = opt.follow;
-      const server: PaneServer = { name: f.server, isDefault: f.server === (d.settings.server ?? 'default') || f.server === 'default' };
+      const server: PaneServer = { name: f.server, isDefault: f.server === 'default' };
       const s = this.track(new PaneSession({ deps: d, pace, driver, args, opt, server, tab: { tab: '', pane: f.pane, ...(f.terminal ? { terminal: f.terminal } : {}) }, shellPid: f.pid }));
       s.follow(f);
       return s;
@@ -323,11 +323,9 @@ async function openTab(d: PaneDeps, pace: PacePane, cwd: string, opt: PaneOpenOp
   // 1. Check.
   if (d.settings.herdr === 'off') throw coded('herdr_unavailable', 'herdr is off on this machine (observe.herdr: "off")', { reason: 'off' });
   const want = opt.pane.server ?? d.settings.server;
-  const check = await d.herdr.check(want);
+  const check = await d.herdr.check(want, 'open');
   if (!check.ok) throw coded('herdr_unavailable', `${check.message} on this machine`, { reason: check.reason, ...(want !== undefined ? { server: want } : {}) });
   const server = check.server;
-  const hasWs = await d.herdr.hasWorkspace(server);
-  if (hasWs === false) throw coded('herdr_unavailable', 'herdr has no workspace on this machine', { reason: 'no_workspace', server: server.name });
   // 2. Tab: one per command, never asked again (the binding allows a start again one per open, PL-9).
   const label = (opt.pane.label || opt.instance.name).slice(0, 40);
   opt.hooks.tab(cid);

@@ -56,7 +56,7 @@ const done = (code = 0) => {
 };
 if (verb === 'session list') {
   if (!state.running) done(1);
-  out({ sessions: [{ name: 'default', default: true, running: true, id: state.serverId ?? 'fake-server-1' }] });
+  out({ sessions: [{ name: 'default', default: true, running: true, id: state.serverId ?? 'fake-server-1' }, ...(state.named ? [{ name: state.named, running: true, default: false }] : [])] });
   done();
 }
 if (!state.running) done(1);
@@ -67,7 +67,19 @@ switch (verb) {
     out({ id: '1', result: { workspaces } });
     done();
   }
+  case 'tab rename': {
+    const tab = state.panes.find(p => p.server === server && p.pane === argv[2].replace(':t', ':p'));
+    if (!tab) done(1);
+    tab.label = argv[3];
+    out({ result: {} });
+    done();
+  }
+  case 'workspace create':
   case 'tab create': {
+    if (verb === 'workspace create') {
+      if (server !== state.named || state.workspaces.length) done(1);
+      state.workspaces = [{ workspace_id: 'w1' }];
+    }
     if (state.tabFail || (Array.isArray(state.workspaces) && state.workspaces.length === 0)) done(1);
     const n = (state.next ?? 2);
     state.next = n + 1;

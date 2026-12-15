@@ -440,6 +440,8 @@ const AgentEntry = Type.Object(
     requests: Type.Optional(RequestWaitPolicySection),
     /** Optional per-agent pane startup prompt policy layered over the machine's `pane.startupPolicy`. */
     startupPolicy: Type.Optional(PaneStartupPolicySchema),
+    /** Default herdr session for this agent's new pane placements. */
+    paneServer: Type.Optional(Type.String({ minLength: 1, maxLength: 128, pattern: '^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$' })),
   },
   Closed,
 );
@@ -1047,6 +1049,7 @@ export interface AgentConfig {
   requests?: RequestWaitPolicyConfig;
   /** Optional per-agent pane startup prompt policy layered over the machine's `pane.startupPolicy`. */
   startupPolicy?: PaneStartupPolicy;
+  paneServer?: string;
   /** From the config file's `agents` (false: the synthesized `default` agent of a config without agents). */
   configured: boolean;
 }
@@ -2401,6 +2404,7 @@ function resolveAgents(
       ...(toolNames ? { tools: toolNames.length > 0, ...(toolNames.length ? { toolNames } : {}) } : a.tools !== undefined ? { tools: a.tools as boolean } : unsetTools(outputTools, catalog)),
       ...(instructions !== undefined ? { instructions } : {}),
       ...(sessionParams ? { sessionParams } : {}),
+      ...(a.paneServer ? { paneServer: a.paneServer } : {}),
       ...(agentRequests !== undefined ? { requests: agentRequests } : {}),
       ...(a.startupPolicy !== undefined ? { startupPolicy: { ...a.startupPolicy, ...(a.startupPolicy.trustRoots ? { trustRoots: [...a.startupPolicy.trustRoots] } : {}) } } : {}),
       configured: true,

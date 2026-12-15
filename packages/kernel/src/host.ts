@@ -1196,6 +1196,7 @@ export const FEATURES = [
   'settings.defaults',
   'models',
   'session.pane',
+  'session.pane.server',
   'session.config',
   'sessions.past',
   'session.archive',
