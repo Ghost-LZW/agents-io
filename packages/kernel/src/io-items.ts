@@ -45,6 +45,8 @@ import {
 const DAY = 86_400_000;
 const DEFAULT_RETENTION_MS = 30 * DAY;
 const PRUNE_EVERY = 500;
+// SQLite matches expression indexes structurally. Guard legacy malformed rows on both reads and writes.
+const INBOUND_TOPIC = "CASE WHEN json_valid(json) THEN json_extract(json, '$.topic') END";
 
 export interface IoItemOutcomeInput {
   /** Stable unique id (e.g. `out:<eventId>` or `sched:<scheduleId>:<scheduledAt>`). */
@@ -687,6 +689,10 @@ export class IoItemStore {
     if (!cols.some((c) => c.name === 'letter_kind')) {
       this.d.recordsDb.exec('ALTER TABLE io_item_outcomes ADD COLUMN letter_kind TEXT');
     }
+    this.d.recordsDb.exec(`
+      CREATE INDEX IF NOT EXISTS io_item_outcomes_sent_topic ON io_item_outcomes (sent_topic, at DESC, id DESC)
+        WHERE sent_topic IS NOT NULL;
+    `);
     // Strictly-additive read indexes on composed source tables (TS-7 rollback-safe).
     if (hasTable(this.d.recordsDb, 'feed_deliveries')) {
       this.d.recordsDb.exec(`
@@ -704,6 +710,13 @@ export class IoItemStore {
         CREATE INDEX IF NOT EXISTS listen_items_created ON listen_items (created_at DESC);
         CREATE INDEX IF NOT EXISTS listen_items_request ON listen_items (request_id) WHERE request_id IS NOT NULL;
       `);
+      // The listen store owns the topic column migration and may not have run yet.
+      if (this.d.listenDb.prepare('PRAGMA table_info(listen_items)').all().some(c => c.name === 'topic')) {
+        this.d.listenDb.exec(`
+          CREATE INDEX IF NOT EXISTS listen_items_topic ON listen_items (topic, created_at DESC, id DESC)
+            WHERE topic IS NOT NULL;
+        `);
+      }
     }
     if (hasTable(this.d.listenDb, 'listen_timers')) {
       this.d.listenDb.exec(`
@@ -724,6 +737,8 @@ export class IoItemStore {
       this.d.routerDb.exec(`
         CREATE INDEX IF NOT EXISTS router_explain_personal ON router_explain (at DESC, input_id DESC) WHERE personal = 1;
         CREATE INDEX IF NOT EXISTS router_explain_at_id ON router_explain (at DESC, input_id DESC);
+        CREATE INDEX IF NOT EXISTS router_explain_topic ON router_explain (${INBOUND_TOPIC}, at DESC, input_id DESC)
+          WHERE ${INBOUND_TOPIC} IS NOT NULL;
       `);
     }
   }
@@ -1339,7 +1354,7 @@ export class IoItemStore {
       SELECT input_id, at, json ${owner ? ', routing, routing_cursor' : ''}
       FROM router_explain
       WHERE ${personal ? 'personal = 1 AND' : ''} ${inputId ? 'input_id = ? AND' : ''}
-        ${topic !== undefined ? "CASE WHEN json_valid(json) THEN json_extract(json, '$.topic') END = ? AND" : ''}
+        ${topic !== undefined ? `${INBOUND_TOPIC} = ? AND` : ''}
         at >= ? AND at <= ? AND (at < ? OR (? = 0 OR (? = 2 AND input_id < ?)))
       ORDER BY at DESC, input_id DESC
       LIMIT ?
