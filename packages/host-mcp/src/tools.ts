@@ -510,7 +510,10 @@ export class HostTools {
     if (this.o.reach) {
       if (name === 'agent_tell') {
         const clientId = args.clientId ?? (meta.toolCallId ? 'mcp:' + createHash('sha256').update(meta.toolCallId).digest('hex') : undefined);
-        return json(await this.o.reach(b.sessionKey, 'session.tell', { ...args, ...(clientId !== undefined ? { clientId } : {}) }));
+        const { quiet, ...notice } = args;
+        return json(await this.o.reach(b.sessionKey, 'session.tell', {
+          ...notice, ...(quiet ? { expect: 'quiet' } : {}), ...(clientId !== undefined ? { clientId } : {}),
+        }));
       }
       if (name === 'listen_summary') return json(await this.o.reach(b.sessionKey, 'listen.summary', args));
       if (name === 'listen_next') {

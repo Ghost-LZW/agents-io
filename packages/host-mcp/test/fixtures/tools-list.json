@@ -196,7 +196,7 @@
     },
     {
       "name": "agent_tell",
-      "description": "Send a notice to a session, role:<label> or <target>@<link>. Notices are quiet unless the recipient opted into push or you set urgent for an interruption that cannot wait. Target owner writes an owner letter. To answer a delivered ask, target its exact replyTo (reply:li_<hex>). Set expect=\"quiet\" to leave the answer for pickup without push or wake.",
+      "description": "Send a notice to a session, role:<label> or <target>@<link>. Notices are quiet unless the recipient opted into push or you set urgent for an interruption that cannot wait. Target owner writes an owner letter. To answer a delivered ask, target its exact replyTo (reply:li_<hex>). Set quiet=true to leave the answer for pickup without push or wake.",
       "inputSchema": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "type": "object",
@@ -224,10 +224,17 @@
           "urgent": {
             "type": "boolean"
           },
+          "quiet": {
+            "description": "For replies to delivered asks only. Cannot combine with urgent=true.",
+            "type": "boolean"
+          },
           "expect": {
-            "description": "Only for a delivered ask’s replyTo. Omit for a regular answer. Cannot combine with urgent=true.",
+            "description": "Equivalent session.tell mode. A quiet reply uses quiet=true or expect=\"quiet\".",
             "type": "string",
-            "const": "quiet"
+            "enum": [
+              "none",
+              "quiet"
+            ]
           },
           "clientId": {
             "description": "Reuse for a retry of the same notice",
@@ -244,8 +251,7 @@
         "required": [
           "target",
           "line"
-        ],
-        "additionalProperties": false
+        ]
       },
       "annotations": {
         "readOnlyHint": false,

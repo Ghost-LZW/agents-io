@@ -562,7 +562,7 @@ describe('durable agent notices #RF-16 #RF-24', () => {
     expect(questions.items).toMatchObject([{ id: first.itemId }, { id: second.itemId }]);
     const reply = { target: questions.items[0]!.replyTo!, line: 'report ready' };
     for (const invalid of [
-      { ...reply, quiet: true },
+      { ...reply, quiet: true, urgent: true },
       { ...reply, expect: 'quiet', urgent: true },
       { ...reply, expect: 'quiet', target: from },
     ]) {
@@ -575,8 +575,8 @@ describe('durable agent notices #RF-16 #RF-24', () => {
       expect(result.isError, result.text).toBe(false);
       return JSON.parse(result.text);
     };
-    for (let attempt = 0; attempt < 2; attempt++) {
-      expect(await call(worker, 'agent_tell', { ...reply, expect: 'quiet', body }, 'report'))
+    for (const mode of [{ quiet: true }, { expect: 'quiet' }]) {
+      expect(await call(worker, 'agent_tell', { ...reply, ...mode, body, extra: 'ignored' }, 'report'))
         .toMatchObject({ delivery: 'delivered', itemId: first.itemId, reason: 'quiet' });
     }
     await w.gw.listen.manager.idle();
