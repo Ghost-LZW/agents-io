@@ -1,4 +1,5 @@
 import { Type, type Static } from '@sinclair/typebox';
+import { TELL_TOPIC_MAX, TELL_TOPIC_PATTERN } from './reach-local.js';
 import { ReplyRoute } from './common.js';
 import { RequestKind, RequestQuestion } from './requests.js';
 import { TurnEnd } from './events.js';
@@ -39,6 +40,8 @@ export type WaitUntil = Static<typeof WaitUntil>;
 export const WaitState = Type.Union([Type.Literal('active'), Type.Literal('stopped'), Type.Literal('done')]);
 export type WaitState = Static<typeof WaitState>;
 
+const AskTopic = Type.Optional(Type.String({ minLength: 1, maxLength: TELL_TOPIC_MAX, pattern: TELL_TOPIC_PATTERN.source }));
+
 export const Wait = Type.Object({
   /** `wt_run_<runId>` for a wait `run.start` registers; else `wt_<random>`. */
   id: Type.String(),
@@ -50,6 +53,7 @@ export const Wait = Type.Object({
   until: WaitUntil,
   /** Only session.ask creates this association. The question follows its listen item. */
   ask: Type.Optional(Type.Object({
+    topic: AskTopic,
     itemId: Type.String(),
     requestId: Type.String(),
     listenerOnly: Type.Optional(Type.Boolean()),
@@ -79,6 +83,7 @@ export type Wait = Static<typeof Wait>;
 export const WaitNoticeBlock = Type.Object({
   event: Type.Union([Type.Literal('agent.needs_you'), Type.Literal('turn.completed'), Type.Literal('agent.finished')]),
   wait: Type.String(),
+  topic: AskTopic,
   /** Original session.ask id. A nested request.requestId identifies a question opened by the child. */
   requestId: Type.Optional(Type.String()),
   child: Type.Object({ sessionKey: Type.String(), agent: Type.Optional(Type.String()) }),

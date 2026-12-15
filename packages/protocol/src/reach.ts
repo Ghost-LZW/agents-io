@@ -305,6 +305,7 @@ export type SessionRetireRequest = Static<typeof SessionRetireRequest>;
 
 /** `session.ask`: send a request (`expect: "reply"`) expecting a reply. Requires a waiter (`no_waiter` otherwise). */
 export const SessionAskFields = {
+  topic: Type.Optional(TellTopic),
   target: Type.String({ minLength: 1, maxLength: 512 }),
   line: Type.String({ minLength: 1, maxLength: LISTEN_LIMITS.lineMaxChars }),
   body: Type.Optional(Type.String()),

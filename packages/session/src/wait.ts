@@ -923,7 +923,10 @@ export class WaitDispatcher {
   /** All paths, including an explicit answer, use the same durable claim and notification. */
   private deliver(w: Wait, d: Omit<WaitDelivery, 'tell'>, cursor: number, deferSession = false): Wait {
     const delivery: WaitDelivery = { ...d, tell: d.final || w.events.includes(d.event) };
-    if (w.ask) delivery.block.requestId = w.ask.requestId;
+    if (w.ask) {
+      delivery.block.requestId = w.ask.requestId;
+      if (w.ask.topic !== undefined) delivery.block.topic = w.ask.topic;
+    }
     if (d.final) this.clearDeadline(w.id);
     if ('person' in w.waiter) {
       const person = this.registry.canonicalPerson(w.waiter.person);

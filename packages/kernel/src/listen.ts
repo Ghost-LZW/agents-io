@@ -217,10 +217,18 @@ const fail = (code: string, message: string, detail?: Record<string, unknown>): 
 const isHost = (o: Origin) => o.kind === 'system' && o.adapter === 'host';
 const isOwner = (o: Origin) => (o.principal?.labels ?? []).includes(OWNER_LABEL);
 
+function workTopic(topic?: string) {
+  return topic === undefined ? {} : { topic };
+}
+
+function invalidTopic(topic: unknown): boolean {
+  return topic !== undefined && (typeof topic !== 'string' || topic.length > TELL_TOPIC_MAX || !TELL_TOPIC_PATTERN.test(topic));
+}
+
 /** Preserve explicit false across links and held roles. */
 function tellMetadata(f: Pick<SessionTellRequest, 'topic' | 'urgent'>) {
   return {
-    ...(f.topic !== undefined ? { topic: f.topic } : {}),
+    ...workTopic(f.topic),
     ...(f.urgent !== undefined ? { urgent: f.urgent } : {}),
   };
 }
@@ -685,6 +693,7 @@ export class KernelListen {
    * holding the role now; nobody holding it is `unknown_recipient` (an ask needs a session to wait on: a tell is held).
    */
   async ask(origin: Origin, f: SessionAskRequest): Promise<Outcome> {
+    if (invalidTopic(f.topic)) return fail('bad_request', `topic must be a nonblank single-line id of at most ${TELL_TOPIC_MAX} characters`);
     if (f.body !== undefined && typeof f.body !== 'string') return fail('bad_request', 'body must be a string');
     const far = this.farOf(f.target);
     if (far) return this.askFar(origin, f, far);
@@ -735,7 +744,7 @@ export class KernelListen {
   /** Local and received questions have exactly the same claim, admission, retry and completion path. */
   private async enqueueAsk(
     origin: Origin,
-    f: Pick<SessionAskRequest, 'target' | 'from' | 'line' | 'body' | 'clientId' | 'hop' | 'timeoutMs'>,
+    f: Pick<SessionAskRequest, 'topic' | 'target' | 'from' | 'line' | 'body' | 'clientId' | 'hop' | 'timeoutMs'>,
     q: { target: string; role?: string; from: string; requestId: string; waiter: Waiter; listenerOnly?: boolean; far?: boolean },
   ): Promise<Outcome> {
     const { target, from, requestId, waiter, role } = q;
@@ -749,14 +758,14 @@ export class KernelListen {
     const farWaiter = q.far || (agentSessionOf(origin) === undefined && 'session' in waiter && this.isFarSession(waiter.session));
     const waitId = askWaitId(itemId);
     const enq = this.manager.enqueue({
-      target, kind: 'ask', expect: 'reply', from, requestId,
+      target, kind: 'ask', expect: 'reply', from, requestId, ...workTopic(f.topic),
       localSender: !q.far && (agentSessionOf(origin) !== undefined || f.from !== undefined),
       standing: q.far ? 'owner' : this.standingOf(origin),
       summary: f.line, body: f.body, clientId: f.clientId, hop: f.hop,
       ask: {
         itemId,
         register: () => this.d.waits.registerAsk(origin, target, waiter, {
-          itemId, requestId,
+          itemId, requestId, ...workTopic(f.topic),
           ...(q.listenerOnly ? { listenerOnly: true } : {}),
           ...(farWaiter ? { far: true } : {}),
           ...(f.timeoutMs !== undefined ? { expiresAt: (this.d.now ?? Date.now)() + f.timeoutMs } : {}),
@@ -853,6 +862,7 @@ export class KernelListen {
   private farAnswer(out: FarOutcome, link: string, drop: readonly string[] = []): Outcome {
     if (!out.ok) return out;
     const v: Record<string, unknown> = { ...out.value };
+    delete v.topic; // Delivery reports never supply the sender's topic.
     for (const k of drop) delete v[k];
     if (typeof v.to === 'string') v.to = `${v.to}@${link}`;
     return ok(v);
@@ -895,6 +905,7 @@ export class KernelListen {
     const requestId = askRequestId(who.self, f.target, f.clientId);
     const call: FarCall = {
       kind: 'ask',
+      ...workTopic(f.topic),
       target: far.target,
       from: who.self,
       line: f.line,
@@ -918,7 +929,7 @@ export class KernelListen {
           id: `li:sent_${askKey(call.kind, link, call.from, result.value.itemId)}`,
           kind: call.kind, code: call.kind, at: Date.now(), sessionKey: call.from, summary: call.line,
           ...(call.kind === 'ask' ? { requestId: call.requestId } : {}),
-          sent: { body: call.body, ...(call.kind === 'tell' ? tellMetadata(call) : {}) },
+          sent: { body: call.body, ...(call.kind === 'tell' ? tellMetadata(call) : workTopic(call.topic)) },
           from: { sessionKey: call.from }, rules: [`reach:${call.kind}`],
           destinations: [{ kind: 'agent', sessionKey: target, remote: true,
             outcome: result.value.delivery === 'delivered' ? 'delivered' : 'queued' }],
@@ -960,7 +971,9 @@ export class KernelListen {
 
   private async receiveFarCall(from: string, call: FarCall): Promise<Outcome> {
     if (call.body !== undefined && typeof call.body !== 'string') return fail('bad_request', 'body must be a string');
+    if (invalidTopic(call.topic)) return fail('bad_request', `topic must be a nonblank single-line id of at most ${TELL_TOPIC_MAX} characters`);
     if (call.kind === 'answer') {
+      if (call.topic !== undefined && !call.requestId) return fail('bad_request', 'answer topic requires a question');
       if (call.body !== undefined && !call.requestId) return fail('bad_request', 'answer body requires a question');
       if (!FAR_EVENTS.has(call.event)) return fail('bad_request', `an answer's event is needs_you, turn, finished or failed`);
       if (typeof call.clientId !== 'string' || !call.clientId) return fail('bad_request', 'an answer names its clientId');
@@ -976,6 +989,8 @@ export class KernelListen {
         localSender: false,
         event: call.event,
         requestId: call.requestId,
+        // Untrusted display metadata only. Never resolve a wait or fetch an original from this frame.
+        ...workTopic(call.topic),
         summary: cleanOneLine(call.line, this.manager.limits.lineMaxChars) || call.event,
         ...(call.body ? { body: call.body } : {}),
         clientId: `far:${call.clientId}`,
@@ -990,9 +1005,6 @@ export class KernelListen {
     if (call.kind !== 'tell' && call.kind !== 'ask') return fail('bad_request', 'a far call is a tell, an ask or an answer');
     if (call.kind === 'tell') {
       if (call.urgent !== undefined && typeof call.urgent !== 'boolean') return fail('bad_request', 'urgent must be a boolean');
-      if (call.topic !== undefined && (typeof call.topic !== 'string' || call.topic.length > TELL_TOPIC_MAX || !TELL_TOPIC_PATTERN.test(call.topic))) {
-        return fail('bad_request', `topic must be a nonblank single-line id of at most ${TELL_TOPIC_MAX} characters`);
-      }
     }
     if (call.hop !== undefined && (!Number.isInteger(call.hop) || call.hop < 0 || call.hop > 64)) return fail('bad_request', 'hop is an integer from 0 to 64');
     if (call.line.length > LISTEN_LIMITS.lineMaxChars) return fail('bad_request', 'line is too long');
@@ -1084,6 +1096,7 @@ export class KernelListen {
       kind: 'answer', target: far.target, from: w.child.sessionKey, event, line: summary,
       clientId: `wait:${w.id}:${askKey(d.eventId)}`,
       ...(w.ask ? { requestId: w.ask.requestId } : {}),
+      ...workTopic(w.ask?.topic),
       ...(w.ask && d.answer?.body ? { body: d.answer.body } : {}),
     };
     const attempt = (i: number): void => {
@@ -1808,6 +1821,7 @@ export class KernelListen {
       event,
       summary,
       requestId,
+      ...workTopic(w.ask?.topic),
       ...(w.ask && d.answer?.body ? { body: d.answer.body } : {}),
       clientId: `wait:${w.id}:${w.ask ? askKey(d.eventId) : d.eventId}`,
       ...(w.ask ? { ask: { itemId: `li_${askKey('answer', w.id, d.eventId)}` } } : {}),

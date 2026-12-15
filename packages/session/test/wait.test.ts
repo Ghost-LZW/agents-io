@@ -518,7 +518,7 @@ describe('input-scoped wait associations', () => {
     const path = join(dir, 'log.sqlite');
     const first = world({ path });
     first.waits.register({
-      ...bound, id: 'wt_ask', child: { sessionKey: 's' }, waiter: { session: 's:caller' },
+      ...bound, ask: { ...bound.ask, topic: 'restart' }, id: 'wt_ask', child: { sessionKey: 's' }, waiter: { session: 's:caller' },
       events: ['turn'], answerBy: 'person', madeBy: 'session:s:caller',
     });
     first.person('wt_person', bound);
@@ -536,8 +536,8 @@ describe('input-scoped wait associations', () => {
 
     const next = world({ path });
     const pending = next.registry.pendingAskDeliveries();
-    expect(pending).toMatchObject([{ wait: { id: 'wt_ask', state: 'done' }, delivery: {
-      eventId: 'turn:s:right', answer: { body: text }, block: { requestId, turnId: 'right' },
+    expect(pending).toMatchObject([{ wait: { id: 'wt_ask', state: 'done', ask: { topic: 'restart' } }, delivery: {
+      eventId: 'turn:s:right', answer: { body: text }, block: { topic: 'restart', requestId, turnId: 'right' },
     } }]);
     const { delivery } = pending[0]!;
     expect(delivery.block.lastText).toBe('…' + text.slice(-999));
@@ -604,7 +604,7 @@ describe('input-scoped wait associations', () => {
 
   it('keeps attention and answer context within the exact input, including retries after unconsumed turns #WN-2 #RF-16', () => {
     const w = world();
-    w.person('wt_ask', bound);
+    w.person('wt_ask', { ...bound, ask: { ...bound.ask, topic: 'attention' } });
     w.turn('spoof', 'unrelated spoof', 's', [inputId]);
     admit(w);
     w.turn('old', 'unrelated answer', 's', ['another']);
@@ -629,6 +629,7 @@ describe('input-scoped wait associations', () => {
     w.add({ t: 'turn.completed', turnId: 'right', status: 'completed' });
     w.waits.pumpChild('s');
     expect(w.feed()).toHaveLength(3);
+    expect(w.feed().map((n) => n.block.topic)).toEqual(['attention', 'attention', 'attention']);
     expect(w.feed()[2]).toMatchObject({ final: true, block: { requestId, turnId: 'right', lastText: 'correct' } });
     expect(JSON.stringify(w.feed())).not.toContain('unrelated');
     w.log.close();

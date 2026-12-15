@@ -100,7 +100,7 @@ it('keeps a held ask through unrelated work, retries, restart and pull until the
     await admin.listenHold({ target: sessionKey, hold: true });
   }
   const caller = await asSession(first, from);
-  const q = { target, waiter: { session: from }, line: 'Which color?', clientId: 'project-1' };
+  const q = { target, waiter: { session: from }, line: 'Which color?', topic: 'Flow:Build', clientId: 'project-1' };
   const [ask, retry] = await Promise.all([caller.ask(q), caller.ask(q)]);
   expect(ask).toMatchObject({ delivery: 'queued', reason: 'held_for_pull' });
   const ids = { requestId: ask.requestId, itemId: ask.itemId, waitId: ask.waitId };
@@ -116,7 +116,7 @@ it('keeps a held ask through unrelated work, retries, restart and pull until the
   await first.gw.waits.dispatcher.idle();
   expect(await answers(admin, from)).toEqual([]);
   expect(first.gw.waits.dispatcher.list({ child: target, state: 'active' })).toMatchObject([
-    { id: ask.waitId, until: { inputId: `wake:${ask.itemId}` }, ask: { requestId: ask.requestId } },
+    { id: ask.waitId, until: { inputId: `wake:${ask.itemId}` }, ask: { requestId: ask.requestId, topic: q.topic } },
   ]);
   await first.stop();
 
@@ -125,22 +125,23 @@ it('keeps a held ask through unrelated work, retries, restart and pull until the
   const sender = await asSession(next, from);
   const reader = await asSession(next, target);
   const stranger = await asSession(next, other);
-  expect(await sender.ask(q)).toMatchObject(ids);
+  expect(await sender.ask({ ...q, topic: 'changed' })).toMatchObject(ids);
+  expect((await reader.listenNext({ target, topic: q.topic, once: true })).items).toEqual([]);
   const receipt = (await reader.listenNext({ item: ask.itemId! })).items;
-  expect(receipt).toMatchObject([{ id: ask.itemId, requestId: ask.requestId, replyTo: reply, clientId: q.clientId, summary: q.line }]);
+  expect(receipt).toMatchObject([{ id: ask.itemId, requestId: ask.requestId, replyTo: reply, topic: q.topic, clientId: q.clientId, summary: q.line }]);
   await owner.input(target, 'unrelated after pull');
   await until(() => done(next, target) === 2);
   await next.gw.waits.dispatcher.idle();
   expect(await answers(owner, from)).toEqual([]);
   await expect(stranger.tell({ target: reply, line: 'wrong recipient' })).rejects.toMatchObject({ code: 'forbidden' });
   const body = 'report\n' + '一二三四'.repeat(1022);
-  const message = { target: reply, line: 'blue', body, clientId: 'reply-1' };
+  const message = { target: reply, topic: 'forged', line: 'blue', body, clientId: 'reply-1' };
   for (let i = 0; i < 2; i++) expect(await reader.tell(message)).toMatchObject({ delivery: 'delivered' });
   await expect(reader.tell({ target: reply, line: 'second answer' })).rejects.toMatchObject({ code: 'bad_state' });
-  expect(await sender.ask(q)).toMatchObject(ids);
+  expect(await sender.ask({ ...q, topic: 'changed' })).toMatchObject(ids);
   const askId = ask.requestId!;
   const thread = await sender.itemsList({ askId });
-  expect(thread.items).toHaveLength(2);
+  expect(thread.items.map((i) => i.topic)).toEqual([q.topic, q.topic]);
   expect(thread.items).toContainEqual(expect.objectContaining({ id: 'li:' + ask.itemId, requestId: askId, kind: 'ask' }));
   const answer = thread.items.find((item) => item.code === 'answer')!;
   expect(answer).toMatchObject({ requestId: askId, kind: 'notice', hasBody: true, sessionKey: from, summary: 'blue' });
@@ -156,6 +157,7 @@ it('keeps a held ask through unrelated work, retries, restart and pull until the
   const history = await cli(['items', '--socket', next.config.socketPath, '--request', askId]);
   expect(history.code).toBe(0);
   expect(history.out).toContain('request=' + askId);
+  expect(history.out.match(/topic=Flow:Build/g)).toHaveLength(2);
   expect(history.out).toContain(originalId);
   expect(history.out).not.toContain('report');
   expect(await answers(owner, from)).toMatchObject([
@@ -186,7 +188,7 @@ it('isolates simultaneous askers at an input listener even with the same clientI
   const a = await asSession(w, 's:a');
   const b = await asSession(w, 's:b');
   const [qa, qb] = await Promise.all([
-    a.ask({ target, waiter: { session: 's:a' }, line: 'question A', body: report('question A'), clientId: 'same' }),
+    a.ask({ target, waiter: { session: 's:a' }, line: 'question A', topic: 'Flow:A', body: report('question A'), clientId: 'same' }),
     b.ask({ target, waiter: { session: 's:b' }, line: 'question B', clientId: 'same' }),
   ]).finally(resolve);
   expect(qa.requestId).not.toBe(qb.requestId);
@@ -202,6 +204,7 @@ it('isolates simultaneous askers at an input listener even with the same clientI
   for (const [sender, q, own, other] of [['s:a', qa, 'A', 'B'], ['s:b', qb, 'B', 'A']] as const) {
     const replies = await answers(owner, sender);
     expect(replies).toMatchObject([{ event: 'turn', requestId: q.requestId, summary: expect.stringContaining(`answer ${own}`) }]);
+    expect(replies[0]!.topic).toBe(own === 'A' ? 'Flow:A' : undefined);
     expect(replies[0]!.summary).not.toContain(`answer ${other}`);
     expect(replies[0]!.summary).not.toContain('earlier job');
   }
@@ -217,11 +220,11 @@ it('moves the pending item and wait with a role, preserving the asker across ret
   }
   await owner.setSessionRole(old, 'reviewer');
   const caller = await asSession(w, from);
-  const q = { target: 'role:reviewer', waiter: { session: from }, line: 'Review change', body: report('request'), clientId: 'review-1' };
+  const q = { target: 'role:reviewer', waiter: { session: from }, topic: 'review', line: 'Review change', body: report('request'), clientId: 'review-1' };
   const ask = await caller.ask(q);
   expect(ask).toMatchObject({ delivery: 'queued', to: old });
   await owner.roleHandover({ role: 'reviewer', to: next });
-  expect(await caller.ask(q)).toMatchObject({ itemId: ask.itemId, requestId: ask.requestId, waitId: ask.waitId, to: next });
+  expect(await caller.ask({ ...q, topic: 'different' })).toMatchObject({ itemId: ask.itemId, requestId: ask.requestId, waitId: ask.waitId, to: next });
   expect(w.gw.waits.dispatcher.registry.get(ask.waitId!)).toMatchObject({ child: { sessionKey: next }, state: 'active' });
   expect((await owner.dispatched({ by: from })).dispatches).toMatchObject([{ target: { sessionKey: next }, waitId: ask.waitId }]);
   await owner.input(old, 'another job');
@@ -245,7 +248,7 @@ it('moves the pending item and wait with a role, preserving the asker across ret
   const restarted = await daemon({ dir: w.dir });
   const sender = await asSession(restarted, from);
   const [answer] = (await sender.listenNext({ target: from, kinds: ['session'], child: next, waitId: ask.waitId, once: true })).items;
-  expect(answer).toMatchObject({ requestId: ask.requestId, child: next, summary: 'reviewed', bodyRef: 'li:' + answer!.id });
+  expect(answer).toMatchObject({ requestId: ask.requestId, topic: q.topic, child: next, summary: 'reviewed', bodyRef: 'li:' + answer!.id });
   expect(answer).not.toHaveProperty('body');
   expect(stored(restarted, answer!.id)).toBe(reply.body);
   expect((await sender.listenNext({ target: from, item: answer!.bodyRef })).items).toEqual([answer]);
@@ -264,13 +267,13 @@ it('expires a held question without borrowing a turn, status, or text from the c
     await owner.listenHold({ target: sessionKey, hold: true });
   }
   const caller = await asSession(w, from);
-  const ask = await caller.ask({ target, line: 'time limited', waiter: { session: from }, timeoutMs: 1000 });
+  const ask = await caller.ask({ target, topic: 'timed', line: 'time limited', waiter: { session: from }, timeoutMs: 1000 });
   await owner.input(target, 'unrelated');
   await until(() => done(w, target) === 1);
   expect(w.gw.listen.manager.pendingCount(from)).toBe(0);
   await until(() => w.gw.waits.dispatcher.registry.get(ask.waitId!)?.state === 'done');
   const result = await answers(owner, from);
-  expect(result).toMatchObject([{ event: 'failed', requestId: ask.requestId, summary: expect.stringContaining('ask_timeout') }]);
+  expect(result).toMatchObject([{ event: 'failed', topic: 'timed', requestId: ask.requestId, summary: expect.stringContaining('ask_timeout') }]);
   expect(JSON.stringify(result)).not.toContain('unrelated');
   expect(w.gw.listen.manager.pendingCount(target)).toBe(0);
   expect((await owner.dispatched({ by: from })).dispatches).toMatchObject([{ state: 'timeout' }]);
@@ -501,7 +504,7 @@ it('aio wait leaves an earlier answer from the same child in the queue, even on 
   const recipient = await asSession(w, child);
   const ask = await session.ask({ target: child, line: 'What colour?', waiter: { session: from } });
   await recipient.listenNext({ target: child, item: ask.itemId });
-  await recipient.tell({ target: `reply:${ask.itemId}`, line: 'blue' });
+  await recipient.tell({ target: `reply:${ask.itemId}`, topic: 'forged', line: 'blue' });
   await until(() => w.gw.listen.manager.pendingCount(from) === 1);
   const { token } = w.gw.sessionTokens.mint({ hostId: 'h_aaaaaaaaaaaaaaaa', sessionKey: from, agent: 'default', machineId: null, bid: null });
   vi.stubEnv('AIO_SESSION_PASS', token);
@@ -520,7 +523,9 @@ it('aio wait leaves an earlier answer from the same child in the queue, even on 
   expect(JSON.parse(first.out)).toMatchObject({ child, kind: 'session', clientId: expect.stringMatching(`^wait:${wait.id}:`) });
   const again = await cli(args);
   expect(JSON.parse(again.out)).toMatchObject({ state: 'done', wait: wait.id });
-  expect((await session.listenNext({ target: from, child, kinds: ['session'] })).items).toMatchObject([
+  const receipts = (await session.listenNext({ target: from, child, kinds: ['session'] })).items;
+  expect(receipts[0]).not.toHaveProperty('topic');
+  expect(receipts).toMatchObject([
     { requestId: ask.requestId, summary: 'blue' },
   ]);
 });

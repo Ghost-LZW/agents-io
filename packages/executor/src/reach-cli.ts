@@ -190,10 +190,11 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   the answer says which happened (retired … (done) or parked …); the agent ends when this turn ends;
   65 handoff_required (no upstream: pass --handoff or --park), children_running (you still wait on sessions),
   unknown_recipient`,
-  ask: `usage: aio ask <target> <line…> [--waiter me|<session>] [--body <text>] [--id <clientId>] [--hop <n>] [--from <session>] [--json]
+  ask: `usage: aio ask <target> <line…> [--topic <id>] [--waiter me|<session>] [--body <text>] [--id <clientId>] [--hop <n>] [--from <session>] [--json]
   send a request (expect: reply) to another session; prints its delivery and request id; target role:<label>:
   the session holding that role now. If the host reports no live holder, the ask is undelivered
   (unknown_recipient, exit 65) and default output warns on stderr. Check the exact name with aio role list.
+  --topic <id>      keep this exact task or flow id on the question and replies
   --waiter me       the answer comes back to you (needed unless you listen for answers: aio listen add --for answer)
   --body, --id, --hop, --from: as aio tell; the same rates and caps apply`,
   listen: `usage: aio listen [next] [<target>] [--once] [--topic <id>] [--wait | --timeout <dur>] [--for <kinds>] [--child <key>] [--max <n>] [--json]
@@ -1156,6 +1157,7 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
           else waiter = { session: values.waiter };
         }
         const r = await client.call<SessionAskResult>('session.ask', {
+          ...(values.topic !== undefined ? { topic: values.topic } : {}),
           target,
           line,
           ...(values.body !== undefined ? { body: values.body } : {}),

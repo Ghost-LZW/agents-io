@@ -108,7 +108,9 @@ describe('Wake, listen, timers, tell, ask, and pane consent (RF-16, RF-17, WN-9)
     expect(cliNoWaiter.code).toBe(65);
 
     // `session.ask` WITH waiter -> accepted and queued alongside the notice!
-    const asked = await c.ask({ target: 's:worker', line: 'please review PR', from: 's:coord', waiter: { person: 'me', route: 'none' } });
+    const result = await runCli(['ask', '--socket', w.socketPath, 's:worker', 'please review PR', '--topic', 'PR 1', '--from', 's:coord', '--waiter', 'person:me', '--json']);
+    expect(result.code).toBe(0);
+    const asked = JSON.parse(result.out);
     expect(asked).toMatchObject({ delivery: 'queued' });
     expect(asked.requestId).toMatch(/^ask_/);
     expect(asked.waitId).toBeTruthy();
@@ -117,6 +119,7 @@ describe('Wake, listen, timers, tell, ask, and pane consent (RF-16, RF-17, WN-9)
     const pulled = await runCli(['listen', '--socket', w.socketPath, '--once', '--target', 's:worker', '--json']);
     expect(pulled.code).toBe(0);
     const batch = JSON.parse(pulled.out) as { items: { kind: string; expect: string; summary: string }[]; remaining: number };
+    expect(batch.items[1]).toMatchObject({ topic: 'PR 1' });
     expect(batch.items.map((i) => [i.kind, i.expect, i.summary])).toEqual([
       ['tell', 'none', 'build green'],
       ['ask', 'reply', 'please review PR'],

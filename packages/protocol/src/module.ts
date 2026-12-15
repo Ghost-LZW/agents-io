@@ -1064,8 +1064,8 @@ export type KernelMethodOutcome =
  */
 export type FarCall =
   | { kind: 'tell'; target: string; from: string; line: string; body?: string; hop?: number; clientId?: string; urgent?: boolean; topic?: string }
-  | { kind: 'ask'; target: string; from: string; line: string; body?: string; hop?: number; clientId?: string; requestId: string; timeoutMs?: number }
-  | { kind: 'answer'; target: string; from: string; event: 'needs_you' | 'turn' | 'finished' | 'failed'; line: string; body?: string; clientId: string; requestId?: string };
+  | { kind: 'ask'; topic?: string; target: string; from: string; line: string; body?: string; hop?: number; clientId?: string; requestId: string; timeoutMs?: number }
+  | { kind: 'answer'; topic?: string; target: string; from: string; event: 'needs_you' | 'turn' | 'finished' | 'failed'; line: string; body?: string; clientId: string; requestId?: string };
 
 /** What the far side answered a `FarCall`: the `session.tell` / `session.ask` result there, or why not. */
 export type FarOutcome =

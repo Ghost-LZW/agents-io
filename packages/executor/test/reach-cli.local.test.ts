@@ -157,6 +157,7 @@ describe('executor reach-cli process proof, default socket, formatting, and exit
     const { calls } = await startReachStub(sockPath, (type) => {
       if (type === 'session.hello' || type === 'caller.whoami') return { ok: true, value: { session: 's:me' } };
       if (type === 'session.tell') return { ok: true, value: { delivery: 'queued', itemId: 'li_1', reason: 'quiet' } };
+      if (type === 'session.ask') return { ok: true, value: { delivery: 'queued', requestId: 'ask_1' } };
       if (type === 'listen.summary') return { ok: true, value: {
         target: 's:me', count: 1, groups: [{ topic: 'plan 1', count: 1, ids: ['li_1'], sample: { id: 'li_1', from: 's:a', summary: 'done' } }],
         hasMore: true, nextCursor: '7',
@@ -169,6 +170,8 @@ describe('executor reach-cli process proof, default socket, formatting, and exit
     const tells = calls.filter((c) => c.type === 'session.tell');
     expect(tells[0]!.body).not.toHaveProperty('urgent');
     expect(tells[1]!.body).toMatchObject({ target: 's:a@peer', line: 'one', urgent: true, topic: 'plan 1', clientId: 'r1' });
+    expect((await runReach(['ask', 's:a@peer', 'two', '--topic', 'plan 1', '--waiter', 'me'], env)).code).toBe(0);
+    expect(calls.find((c) => c.type === 'session.ask')!.body).toMatchObject({ topic: 'plan 1', waiter: { session: 's:me' } });
     const summary = await runReach(['listen', '--summary', '--topic', 'plan 1', '--limit', '1', '--cursor', '6'], env);
     expect(summary.out).toContain("aio listen --summary --topic 'plan 1' --cursor 7");
     expect(summary.out).toContain('aio listen --once --item li_1');

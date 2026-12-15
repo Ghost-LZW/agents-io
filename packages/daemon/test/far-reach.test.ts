@@ -98,7 +98,7 @@ describe('a tell or an ask to <target>@<link> reaches another deployment (reach.
     await (await home.client()).createSession({ sessionKey: 's:expert' });
     const asker = await connectSession(company, 's:asker');
 
-    const asked = await asker.ask({ target: 's:expert@home', line: 'is the migration safe?', waiter: { session: 's:asker' }, timeoutMs: 30_000 });
+    const asked = await asker.ask({ target: 's:expert@home', topic: 'project-1', line: 'is the migration safe?', waiter: { session: 's:asker' }, timeoutMs: 30_000 });
     expect(asked).toMatchObject({ delivery: 'delivered', channel: 'input', requestId: expect.stringMatching(/^ask_/) });
     expect((asked as { waitId?: string }).waitId).toBeUndefined();
     await until(() => turnsDone(home, 's:expert') === 1);
@@ -108,6 +108,8 @@ describe('a tell or an ask to <target>@<link> reaches another deployment (reach.
     await until(() => turnsDone(company, 's:asker') === 1);
     expect(wakes(company, 's:asker')[0]!.text).toMatch(/NOTICE \(session, expect=none\)\] from=s:expert@home/);
     expect(wakes(company, 's:asker')[0]!.text).toContain(asked.requestId);
+    expect(wakes(company, 's:asker')[0]!.text).toContain('topic=project-1');
+    expect(wakes(home, 's:expert')[0]!.text).toContain('topic=project-1');
     expect(sent.find((s) => s.call.kind === 'ask')?.call).toMatchObject({ requestId: asked.requestId, timeoutMs: 30_000 });
     expect(sent.find((s) => s.call.kind === 'answer')).toMatchObject({ from: 'home', link: 'company', call: { target: 's:asker', from: 's:expert', event: 'turn', requestId: asked.requestId } });
   });
@@ -126,15 +128,21 @@ describe('a tell or an ask to <target>@<link> reaches another deployment (reach.
     const target = to + '@home';
     const details = 'Section checked.\n'.repeat(500) + 'Last entry: 杭州 🛶\n';
     const notice = await writer.tell({ target, line: 'New report', body: 'Notice\n' + details });
-    const ask = await writer.ask({ target, line: 'Ready?', body: 'Question\n' + details, waiter: { session: from } });
+    const ask = await writer.ask({ target, topic: 'Flow:42', line: 'Ready?', body: 'Question\n' + details, waiter: { session: from } });
     expect(wakes(home, to)).toEqual([]);
     const [tell, question] = (await reviewer.listenNext({ target: to, once: true })).items;
     expect(tell).toMatchObject({ kind: 'tell', bodyRef: 'li:' + notice.itemId });
     expect(question).toMatchObject({ kind: 'ask', requestId: ask.requestId, bodyRef: 'li:' + ask.itemId });
-    await reviewer.tell({ target: question!.replyTo!, line: 'Approved', body: 'Reply\n' + details, clientId: 'review' });
+    await reviewer.tell({ target: question!.replyTo!, topic: 'forged', line: 'Approved', body: 'Reply\n' + details, clientId: 'review' });
     const [answer] = (await writer.listenNext({ target: from, once: true, kinds: ['session'] })).items;
     expect(answer).toMatchObject({ child: to + '@home', requestId: ask.requestId, summary: 'Approved', bodyRef: 'li:' + answer!.id });
     expect(sent.map(({ call }) => call.kind)).toEqual(['tell', 'ask', 'answer']);
+    expect(sent.map(({ call }) => call.topic)).toEqual([undefined, 'Flow:42', 'Flow:42']);
+    for (const client of [writer, reviewer]) {
+      const rows = (await client.itemsList({ askId: ask.requestId })).items;
+      expect(rows.map((r) => r.code).sort()).toEqual(['answer', 'ask']);
+      expect(rows.map((r) => r.topic)).toEqual(['Flow:42', 'Flow:42']);
+    }
     for (const [i, item] of [tell!, question!, answer!].entries()) {
       const original = ['Notice', 'Question', 'Reply'][i] + '\n' + details;
       expect(sent[i]!.call.body).toBe(original);
@@ -147,6 +155,9 @@ describe('a tell or an ask to <target>@<link> reaches another deployment (reach.
     expect(await receive({ kind: 'answer', target: from, from: to, event: 'turn', clientId: 'unbound', line: 'reply', body: details }))
       .toMatchObject({ ok: false, code: 'bad_request' });
     for (const { call } of sent) {
+      for (const topic of [' ', 'x'.repeat(257), 'bad\nline', 'bad\x1b', 17]) {
+        expect(await receive({ ...call, topic } as FarCall)).toMatchObject({ ok: false, code: 'bad_request' });
+      }
       expect(await receive({ ...call, body: 42 } as unknown as FarCall)).toMatchObject({ ok: false, code: 'bad_request' });
     }
   });

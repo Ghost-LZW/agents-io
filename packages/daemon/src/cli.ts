@@ -191,9 +191,10 @@ local ends (as the local principal)
                                                                        <session|role:label>@<link>: a session of another deployment an
                                                                        owner-trusted link joins (it sees you as <you>@<its name for the link>);
                                                                        exit 0 delivered/queued, 65 unknown_recipient/self/bad_request, 75 rate/loop, 77 shared_session/forbidden)
-  aio ask       <target> <line…> [--body <text>] [--from <session>] [--waiter <person|session>] [--id <id>] [--json]
+  aio ask       <target> <line…> [--topic <id>] [--body <text>] [--from <session>] [--waiter <person|session>] [--id <id>] [--json]
                                                                       (send a REQUEST (expect: reply) to another session; requires a waiter or
                                                                        an active listener on --from (else 65 no_waiter); for a notice use aio tell)
+                                                                       --topic keeps the same task or flow id on the question and replies.
   aio listen    [--once] [--wait] [--timeout <dur>] [--target <key>] [--for <kinds>] [--topic <id>] [--child <key>] [--max <n>] [--json]
                                                                       (items typed into your terminal and not read yet, with their bodies, then pending ones)
                 --summary [--target <key>] [--topic <id>] [--cursor <c>] [--limit <1..100>] [--json]
@@ -5385,13 +5386,13 @@ async function retireCmd(a: CliArgs): Promise<number> {
 export const retireLine = retireAnswerLine;
 
 /**
- * `aio ask <target> <line…> [--body <text>] [--from <session>] [--waiter <person|session>] [--id <id>] [--json]`
+ * `aio ask <target> <line…> [--topic <id>] [--body <text>] [--from <session>] [--waiter <person|session>] [--id <id>] [--json]`
  * Request expecting a reply (`expect: "reply"`). Requires a waiter (`no_waiter` otherwise).
  */
 async function askCmd(a: CliArgs): Promise<number> {
   const [target, ...words] = a.rest;
   const line = words.join(' ').trim();
-  if (!target || !target.trim() || !line) throw new ConfigError('usage: aio ask <target> <line…> [--body <text>] [--from <session>] [--waiter <person|session>] [--id <id>] [--json]');
+  if (!target || !target.trim() || !line) throw new ConfigError('usage: aio ask <target> <line…> [--topic <id>] [--body <text>] [--from <session>] [--waiter <person|session>] [--id <id>] [--json]');
   const hopStr = str(a, 'hop');
   const hop = hopStr !== undefined ? Number(hopStr) : undefined;
   if (hop !== undefined && (!Number.isInteger(hop) || hop < 0)) throw new ConfigError('--hop must be a non-negative integer');
@@ -5419,6 +5420,7 @@ async function askCmd(a: CliArgs): Promise<number> {
       else waiter = { session: waiterRaw };
     }
     const r = await client.ask({
+      ...(str(a, 'topic') !== undefined ? { topic: str(a, 'topic')! } : {}),
       target,
       line,
       ...(str(a, 'body') !== undefined ? { body: str(a, 'body')! } : {}),

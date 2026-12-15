@@ -2071,7 +2071,7 @@ export class Gateway {
         this.ioItems?.recordOutcome({
           id: w.ask?.far ? `li:sent_${createHash('sha256').update(`${w.id}:${del.eventId}`).digest('hex').slice(0, 32)}`
             : w.ask ? `out:${w.id}:${del.eventId}` : `out:${del.eventId}`,
-          ...(w.ask?.far ? { sent: { body: del.answer?.body } } : {}),
+          ...(w.ask ? { sent: { topic: w.ask.topic, ...(w.ask.far ? { body: del.answer?.body } : {}) } } : {}),
           kind: 'notice',
           at: Date.now(),
           code: w.ask ? 'answer' : del.event,
