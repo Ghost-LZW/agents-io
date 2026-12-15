@@ -432,8 +432,8 @@ describe('pane-kinds Part 4: per-kind real fixtures, lifecycle, idle/eviction, a
     expect(events(key).some((e) => e.body.t === 'session.ready' && (e.body as { model?: string }).model === 'claude-sonnet-4-5')).toBe(true);
 
     // Close & resume in fresh tab
-    const beforeResumeCount = events(key).filter((e) => e.body.t === 'turn.completed').length;
-    await owner.closeSession(key);
+    const oldPane = herdrOf(m).panes![0]!.pane;
+    expect(await owner.closeSession(key)).toMatchObject({ state: 'closed', tab: 'closed', pane: { id: oldPane } });
     await waitFor(
       'claude closing notice',
       () => events(key).some((e) => e.body.t === 'notice' && String((e.body as { message?: string }).message).startsWith('closed herdr')),
@@ -441,19 +441,35 @@ describe('pane-kinds Part 4: per-kind real fixtures, lifecycle, idle/eviction, a
       () => diag(m),
     );
     expect(herdrOf(m).panes ?? []).toHaveLength(0);
-    await owner.input(key, 'resume claude');
-    await waitFor(
+    const beforeResume = events(key).at(-1)!.seq;
+    const { inputId } = await owner.input(key, 'resume claude');
+    const resumed = await waitFor(
       'claude resumed turn complete',
-      () =>
-        events(key).filter((e) => e.body.t === 'turn.completed').length > beforeResumeCount &&
-        events(key).some((e) => e.body.t === 'text.snapshot' && (e.body as { text?: string }).text === 'echo: resume claude'),
+      () => {
+        const after = events(key).filter((e) => e.seq > beforeResume);
+        return after.some((e) => e.body.t === 'turn.completed' || e.body.t === 'input.rejected') && after;
+      },
       30_000,
       () => `${diag(m)}\n--- events ---\n${JSON.stringify(events(key).map((e) => ({ seq: e.seq, turnId: e.turnId, t: e.body.t, body: e.body })))}`,
     );
-    const st2 = readJsonl<{ argv: string[] }>(m.claudeRecord)[1]!;
+    const completed = resumed.filter((e) => e.body.t === 'turn.completed');
+    expect(completed, JSON.stringify(resumed)).toMatchObject([{ body: { status: 'completed' } }]);
+    const turnId = completed[0]!.turnId;
+    expect(resumed.filter((e) => e.body.t === 'input.rejected')).toEqual([]);
+    expect(resumed.filter((e) => e.body.t === 'input.consumed')).toMatchObject([{ turnId, body: { inputIds: [inputId] } }]);
+    expect(resumed.filter((e) => e.body.t === 'text.snapshot' && e.body.final)).toMatchObject([{ turnId, body: { text: 'echo: resume claude' } }]);
+    const starts = readJsonl<{ argv: string[] }>(m.claudeRecord);
+    expect(starts).toHaveLength(2);
+    const st2 = starts[1]!;
     expect(st2.argv).toContain('--resume');
     expect(st2.argv[st2.argv.indexOf('--resume') + 1]).toBe(uuid);
-    expect(herdrOf(m).panes).toHaveLength(1);
+    expect(st2.argv.at(-1)).toBe('resume claude');
+    const reopened = herdrOf(m);
+    expect(reopened.panes).toHaveLength(1);
+    const newPane = reopened.panes![0]!.pane;
+    expect(newPane).not.toBe(oldPane);
+    expect(reopened.sent?.some((s) => s.text.includes('resume claude'))).toBe(false);
+    expect(resumed.findLast((e) => e.body.t === 'session.bound')?.body).toMatchObject({ observe: { origin: 'pane', pane: { id: newPane } } });
 
     // Event-started Claude Code session (scheduled timer, no CLI caller) on a machine showing Claude 2.1.326's
     // "Adding a new directory:" startup prompt for aio-exec's own attachmentsDir: runs without any request.

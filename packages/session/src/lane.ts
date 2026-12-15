@@ -3808,6 +3808,7 @@ export class Lane {
 
   private async consume(s: HarnessSession, gen: number, onDrained: () => void): Promise<void> {
     let drained = false;
+    let closedOnEvent = false;
     const markDrained = () => {
       if (drained) return;
       drained = true;
@@ -3859,7 +3860,15 @@ export class Lane {
         try {
           this.o.onHarnessEvent?.(e);
           // Re-checked when it runs: a switch to another harness may have started a new generation meanwhile.
-          await this.serial(async () => (gen === this.generation ? this.handleEvent(e, gen) : undefined));
+          await this.serial(async () => {
+            if (gen !== this.generation) return;
+            const tail = this.handleEvent(e, gen);
+            if (s.finalEvent !== e) return tail;
+            // Retire the binding in the same serial step as its notice. The next pull
+            // still acknowledges the event, but may come after another command.
+            if (tail) await tail;
+            if (!this.detached) closedOnEvent = await this.onHarnessClosed(s, gen);
+          });
         } catch (err) {
           // One bad event (a throwing hook, a failed log write) must not end the stream: record it and go on.
           await this.serial(async () => {
@@ -3883,7 +3892,7 @@ export class Lane {
       markDrained();
     }
     if (this.detached) return; // the turn keeps running natively; the next host adopts it
-    const closed = await this.serial(() => this.onHarnessClosed(s, gen)).catch((err) => {
+    const closed = closedOnEvent || await this.serial(() => this.onHarnessClosed(s, gen)).catch((err) => {
       // If `lane.close()` already ran and the caller tore down the underlying log while a
       // macrotask yield was in flight, do not surface a post-close unhandled rejection.
       if (this.closed) return false;

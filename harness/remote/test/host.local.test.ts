@@ -1504,6 +1504,82 @@ describe('executor host (host-executor §4.4, §5.1, §6.3, §7.1)', () => {
     s2.end();
   });
 
+  it('reopens a Claude pane once for input submitted as its closed notice commits, before the next stream pull #PL-9 #RS-10', async () => {
+    const { Hub, Lane, MemorySessionLog, defaultPolicy } = await import('@agents-io/session');
+    const hub = new Hub(new MemorySessionLog());
+    const log = new FakeLog();
+    log.events = (key, from) => hub.log.read(key, from);
+    const { host, db, link, bid } = await machine(newHost({ log }));
+    const nativeId = '01000000-0000-7000-8000-00000000000a';
+    const old = `e_${'e'.repeat(26)}`;
+    const fresh = `e_${'f'.repeat(26)}`;
+    const harness = new RemoteHarness({
+      name: 'claude-a', launch: { machine: 'box-a', target: 'claude' },
+      placed: { cwdOf: () => '/work', paneOf: () => ({ label: 'proj' }) },
+      kernel: { db, events: (key, from) => log.events(key, from ?? 0) }, log: () => {},
+    });
+    let resume: string | undefined;
+    const onHarnessClosed = vi.fn();
+    const lane = new Lane({
+      sessionKey: KEY, harness, hub, observable: true, consumeYieldBudgetMs: 0,
+      policy: defaultPolicy({ owners: [], run: { harness: harness.id, model: 'sonnet', profile: 'default' } }),
+      resumeFor: () => resume,
+      onHarnessClosed,
+    });
+    link.connect(hello({ exec: { impl: 'aio-exec', version: '0.2.0', features: [EXEC_FEATURES.pane] } }));
+    const send = link.send.bind(link);
+    link.send = (cmd) => {
+      send(cmd);
+      if (cmd.t !== 'cmd' || cmd.op !== 'open') return;
+      const first = cmd.gen === 1;
+      queueMicrotask(() => host.answer(link, {
+        t: 'res', cid: cmd.cid, ok: true,
+        value: { hosting: 'pane', mode: first ? 'opened' : 'rebuilt', esid: first ? old : fresh, nativeId, paneStart: { state: first ? 'started' : 'pending' } },
+      }));
+    };
+    await lane.prewarm();
+    const bound = (id: string) => ({
+      t: 'session.bound', nativeId,
+      observe: { input: 'pane', answers: 'screen', interrupt: 'keys', fidelity: 'transcript', origin: 'pane', pane: { mux: 'herdr', server: 'default', id } },
+    } as const);
+    const message = 'closed herdr w1:p2 (asked by local:owner)';
+    // A subscriber can send as soon as this row is visible, even while consume() yields before EOF.
+    const submitted = new Promise((resolve) => {
+      const off = hub.onEvent(({ body }) => {
+        if (body.t === 'session.bound') resume = body.nativeId;
+        if (body.t !== 'notice' || body.message !== message) return;
+        off();
+        resolve(lane.command({
+          type: 'input', sessionKey: KEY, mode: 'queue',
+          input: {
+            inputId: 'in_resume', origin: { kind: 'human', principal: null, evidence: 'none', via: 'test', adapter: 'test' },
+            content: [{ type: 'text', text: 'resume claude' }], replyRoute: null, channelContext: {},
+          },
+        }));
+      });
+    });
+    host.event(link, ev(bid, 1, bound('w1:p2')));
+    host.event(link, { ...ev(bid, 2, { t: 'notice', code: 'other', message }), closed: { reason: message } });
+    expect(await submitted).toMatchObject({ ok: true, disposition: 'new_turn' });
+    const start = link.frames('cmd').find((c) => c.op === 'startTurn')!;
+    host.answer(link, { t: 'res', cid: start.cid, ok: true, value: { state: 'accepted' } });
+    const { gen, turnId } = start;
+    host.event(link, { ...ev(bid, 3, bound('w1:p3')), esid: fresh, gen });
+    host.event(link, { ...ev(bid, 4, { t: 'input.consumed', turnId, inputIds: ['in_resume'] }, turnId), esid: fresh, gen });
+    host.event(link, { ...ev(bid, 5, { t: 'turn.completed', turnId, status: 'completed' }, turnId), esid: fresh, gen });
+    await lane.whenIdle();
+    const events = hub.log.read(KEY, 0);
+    expect(events.filter((e) => e.body.t === 'turn.completed')).toMatchObject([{ turnId, body: { status: 'completed' } }]);
+    expect(events.filter((e) => e.body.t === 'input.rejected')).toEqual([]);
+    expect(onHarnessClosed).toHaveBeenCalledTimes(1);
+    expect(link.frames('cmd')).toMatchObject([
+      { op: 'open', gen: 1 }, { op: 'open', gen: 2, resume: nativeId }, { op: 'startTurn', gen: 2, inputs: [{ inputId: 'in_resume' }] },
+    ]);
+    expect(host.route(bid)).toMatchObject({ esid: fresh, nativeId });
+    expect(lane.harnessOpen()).toBe(true);
+    await lane.close();
+  });
+
   it('fences stale session.bound, session.closing, and closed events from an older generation or superseded esid without touching current placement or ending the live session #RS-10', async () => {
     const a = await machine(newHost(), 'box-a', 'chat:fence-1');
     const oldEsid = `e_${'1'.repeat(26)}`;

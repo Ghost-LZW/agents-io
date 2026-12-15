@@ -674,6 +674,9 @@ export interface HarnessSession {
   readonly live?: HarnessLive;
   /** Events in emission order. Ends when the session closes. */
   readonly events: AsyncIterable<HarnessEvent>;
+  /** When known before yielding, the exact last event. The lane retires this binding
+   * while handling it so a command reacting to the event opens a fresh binding. */
+  readonly finalEvent?: HarnessEvent;
   /**
    * Optional non-streamed item diff hook (feature `session.item.diff`, SI-9): registers a
    * listener invoked when a `file_change` item completes so the host or executor can persist

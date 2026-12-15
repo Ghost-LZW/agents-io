@@ -414,6 +414,7 @@ function runOf(run: RunSpec, features: readonly string[] = []): RunSpec {
 
 export class RemoteSession implements HarnessSession, BindingSession {
   readonly events: AsyncIterable<HarnessEvent>;
+  finalEvent?: HarnessEvent;
   started: HarnessSession['started'];
   private readonly route: Route;
   private readonly initialEsid: string | undefined;
@@ -983,6 +984,10 @@ export class RemoteSession implements HarnessSession, BindingSession {
             (req) => req.requestId === (out.event!.body as { requestId: string }).requestId && req.turnId === openedTurnId,
           );
         if (ev.agyWake) this.agyContinuation(ev, jid, out.event, prior);
+        // A pane's final notice can trigger the next input before the lane pulls again.
+        // Only the current binding's closed frame proves the exit. A conversation change
+        // still has its own session_ended notice to deliver below.
+        if (this.pane && ev.closed && !endsObserved && out.event.body.t === 'notice') this.finalEvent = out.event;
         yield out.event;
         if (reofferedOpen) this.host.droppedX(this.bid, ev.x);
         else this.host.handled(this.bid);
@@ -1005,8 +1010,8 @@ export class RemoteSession implements HarnessSession, BindingSession {
         }
       }
       if (ev.closed) {
-        // The harness ended by itself on the executor: the stream ends, the lane's onHarnessClosed applies.
-        this.end();
+        // A new open reacting to the notice may already have detached this stream.
+        if (!this.ended) this.end();
         return;
       }
     }
