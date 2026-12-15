@@ -76,22 +76,7 @@ export function claudeSubagentDetail(tool: string, input: unknown, structured?: 
   };
 }
 
-/** What a `<task-notification>` says: the call it ends, how it ended, its summary and its result. */
-export function claudeTaskNotification(text: string): { toolUseId: string; taskId?: string; status?: string; summary?: string; result?: string } | undefined {
-  if (!text.includes('<task-notification>')) return undefined;
-  const tag = (name: string) => new RegExp(`<${name}>([\\s\\S]*?)</${name}>`).exec(text)?.[1]?.trim();
-  const toolUseId = tag('tool-use-id');
-  if (!toolUseId) return undefined;
-  const taskId = tag('task-id');
-  const status = tag('status');
-  const summary = tag('summary');
-  const result = tag('result');
-  return { toolUseId, ...(taskId ? { taskId } : {}), ...(status ? { status } : {}), ...(summary ? { summary } : {}), ...(result ? { result } : {}) };
-}
-
-/** Preserve explicit cancellation separately from a tool failure. */
-export const notificationRun = (status: string | undefined): 'completed' | 'failed' | 'killed' =>
-  status === 'stopped' || status === 'killed' ? 'killed' : status === 'completed' || status === undefined ? 'completed' : 'failed';
+export { claudeTaskNotification, notificationRun } from './task-notification.js';
 
 /**
  * `ItemSummary.full` of a call: the parts its event shows cut, with each whole's size (feature

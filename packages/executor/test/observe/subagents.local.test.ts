@@ -1,7 +1,9 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { readClaudeItemFullFile } from '@agents-io/harness-claude-code';
+import { readClaudeItemDiffFile, readClaudeItemFullFile } from '@agents-io/harness-claude-code';
+import { TaskReceipts } from '../../src/task-receipts.js';
 import { readCodexItemFullFile } from '@agents-io/harness-codex';
 import { ITEM_FULL_LIMITS, pageItemChildren, pageItemFull, type HarnessEvent, type ItemSummary } from '@agents-io/protocol';
 import { readAgyItemFullFile } from '../../src/observe/item-full.js';
@@ -95,6 +97,72 @@ const items = (events: HarnessEvent[], id: string) =>
   events.filter((e) => (e.body.t === 'item.started' || e.body.t === 'item.completed') && (e.body as { item: ItemSummary }).item.itemId === id).map((e) => ({ t: e.body.t, turnId: e.turnId, item: (e.body as { item: ItemSummary }).item }));
 
 describe('subagents of an observed Claude Code session (item.subagent)', () => {
+  it('keeps signed tool ids addressable from launch through the receipt, including paged child calls', async () => {
+    const root = tmp();
+    const main = join(root, 'run.jsonl');
+    const dir = join(root, 'run', 'subagents');
+    mkdirSync(dir, { recursive: true });
+    const key = (raw: string) => 'item-' + createHash('sha256').update(raw).digest('hex');
+    const raw = 'call__' + 'z'.repeat(10000);
+    const id = key(raw);
+    const prompt = 'Check all rows. '.repeat(180);
+    const report = 'Complete <ok> & &lt; '.repeat(1100).trim();
+    const text = report.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+    const user = (uuid: string, content: unknown, fields = {}) => ({ type: 'user', timestamp: ts(1), uuid, message: { role: 'user', content }, ...fields });
+    const reply = (uuid: string, block: unknown) => ({ type: 'assistant', timestamp: ts(2), uuid, message: { role: 'assistant', model: 'model', id: uuid, content: [block] } });
+    const result = (call: string, content: string) => [{ type: 'tool_result', tool_use_id: call, content }];
+    const notice = '<task-notification><task-id>worker</task-id><tool-use-id>' + raw +
+      '</tool-use-id><status>completed</status><result>' + text + '</result></task-notification>';
+    writeFileSync(main, jsonl([
+      user('begin', 'check', { promptId: 'start' }),
+      reply('call', { type: 'tool_use', id: raw, name: 'Agent', input: { description: 'check', prompt, run_in_background: true } }),
+      user('launch', result(raw, 'launched'), { toolUseResult: { isAsync: true, agentId: 'worker' } }),
+      reply('waiting', { type: 'text', text: 'Waiting' }),
+      { type: 'system', subtype: 'turn_duration', durationMs: 1300, timestamp: ts(3) },
+      { ...user('replay', notice, { origin: { kind: 'task-notification' } }), type: 'api-request-blob' },
+    ]));
+    const child = [user('child', prompt), ...Array.from({ length: 57 }, (_, i) => {
+      const signed = raw + '-' + i;
+      return [reply('tool' + i, { type: 'tool_use', id: signed, name: 'Bash', input: { command: 'echo ' + i } }),
+        user('out' + i, result(signed, 'output ' + i + LONG_OUTPUT))];
+    }).flat(), reply('end', { type: 'text', text: report })];
+    writeFileSync(join(dir, 'agent-worker.jsonl'), jsonl(child.map(row => ({ ...row, isSidechain: true }))));
+    writeFileSync(join(dir, 'agent-worker.meta.json'), JSON.stringify({ toolUseId: raw, finished: true }));
+    const steps = () => readItemChildren('claude-code', main, id, () => undefined, undefined, true);
+    expect((await steps()).outcome).toBeUndefined();
+    appendFileSync(main, jsonl([user('receipt', notice, { origin: { kind: 'task-notification' } }), user('quote', notice.replace('completed', 'failed'))]));
+    const events = parseAll(main);
+    const tracker = new TaskReceipts();
+    const receipts = events.map((e, i) => tracker.observe({ gen: 1, esid: 'run' }, i + 1, e)).filter(Boolean);
+    expect(receipts).toHaveLength(1);
+    expect(items(events, id).map(e => e.item.status)).toEqual(['running', 'completed', 'completed']);
+    expect(items(events, id).at(-1)!.item.detail).toMatchObject({ run: 'completed', report: { cut: true } });
+    const record = await steps();
+    expect(record).toMatchObject({ found: true, running: false, outcome: 'completed', words: report });
+    const tail = pageItemChildren({ sessionKey: 's', itemId: id }, record, undefined, 40);
+    expect(tail).toMatchObject({ outcome: 'completed', calls: 57 });
+    expect(tail.offset).toBeGreaterThan(0);
+    expect(record.items.filter(i => i.type === 'command').map(i => i.itemId)).toEqual(Array.from({ length: 57 }, (_, i) => key(raw + '-' + i)));
+    expect(record.items.filter(i => i.type === 'agent_message').map(i => i.result?.preview).join('')).toBe(report);
+    expect(await readClaudeItemFullFile(main, { itemId: id })).toMatchObject({ input: prompt, result: report });
+    expect(await readClaudeItemFullFile(main, { itemId: key(raw + '-42') })).toMatchObject({ input: 'echo 42', result: 'output 42' + LONG_OUTPUT });
+    expect((await readClaudeItemFullFile(main, { itemId: key(raw + '-99') })).found).toBe(false);
+  });
+
+  it('finds the same signed write in a transcript by compact item id and by path', async () => {
+    const raw = 'x'.repeat(900);
+    const id = 'item-' + createHash('sha256').update(raw).digest('hex');
+    const main = join(tmp(), 'run.jsonl');
+    const path = '/repo/test.ts';
+    writeFileSync(main, jsonl([
+      { type: 'user', cwd: '/repo', uuid: 'p', message: { role: 'user', content: 'write' } },
+      { type: 'assistant', message: { content: [{ type: 'tool_use', id: raw, name: 'Write', input: { file_path: path, content: 'ok' } }] } },
+      { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: raw, content: 'written' }] } },
+    ]));
+    expect((await readClaudeItemDiffFile(main, { itemId: id })).files).toHaveLength(1);
+    expect((await readClaudeItemDiffFile(main, { path })).entries?.[0]?.itemId).toBe(id);
+  });
+
   it('a subagent call carries its detail: what it was asked at the start, its figures and report at the end', () => {
     const { main } = claudeSession();
     const ev = parseAll(main);

@@ -42,6 +42,8 @@ export const SessionItemChildrenAnswer = Type.Object({
   words: Type.Optional(Type.String()),
   workflow: Type.Optional(WorkflowSummary),
   running: Type.Optional(Type.Boolean()),
+  /** Confirmed by the parent record. A quiet or stale child need not have an outcome. */
+  outcome: Type.Optional(Type.Union([Type.Literal('completed'), Type.Literal('failed'), Type.Literal('killed')])),
   total: Type.Integer({ minimum: 0 }),
   /** How many of all `total` items are calls (`isCallItem`): what a subagent's figures count, never its thinking. */
   calls: Type.Optional(Type.Integer({ minimum: 0 })),
@@ -74,6 +76,7 @@ export interface NativeItemChildren {
   words?: string;
   workflow?: WorkflowSummary;
   running?: boolean;
+  outcome?: SessionItemChildrenAnswer['outcome'];
 }
 
 /** One page of `found` for `q` (the last page without `offset`). */
@@ -90,6 +93,7 @@ export function pageItemChildren(base: { sessionKey: string; itemId: string }, f
     ...(found.workflow ? { workflow: found.workflow } : {}),
     ...(words ? { words: words.length > ITEM_CHILDREN_LIMITS.wordsChars ? words.slice(0, ITEM_CHILDREN_LIMITS.wordsChars) : words } : {}),
     ...(found.running !== undefined ? { running: found.running } : {}),
+    ...(found.outcome ? { outcome: found.outcome } : {}),
     total,
     calls: found.items.filter(isCallItem).length,
     offset: from,

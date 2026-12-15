@@ -1,7 +1,8 @@
 import { createReadStream, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { ITEM_FULL_LIMITS, type NativeItemFull } from '@agents-io/protocol';
+import { ITEM_FULL_LIMITS, taskItemId, type NativeItemFull } from '@agents-io/protocol';
+import { claudeTaskNotification, notificationRun } from './task-notification.js';
 import { findTranscript } from './read-turns.js';
 import { resultPreviewText, resultText } from './tools.js';
 
@@ -79,31 +80,76 @@ async function* linesWith(path: string, needles: () => string[]): AsyncGenerator
   }
 }
 
+// A task notification is a typed user record. A quoted tag, tool output or
+// request replay in the same file is never the outcome of a background job.
+function receipt(v: Line) {
+  if (v.type !== 'user' || v.origin?.kind !== 'task-notification') return;
+  return claudeTaskNotification(textOf(v.message?.content) ?? '');
+}
+
+type TaskEnds = Map<string, ReturnType<typeof notificationRun>>;
+const ends = new Map<string, { revision: string; result: Promise<TaskEnds> }>();
+
+/** Older sessions can have a launch but no closing event. Recover the actual
+ * outcome from the parent once per revision, never from a child's silence. */
+export async function claudeTaskOutcome(path: string, id: string) {
+  const st = statSync(path);
+  const revision = [st.dev, st.ino, st.size, st.mtimeMs, st.ctimeMs].join(':');
+  let entry = ends.get(path);
+  if (!entry || entry.revision !== revision) {
+    const result = (async () => {
+      const found: TaskEnds = new Map();
+      for await (const v of linesWith(path, () => ['"task-notification"'])) {
+        const n = receipt(v);
+        if (n) found.set(taskItemId(n.toolUseId), notificationRun(n.status));
+      }
+      return found;
+    })();
+    entry = { revision, result };
+    if (ends.size >= 8) ends.delete(ends.keys().next().value!);
+    ends.set(path, entry);
+    void result.catch(() => { if (ends.get(path) === entry) ends.delete(path); });
+  }
+  return (await entry.result).get(taskItemId(id));
+}
+
 /** One transcript file's item, or `{ found: false }`. */
 export async function readClaudeItemFullIn(path: string, q: { itemId: string; cwd?: string }): Promise<NativeItemFull> {
-  const want = needleOf(q.itemId);
+  const id = taskItemId(q.itemId);
+  const want = needleOf(id);
+  // A compact id cannot appear literally in the source. Narrow the scan to
+  // tool/receipt records, then compare the digest of the entire native id.
+  const compact = /^item-[0-9a-f]{64}$/.test(id);
+  const match = (raw: unknown) => typeof raw === 'string' && (raw === id || (compact && taskItemId(raw) === id));
+  const needles = compact ? ['"tool_use"', '"server_tool_use"', '"mcp_tool_use"', '"tool_use_id"', '"task-notification"'] : [want.needle];
   const out: NativeItemFull = { found: false };
   let msgId: string | undefined;
   let tool: { name: string; input: unknown } | undefined;
   const thinking: string[] = [];
-  for await (const v of linesWith(path, () => (msgId ? [want.needle, msgId] : [want.needle]))) {
+  for await (const v of linesWith(path, () => (msgId ? [want.needle, msgId] : needles))) {
     const content = v.message?.content;
     if (want.kind === 'tool') {
+      const n = receipt(v);
+      if (n && match(n.toolUseId)) {
+        out.found = true;
+        out.result = n.result ?? n.summary;
+        continue;
+      }
       if (v.type === 'assistant' && Array.isArray(content)) {
         for (const b of content as Line[]) {
-          if ((b?.type === 'tool_use' || b?.type === 'server_tool_use' || b?.type === 'mcp_tool_use') && b.id === q.itemId) {
+          if ((b?.type === 'tool_use' || b?.type === 'server_tool_use' || b?.type === 'mcp_tool_use') && match(b.id)) {
             tool = { name: String(b.name ?? ''), input: b.input };
             out.found = true;
             const input = claudeInputText(tool.name, b.input);
             if (input !== undefined) out.input = input;
-          } else if (typeof b?.type === 'string' && b.type.endsWith('_tool_result') && b.tool_use_id === q.itemId) {
+          } else if (typeof b?.type === 'string' && b.type.endsWith('_tool_result') && match(b.tool_use_id)) {
             out.found = true;
             out.result = JSON.stringify(b.content, null, 2);
           }
         }
       } else if (v.type === 'user' && Array.isArray(content)) {
         for (const b of content as Line[]) {
-          if (b?.type !== 'tool_result' || b.tool_use_id !== q.itemId) continue;
+          if (b?.type !== 'tool_result' || !match(b.tool_use_id)) continue;
           out.found = true;
           const isError = b.is_error === true;
           const said = tool ? resultPreviewText(tool.name, tool.input, b.content, v.toolUseResult, isError, q.cwd) : resultText(b.content);

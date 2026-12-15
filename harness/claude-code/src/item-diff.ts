@@ -1,6 +1,6 @@
 import { createReadStream } from 'node:fs';
 import { createInterface } from 'node:readline';
-import { normalizeScopedRecordPath, type DiffFilePatch, type NativeItemDiffResult } from '@agents-io/protocol';
+import { taskItemId, normalizeScopedRecordPath, type DiffFilePatch, type NativeItemDiffResult } from '@agents-io/protocol';
 import { findTranscript } from './read-turns.js';
 import { extractClaudeFilePatch, itemType } from './tools.js';
 
@@ -20,6 +20,7 @@ export async function readClaudeItemDiffFile(
   filePath: string,
   q: { itemId?: string; path?: string; cwd?: string },
 ): Promise<NativeItemDiffResult> {
+  if (q.itemId) q = { ...q, itemId: taskItemId(q.itemId) };
   const starts = new Map<string, ToolStart>();
   let bytesRead = 0;
   let currentTurn: string | undefined;
@@ -58,7 +59,7 @@ export async function readClaudeItemDiffFile(
       if (type === 'assistant' && content) {
         for (const block of content) {
           if (block?.type !== 'tool_use' && block?.type !== 'server_tool_use') continue;
-          const id = typeof block.id === 'string' ? block.id : undefined;
+          const id = typeof block.id === 'string' ? taskItemId(block.id) : undefined;
           const name = typeof block.name === 'string' ? block.name : undefined;
           if (!id || !name || itemType(name) !== 'file_change') continue;
           starts.set(id, { name, input: block.input, turnId: currentTurn });
@@ -71,7 +72,7 @@ export async function readClaudeItemDiffFile(
         const toolResults = content.filter((b) => b?.type === 'tool_result');
         const ts = typeof v.timestamp === 'string' ? Date.parse(v.timestamp) : undefined;
         for (const block of toolResults) {
-          const id = typeof block.tool_use_id === 'string' ? block.tool_use_id : undefined;
+          const id = typeof block.tool_use_id === 'string' ? taskItemId(block.tool_use_id) : undefined;
           if (!id) continue;
           const start = starts.get(id);
           if (!start) continue;

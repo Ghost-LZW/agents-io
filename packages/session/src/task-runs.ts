@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { taskItemId } from '@agents-io/protocol';
 import type { SessionEvent, SessionInfo, SessionTask, SessionTaskSnapshot } from '@agents-io/protocol';
 import type { SessionSnapshot } from './log.js';
 
@@ -10,10 +10,6 @@ export interface TaskRuns {
   revision: number;
   items: SessionTask[];
   partial?: true;
-}
-
-function idOf(itemId: string): string {
-  return itemId.length <= 128 ? itemId : 'item-' + createHash('sha256').update(itemId).digest('hex');
 }
 
 function store(s: SessionSnapshot, e: SessionEvent, items: SessionTask[]): void {
@@ -93,7 +89,7 @@ export function foldTaskRuns(s: SessionSnapshot, e: SessionEvent): void {
   const resumed = prev && prev.state !== 'running' && state === 'running';
   const itemId = prev?.itemId ?? item.itemId;
   const task: SessionTask = {
-    kind, itemId, taskId: idOf(itemId), state,
+    kind, itemId, taskId: taskItemId(itemId), state,
     startedAt: resumed ? e.ts : prev?.startedAt ?? e.ts,
     ...(state !== 'running' ? { endedAt: closedBeforeLaunch?.endedAt ?? e.ts } : {}),
     ...(launched ? { background: true } : {}),

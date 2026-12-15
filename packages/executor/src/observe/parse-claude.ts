@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { extname } from 'node:path';
 import { claudeExecution, claudeFullSizes, claudeRefusalDetails, claudeRefusalSystem, claudeToolBlock, claudeSubagentDetail, claudeTaskNotification, clipText, displayPath, fileChangeCounts, inputSummary, itemDetail, itemTitle, itemType, mcpTool, notificationRun, oneLine, planSteps, preview, REPORT_CLIP, resultPreviewText } from '@agents-io/harness-claude-code';
-import { blockedNotice, clipCompactionSummary, withReplyModel, parseModelContextWindow, peerBodyOf, peerMessageOf, type Body, type ContentBlock, type ContextUsage, type HarnessEvent, type ItemMedia, type ItemSender, type ItemSummary, type PeerMessage, type RequestQuestion } from '@agents-io/protocol';
+import { taskItemId, blockedNotice, clipCompactionSummary, withReplyModel, parseModelContextWindow, peerBodyOf, peerMessageOf, type Body, type ContentBlock, type ContextUsage, type HarnessEvent, type ItemMedia, type ItemSender, type ItemSummary, type PeerMessage, type RequestQuestion } from '@agents-io/protocol';
 import { observedEnd } from './end.js';
 import { promptImages, type PromptImage, type PutBlob } from './prompt-images.js';
 
@@ -389,9 +389,10 @@ export class ClaudeTranscriptParser {
     const text = textOf(v.message?.content).text ?? '';
     const n = claudeTaskNotification(text);
     if (!n) return;
-    const known = this.subagents.get(n.toolUseId);
+    const id = taskItemId(n.toolUseId);
+    const known = this.subagents.get(id);
     if (!known || (known.item.execution?.jobId && n.taskId && known.item.execution.jobId !== n.taskId)) return;
-    this.subagents.delete(n.toolUseId);
+    this.subagents.delete(id);
     const run = notificationRun(n.status);
     const report = (n.result ?? n.summary ?? '').trim();
     const d = known.item.detail as Record<string, unknown> | undefined;
@@ -408,7 +409,7 @@ export class ClaudeTranscriptParser {
     this.out.push({
       ts: this.ts,
       ...(known.turnId !== undefined ? { turnId: known.turnId } : {}),
-      itemId: n.toolUseId,
+      itemId: id,
       level: 'detail',
       audience: 'commentary',
       durability: 'durable',
@@ -822,7 +823,7 @@ export class ClaudeTranscriptParser {
   }
 
   private toolStarted(b: Line): void {
-    const id = String(b.id);
+    const id = taskItemId(String(b.id));
     const name = String(b.name);
     const tool = mcpTool(name);
     const summary = inputSummary(name, b.input);
@@ -848,7 +849,7 @@ export class ClaudeTranscriptParser {
   private result(b: Line, v: Line, single = false): void {
     this.results += 1;
     if (!this.turn) return;
-    const id = String(b.tool_use_id);
+    const id = taskItemId(String(b.tool_use_id));
     const known = this.tools.get(id);
     this.tools.delete(id);
     const isError = b.is_error === true;

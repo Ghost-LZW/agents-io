@@ -1,8 +1,8 @@
 import { createReadStream, existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { clipText, REPORT_CLIP } from '@agents-io/harness-claude-code';
-import { isCallItem, type HarnessEvent, type ItemDetail, type ItemSummary, type NativeItemChildren } from '@agents-io/protocol';
+import { claudeTaskOutcome, clipText, REPORT_CLIP } from '@agents-io/harness-claude-code';
+import { isCallItem, taskItemId, type HarnessEvent, type ItemDetail, type ItemSummary, type NativeItemChildren } from '@agents-io/protocol';
 import { workflowEntries, workflowState, type WorkflowAgent } from './workflows.js';
 import type { ObservedKind } from './bind.js';
 import { fileKeyOf } from './discover.js';
@@ -197,6 +197,7 @@ function readMeta(path: string): ClaudeMeta | undefined {
   let meta: ClaudeMeta | undefined;
   try {
     meta = JSON.parse(readFileSync(path, 'utf8')) as ClaudeMeta;
+    if (typeof meta?.toolUseId === 'string') meta.toolUseId = taskItemId(meta.toolUseId);
   } catch {
     meta = undefined;
   }
@@ -215,11 +216,12 @@ const list = (dir: string): string[] => {
 
 /** The record of the subagent a Claude Code call (`toolUseId`) launched, in the session's subagents directory. */
 export function claudeAgentByCall(transcript: string, toolUseId: string): { path: string; meta: ClaudeMeta } | undefined {
+  const key = taskItemId(toolUseId);
   const dir = claudeSubagentsDir(transcript);
   for (const n of list(dir)) {
     if (!n.startsWith('agent-') || !n.endsWith('.meta.json')) continue;
     const meta = readMeta(join(dir, n));
-    if (meta?.toolUseId !== toolUseId) continue;
+    if (meta?.toolUseId !== key) continue;
     const path = join(dir, n.replace(/\.meta\.json$/, '.jsonl'));
     if (existsSync(path)) return { path, meta };
   }
@@ -248,15 +250,19 @@ export function claudeWorkflowDir(transcript: string, runId: string): string | u
 
 /** What the session's transcript says a call returned (`toolUseResult`), searched by the call's id. */
 async function claudeCallResult(transcript: string, toolUseId: string): Promise<Line | undefined> {
+  const key = taskItemId(toolUseId);
+  const compact = /^item-[0-9a-f]{64}$/.test(key);
   const stream = createReadStream(transcript, { encoding: 'utf8' });
   const rl = createInterface({ input: stream, crlfDelay: Infinity });
   try {
     for await (const line of rl) {
-      if (!line.includes(toolUseId) || !line.includes('toolUseResult')) continue;
+      if (!line.includes('toolUseResult') || (!compact && !line.includes(key))) continue;
       try {
         const v = JSON.parse(line) as Line;
+        if (v.type !== 'user') continue;
         const blocks = Array.isArray(v.message?.content) ? (v.message.content as Line[]) : [];
-        if (blocks.some((b) => b?.type === 'tool_result' && b.tool_use_id === toolUseId) && v.toolUseResult && typeof v.toolUseResult === 'object') return v.toolUseResult as Line;
+        if (blocks.some((b) => b?.type === 'tool_result' && typeof b.tool_use_id === 'string' && taskItemId(b.tool_use_id) === key) &&
+            v.toolUseResult && typeof v.toolUseResult === 'object') return v.toolUseResult as Line;
       } catch {}
     }
   } finally {
@@ -360,9 +366,15 @@ export async function readItemChildren(
   }
   if (nativeKind(kind)) return { found: false, items: [] };
   if (kind === 'claude-code') {
+    const read = async (rec: { path: string; meta?: ClaudeMeta }) => {
+      const page = readChild(kind, rec.path, rec.meta?.finished === true, includeMessages);
+      if (page.running) return page;
+      const outcome = await claudeTaskOutcome(transcript, rec.meta?.toolUseId ?? itemId).catch(() => undefined);
+      return outcome ? { ...page, outcome } : page;
+    };
     const byAgent = itemId.startsWith('subagent:') ? claudeAgentById(transcript, itemId.slice('subagent:'.length)) : undefined;
     const rec = byAgent ?? claudeAgentByCall(transcript, itemId) ?? (agentId ? claudeAgentById(transcript, agentId) : undefined);
-    if (rec) return readChild(kind, rec.path, rec.meta?.finished === true, includeMessages);
+    if (rec) return read(rec);
     const r = await claudeCallResult(transcript, itemId);
     const runId = typeof r?.runId === 'string' ? r.runId : undefined;
     const dir = runId ? claudeWorkflowDir(transcript, runId) : undefined;
@@ -371,7 +383,7 @@ export async function readItemChildren(
       return { found: true, items: wf.agents.map((a) => workflowAgentItem(dir, a, wf.ended)), workflow: wf.workflow, running: !wf.ended };
     }
     const agent = typeof r?.agentId === 'string' ? claudeAgentById(transcript, r.agentId) : undefined;
-    if (agent) return readChild(kind, agent.path, agent.meta?.finished === true, includeMessages);
+    if (agent) return read(agent);
     return { found: false, items: [] };
   }
   const child = agentId ?? (await childIdOf(kind, transcript, itemId));

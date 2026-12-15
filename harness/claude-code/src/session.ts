@@ -13,7 +13,7 @@ import type {
   SteerResult,
   TurnEnd,
 } from '@agents-io/protocol';
-import { ActivityControls, type ActivityControl, type ActivityReply, blockedNotice, clipCompactionSummary, parseModelContextWindow, PrefaceMemo, withReplyModel, type ContextUsage } from '@agents-io/protocol';
+import { taskItemId, ActivityControls, type ActivityControl, type ActivityReply, blockedNotice, clipCompactionSummary, parseModelContextWindow, PrefaceMemo, withReplyModel, type ContextUsage } from '@agents-io/protocol';
 import { claudeRefusalDetails, claudeRefusalSystem, claudeToolBlock } from './blocked.js';
 import type { CanUseTool, EffortLevel, PermissionMode, PermissionUpdate, SDKResultMessage } from '@anthropic-ai/claude-agent-sdk';
 import { toTurnMessage } from './content.js';
@@ -649,7 +649,13 @@ export class ClaudeCodeSession implements HarnessSession {
 
   async activity(request: ActivityControl): Promise<ActivityReply> {
     if (this.closing || this.exited || this.detached) return { state: 'gone' };
-    const id = request.itemId;
+    // Keep the SDK's own id for backgroundTasks and task callbacks.
+    const nativeId = (calls: ReadonlyMap<string, { item: ItemSummary }>) => {
+      for (const [id, call] of calls) if (call.item.itemId === request.itemId) return id;
+    };
+    const id = request.itemId.startsWith('item-')
+      ? nativeId(this.backgroundRuns) ?? nativeId(this.items) ?? request.itemId
+      : request.itemId;
     const bg = this.backgroundRuns.get(id);
     const call = bg ?? this.items.get(id);
     if (!call || call.end || (request.turnId && call.turnId !== request.turnId)) return { state: 'gone' };
@@ -1514,7 +1520,7 @@ export class ClaudeCodeSession implements HarnessSession {
         const summary = inputSummary(name, block.input);
         const full = claudeFullSizes(name, block.input, summary);
         const item: ItemSummary = {
-          itemId: id,
+          itemId: taskItemId(id),
           type: itemType(name),
           title: itemTitle(name, block.input),
           status: 'running',
@@ -1645,7 +1651,7 @@ export class ClaudeCodeSession implements HarnessSession {
     }
     const full = claudeFullSizes(name, known?.input, known?.item.inputSummary, { text, cut: p.truncated });
     const item: ItemSummary = {
-      ...(known?.item ?? { itemId: id, type: 'tool', title: 'tool' }),
+      ...(known?.item ?? { itemId: taskItemId(id), type: 'tool', title: 'tool' }),
       status,
       ...(execution ? { execution } : {}),
       result: { preview: p.preview, truncated: p.truncated, isError },
@@ -1673,12 +1679,12 @@ export class ClaudeCodeSession implements HarnessSession {
         native: structured,
       },
     );
-    if (block && !known?.parentItemId) this.emit(blockedNotice({ ...block, what: 'tool', itemId: id, title: item.title }), { itemId: id, ...(sameTurn || turnId === undefined ? {} : { turnId: undefined }) });
+    if (block && !known?.parentItemId) this.emit(blockedNotice({ ...block, what: 'tool', itemId: item.itemId, title: item.title }), { itemId: id, ...(sameTurn || turnId === undefined ? {} : { turnId: undefined }) });
     // The turn's files and their +/- lines, as Codex reports them (counts only: never the file).
     if (!isError && item.type === 'file_change' && this.itemDiffListeners.size > 0) {
       const patch = extractClaudeFilePatch(name, known?.input, structured);
       const captured: CapturedItemDiff = {
-        itemId: id,
+        itemId: item.itemId,
         ...(turnId ? { turnId } : {}),
         ts: Date.now(),
         files: patch ? [patch] : [],
@@ -1746,7 +1752,7 @@ export class ClaudeCodeSession implements HarnessSession {
     const known = this.items.get(itemId);
     if (!known) return this.native(m.type === 'system' ? `system/${m.subtype}` : m.type, m);
     this.emit(
-      { t: 'item.progress', itemId, ...p },
+      { t: 'item.progress', itemId: known.item.itemId, ...p },
       { itemId, ...(known.parentItemId ? { parentItemId: known.parentItemId } : {}) },
     );
   }
@@ -2450,8 +2456,8 @@ export class ClaudeCodeSession implements HarnessSession {
       body,
     };
     if (turnId !== undefined) e.turnId = turnId;
-    if (extra.itemId !== undefined) e.itemId = extra.itemId;
-    if (extra.parentItemId !== undefined) e.parentItemId = extra.parentItemId;
+    if (extra.itemId !== undefined) e.itemId = taskItemId(extra.itemId);
+    if (extra.parentItemId !== undefined) e.parentItemId = taskItemId(extra.parentItemId);
     if (extra.native !== undefined) e.native = extra.native;
     this.out.push(e);
   }

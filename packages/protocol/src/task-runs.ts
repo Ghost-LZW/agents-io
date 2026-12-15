@@ -1,5 +1,12 @@
+import { createHash } from 'node:crypto';
 import { Type } from '@sinclair/typebox';
 import type { ItemDetail, ItemSummary } from './events.js';
+
+/** A signed tool id may be many KiB. Use the existing task key as its stable,
+ * queryable identity, without sending the signature or cutting off its unique suffix. */
+export function taskItemId(id: string): string {
+  return id.length <= 128 ? id : 'item-' + createHash('sha256').update(id).digest('hex');
+}
 
 /** Common facts reported by structured tool calls. Never infer execution from a title or command text. */
 export function commandExecution(value: unknown): ItemSummary['execution'] {

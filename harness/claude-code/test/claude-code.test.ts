@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { runHarnessEnvConformance } from '@agents-io/testkit';
-import type { HarnessSession } from '@agents-io/protocol';
+import { taskItemId, type HarnessSession } from '@agents-io/protocol';
 import { CONTEXT_LABEL, ClaudeCodeHarness, convertBlock, inputUuid, preface, renderTuiInputs, toTurnMessage } from '../src/index.js';
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 import type { PermissionResult } from '../src/types.js';
@@ -915,6 +915,27 @@ describe('run changes and close', () => {
 });
 
 export type { HarnessSession };
+
+it('keeps a signed SDK tool id private while linking its children and controlling that exact call #HC-1', async () => {
+  const { s, q, it, give } = await setup();
+  const raw = 'signed__' + 'z'.repeat(1024);
+  const id = taskItemId(raw);
+  const seen: string[] = [];
+  Object.assign(q, { backgroundTasks: async (native: string) => { seen.push(native); return true; } });
+  give('t1', 'i1');
+  await s.startTurn('t1', [input('i1', 'review')]);
+  await q.waitWritten(1);
+  q.push(sdk.init(), sdk.toolUse(raw, 'Agent', { description: 'review' }), sdk.toolUse(raw + 'b', 'Read', { file_path: 'doc' }, raw),
+    sdk.toolResult(raw + 'b', 'ok', false, raw));
+  const events = await collectUntil(it, e => e.body.t === 'item.completed');
+  expect(events.find(e => e.body.t === 'item.started')).toMatchObject({ itemId: id, body: { item: { itemId: id } } });
+  expect(events.find(e => e.body.t === 'item.progress')).toMatchObject({ itemId: id, body: { itemId: id } });
+  expect(events.at(-1)).toMatchObject({ parentItemId: id, itemId: taskItemId(raw + 'b') });
+  const ref = { turnId: 't1', itemId: id };
+  const ready = await s.activity!({ ...ref, action: 'inspect' });
+  expect(await s.activity!({ ...ref, action: 'background', token: ready.token })).toEqual({ state: 'backgrounded' });
+  expect(seen).toEqual([raw]);
+});
 
 it('backgrounds the selected foreground call and waits for the matching SDK task notification after stop', async () => {
   const { s, q, it, give } = await setup();
