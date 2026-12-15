@@ -1,21 +1,47 @@
+import { createHash } from 'node:crypto';
 import { backgroundRun, parseExecSrc, type AgyContinuation } from '@agents-io/protocol';
 import type { SessionLog } from '@agents-io/session';
 import { launchedHere } from './session-caps.js';
 import { clientKeyIdOfOrigin } from './client-keys.js';
 
 // A verified prefix is usable only by the very next committed start on this
-// live dispatch. Retain no events or text. Fail closed if the ID budget fills.
+// live dispatch. Retain no events or text.
 interface Prefix {
   seq: number;
   turnId: string;
   src: string;
   nativeId: string;
   owner: string;
-  jobs: Set<string>;
-  items: Set<string>;
+  ids: IdIndex;
 }
 const prefixes = new WeakMap<AgyContinuation['dispatch'], Prefix>();
-const MAX_IDS = 1024;
+// Index only numeric fingerprints and committed positions for this dispatch.
+// A collision costs a point read. Keep every candidate across all
+// bindings in this log and never infer equality from the fingerprint.
+type IdIndex = Map<number, number | number[]>;
+function fingerprint(id: string): number {
+  return createHash('sha256').update(id).digest().readUIntBE(0, 6);
+}
+
+function record(ids: IdIndex, id: string, seq: number): void {
+  const hash = fingerprint(id);
+  const hits = ids.get(hash);
+  if (Array.isArray(hits)) hits.push(seq);
+  else ids.set(hash, hits === undefined ? seq : [hits, seq]);
+}
+
+function fresh(log: SessionLog, key: string, ids: IdIndex, id: string, kind: 'item' | 'job'): boolean {
+  const hits = ids.get(fingerprint(id));
+  if (hits === undefined) return true;
+  for (const seq of typeof hits === 'number' ? [hits] : hits) {
+    const [row] = log.read(key, seq - 1, 1);
+    if (!row || row.sessionKey !== key || row.seq !== seq) return false;
+    const b = row.body;
+    if (b.t !== 'item.started' && b.t !== 'item.completed') return false;
+    if ((kind === 'item' ? b.item.itemId : b.item.execution?.jobId) === id) return false;
+  }
+  return true;
+}
 
 /** Recheck committed history at append, after any asynchronous run planning.
  * The proxy has already verified the live process and both receipt cursors. */
@@ -40,6 +66,7 @@ export function matchesAgyLaunch(log: SessionLog, p: AgyContinuation, client: st
   if (!opening || opening.parentItemId !== undefined || opening.turnId !== p.turnId ||
       start?.t !== 'turn.started' || start.turnId !== p.turnId || start.owner !== owner) return false;
   const { inputId } = p.dispatch;
+  let boundSeq = 0;
   if (prior) {
     // The receipt must be immediately followed by the exact start the proxy
     // proved and the lane attributed. An owner in history alone proves nothing.
@@ -65,21 +92,20 @@ export function matchesAgyLaunch(log: SessionLog, p: AgyContinuation, client: st
         bindingSrc.x >= launch.x || bound.generation !== p.gen || binding?.t !== 'session.bound' || binding.nativeId !== p.nativeId ||
         !launchedHere(binding.observe) || binding.observe?.sessionKind !== undefined || binding.observe?.parent !== undefined || binding.observe?.pane?.mux !== 'herdr' ||
         rows.some(r => r.seq >= opening.seq && r.body.t === 'session.bound' && r !== bound && !r.body.nativeId.startsWith('pending:'))) return false;
+    boundSeq = bound.seq;
   }
 
-  const jobs = prior?.jobs ?? new Set<string>();
-  const items = prior?.items ?? new Set<string>();
-  if (jobs.has(p.jobId) || items.has(p.itemId)) return false;
+  const ids: IdIndex = prior?.ids ?? new Map();
+  if (!fresh(log, key, ids, p.jobId, 'job') || !fresh(log, key, ids, p.itemId, 'item')) return false;
   let consumed = !!prior, prompt = !!prior, tool = false, launched = false, ended = false;
   let lastX = 0;
   for (const row of rows) {
     if (row === receipt) break;
     const b = row.body;
     if (b.t === 'item.started' || b.t === 'item.completed') {
-      if (b.item.itemId.startsWith('ag:')) items.add(b.item.itemId);
+      if (b.item.itemId.startsWith('ag:')) record(ids, b.item.itemId, row.seq);
       if (b.t === 'item.started' && b.item.execution?.jobId === p.jobId) return false;
-      if (b.item.execution?.jobId) jobs.add(b.item.execution.jobId);
-      if (items.size > MAX_IDS || jobs.size > MAX_IDS) return false;
+      if (b.item.execution?.jobId) record(ids, b.item.execution.jobId, row.seq);
     }
     if (b.t === 'item.started' && b.item.itemId === p.itemId) {
       if (!prompt || tool || row.itemId !== p.itemId || row.turnId !== p.turnId || b.item.type !== 'command' || !row.src) return false;
@@ -87,7 +113,7 @@ export function matchesAgyLaunch(log: SessionLog, p: AgyContinuation, client: st
     }
     if (b.t === 'item.completed' && (b.item.itemId === p.itemId || b.item.execution?.jobId === p.jobId)) {
       const run = backgroundRun(row);
-      if (launched || !tool || row.src !== p.launch || run?.kind !== 'command' || run.run !== 'running' ||
+      if (row.seq <= boundSeq || launched || !tool || row.src !== p.launch || run?.kind !== 'command' || run.run !== 'running' ||
           run.itemId !== p.itemId || run.agentId !== p.jobId || run.turnId !== p.turnId) return false;
       launched = true;
     }
@@ -120,7 +146,7 @@ export function matchesAgyLaunch(log: SessionLog, p: AgyContinuation, client: st
   }
   if (!ended) return false;
   prefixes.set(p.dispatch, {
-    seq: receipt.seq, turnId: p.nextTurnId, src: p.nextSrc, nativeId: p.nativeId, owner, jobs, items,
+    seq: receipt.seq, turnId: p.nextTurnId, src: p.nextSrc, nativeId: p.nativeId, owner, ids,
   });
   return true;
 }

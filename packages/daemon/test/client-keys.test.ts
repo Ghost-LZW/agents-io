@@ -1147,7 +1147,7 @@ describe('scoped client keys (CK-1..CK-4)', () => {
 // Synthetic placement and item store, real scoped WebSocket, remote proxy,
 // lane and gateway. Only the enrolled in-memory executor link supplies events.
 it.each([
-  'chain', 'middle gap', 'middle owner', 'middle reuse', 'middle admission', 'middle process', 'middle reset', 'middle trim',
+  'chain', 'middle historic item', 'middle historic job', 'late binding', 'middle gap', 'middle owner', 'middle reuse', 'middle admission', 'middle process', 'middle reset', 'middle trim',
   'valid', 'owner', 'missing', 'mismatch', 'nested', 'intervening', 'other engine', 'injected', 'failed',
   'reissue', 'role', 'legacy', 'wrong cursor', 'generation', 'downgrade', 'event', 'no marker', 'foreign job',
   'other client', 'foreign', 'boundary', 'new input', 'steer during launch', 'reuse', 'process', 'missing history', 'trimmed',
@@ -1186,6 +1186,16 @@ it.each([
           probe: () => new FakeHarness().probe(),
           placeOf: () => ({ machine: 'box-a', machineId, target, kind: placementKind, flavor: 'agy' }),
           open: async args => {
+            if (mode === 'chain' || mode.startsWith('middle historic')) {
+              for (let i = 0; i < 1050; i++) {
+                const itemId = i === 0 && mode === 'middle historic item' ? 'ag:abcdefgh:s5:t0' : 'ag:olditems:s' + i + ':t0';
+                // Force a fingerprint hit in the other namespace on the valid path.
+                const jobId = i === 0 && mode === 'middle historic job' ? native + ':task-5'
+                  : i === 0 && mode === 'chain' ? 'ag:abcdefgh:s5:t0' : 'old:task-' + i;
+                w.gw.hub.append(args.sessionKey, { ts: 1, level: 'primary', audience: 'status', durability: 'durable', itemId,
+                  body: { t: 'item.completed', item: { itemId, title: 'old', type: 'command', status: 'completed', execution: { jobId } } } });
+              }
+            }
             const { bid } = host.pin(args.sessionKey, '@box-a/' + target, machine);
             const esid = 'e_' + 'c'.repeat(26);
             host.setBinding(bid, { esid });
@@ -1283,6 +1293,20 @@ it.each([
     body: { t: 'notice', code: 'session_ended', message: 'gone' } });
   if (mode === 'new input') w.gw.hub.append(sessionKey, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable',
     body: { t: 'input.admitted', disposition: 'queued', inputId: 'other' } });
+  if (mode === 'late binding') {
+    const log = w.gw.hub.log;
+    const read = log.read.bind(log);
+    log.read = (key, from, limit) => {
+      const events = read(key, from, limit);
+      if (key !== sessionKey || from !== 0) return events;
+      const bound = events.findLast(r => r.body.t === 'session.bound');
+      const launch = events.find(r => r.body.t === 'item.completed' && r.body.item.execution?.run === 'running');
+      if (!bound || !launch) return events;
+      const moved = events.filter(r => r !== bound);
+      moved.splice(moved.indexOf(launch) + 1, 0, bound);
+      return moved.map((r, i) => ({ ...r, seq: i + 1 }));
+    };
+  }
   if (mode === 'missing history' || mode === 'trimmed') {
     const log = w.gw.hub.log;
     const read = log.read.bind(log);
