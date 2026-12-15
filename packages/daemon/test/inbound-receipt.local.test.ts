@@ -212,10 +212,20 @@ it('keeps a webhook visible only to the owner with a receipt, and recovers expir
   ]);
   const page = w.gw.router.explanationDb;
   const explanation = w.gw.router.explain(inputId)!;
-  w.gw.router.record({ ...explanation, matched: [...explanation.matched, {
+  const live: IoItemRecord[] = [];
+  const off = w.gw.onItemChange(w.gw.localOrigin(''), item => live.push(item));
+  w.gw.router.record({ ...explanation, topic: 'old' });
+  w.gw.router.record({ ...explanation, topic: 'job', matched: [...explanation.matched, {
     on: 'context', sessionKey: 's:viewer', bindingId: 'context', source: 'config',
   }] });
-  const scoped = w.gw.ioItems.listOfSession('s:viewer');
+  off();
+  expect(live.map(i => i.topic)).toEqual(['old', 'job']);
+  expect((await h.itemsList({ topic: 'old' })).items).toEqual([]);
+  expect((await h.itemsList({ topic: 'job', personalInbox: true })).items).toMatchObject([{ inputId }]);
+  expect((await h.itemsList({ topic: 'old', originalId: 'in:' + inputId })).items).toEqual([]);
+  expect((await h.itemsList({ topic: 'job', originalId: 'in:' + inputId })).items).toMatchObject([{ body: 'Report available' }]);
+  expect(w.gw.ioItems.listOfSession('s:other', { topic: 'job' })).toMatchObject({ value: { items: [] } });
+  const scoped = w.gw.ioItems.listOfSession('s:viewer', { topic: 'job' });
   expect(scoped).toMatchObject({ ok: true, value: { items: [{ inputId }] } });
   if (scoped.ok) {
     expect(scoped.value.items[0]).not.toHaveProperty('routing');

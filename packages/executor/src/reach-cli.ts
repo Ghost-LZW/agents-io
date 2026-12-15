@@ -8,6 +8,8 @@ import {
   FrameDecoder,
   IO_ITEM_KINDS,
   ITEMS_LIMIT_MAX,
+  TELL_TOPIC_MAX,
+  TELL_TOPIC_PATTERN,
   LETTER_KINDS,
   LISTEN_CHANNELS,
   LISTEN_KINDS,
@@ -277,8 +279,9 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   (77) while your session, or the one you read, holds words from anyone but your owner, directly or
   through another session; rate limited like aio tell (75, with when to retry);
   --json: { ref, text, mode, turns, more?, target, source, working? }`,
-  items: `usage: aio items [--original <li_hex|li:id> [ID ...] | --request <ask_id>] [--since <ts|dur>] [--until <ts|dur>] [--kind <k[,k2]>] [--letter-kind problem] [--session <your key>] [--addressee <target>] [--nobody] [--limit <n>] [--cursor <c>] [--json]
+  items: `usage: aio items [--original <li_hex|li:id> [ID ...] | --request <ask_id>] [--topic <id>] [--since <ts|dur>] [--until <ts|dur>] [--kind <k[,k2]>] [--letter-kind problem] [--session <your key>] [--addressee <target>] [--nobody] [--limit <n>] [--cursor <c>] [--json]
   --request ask_ID finds your question and reply records across dates.
+  --topic <id> matches the exact, case-sensitive work label without claiming items.
   --original reads one li:ID or one or more listen --summary IDs (li_… or li:li_…, 12 or 32 lowercase hex digits) across pages without claiming.
   aio items --original li_0123456789ab li_abcdef012345 --json
   the items of your own session, newest first: what it was sent or told, what it sent, its timers,
@@ -1568,7 +1571,12 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
           throw new ReachCliError('usage', `--letter-kind must be one of ${LETTER_KINDS.join(', ')}`, 2);
         }
         const reach = client;
+        const topic = values.topic;
+        if (topic !== undefined && (topic.length > TELL_TOPIC_MAX || !TELL_TOPIC_PATTERN.test(topic))) {
+          throw new ReachCliError('usage', 'invalid --topic', 2);
+        }
         const r = await readCliItems({
+          ...(topic !== undefined ? { topic } : {}),
           ...(values.request !== undefined ? { askId: values.request } : {}),
           ...(since !== undefined ? { since } : {}),
           ...(until !== undefined ? { until } : {}),

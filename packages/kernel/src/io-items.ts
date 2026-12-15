@@ -8,6 +8,8 @@ import {
   ITEMS_LIMIT_DEFAULT,
   ITEMS_LIMIT_MAX,
   LETTER_KINDS,
+  TELL_TOPIC_MAX,
+  TELL_TOPIC_PATTERN,
   redactLine,
   type FeedDelivery,
   type IoItemDestination,
@@ -807,7 +809,7 @@ export class IoItemStore {
       if (!this.listeners.size || !this.d.listenDb.isOpen) return;
       for (let i = 0; i < ids.length; i += 256) {
         const batch = ids.slice(i, i + 256);
-        const stream = this.createListenItemsStream(0, Number.MAX_SAFE_INTEGER, undefined, batch.length, batch);
+        const stream = this.createListenItemsStream(0, Number.MAX_SAFE_INTEGER, undefined, batch.length, {}, batch);
         stream.nextChunk();
         for (const item of stream.buffer) this.emit(item);
       }
@@ -1158,6 +1160,10 @@ export class IoItemStore {
     query: ItemsListQuery,
     owner: boolean,
   ): { ok: true; value: ItemsListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> } {
+    const { topic } = query;
+    if (topic !== undefined && (typeof topic !== 'string' || topic.length > TELL_TOPIC_MAX || !TELL_TOPIC_PATTERN.test(topic))) {
+      return { ok: false, code: 'bad_request', message: `topic must be a nonblank single-line id of at most ${TELL_TOPIC_MAX} characters` };
+    }
     const limit = query.limit ?? ITEMS_LIMIT_DEFAULT;
     if (!Number.isInteger(limit) || limit < 1 || limit > ITEMS_LIMIT_MAX) {
       return { ok: false, code: 'bad_request', message: `limit must be an integer between 1 and ${ITEMS_LIMIT_MAX}` };
@@ -1219,8 +1225,8 @@ export class IoItemStore {
       if (typeof askId !== 'string' || !/^ask_(?:[0-9a-f]{12}|[0-9a-f]{32})$/.test(askId) || original !== undefined) {
         return { ok: false, code: 'bad_request', message: 'askId takes one ask_ id, separately from originalId' };
       }
-      if (wantReceipt) streams.push(this.createListenItemsStream(since, until, effectiveCursor, chunkSize, undefined, askId));
-      if (wantKind('notice') || wantKind('ask')) streams.push(this.createOutcomesStream(since, until, effectiveCursor, chunkSize, query.sessionKey, undefined, askId));
+      if (wantReceipt) streams.push(this.createListenItemsStream(since, until, effectiveCursor, chunkSize, query));
+      if (wantKind('notice') || wantKind('ask')) streams.push(this.createOutcomesStream(since, until, effectiveCursor, chunkSize, query));
     } else if (original !== undefined) {
       if (typeof original !== 'string' || !/^(?:li|in):[a-zA-Z0-9_.:-]{1,125}$/.test(original)) {
         return { ok: false, code: 'bad_request', message: 'originalId must be a li: or in: id from items.list' };
@@ -1228,36 +1234,36 @@ export class IoItemStore {
       // Use the same projection and scope checks as the list. Do not call listen.next or
       // readItem: looking at the source of a receipt must never claim a recipient's work.
       if (original.startsWith('in:')) {
-        streams.push(this.createExplainStream(since, until, effectiveCursor, chunkSize, owner, query.personalInbox, original.slice(3)));
+        streams.push(this.createExplainStream(since, until, effectiveCursor, chunkSize, owner, query));
       } else if (wantReceipt) {
         if (original.startsWith('li:sent_')) {
-          streams.push(this.createOutcomesStream(since, until, effectiveCursor, chunkSize, query.sessionKey, undefined, undefined, original));
+          streams.push(this.createOutcomesStream(since, until, effectiveCursor, chunkSize, query));
         } else {
-          streams.push(this.createListenItemsStream(since, until, effectiveCursor, chunkSize, original.slice(3)));
+          streams.push(this.createListenItemsStream(since, until, effectiveCursor, chunkSize, query, original.slice(3)));
         }
       }
     } else if (query.personalInbox) {
-      streams.push(this.createExplainStream(since, until, effectiveCursor, chunkSize, owner, true));
+      streams.push(this.createExplainStream(since, until, effectiveCursor, chunkSize, owner, query));
     } else {
       if (wantKind('channel_message') || wantKind('webhook')) {
-        streams.push(this.createExplainStream(since, until, effectiveCursor, chunkSize, owner));
+        streams.push(this.createExplainStream(since, until, effectiveCursor, chunkSize, owner, query));
       }
       if (wantReceipt) {
-        streams.push(this.createListenItemsStream(since, until, effectiveCursor, chunkSize));
+        streams.push(this.createListenItemsStream(since, until, effectiveCursor, chunkSize, query));
       }
-      if (wantKind('timer')) {
+      if (topic === undefined && wantKind('timer')) {
         streams.push(this.createListenTimersStream(since, until, effectiveCursor, chunkSize));
       }
-      if (wantKind('request')) {
+      if (topic === undefined && wantKind('request')) {
         streams.push(this.createRequestsStream(since, until, effectiveCursor, chunkSize));
       }
-      if (wantKind('reminder')) {
+      if (topic === undefined && wantKind('reminder')) {
         streams.push(this.createRemindersStream(since, until, effectiveCursor, chunkSize));
       }
       if (wantKind('notice') || wantKind('ask') || wantKind('tell') || wantKind('timer') || wantKind('read')) {
-        streams.push(this.createOutcomesStream(since, until, effectiveCursor, chunkSize, query.sessionKey, letterKind));
+        streams.push(this.createOutcomesStream(since, until, effectiveCursor, chunkSize, query));
       }
-      if (wantKind('notice') || wantKind('tell')) {
+      if (topic === undefined && (wantKind('notice') || wantKind('tell'))) {
         streams.push(this.createWaitNoticesFallbackStream(since, until, effectiveCursor, chunkSize));
       }
     }
@@ -1284,6 +1290,7 @@ export class IoItemStore {
       const candidate = streams[bestIdx]!.buffer.shift()!;
       if (cursor && compareDesc(candidate, cursor) <= 0) continue;
       if (candidate.at < since || candidate.at > until) continue;
+      if (topic !== undefined && candidate.topic !== topic) continue;
       if (seenIds.has(candidate.id)) continue;
       seenIds.add(candidate.id);
 
@@ -1320,8 +1327,9 @@ export class IoItemStore {
 
   private createExplainStream(
     since: number, until: number, initialCursor: Cursor | undefined, chunkSize: number,
-    owner: boolean, personal = false, inputId?: string,
+    owner: boolean, { personalInbox: personal, originalId, topic }: ItemsListQuery,
   ): SourceStream {
+    const inputId = originalId?.slice(3);
     if (!hasTable(this.d.routerDb, 'router_explain')) {
       return { name: 'explain', exhausted: true, buffer: [], nextChunk: () => {} };
     }
@@ -1331,6 +1339,7 @@ export class IoItemStore {
       SELECT input_id, at, json ${owner ? ', routing, routing_cursor' : ''}
       FROM router_explain
       WHERE ${personal ? 'personal = 1 AND' : ''} ${inputId ? 'input_id = ? AND' : ''}
+        ${topic !== undefined ? "CASE WHEN json_valid(json) THEN json_extract(json, '$.topic') END = ? AND" : ''}
         at >= ? AND at <= ? AND (at < ? OR (? = 0 OR (? = 2 AND input_id < ?)))
       ORDER BY at DESC, input_id DESC
       LIMIT ?
@@ -1344,6 +1353,7 @@ export class IoItemStore {
         const mode = curRawId !== undefined ? 2 : strictBefore ? 1 : 0;
         const rows = stmt.all(
           ...(inputId ? [inputId] : []),
+          ...(topic !== undefined ? [topic] : []),
           since, curAt, curAt, mode, mode, curRawId ?? '', chunkSize,
         ) as unknown as RawExplainRow[];
         if (rows.length < chunkSize) stream.exhausted = true;
@@ -1365,7 +1375,10 @@ export class IoItemStore {
     return stream;
   }
 
-  private createListenItemsStream(since: number, until: number, initialCursor: Cursor | undefined, chunkSize: number, lookup?: string | readonly string[], askId?: string): SourceStream {
+  private createListenItemsStream(
+    since: number, until: number, initialCursor: Cursor | undefined, chunkSize: number,
+    { askId, topic }: ItemsListQuery, lookup?: string | readonly string[],
+  ): SourceStream {
     const original = typeof lookup === 'string';
     if (!hasTable(this.d.listenDb, 'listen_items')) {
       return { name: 'listen_items', exhausted: true, buffer: [], nextChunk: () => {} };
@@ -1376,6 +1389,7 @@ export class IoItemStore {
       SELECT id, target, kind, from_id, meta_json, summary, body IS NOT NULL AS has_body, child, event, request_id, created_at, delivered_at, state, topic, urgent, delivery_mode
       FROM listen_items
       WHERE ${original ? 'id = ? AND' : lookup ? 'id IN (SELECT value FROM json_each(?)) AND' : askId ? 'request_id = ? AND' : ''}
+        ${topic !== undefined ? 'topic = ? AND' : ''}
         (kind IN ('tell', 'ask') OR (kind = 'session' AND request_id IS NOT NULL AND event IS NOT NULL)) AND created_at >= ? AND (
         (? = 0 AND created_at <= ?)
         OR (? = 1 AND created_at < ?)
@@ -1393,6 +1407,7 @@ export class IoItemStore {
         const mode = curRawId !== undefined ? 2 : strictBefore ? 1 : 0;
         const rows = stmt.all(
           ...(original ? [lookup] : lookup ? [JSON.stringify(lookup)] : askId ? [askId] : []),
+          ...(topic !== undefined ? [topic] : []),
           since,
           mode,
           curAt,
@@ -1858,10 +1873,7 @@ export class IoItemStore {
     until: number,
     initialCursor: Cursor | undefined,
     chunkSize: number,
-    sessionKey?: string,
-    letterKind?: LetterKind,
-    askId?: string,
-    originalId?: string,
+    { sessionKey, letterKind, askId, originalId, topic }: ItemsListQuery,
   ): SourceStream {
     let curAt = initialCursor ? Math.min(until, initialCursor.at) : until;
     let curId: string | undefined = initialCursor?.id;
@@ -1869,7 +1881,8 @@ export class IoItemStore {
       (sessionKey !== undefined ? 'AND (session_key = ? OR from_json LIKE ? OR destinations_json LIKE ?)' : '') +
       (letterKind !== undefined ? ' AND letter_kind = ?' : '') +
       (askId !== undefined ? " AND request_id = ? AND (kind = 'ask' OR (kind = 'notice' AND code = 'answer'))" : '') +
-      (originalId !== undefined ? ' AND id = ?' : '');
+      (originalId !== undefined ? ' AND id = ?' : '') +
+      (topic !== undefined ? ' AND sent_topic = ?' : '');
     const stmt = this.d.recordsDb.prepare(`
       SELECT id, kind, at, code, session_key, request_id, event_id, summary,
              from_json, rule_ids_json, destinations_json, went_to_nobody, upstream_json, letter_kind,
@@ -1897,6 +1910,7 @@ export class IoItemStore {
         if (letterKind !== undefined) params.push(letterKind);
         if (askId !== undefined) params.push(askId);
         if (originalId !== undefined) params.push(originalId);
+        if (topic !== undefined) params.push(topic);
         params.push(mode, curAt, mode, curAt, curAt, curId ?? '', chunkSize);
         const rows = stmt.all(...params) as unknown as RawOutcomeRow[];
         if (rows.length < chunkSize) stream.exhausted = true;

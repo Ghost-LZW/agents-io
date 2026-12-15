@@ -127,9 +127,12 @@ describe('a tell or an ask to <target>@<link> reaches another deployment (reach.
     const reviewer = await connectSession(home, to);
     const target = to + '@home';
     const details = 'Section checked.\n'.repeat(500) + 'Last entry: 杭州 🛶\n';
-    const notice = await writer.tell({ target, line: 'New report', body: 'Notice\n' + details });
+    const notice = await writer.tell({ target, topic: 'Flow:42', line: 'New report', body: 'Notice\n' + details });
     const ask = await writer.ask({ target, topic: 'Flow:42', line: 'Ready?', body: 'Question\n' + details, waiter: { session: from } });
     expect(wakes(home, to)).toEqual([]);
+    const pending = await (await home.client()).itemsList({ topic: 'Flow:42', kind: 'tell', sessionKey: to });
+    expect(pending.items).toMatchObject([{ id: 'li:' + notice.itemId, hasBody: true }]);
+    expect(pending.items[0]).not.toHaveProperty('body');
     const [tell, question] = (await reviewer.listenNext({ target: to, once: true })).items;
     expect(tell).toMatchObject({ kind: 'tell', bodyRef: 'li:' + notice.itemId });
     expect(question).toMatchObject({ kind: 'ask', requestId: ask.requestId, bodyRef: 'li:' + ask.itemId });
@@ -137,9 +140,18 @@ describe('a tell or an ask to <target>@<link> reaches another deployment (reach.
     const [answer] = (await writer.listenNext({ target: from, once: true, kinds: ['session'] })).items;
     expect(answer).toMatchObject({ child: to + '@home', requestId: ask.requestId, summary: 'Approved', bodyRef: 'li:' + answer!.id });
     expect(sent.map(({ call }) => call.kind)).toEqual(['tell', 'ask', 'answer']);
-    expect(sent.map(({ call }) => call.topic)).toEqual([undefined, 'Flow:42', 'Flow:42']);
+    expect(sent.map(({ call }) => call.topic)).toEqual(['Flow:42', 'Flow:42', 'Flow:42']);
     for (const client of [writer, reviewer]) {
-      const rows = (await client.itemsList({ askId: ask.requestId })).items;
+      const topic = 'Flow:42';
+      const all = (await client.itemsList({ topic })).items;
+      expect(all.map(r => r.kind).sort()).toEqual(['ask', 'notice', 'tell']);
+      expect(all.every(r => r.hasBody && !('body' in r))).toBe(true);
+      expect((await client.itemsList({ topic: 'Flow:4' })).items).toEqual([]);
+      const originalId = all.find(r => r.id.startsWith('li:sent_'))!.id;
+      expect((await client.itemsList({ originalId, topic: 'flow:42' })).items).toEqual([]);
+      expect((await client.itemsList({ originalId, topic })).items[0]?.body).toContain(details);
+      expect((await client.itemsList({ askId: ask.requestId, topic: 'forged' })).items).toEqual([]);
+      const rows = (await client.itemsList({ askId: ask.requestId, topic })).items;
       expect(rows.map((r) => r.code).sort()).toEqual(['answer', 'ask']);
       expect(rows.map((r) => r.topic)).toEqual(['Flow:42', 'Flow:42']);
     }

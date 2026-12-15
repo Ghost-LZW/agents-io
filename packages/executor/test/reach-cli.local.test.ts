@@ -473,6 +473,16 @@ describe('executor reach-cli process proof, default socket, formatting, and exit
         { originalId }, { originalId, bodyOffset: 5 },
       ]);
     }
+    expect((await runReach(['items', '--topic', ''], env)).code).toBe(2);
+    const topic = ' Job:1 ';
+    const askId = 'ask_0123456789ab';
+    expect((await runReach(['items', '--topic', topic, '--request', askId, '--json'], env)).code).toBe(0);
+    expect(calls.at(-1)).toEqual({ type: 'items.list', body: { topic, askId } });
+    const originalId = 'li:li_0123456789ab';
+    expect((await runReach(['items', '--original', originalId, '--topic', topic, '--json'], env)).code).toBe(0);
+    expect(calls.filter(c => c.type === 'items.list').slice(-2).map(c => c.body)).toEqual([
+      { originalId, topic }, { originalId, topic, bodyOffset: 5 },
+    ]);
     const listedJson = await runReach(['items', '--json'], env);
     expect(JSON.parse(listedJson.out)).toEqual(items);
     expect((await runReach(['items', '--kind', 'nope'], env)).code).toBe(2);
@@ -485,7 +495,7 @@ describe('executor reach-cli help (an agent finds every option)', () => {
     expect(tell.code).toBe(0);
     for (const flag of ['--body <text>', '--id <clientId>', '--hop <n>', '--urgent', '--topic <id>', '--json']) expect(tell.out).toContain(flag);
     const itemsHelp = await runReach(['items', '--help'], {});
-    for (const flag of ['--request <ask_id>', '--original <li_hex|li:id> [ID ...]', 'li_0123456789ab li_abcdef012345 --json']) expect(itemsHelp.out).toContain(flag);
+    for (const flag of ['--topic <id>', '--request <ask_id>', '--original <li_hex|li:id> [ID ...]', 'li_0123456789ab li_abcdef012345 --json']) expect(itemsHelp.out).toContain(flag);
     const listen = await runReach(['listen', '--help'], {});
     for (const text of ['--summary', '--cursor <c>', '--topic <id>', '--once --for tell', '--item <id>']) expect(listen.out).toContain(text);
     expect(tell.out).toMatch(/retry/);

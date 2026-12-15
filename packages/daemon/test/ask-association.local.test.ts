@@ -154,7 +154,16 @@ it('keeps a held ask through unrelated work, retries, restart and pull until the
   expect((await stranger.itemsList({ askId })).items).toEqual([]);
   expect((await sender.itemsList({ askId, kind: 'notice' })).items).toEqual([answer]);
   expect((await sender.itemsList({ askId, kind: 'tell' })).items).toEqual([]);
-  const history = await cli(['items', '--socket', next.config.socketPath, '--request', askId]);
+  expect((await sender.itemsList({ askId, topic: q.topic })).items).toEqual(thread.items);
+  expect((await reader.itemsList({ askId, topic: 'Flow:build' })).items).toEqual([]);
+  expect((await stranger.itemsList({ topic: q.topic })).items).toEqual([]);
+  expect((await stranger.itemsList({ topic: q.topic, originalId })).items).toEqual([]);
+  await expect(stranger.itemsList({ topic: q.topic, sessionKey: from })).rejects.toMatchObject({ code: 'forbidden' });
+  expect((await reader.itemsList({ originalId, topic: 'forged' })).items).toEqual([]);
+  expect((await reader.itemsList({ originalId, topic: q.topic })).items).toMatchObject([{ body }]);
+  const args = ['items', '--socket', next.config.socketPath, '--request', askId, '--topic'];
+  expect(JSON.parse((await cli([...args, 'Flow', '--json'])).out).items).toEqual([]);
+  const history = await cli([...args, q.topic]);
   expect(history.code).toBe(0);
   expect(history.out).toContain('request=' + askId);
   expect(history.out.match(/topic=Flow:Build/g)).toHaveLength(2);
@@ -299,7 +308,7 @@ it('returns a linked answer only over its original link, retrying the same claim
     sent.push({ link, call });
     return { ok: false, code: 'unavailable', message: 'retry', retryable: true };
   } });
-  const call = { kind: 'ask' as const, target, from: 's:asker', requestId: 'ask_0102030405060708090a0b0c0d0e0f10', line: 'linked question', body: 'do not send to a local alias' };
+  const call = { kind: 'ask' as const, target, from: 's:asker', requestId: 'ask_0102030405060708090a0b0c0d0e0f10', line: 'linked question', topic: 'build', body: 'do not send to a local alias' };
   const first = await w.gw.listen.receiveFar('peer', call).finally(resolve);
   expect(first).toMatchObject({ ok: true, value: { delivery: 'delivered', requestId: call.requestId } });
   await until(() => sent.length === 1);
@@ -324,7 +333,9 @@ it('returns a linked answer only over its original link, retrying the same claim
   const linked = (await (await next.client()).itemsList({ askId: call.requestId })).items;
   expect(linked).toHaveLength(2);
   expect(linked.find((r) => r.kind === 'notice')).toMatchObject({ code: 'answer', destinations: [{ remote: true }] });
+  expect(linked.map(item => item.topic)).toEqual([call.topic, call.topic]);
   const local = await asSession(next, shadow);
+  expect((await local.itemsList({ topic: call.topic })).items).toEqual([]);
   expect((await local.itemsList({ askId: call.requestId })).items).toEqual([]);
   expect((await local.itemsList({ originalId: linked.find((r) => r.kind === 'ask')!.id })).items).toEqual([]);
   expect(sent[1]!.call).toMatchObject({ body });
@@ -528,4 +539,40 @@ it('aio wait leaves an earlier answer from the same child in the queue, even on 
   expect(receipts).toMatchObject([
     { requestId: ask.requestId, summary: 'blue' },
   ]);
+});
+
+it('pages sparse topic history at one timestamp without trimming or matching summary text', async () => {
+  const w = await daemon();
+  const owner = await w.client();
+  const topic = ' Flow:42 ';
+  const at = 1000;
+  const db = w.gw.listen.manager.db;
+  const insert = db.prepare(`
+    INSERT INTO listen_items (id, target, kind, expect, from_id, summary, body, created_at, state, topic)
+    VALUES (?, 's:reader', 'tell', 'none', 's:writer', ?, 'private', ?, 'delivered', ?)
+  `);
+  const labels = [topic.trim(), topic.toLowerCase(), topic + 'x', null];
+  for (let i = 0; i <= 300; i++) {
+    insert.run('li_' + String(i).padStart(12, '0'), topic, at, i % 100 === 0 ? topic : labels[i % labels.length]!);
+  }
+  const filters = { topic, kind: 'tell' as const, since: at, until: at, addressee: 'agent:s:reader', limit: 2 };
+  const first = await owner.itemsList(filters);
+  expect(first.hasMore).toBe(true);
+  expect(first.nextCursor).toBeTruthy();
+  const last = await owner.itemsList({ ...filters, cursor: first.nextCursor });
+  expect(last.hasMore).toBe(false);
+  const rows = [...first.items, ...last.items];
+  expect(rows.map(r => r.id)).toEqual([300, 200, 100, 0].map(n => 'li:li_' + String(n).padStart(12, '0')));
+  expect(rows.every(r => r.topic === topic && r.hasBody && !('body' in r))).toBe(true);
+  expect((await owner.itemsList({ topic, since: at + 1 })).items).toEqual([]);
+  expect((await owner.itemsList({ topic, until: at - 1 })).items).toEqual([]);
+  expect((await owner.itemsList({ topic, nobody: true })).items).toEqual([]);
+  expect((await owner.itemsList({ topic, addressee: 'agent:s:other' })).items).toEqual([]);
+  const args = ['items', '--socket', w.config.socketPath, '--topic'];
+  expect((await cli(['items', '--help'])).out).toContain('--topic <id>');
+  await expect(cli([...args, ''])).rejects.toThrow('invalid --topic');
+  expect(JSON.parse((await cli([...args, topic, '--json'])).out).items).toEqual(rows);
+  for (const invalid of ['', '  ', 'bad\nline', 'x'.repeat(257), 42]) {
+    expect(w.gw.ioItems.listOfSession('s:reader', { topic: invalid as string })).toMatchObject({ ok: false, code: 'bad_request' });
+  }
 });

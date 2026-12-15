@@ -176,6 +176,8 @@ export const IoItemRecord = Type.Object(
 export type IoItemRecord = Static<typeof IoItemRecord>;
 
 export const ItemsListQueryFields = {
+  /** Exact work label within the caller's existing scope. */
+  topic: IoItemRecord.properties.topic,
   personalInbox: Type.Optional(Type.Literal(true)),
   /** Non-consuming lookup by li: ledger id or owner-only in: source id. */
   originalId: Type.Optional(Type.String({ minLength: 4, maxLength: 128 })),

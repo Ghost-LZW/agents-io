@@ -22,6 +22,8 @@ import {
   EXEC_RPC_LIMITS,
   IO_ITEM_KINDS,
   ITEMS_LIMIT_MAX,
+  TELL_TOPIC_MAX,
+  TELL_TOPIC_PATTERN,
   LETTER_KINDS,
   LISTEN_CHANNELS,
   LISTEN_KINDS,
@@ -166,8 +168,9 @@ local ends (as the local principal)
   aio deliveries [--session <key>] [--request <id>] [--item <key>] [--limit <n>] [--json]
                                                                       (durable feed channel delivery receipts, newest first;
                                                                        --json: { deliveries }; 69 older daemon, 77 not allowed)
-  aio items     [--original <li_hex|li:id|in:id> [ID ...] | --request <ask_id>] [--since <ts|dur>] [--until <ts|dur>] [--kind <k[,k2]>] [--letter-kind problem] [--session <key>] [--addressee <target>] [--nobody] [--personal-inbox] [--limit <n>] [--cursor <c>] [--json]
+  aio items     [--original <li_hex|li:id|in:id> [ID ...] | --request <ask_id>] [--topic <id>] [--since <ts|dur>] [--until <ts|dur>] [--kind <k[,k2]>] [--letter-kind problem] [--session <key>] [--addressee <target>] [--nobody] [--personal-inbox] [--limit <n>] [--cursor <c>] [--json]
                                                                       (--request ask_ID finds a question and its replies across dates.
+                                                                       --topic <id> matches the exact, case-sensitive work label without claiming items.
                                                                        --original reads one li:ID or in:ID, or one or more listen --summary IDs (li_… or li:li_…, 12 or 32 lowercase hex digits) without claiming.
                                                                        The IO item record, newest first, includes items that went to nobody. An owner
                                                                        sees every item; inside a session, the items of that session only (what it sent,
@@ -2956,7 +2959,7 @@ async function itemsSupported(client: LocalClient): Promise<boolean> {
 export { formatItemLines };
 
 /**
- * `aio items [--original <li_hex|li:id|in:id> [ID ...] | --request <ask_id>] [--since <ts|dur>] [--until <ts|dur>] [--kind <k[,k2]>] [--session <key>] [--addressee <target>] [--nobody] [--personal-inbox] [--limit <n>] [--cursor <c>] [--json]` (feature `io.items`).
+ * `aio items [--original <li_hex|li:id|in:id> [ID ...] | --request <ask_id>] [--topic <id>] [--since <ts|dur>] [--until <ts|dur>] [--kind <k[,k2]>] [--session <key>] [--addressee <target>] [--nobody] [--personal-inbox] [--limit <n>] [--cursor <c>] [--json]` (feature `io.items`).
  * Exit codes: 0; 2 usage; 65 refused; 69 no daemon or older daemon; 77 not allowed.
  */
 async function itemsCmd(a: CliArgs): Promise<number> {
@@ -3000,7 +3003,12 @@ async function itemsCmd(a: CliArgs): Promise<number> {
   if (letterKind !== undefined && !(LETTER_KINDS as readonly string[]).includes(letterKind)) {
     throw new ConfigError(`aio items: --letter-kind must be one of ${LETTER_KINDS.join(', ')}`);
   }
+  const topic = str(a, 'topic');
+  if (topic !== undefined && (topic.length > TELL_TOPIC_MAX || !TELL_TOPIC_PATTERN.test(topic))) {
+    throw new ConfigError('aio items: invalid --topic');
+  }
   const q: ItemsListQuery = {
+    ...(topic !== undefined ? { topic } : {}),
     ...(str(a, 'request') !== undefined ? { askId: str(a, 'request') } : {}),
     ...(since !== undefined ? { since } : {}),
     ...(until !== undefined ? { until } : {}),
