@@ -89,6 +89,7 @@ export const codexHarnessModule: HarnessModule<CodexLaunch> = {
   schema: Instance,
   resumeCommand: (nativeId) => `codex resume ${nativeId}`,
   defaults: {
+    titleAliases: { names: ['OpenAI Codex', 'Codex CLI'] },
     model: '',
     modelEnv: 'AGENTS_IO_LIVE_CODEX_MODEL',
     configDirEnv: ['CODEX_HOME'],

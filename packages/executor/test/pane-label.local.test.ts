@@ -6,7 +6,7 @@ import { Journal, tabKey } from '../src/journal.js';
 import type { CloseDeps } from '../src/pane/close.js';
 import { PaneHerdr } from '../src/pane/herdr.js';
 import { TabLabels } from '../src/pane/label.js';
-import { codexTitle } from '../src/pane/native-title.js';
+import { claudeTitle, codexTitle } from '../src/pane/native-title.js';
 import { fakeHerdr } from './pane/helpers.js';
 import { bid, tmp } from './helpers.js';
 
@@ -99,6 +99,14 @@ describe('owned pane title safeguards', () => {
     } finally { again.close(); }
   });
 
+  it('filters default names and executable lines before a native name can take precedence', () => {
+    const title = (customTitle: string) => claudeTitle({ type: 'custom-title', sessionId: 'ours', customTitle }, 'ours');
+    for (const line of ['Claude Code', 'OpenAI Codex', 'Antigravity CLI', 'codex resume 1234', 'claude review', 'opencode run test']) {
+      expect(title(line), line).toBeUndefined();
+    }
+    expect(title('Claude Code startup time')).toEqual({ title: 'Claude Code startup time', custom: true });
+  });
+
   it('reads only the bound Codex thread name in the rollout home and rejects status and body text', async () => {
     const home = tmp();
     const elsewhere = tmp();
@@ -113,6 +121,10 @@ describe('owned pane title safeguards', () => {
     expect(await codexTitle([elsewhere], path, 'ours')).toBeUndefined();
     writeFileSync(index, row('ours', 'Working…'));
     expect(await codexTitle([home], path, 'ours')).toBeUndefined();
+    writeFileSync(index, row('ours', 'OpenAI Codex'));
+    expect(await codexTitle([home], path, 'ours')).toBeUndefined();
+    writeFileSync(index, row('ours', 'please check Codex'));
+    expect(await codexTitle([home], path, 'ours')).toBe('please check Codex');
   });
 });
 

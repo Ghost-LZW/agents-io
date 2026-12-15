@@ -248,6 +248,8 @@ export interface HarnessModule<L = unknown> {
     readonly configDirEnv?: readonly string[];
     /** Where this harness looks for user skills; targets are added only when the base config dir already exists. */
     readonly skillDirs?: readonly SkillDirSpec[];
+    /** Other terminal commands and stock labels besides the declared program and display name. */
+    readonly titleAliases?: { readonly programs?: readonly string[]; readonly names?: readonly string[] };
   };
   /**
    * Its section of the older single `harness` block (`harness.<kind>`), which becomes an instance

@@ -2058,6 +2058,13 @@ first useful heading from a direct human input. It waits for a queued draft to b
 edits and cancellations into account. A setup message, command, transcript echo, progress indicator
 or likely credential cannot supply the heading. No model, history query or periodic job is needed.
 
+The gateway passes the registered harness modules to the index (`IndexSources.harnesses`).
+`automaticTitleFor(modules)` takes a snapshot of the declared display names, programs in
+`defaults.skillDirs` and any extra `defaults.titleAliases`. The executor uses the same filter with
+its pane harnesses. Embedders rebuilding an index should supply the same modules used for live
+events. An empty registry applies only the general title checks. Explicit names bypass automatic
+selection and still go through the tab label safety checks.
+
 The first verified name from the bound harness can replace this fallback once. Claude Code supplies
 `ai-title` or `custom-title` for that same native id in the existing tail. Codex uses a single read
 of at most 64 KiB from the matching rollout home's thread index at turn settlement. Without such

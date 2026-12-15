@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { automaticTitle, sessionTabLabel, UNTITLED_TAB } from '../src/index.js';
+import { automaticTitleFor, sessionTabLabel, UNTITLED_TAB } from '../src/index.js';
+
+// A core-only fixture. The daemon and executor exercise the actual registered modules.
+const automaticTitle = automaticTitleFor([
+  { defaults: { skillDirs: [{ program: 'codex', subdir: 'skills' }] } },
+  { declares: { displayName: 'Claude Code' } },
+]);
 
 describe('standalone title candidates', () => {
   it('uses only the first meaningful human heading, with deterministic Unicode bounds #SI-2', () => {
@@ -37,6 +43,26 @@ describe('standalone title candidates', () => {
       expect(sessionTabLabel(raw)).toBeUndefined();
     }
     expect(sessionTabLabel('--focus')).toBeUndefined();
+  });
+
+  it('matches whole default names and command tokens, keeping ordinary topics and explicit labels #SI-2', () => {
+    const title = automaticTitleFor([{
+      declares: { displayName: 'Sample Assistant' },
+      defaults: { skillDirs: [{ program: 'sample', subdir: 'skills' }], titleAliases: { programs: ['sample-cli'], names: ['Sample Tool'] } },
+    }]);
+    for (const line of ['SAMPLE', 'Sample   Assistant', 'sample TOOL', 'sample hello', 'sample-cli run test',
+      'Sample ReSuMe 1234', 'prepare;sample exec test', 'sample|cat', 'prepare && sample-cli', 'command sample hello',
+      '"sample-cli" review', 'Sample.EXE review', 'sample>output']) {
+      expect(title(line + '\nprivate body'), line).toBeUndefined();
+      expect(title(line, undefined, true), line).toBeUndefined();
+    }
+    for (const line of ['Roadmap', 'Source Code', 'sampled requests', 'Sample Assistant settings', 'please check Codex',
+      'Codex configuration', '请检查 Codex 的日志', 'Codex 为什么会超时？']) {
+      expect(automaticTitle(line), line).toBe(line);
+      expect(title(line, undefined, true), line).toBe(line);
+    }
+    expect(sessionTabLabel('Sample Assistant')).toBe('Sample Assistant');
+    expect(sessionTabLabel('sample exec test')).toBe('sample exec test');
   });
 });
 

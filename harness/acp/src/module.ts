@@ -58,8 +58,15 @@ export const acpHarnessModule: HarnessModule<AcpHarnessLaunch> = {
   providerModels: { enumerated: true, requiresBinding: true, preferLiveLimit: true },
   schema: Instance,
   declares: ACP_DECLARATIONS,
-  // Antigravity reads user skills in `~/.gemini/config/skills` (and the shared `~/.agents/skills`).
-  defaults: { providerKind: 'agy', skillDirs: [{ flavor: 'agy', homeDir: '~/.gemini/config', defaultDirs: ['~/.gemini/config'], subdir: 'skills', program: 'agy', programKey: 'command', herdr: 'antigravity-cli', sessionHook: 'agy' }] },
+  defaults: {
+    providerKind: 'agy',
+    // Antigravity reads user skills in `~/.gemini/config/skills` (and the shared `~/.agents/skills`).
+    skillDirs: [{ flavor: 'agy', homeDir: '~/.gemini/config', defaultDirs: ['~/.gemini/config'], subdir: 'skills', program: 'agy', programKey: 'command', herdr: 'antigravity-cli', sessionHook: 'agy' }],
+    titleAliases: {
+      programs: ['antigravity', 'antigravity-cli', 'gemini', 'gemini-cli', 'opencode'],
+      names: ['Antigravity CLI', 'Gemini CLI'],
+    },
+  },
 
   resolve(entry, ctx) {
     const x = entry as Static<typeof Instance> & { cwd?: string; profiles?: Record<string, Record<string, unknown>> };

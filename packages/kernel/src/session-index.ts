@@ -4,16 +4,18 @@ import { posix } from 'node:path';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import {
   WORKSPACE_LIMITS,
-  automaticTitle,
+  automaticTitleFor,
   nextBoundDeclaration,
   normalizeScopedRecordPath,
   paginateDiffFiles,
   restoreEach,
   routeKey,
   titleLine,
+  type AutomaticTitle,
   type BodyOf,
   type CapturedItemDiff,
   type ContextUsage,
+  type HarnessModule,
   type InputRecord,
   type ObserveDeclaration,
   type ObservePane,
@@ -157,6 +159,8 @@ export interface IndexSources {
   tables(sessionKey: string): { cwd?: string };
   /** Home directory for normalizing paths to `~/…` in `session.files` (default `os.homedir()`). */
   home?: string;
+  /** Registered harness commands and default labels, the same for live folds and replay. */
+  harnesses?: readonly Pick<HarnessModule, 'defaults' | 'declares'>[];
   /** A session whose row could not be built (left dirty: tried again at the next open; the others are built). */
   warn?(sessionKey: string, message: string): void;
   /** Optional structured startup restore failure callback. */
@@ -751,11 +755,13 @@ export class SessionIndex {
     StatementSync
   >;
   private readonly setters = new Map<string, StatementSync>();
+  private readonly automaticTitle: AutomaticTitle;
 
   constructor(
     private readonly db: DatabaseSync,
     private readonly src: IndexSources,
   ) {
+    this.automaticTitle = automaticTitleFor(src.harnesses ?? []);
     const existed = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_index'").get() !== undefined;
     const learnedExisted = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'learned_context_windows'").get() !== undefined;
     this.db.exec(DDL);
@@ -1393,7 +1399,7 @@ export class SessionIndex {
               !r.last_route && !r.role && r.ended_at == null && r.observe_gen === e.generation && r.observe_native === b.nativeId &&
               parse<Record<string, string>>(r.natives_json)?.[e.harness] === b.nativeId &&
               bound?.labelId === b.nativeTitle.labelId && bound.pane?.mux === 'herdr' && launchedHere(bound) && !bound.starting) {
-            const title = automaticTitle(b.nativeTitle.title, typeof r.agent === 'string' ? r.agent : undefined, true);
+            const title = this.automaticTitle(b.nativeTitle.title, typeof r.agent === 'string' ? r.agent : undefined, true);
             if (title) {
               this.update(key, { native_title: title });
               this.advanceTitle(key, e.seq);
@@ -1460,7 +1466,7 @@ export class SessionIndex {
         if (r?.auto_title_seq == null) {
           // A direct first input can precede placement. Only a submitted owner input can
           // carry its heading into a later opt-in, never a peer's display-only line.
-          const first = r?.title_input_seq != null && typeof r.first_line === 'string' ? automaticTitle(r.first_line, b.agent) : undefined;
+          const first = r?.title_input_seq != null && typeof r.first_line === 'string' ? this.automaticTitle(r.first_line, b.agent) : undefined;
           sets.first_line = first ?? null;
           sets.auto_title_seq = first || r?.renamed_title ? e.seq : 0;
         }
@@ -1507,7 +1513,7 @@ export class SessionIndex {
     const agent = typeof r.agent === 'string' ? r.agent : undefined;
     let line: SubmittedHeading | undefined;
     if (b.t === 'input.admitted' && b.disposition !== 'observe_only') {
-      if (standaloneInput(b.input)) line = submittedHeading(b.input, key, agent, r);
+      if (standaloneInput(b.input)) line = submittedHeading(b.input, key, agent, r, this.automaticTitle);
       if (b.disposition === 'queued') {
         if (line === undefined && !r.queued_titles_json) return;
         const queued = new Map(parse<[string, SubmittedHeading][]>(r.queued_titles_json));
@@ -1522,9 +1528,9 @@ export class SessionIndex {
         const candidate = queued.get(id);
         if (candidate !== undefined && (b.t === 'turn.started' || b.t === 'input.consumed')) {
           if (candidate && typeof candidate === 'object') {
-            const display = r.auto_title_seq == null && automaticTitle(candidate.display, agent);
+            const display = r.auto_title_seq == null && this.automaticTitle(candidate.display, agent);
             if (display) line ??= { display };
-          } else line ??= automaticTitle(candidate ?? '', agent) ?? null;
+          } else line ??= this.automaticTitle(candidate ?? '', agent) ?? null;
         }
         queued.delete(id);
       }
@@ -2278,7 +2284,7 @@ export function titleOwnerOrigin(origin: Origin, key: string): boolean {
 // draft must never establish a submitted owner input, even across placement or restart.
 type SubmittedHeading = string | null | { display: string };
 
-function submittedHeading(input: InputRecord, key: string, agent: string | undefined, row: Raw): SubmittedHeading | undefined {
+function submittedHeading(input: InputRecord, key: string, agent: string | undefined, row: Raw, automaticTitle: AutomaticTitle): SubmittedHeading | undefined {
   const { origin } = input;
   if (origin.self || input.channelContext?.listenPaneLine || input.content.some(c => c.type === 'event')) return;
   const owner = titleOwnerOrigin(origin, key);

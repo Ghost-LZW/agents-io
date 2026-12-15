@@ -894,7 +894,11 @@ describe('standalone question selection', () => {
   it('keeps an unowned chat heading provisional through edits and restart, without qualifying for native naming #SI-2 #PL-6', () => {
     const db = new DatabaseSync(':memory:');
     const log = new MemorySessionLog();
-    let idx = new SessionIndex(db, sources(log));
+    const src: IndexSources = {
+      ...sources(log),
+      harnesses: [{ declares: { displayName: 'Sample Assistant' }, defaults: { titleAliases: { programs: ['sample-cli'] } } }],
+    };
+    let idx = new SessionIndex(db, src);
     const key = 'display:room';
     const add = (body: HarnessEvent['body']) =>
       idx.fold(log.append(key, { ...ev(100 + log.head(key), body), harness: 'cc', generation: 1 }));
@@ -912,17 +916,19 @@ describe('standalone question selection', () => {
     add({ t: 'input.rejected', inputIds: ['rejected'], reason: 'start_failed' });
     queue('private', 'An abandoned idea');
     queue('private', 'password=example', true);
+    queue('command', 'sample-cli run test\nPrivate details');
+    queue('default', 'Sample Assistant');
     queue('accepted', 'A typo');
     const line = 'Explain the delay in the search results and suggest a fix for each slow step';
     queue('accepted', `  ${line}\nDetails`, true);
-    idx = new SessionIndex(db, sources(log));
+    idx = new SessionIndex(db, src);
     expect(idx.get(key)?.firstLine).toBeUndefined();
-    add({ t: 'input.consumed', turnId: 't', inputIds: ['withdrawn', 'rejected', 'private', 'accepted'] });
+    add({ t: 'input.consumed', turnId: 't', inputIds: ['withdrawn', 'rejected', 'private', 'command', 'default', 'accepted'] });
     add({ t: 'session.bound', nativeId: 'id', observe: { input: 'pane', answers: 'none', interrupt: 'none', origin: 'pane',
       fidelity: 'transcript', pane: { mux: 'herdr', server: 'default', id: 'p' }, labelId: 'owned' } });
     add({ t: 'session.ready', nativeId: 'id', nativeTitle: { labelId: 'owned', title: 'Unexpected suggestion' } });
     const replay = new DatabaseSync(':memory:');
-    for (const index of [idx, new SessionIndex(replay, sources(log))]) {
+    for (const index of [idx, new SessionIndex(replay, src)]) {
       expect(index.get(key)?.firstLine).toBe(line);
       expect(index.get(key)?.autoTitleSeq).toBeUndefined();
       expect(index.get(key)?.nativeTitle).toBeUndefined();

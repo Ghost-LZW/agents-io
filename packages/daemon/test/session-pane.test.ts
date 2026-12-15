@@ -1875,6 +1875,30 @@ describe('standalone session titles #SI-2 #PL-9', () => {
     return { w, c, box, info, settled, reporter };
   };
 
+  it('keeps harness commands and stock names out of automatic titles and owned tabs #SI-2 #PL-9', async () => {
+    const { c, box, info, settled, reporter } = await setup();
+    const { sessionKey: key } = await c.createSession({ agent: 'assistant', machine: 'box-a', pane: true,
+      input: input('codex resume 1234\nDo not use this line') });
+    await settled(key);
+    const report = reporter(key);
+    for (const candidate of ['OpenAI Codex', 'CoDeX', 'Claude', 'CLAUDE  CODE', 'Antigravity CLI', 'AGY',
+      'Gemini CLI', 'OpenCode', 'claude review', 'agy chat', 'antigravity run', 'gemini help', 'opencode run test']) {
+      report(candidate);
+      expect(info(key)?.title, candidate).toBeUndefined();
+    }
+    expect(box.labels).toEqual([]);
+    await c.input(key, 'please check Codex');
+    await settled(key, 2);
+    expect(info(key)).toMatchObject({ title: 'please check Codex', titleSource: 'first_message' });
+    expect(box.labels.at(-1)?.label).toBe('please check Codex');
+    reporter(key)('请检查 Claude Code 的启动时间');
+    expect(info(key)).toMatchObject({ title: '请检查 Claude Code 的启动时间', titleSource: 'native' });
+    expect(box.labels.at(-1)?.label).toBe('请检查 Claude Code 的启动时间');
+    await c.renameSession(key, 'Claude Code');
+    expect(info(key)).toMatchObject({ title: 'Claude Code', titleSource: 'explicit' });
+    expect(box.labels.at(-1)?.label).toBe('Claude Code');
+  });
+
   it('uses a verified harness name after a technical first input with no display heading #SI-2 #PL-9', async () => {
     const { w, c, box, info, settled, reporter } = await setup();
     const { sessionKey: key } = await c.createSession({ agent: 'xm', machine: 'box-a', pane: true, input: input('git status --short') });

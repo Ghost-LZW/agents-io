@@ -1468,6 +1468,7 @@ export class Gateway {
     this.topics = new TopicRegistry({ ...db, hub: this.hub, titleOf: (key) => this.topicEventTitleOf(key), onChange: (ch) => this.topicChanged(ch), log: (level, msg) => this.log(level, msg), onRestoreFailure: (f) => this.recordRestoreFailure(f) });
     // Feature `session.placement` (PL-6): the session index, from the logs and the pin, launch and run tables, then each append.
     this.index = new SessionIndex(this.records.db, {
+      harnesses: this.harnessRegistry.modules,
       heads: () => (log instanceof SqliteSessionLog && log.db === this.records.db ? log.heads() : new Map(log.sessions().map((k) => [k, log.head(k)]))),
       read: (key, fromSeq) => log.read(key, fromSeq),
       tableSessions: () => this.records.launchedSessions(),

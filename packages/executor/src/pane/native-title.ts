@@ -1,7 +1,12 @@
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
-import { automaticTitle } from '@agents-io/protocol';
+import { acpHarnessModule } from '@agents-io/harness-acp';
+import { claudeCodeHarnessModule } from '@agents-io/harness-claude-code';
+import { codexHarnessModule } from '@agents-io/harness-codex';
+import { automaticTitleFor } from '@agents-io/protocol';
+
+const automaticTitle = automaticTitleFor([claudeCodeHarnessModule, codexHarnessModule, acpHarnessModule]);
 
 /** Only dedicated name records, never a summary, screen title or a transcript message. */
 export function claudeTitle(value: unknown, id: string): { title: string; custom: boolean } | undefined {
