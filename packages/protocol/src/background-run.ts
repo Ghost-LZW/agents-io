@@ -27,6 +27,10 @@ export function backgroundRun(event: HarnessEvent) {
 // Host process only. A wire event cannot carry this association. The proxy
 // registers the rebuilt event and the lane consumes it once, at log append.
 export interface AgyContinuation {
+  /** Object identity belongs to one live host dispatch, never reconstructed from history. */
+  dispatch: { turnId: string; inputId: string };
+  nextTurnId: string;
+  nextSrc: string;
   sessionKey: string;
   gen: number;
   turnId: string;

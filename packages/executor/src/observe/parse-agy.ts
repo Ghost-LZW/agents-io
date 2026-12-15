@@ -737,8 +737,8 @@ export class AgyTranscriptParser {
   private seq = 0;
   // This evidence is deliberately stricter than display parsing. A primed,
   // skipped or injected step cannot bridge an explicit prompt to a wake.
-  private explicitStep?: number;
-  private endedStep?: number;
+  private lineageStep?: number;
+  private lineageEnd?: { step: number; turnId: string };
   private wake?: AgyEvent[typeof agyWake];
   private closedThrough = -1;
   private tools = new Map<string, OpenTool>();
@@ -839,8 +839,8 @@ export class AgyTranscriptParser {
 
   breakLineage(): void {
     this.wake = undefined;
-    this.endedStep = undefined;
-    this.explicitStep = undefined;
+    this.lineageEnd = undefined;
+    this.lineageStep = undefined;
   }
 
   /** A replay can restore display state but cannot provide either side of a live wake. */
@@ -856,8 +856,8 @@ export class AgyTranscriptParser {
   line(value: unknown, transcriptPath?: string): HarnessEvent[] {
     // Consume even on a silent line (including an injected or duplicate input).
     const wake = this.wake;
-    const ended = this.endedStep;
-    const previous = this.explicitStep;
+    const ended = this.lineageEnd;
+    const previous = this.lineageStep;
     this.breakLineage();
     this.out = [];
     const v = value as Line | null;
@@ -871,23 +871,31 @@ export class AgyTranscriptParser {
     // tool updates still pass through onGeneric even after their turn ended.
     if (stepIdx <= this.closedThrough && (v.type === 'PLANNER_RESPONSE' || v.type === 'USER_INPUT' || v.type === 'ERROR_MESSAGE')) return this.out;
     if (this.turn && v.type !== 'USER_INPUT') this.turn.lastStep = Math.max(this.turn.lastStep, stepIdx);
-    const indexed = Number.isSafeInteger(v.step_index) && v.step_index === stepIdx;
+    const indexed = Number.isSafeInteger(v.step_index) && v.step_index === stepIdx &&
+      (v.truncated_fields === undefined || (Array.isArray(v.truncated_fields) &&
+        v.truncated_fields.every((field: unknown) => field === 'content' || field === 'thinking')));
     const model = v.source === undefined || v.source === 'MODEL';
     if (indexed && previous !== undefined && stepIdx === previous + 1 && model &&
-        (v.type === 'PLANNER_RESPONSE' || v.type === 'GENERIC')) this.explicitStep = stepIdx;
+        (v.type === 'PLANNER_RESPONSE' || v.type === 'GENERIC')) this.lineageStep = stepIdx;
     switch (v.type) {
       case 'USER_INPUT':
         this.onUserInput(v, stepIdx);
-        if (indexed && v.source === 'USER_EXPLICIT' && this.out[0]?.body.t === 'turn.started') this.explicitStep = stepIdx;
+        if (indexed && v.source === 'USER_EXPLICIT' && this.out[0]?.body.t === 'turn.started') this.lineageStep = stepIdx;
         break;
       case 'PLANNER_RESPONSE': {
         this.onPlannerResponse(v, stepIdx);
         const first = this.out[0] as AgyEvent | undefined;
         if (wake && indexed && stepIdx === wake.noticeStep + 1 && model && (v.status === 'DONE' || v.status === 'RUNNING') &&
-            first?.body.t === 'turn.started' && first.body.initiator === 'harness') first[agyWake] = wake;
+            first?.body.t === 'turn.started' && first.body.initiator === 'harness') {
+          first[agyWake] = wake;
+          // Only this exact planner wake can continue the explicit input's step sequence.
+          this.lineageStep = stepIdx;
+        }
         const last = this.out.at(-1)?.body;
         if (last?.t === 'turn.completed' && last.status === 'completed' && v.status === 'DONE' &&
-            stepIdx === this.closedThrough && stepIdx === this.explicitStep) this.endedStep = stepIdx;
+            stepIdx === this.closedThrough && stepIdx === this.lineageStep) {
+          this.lineageEnd = { step: stepIdx, turnId: last.turnId };
+        }
         break;
       }
       case 'GENERIC':
@@ -901,12 +909,12 @@ export class AgyTranscriptParser {
         break;
       case 'SYSTEM_MESSAGE':
         // A native job can finish after its turn. A notice alone never opens a turn.
-        if (this.background.notice(v, this.ts, this.publishRun) && ended !== undefined && v.step_index === ended + 1 &&
+        if (this.background.notice(v, this.ts, this.publishRun) && ended !== undefined && v.step_index === ended.step + 1 &&
             indexed && this.out.length === 1 && !this.turn && completeAgyNotice(v, transcriptPath)) {
           const receipt = this.out[0]! as AgyEvent;
           const item = receipt.body.t === 'item.completed' ? receipt.body.item : undefined;
           const jobId = item?.execution?.jobId;
-          if (item?.type === 'command' && jobId && receipt.turnId && item.execution?.run === 'completed') {
+          if (item?.type === 'command' && jobId && receipt.turnId === ended.turnId && item.execution?.run === 'completed') {
             receipt[agyWake] = this.wake = { noticeStep: stepIdx, itemId: item.itemId, jobId };
           }
         }

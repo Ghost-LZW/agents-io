@@ -225,3 +225,28 @@ it.each(['gap', 'source', 'silent input', 'rewrite', 'replayed prompt', 'replaye
     expect(events.some(e => e[agyWake])).toBe(false);
   },
 );
+
+it.each(['valid', 'replay', 'ambiguous', 'clipped status', 'duplicate'])(
+  'continues only from the immediately preceding verified planner wake (%s)', mode => {
+    const parser = new AgyTranscriptParser({ fileKey: 'abcdefgh' });
+    [...records, notice].forEach(r => parser.line(r));
+    const second = session + '/task-100';
+    const planner = { ...records[1], step_index: 5 };
+    const start = parser.line(planner)[0] as AgyEvent;
+    expect(start[agyWake]?.jobId).toBe(jobId);
+    const launch = { ...generic, step_index: 6, content: generic.content.replace(taskId, second) };
+    if (mode === 'replay') parser.replayLine(launch);
+    else parser.line(launch);
+    if (mode === 'duplicate') parser.line(launch);
+    parser.line({ ...records[3], step_index: 7, truncated_fields: [mode === 'clipped status' ? 'status' : 'content'] });
+    const content = notice.content.replaceAll(taskId, second);
+    const receipt = parser.line({ ...notice, step_index: 8,
+      content: mode === 'ambiguous' ? content.replace('Duration:', '[Message] sender=another\nDuration:') : content,
+    })[0] as AgyEvent;
+    const final = parser.line({ ...next, step_index: 9 })[0] as AgyEvent;
+    expect(receipt.turnId).toBe('o:abcdefgh:s5');
+    expect(receipt[agyWake]).toEqual(mode === 'valid'
+      ? { noticeStep: 8, itemId: 'ag:abcdefgh:s5:t0', jobId: session + ':task-100' } : undefined);
+    expect(final[agyWake]).toEqual(receipt[agyWake]);
+  },
+);

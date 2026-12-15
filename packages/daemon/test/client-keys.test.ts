@@ -1147,6 +1147,7 @@ describe('scoped client keys (CK-1..CK-4)', () => {
 // Synthetic placement and item store, real scoped WebSocket, remote proxy,
 // lane and gateway. Only the enrolled in-memory executor link supplies events.
 it.each([
+  'chain', 'middle gap', 'middle owner', 'middle reuse', 'middle admission', 'middle process', 'middle reset', 'middle trim',
   'valid', 'owner', 'missing', 'mismatch', 'nested', 'intervening', 'other engine', 'injected', 'failed',
   'reissue', 'role', 'legacy', 'wrong cursor', 'generation', 'downgrade', 'event', 'no marker', 'foreign job',
   'other client', 'foreign', 'boundary', 'new input', 'steer during launch', 'reuse', 'process', 'missing history', 'trimmed',
@@ -1170,6 +1171,7 @@ it.each([
   const instance: { target: string; kind: string; flavor?: string } = { target, kind: placementKind, flavor: mode === 'other engine' ? 'other' : 'agy' };
   let x = 0;
   let feed!: (value: unknown) => void;
+  let resetJournal!: () => void;
   const box: ModuleManifest = {
     id: 'agy-box', kind: 'feature',
     setup: () => ({
@@ -1191,11 +1193,13 @@ it.each([
             const session = new RemoteSession(host, bid, machine, args.sessionKey, args.generation,
               { db, events: log.events } as never, () => {}, false, undefined, true);
             session.setOpenBinding(esid);
+            resetJournal = () => session.journalReset(w.gw.hub.log.head(args.sessionKey));
             function send(e: AgyEvent) {
               const task = tracker.observe(binding, ++x, e);
               const agyWake = paneWake({ kind: 'acp', launch: { flavor: 'agy' } }, e, { nativeId: native, fileKey: 'abcdefgh' });
               const features = mode === 'downgrade' ? [EXEC_HOST_FEATURES.taskReceipt] : Object.values(EXEC_HOST_FEATURES);
               const frame = evFrame({ k: 'ev', ...binding, x, e, cls: 'A', task, agyWake }, new Set(features));
+              if (mode === 'middle process' && frame.e.body.t === 'item.started' && frame.e.turnId === 'o:abcdefgh:s5') frame.esid = 'e_' + 'd'.repeat(26);
               if (frame.task && mode === 'no marker') delete frame.agyWake;
               if (mode === 'foreign job' && frame.agyWake) frame.agyWake = { ...frame.agyWake, jobId: 'other:task-99' };
               if (frame.task && mode === 'wrong cursor') frame.task.launchX--;
@@ -1204,7 +1208,7 @@ it.each([
               if (frame.e.body.t === 'turn.started' && frame.agyWake) {
                 if (mode === 'process') frame.esid = 'e_' + 'd'.repeat(26);
                 if (mode === 'generation') frame.gen++;
-                if (mode === 'owner') frame.e.body.owner = 'client:alpha';
+                if (mode === 'owner' || (mode === 'middle owner' && frame.agyWake.noticeStep === 8)) frame.e.body.owner = 'client:alpha';
                 if (mode === 'other client') frame.e.body.owner = 'client:beta';
                 if (mode === 'foreign') frame.e.body.initiator = 'foreign';
                 if (mode === 'mismatch') frame.agyWake.jobId += '1';
@@ -1285,7 +1289,7 @@ it.each([
     if (mode === 'trimmed') log.floor = key => key === sessionKey ? 1 : 0;
     else log.read = (key, from, limit) => read(key, from, limit).filter(r => key !== sessionKey || r.seq !== 1);
   }
-  feed({ step_index: 4, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', status: 'DONE',
+  const finish = (step_index: number, task: string) => feed({ step_index, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', status: 'DONE',
     content: mode === 'legacy' ? `[Message] taskId=${task} message=Task id "${task}" finished.` :
       `The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.
 
@@ -1293,6 +1297,48 @@ it.each([
 [Message] timestamp=2026-12-14T20:14:50Z sender=${task} priority=MESSAGE_PRIORITY_HIGH content=Task id "${task}" finished with result:
 Command exited with code 0.
 </SYSTEM_MESSAGE>` });
+  finish(4, task);
+  if (mode === 'chain' || mode.startsWith('middle ')) {
+    for (const step of [5, 9, 13]) {
+      const job = mode === 'middle reuse' && step === 5 ? task : native + '/task-' + step;
+      if (mode === 'middle gap' && step === 9) feed({ step_index: step, type: 'UNKNOWN' });
+      feed({ step_index: step, type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command', args: { command_line: 'echo test' } }] });
+      feed({ step_index: step + 1, type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: ' + job });
+      feed({ step_index: step + 2, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Snapshot ' + step });
+      await until(() => rows().filter(r => r.body.t === 'turn.completed').length === (step + 3) / 4);
+      if (mode === 'middle admission' && step === 5) w.gw.hub.append(sessionKey, {
+        ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable',
+        body: { t: 'input.admitted', disposition: 'queued', inputId: 'extra' },
+      });
+      if (mode === 'middle reset' && step === 5) resetJournal();
+      if (mode === 'middle trim' && step === 5) w.gw.hub.log.floor = key => key === sessionKey ? 1 : 0;
+      finish(step + 3, job);
+    }
+    feed({ step_index: 17, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Final answer', truncated_fields: ['content'] });
+    await until(() => rows().filter(r => r.body.t === 'turn.completed').length === 5);
+    const starts = rows().map(r => r.body).filter(b => b.t === 'turn.started');
+    expect(starts.map(b => b.owner)).toEqual(['client:alpha', 'client:alpha', ...Array(3).fill(mode === 'chain' ? 'client:alpha' : undefined)]);
+    for (const b of starts.slice(1)) expect(b).toMatchObject({ initiator: 'harness', inputIds: [], replyRoute: null });
+    expect(await other.ask(history)).toMatchObject(forbidden);
+    if (mode === 'chain') {
+      expect(rows().filter(r => r.body.t === 'input.admitted')).toHaveLength(1);
+      const receipts = rows().filter(r => r.turnId === undefined).map(r => r.body)
+        .flatMap(b => b.t === 'item.completed' && b.item.execution?.run === 'completed' ? [b.item.execution.jobId] : []);
+      expect(receipts).toEqual([99, 5, 9, 13].map(id => native + ':task-' + id));
+      await until(() => seen.some(s => s.includes('Final answer')));
+      const page = await client.ask(history);
+      expect(page.ok).toBe(true);
+      for (const part of ['Snapshot 5', 'Snapshot 9', 'Snapshot 13', 'Final answer']) {
+        expect(JSON.stringify(page.value)).toContain(part);
+        expect(seen.join('')).toContain(part);
+      }
+      feed({ step_index: 18, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'independent turn' });
+      await until(() => rows().filter(r => r.body.t === 'turn.started').length === 6);
+    }
+    expect(await client.ask(history)).toMatchObject(forbidden);
+    expect(seen.join('')).not.toContain(mode === 'chain' ? 'independent turn' : 'Final answer');
+    return;
+  }
   if (mode === 'reuse') feed({ step_index: 2, type: 'GENERIC', status: 'DONE', content: 'duplicate update' });
   if (mode === 'intervening') feed({ type: 'CHECKPOINT', step_index: 5 });
   if (mode === 'injected') feed({ type: 'USER_INPUT', step_index: 5, source: 'SYSTEM', content: 'independent' });

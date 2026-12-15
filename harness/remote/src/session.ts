@@ -536,6 +536,8 @@ export class RemoteSession implements HarnessSession, BindingSession {
     this.alive();
     const named = this.namedOf?.();
     this.host.enqueue(this.bid, 'startTurn', execCid.startTurn(turnId), { gen: this.gen, turnId, inputs, ...(run ? { run: runOf(run, this.host.execInfo(this.machine.machine_id)?.features) } : {}), ...(named !== undefined ? { namedModel: named } : {}) }, turnId);
+    this.agyDispatch = this.pane && !this.adopted && inputs.length === 1
+      ? { turnId, inputId: inputs[0]!.inputId } : undefined;
   }
 
   /** Wakes the sender; never waits on the network. A refusal ends the turn `failed` through the stream (§5.3.1). */
@@ -693,10 +695,12 @@ export class RemoteSession implements HarnessSession, BindingSession {
     w?.();
   }
 
+  private agyDispatch?: { turnId: string; inputId: string; esid?: string };
   private wakeReceipt?: { frame: ExecEv; jid: string; native: string };
 
   journalReset(logSeq: number): void {
     this.wakeReceipt = undefined;
+    this.agyDispatch = undefined;
     this.workflows.reset(logSeq);
   }
 
@@ -739,7 +743,8 @@ export class RemoteSession implements HarnessSession, BindingSession {
   private agyContinuation(ev: ExecEv, jid: string, event: HarnessEvent, previous?: RemoteSession['wakeReceipt']): void {
     const wake = ev.agyWake;
     const native = this.route.nativeId;
-    if (!this.pane || this.adopted || !wake || !native || !this.workflowFence(ev, jid)) return;
+    const dispatch = this.agyDispatch;
+    if (!dispatch || !this.pane || this.adopted || !wake || !native || !this.workflowFence(ev, jid)) return;
     const b = ev.e.body;
     if (b.t === 'item.completed' && event.turnId === undefined && ev.task && ev.x === ev.task.endX + 1) {
       const run = backgroundRun(ev.e);
@@ -761,12 +766,13 @@ export class RemoteSession implements HarnessSession, BindingSession {
         ev.task || ev.e.parentItemId !== undefined || ev.e.itemId !== undefined || ev.e.durability !== 'durable' ||
         ev.e.level !== 'primary' || ev.e.audience !== 'status' || this.turns.activeTurn?.()) return;
     agyContinuations.set(event, {
+      dispatch, nextTurnId: b.turnId, nextSrc: execSrc(jid, ev.bid, ev.x),
       sessionKey: this.sessionKey, gen: this.gen, nativeId: this.machine.machine_id + '/' + native,
       turnId: prior.e.turnId, itemId: wake.itemId, jobId: wake.jobId,
       launch: execSrc(jid, ev.bid, prior.task.launchX), end: execSrc(jid, ev.bid, prior.task.endX),
       receipt: execSrc(jid, ev.bid, prior.x),
       matchesTarget: (placementKind, target) => placementKind === 'acp' && target?.kind === 'acp' && target.flavor === 'agy',
-      current: () => !this.ended && this.route.nativeId === native && !!this.workflowFence(ev, jid),
+      current: () => this.agyDispatch === dispatch && !this.ended && this.route.nativeId === native && !!this.workflowFence(ev, jid),
     });
   }
 
@@ -813,6 +819,10 @@ export class RemoteSession implements HarnessSession, BindingSession {
         continue;
       }
       const { ev, jid } = item;
+      if (this.agyDispatch) {
+        this.agyDispatch.esid ??= ev.esid;
+        if (this.agyDispatch.esid !== ev.esid || ev.gen !== this.gen || ev.closed) this.agyDispatch = undefined;
+      }
       if (r.pulledJid !== jid) {
         r.pulledJid = jid;
         r.pulledX = 0;
