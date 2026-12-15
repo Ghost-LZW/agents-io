@@ -498,9 +498,19 @@ export class PaneCards {
       .then(async (raw) => {
         if (this.closed || this.answering || raw === undefined) return;
         const proof = this.reofferPending;
-        const held = proof && this.o.canReoffer?.() && this.pending().some(q => q.requestId) && await pane.holds();
+        const candidates = proof && watch && this.o.canReoffer?.() ? this.pending() : undefined;
+        const held = proof && candidates && candidates.some(q => q.requestId)
+          && showsQuestions(raw, candidates) && await pane.holds();
         if (this.closed || this.answering) return;
-        if (held) this.o.drainQuestions?.();
+        if (held) {
+          // The owner can answer during holds() before the transcript records the reply.
+          // Leave a changed screen to the next ordinary poll, without consuming the proof.
+          if (proof !== this.reofferPending) return;
+          const fresh = await pane.read(SCREEN_LINES);
+          if (this.closed || this.answering || proof !== this.reofferPending) return;
+          this.o.drainQuestions?.();
+          if (this.closed || this.answering || proof !== this.reofferPending || fresh !== raw) return;
+        }
         this.readOnce = true;
         const queue = this.pending();
         if (!queue.length || hasQuestionEditor(raw)) this.missingQuestionsSince = undefined;
