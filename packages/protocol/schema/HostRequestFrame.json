@@ -1445,6 +1445,9 @@
                 }
               }
             },
+            "resolveMentions": {
+              "type": "boolean"
+            },
             "channelData": {}
           }
         }
@@ -1869,6 +1872,9 @@
                   "type": "number"
                 }
               }
+            },
+            "resolveMentions": {
+              "type": "boolean"
             },
             "channelData": {}
           }

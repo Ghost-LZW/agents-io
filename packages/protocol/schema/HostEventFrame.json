@@ -8032,6 +8032,9 @@
                     }
                   }
                 },
+                "resolveMentions": {
+                  "type": "boolean"
+                },
                 "channelData": {}
               }
             },
