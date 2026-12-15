@@ -7,6 +7,7 @@
  */
 export * from './session-key-cli.js';
 export * from './constants.js';
+export * from './deliver-route.js';
 export * from './mentions.js';
 export * from './keeper-version.js';
 export * from './semver.js';

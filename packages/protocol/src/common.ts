@@ -16,6 +16,17 @@ export const ReplyRoute = Type.Object({
 });
 export type ReplyRoute = Static<typeof ReplyRoute>;
 
+/** Only the host exit check can hold a delivery. A skipped quote produced no provider message. */
+export const OutboundStatus = Type.Union([
+  Type.Literal('delivered'), Type.Literal('rejected'), Type.Literal('unknown'), Type.Literal('held'), Type.Literal('skipped'),
+]);
+export type OutboundStatus = Static<typeof OutboundStatus>;
+
+/** Only recognized provider outcomes may be recorded. Never include history or error text. */
+export const SentReplyCheck = Type.Union([Type.Literal('checked'), Type.Literal('unverified')]);
+export const ReplyCheck = Type.Union([...SentReplyCheck.anyOf, Type.Literal('already_replied')]);
+export type ReplyCheck = Static<typeof ReplyCheck>;
+
 /** `${channel}:${account}:${conversation}[:${thread}]` — the stable key of a route, ignoring reply target. */
 export function routeKey(r: ReplyRoute): string {
   const base = `${r.channel}:${r.account}:${r.conversationId}`;

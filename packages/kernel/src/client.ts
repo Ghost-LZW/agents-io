@@ -95,6 +95,8 @@ import type {
   TenantListResult,
   TenantRemoveResult,
   TestReplayResult,
+  Deliver,
+  DeliverResult,
   DeliverUpdateResult,
   ConversationCreateResult,
   MessageAckResult,
@@ -1145,7 +1147,7 @@ export class LocalClient {
     });
   }
 
-  deliver(o: { operationId: string; route: ReplyRoute; message: RenderedMessage }): Promise<{ operationId: string; status: string; attempts: number; providerMessageId?: string; providerThreadId?: string; error?: string; duplicate: boolean }> {
+  deliver(o: Omit<Deliver, 'v' | 'type' | 'id'>): Promise<DeliverResult> {
     return this.call('deliver', o);
   }
 

@@ -1,8 +1,8 @@
 # Inbound receipts
 
 A host can record decisions and outcomes on the local IO item for a queued
-channel message or webhook. Each record describes an observation. The daemon
-does no delivery, scheduling, notification, permission change or reply.
+channel message or webhook. Recording an observation does not send a reply,
+schedule work, notify anyone or grant permission.
 
 ## Dedicated intake backend
 
@@ -86,6 +86,56 @@ keys, wrong targets and operations belonging to another cursor get
 Malformed frames get `invalid_frame`, conflicting operation identity gets
 `bad_request`, cumulative overflow gets `too_large`. Treat any other error
 (including `unsupported` and `internal`) or missing confirmation as failure.
+
+## Quoted replies
+
+For an authorized `open-lark` reply, keep the original account, conversation
+and message ID. For example, on an isolated test daemon run
+
+```sh
+printf '%s\n' '{"text":"Example reply"}' | \
+  aio send --socket "${FAKE_SOCKET:?set the isolated test socket}" --operation-id demo-1 --file - \
+  --route '{"channel":"open-lark","account":"default","conversationId":"c1","replyTo":"source"}'
+```
+
+Supply the message JSON on stdin. The CLI and host `deliver` accept legacy
+`replyTo` as an alias for `replyToMessageId`. Empty or conflicting IDs fail.
+Check for `deliver.replyCheck` in `host.hello` before using the host API.
+
+An inbound receipt with `replyPolicy` set to `auto_verify_and_reply` for that
+source activates the check even for older commands like the one above.
+A backend can match only its own feed. Other policies leave sends unchanged.
+Use `--if-unanswered` (`ifUnanswered: true`) to request the same check without
+a receipt. At send time the provider skips only if this account explicitly
+replied to the exact quoted message in that conversation.
+Other messages in the chat or thread, including similar text, do not count.
+
+If the provider cannot read reply history, it sends the quoted reply normally
+and reports `unverified` on success. A write failure is still a delivery
+failure. A guarded send requires a valid quote and an adapter that declares
+`supportsReplyCheck: true`. Otherwise the request fails before sending.
+
+| CLI `status` / `replyCheck` | What to do |
+| --- | --- |
+| `skipped` / `already_replied` (exit 0) | The account already replied to this source. No new message was sent. |
+| `delivered` / `checked` (exit 0) | The check completed and the reply was sent. Do not resend. |
+| `delivered` / `unverified` (exit 0) | The reply was sent despite unavailable history. Do not resend. |
+| `rejected` (exit 1) | The send failed. Inspect the error. |
+| `unknown` (exit 1) | The reply may have arrived. Inspect the conversation before taking further action. |
+
+Reusing an operation ID returns the original outcome without sending again.
+To read it after a restart, prefix the CLI operation ID with `host:` and
+check `result` and `replyCheck` on the same daemon. The host delivery index
+is retained for 30 days by default.
+
+```sh
+aio explain host:demo-1 --socket "${FAKE_SOCKET:?set the isolated test socket}"
+```
+
+For a deliberate follow-up use the same quote with `--manual-reply`
+(`manualReply: true`) and a new operation ID. This bypasses the check.
+Both flags require a quote, are mutually exclusive and cannot be used with
+`--update`. Neither grants access. Message `channelData` cannot change the policy.
 
 ## Owner reads
 

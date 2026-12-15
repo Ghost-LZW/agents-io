@@ -1,11 +1,14 @@
 import {
+  normalizeDeliverRoute,
   redactLine,
   restoreEachAsync,
   routeKey,
   type OutboundKind,
+  type OutboundStatus,
   type ChannelAdapter,
   type Policy,
   type RenderedMessage,
+  type ReplyCheck,
   type ReplyRoute,
   type RestoreFailure,
   type SendOp,
@@ -39,14 +42,14 @@ export interface OutboxEditRecovery {
   kind: 'edit' | 'finalize';
 }
 
-/** `held`: the host's exit check took it (U20); never sent, final. */
-export type DeliveryStatus = 'delivered' | 'rejected' | 'unknown' | 'held';
+export type DeliveryStatus = OutboundStatus;
 
 export interface DeliveryRecord {
   operationId: string;
   sessionKey: string;
   route: ReplyRoute;
   status: DeliveryStatus;
+  replyCheck?: ReplyCheck;
   attempts: number;
   providerMessageId?: string;
   /** Every platform message the send produced, in order, when the adapter split it (`SendResult.providerMessageIds`). */
@@ -95,6 +98,8 @@ export interface InFlightDelivery {
   checked?: true;
   /** Message payload kept for crash-recovery replay (dedup-capable `send` or `edit`/`finalize`). */
   msg?: RenderedMessage;
+  /** A checked quote must never become an ordinary send on retry or restart. */
+  ifUnanswered?: true;
   /** Sender identity (`SendOp.as`) kept for crash-recovery replay. */
   as?: string;
   /** Out-of-band cause chain (`SendOp.cause`) kept for crash-recovery replay. */
@@ -237,6 +242,8 @@ export interface Delivery {
   exitChecked?: boolean;
   /** Optional message payload persisted in the in-flight mark for crash-recovery replay. */
   msg?: RenderedMessage;
+  /** Ask the adapter to check for a prior own reply just before writing. */
+  ifUnanswered?: true;
   /** Optional sender identity (`SendOp.as`) persisted in the in-flight mark for crash-recovery replay. */
   as?: string;
   /** Optional cause chain (`SendOp.cause`) persisted in the in-flight mark for crash-recovery replay. */
@@ -303,6 +310,11 @@ export class Outbox {
     return this.store.get(operationId);
   }
 
+  /** Join an operation already being sent, without choosing a second reply policy. */
+  pending(operationId: string): Promise<DeliveryRecord> | undefined {
+    return this.inflight.get(operationId);
+  }
+
   deliver(d: Delivery, attempt: (n: number, cause?: SendOp['cause']) => Promise<SendResult | void>): Promise<DeliveryRecord> {
     const done = this.store.get(d.operationId);
     if (done) return Promise.resolve(done);
@@ -323,11 +335,9 @@ export class Outbox {
     const delivery: Delivery = {
       ...d,
       ...(d.kind !== undefined && d.content === undefined ? { content: d.msg } : {}),
-      ...(d.preview === undefined ? { preview: d.msg.text } : {}),
+      ...(d.preview === undefined && !d.ifUnanswered ? { preview: d.msg.text } : {}),
     };
-    return this.deliver(delivery, (_n, cause) =>
-      adapter.send(d.route, d.msg, { operationId: d.operationId, ...(d.as !== undefined ? { as: d.as } : {}), ...(cause ? { cause } : {}) }),
-    );
+    return this.deliver(delivery, (_n, cause) => sendAttempt(adapter, d, d.msg, cause));
   }
 
   /**
@@ -471,6 +481,8 @@ export class Outbox {
 
     if (!adapter || !caps) {
       skipReason = 'in flight when the previous process stopped (channel unavailable); not resent';
+    } else if (r.ifUnanswered && (r.edit || !canCheckReply(adapter, r.route))) {
+      skipReason = 'in flight when the previous process stopped (reply check unavailable); not resent';
     } else if (r.edit !== undefined) {
       if (r.edit.providerMessageId && r.msg !== undefined && caps.edit === true) {
         // Bound `finalize` replays by `outboundDedup.windowMs` when declared so a channel that emits
@@ -516,13 +528,7 @@ export class Outbox {
       skipReason = 'in flight when the previous process stopped (dedup window expired); not resent';
     } else {
       const msg = r.msg;
-      replay = () =>
-        adapter.send(r.route, msg, {
-          operationId: r.operationId,
-          ...(r.as !== undefined ? { as: r.as } : {}),
-          ...(r.cause ? { cause: r.cause } : {}),
-          replay: true,
-        });
+      replay = () => sendAttempt(adapter, r, msg, r.cause, true);
     }
 
     if (!replay) {
@@ -569,8 +575,9 @@ export class Outbox {
     };
 
     if (threw) {
-      const errMsg = replayErr instanceof Error ? replayErr.message : String(replayErr);
-      if ((replayErr as { retryable?: unknown })?.retryable === false) {
+      const errMsg = attemptError(r, replayErr);
+      // A refusal on replay says nothing about the interrupted attempt.
+      if (!r.ifUnanswered && (replayErr as { retryable?: unknown })?.retryable === false) {
         return settleRecovered({
           operationId: r.operationId,
           sessionKey: r.sessionKey,
@@ -613,6 +620,7 @@ export class Outbox {
       route: r.route,
       status: 'delivered',
       attempts,
+      ...sentCheck(r, res),
       ...(res && res.providerMessageId !== undefined ? { providerMessageId: res.providerMessageId } : {}),
       ...(res && res.providerMessageIds?.length ? { providerMessageIds: [...res.providerMessageIds] } : {}),
       ...(res && res.providerThreadId !== undefined ? { providerThreadId: res.providerThreadId } : {}),
@@ -677,7 +685,7 @@ export class Outbox {
 
     const cause = d.cause ?? (d.as !== undefined ? this.o.causeOf?.(d) : undefined);
     const persistedMsg = d.msg ?? (d.edit ? d.content : undefined);
-    const preview = sanitizeOutboxPreview(d.preview ?? persistedMsg?.text ?? d.content?.text);
+    const preview = d.ifUnanswered ? undefined : sanitizeOutboxPreview(d.preview ?? persistedMsg?.text ?? d.content?.text);
     const firstStartedAt = Date.now();
 
     for (let n = 1; n <= max; n++) {
@@ -695,6 +703,7 @@ export class Outbox {
         ...(d.requestId !== undefined ? { requestId: d.requestId } : {}),
         ...(d.checked === true ? { checked: true } : {}),
         ...(persistedMsg !== undefined ? { msg: persistedMsg } : {}),
+        ...(d.ifUnanswered === true ? { ifUnanswered: true } : {}),
         ...(d.as !== undefined ? { as: d.as } : {}),
         ...(cause !== undefined ? { cause } : {}),
         ...(preview !== undefined ? { preview } : {}),
@@ -707,8 +716,19 @@ export class Outbox {
       try {
         r = await withTimeout(Promise.resolve().then(() => attempt(n, cause)), timeout);
       } catch (err) {
-        rec.error = err instanceof Error ? err.message : String(err);
-        if ((err as { retryable?: unknown })?.retryable === false) return settle({ ...rec, status: 'rejected' });
+        const retryable = (err as { retryable?: unknown })?.retryable;
+        if (retryable === false) {
+          // A later refusal cannot rule out delivery on an earlier attempt.
+          if (d.ifUnanswered && n > 1) return settle({ ...rec, error: 'an earlier attempt may have delivered the reply' });
+          if (d.ifUnanswered && err instanceof Error && 'replyCheck' in err && err.replyCheck === 'already_replied') {
+            return settle({ ...rec, status: 'skipped', replyCheck: 'already_replied' });
+          }
+          return settle({ ...rec, status: 'rejected', error: attemptError(d, err) });
+        }
+        rec.error = attemptError(d, err);
+        // History failures are handled inside send. An unclassified throw may
+        // follow a write, so only retry a guarded send on an explicit retry signal.
+        if (d.ifUnanswered && retryable !== true) return settle(rec);
         if (n < max) {
           if (!this.draining) await Promise.race([sleep(Math.min(cap, base * 2 ** (n - 1))), this.stopping]);
           if (this.draining) return settle({ ...rec, error: `${rec.error}; not retried: stopping` });
@@ -718,14 +738,16 @@ export class Outbox {
       // The attempt is over; settling is outside its `try`: a settlement that throws is not a failed send and never sends again.
       // Timed out: the platform may have it: unknown, not retried.
       if (r === TIMED_OUT) return settle({ ...rec, error: `attempt ${n} timed out after ${timeout} ms` });
+      if (d.ifUnanswered) delete rec.error;
       return settle({
         ...rec,
         status: 'delivered',
+        ...sentCheck(d, r),
         ...(r && r.providerMessageId !== undefined ? { providerMessageId: r.providerMessageId } : {}),
         ...(r && r.providerMessageIds?.length ? { providerMessageIds: [...r.providerMessageIds] } : {}),
         ...(r && r.providerThreadId !== undefined ? { providerThreadId: r.providerThreadId } : {}),
         ...(r && r.providerConversationId !== undefined ? { providerConversationId: r.providerConversationId } : {}),
-      ...(r && r.providerPerson !== undefined ? { providerPerson: { ...r.providerPerson } } : {}),
+        ...(r && r.providerPerson !== undefined ? { providerPerson: { ...r.providerPerson } } : {}),
       });
     }
     return settle(rec);
@@ -784,6 +806,7 @@ export class Outbox {
           operationId: rec.operationId,
           route: rec.route,
           result: rec.status,
+          ...(rec.replyCheck ? { replyCheck: rec.replyCheck } : {}),
           ...(rec.providerMessageId !== undefined ? { providerMessageId: rec.providerMessageId } : {}),
           // U20: a scoped host tells its turn's answer from a tool's message by kind, not by operationId.
           ...(detailed && d.kind !== undefined ? { kind: d.kind } : {}),
@@ -801,6 +824,33 @@ export class Outbox {
 }
 
 const TIMED_OUT = Symbol('timed out');
+
+function canCheckReply(adapter: ChannelAdapter, route: ReplyRoute): boolean {
+  return adapter.supportsReplyCheck === true && adapter.id === route.channel && !!route.replyToMessageId &&
+    'route' in normalizeDeliverRoute(route, { ifUnanswered: true });
+}
+
+/** Normal attempts and deduplicated replays use the very same send contract. */
+function sendAttempt(adapter: ChannelAdapter, d: Delivery | InFlightDelivery, msg: RenderedMessage, cause?: SendOp['cause'], replay = false) {
+  if (d.ifUnanswered && !canCheckReply(adapter, d.route)) throw new DeliveryRejected('reply check unavailable');
+  return adapter.send(d.route, msg, {
+    operationId: d.operationId,
+    ...(d.ifUnanswered === true ? { ifUnanswered: true } : {}),
+    ...(d.as !== undefined ? { as: d.as } : {}),
+    ...(cause ? { cause } : {}),
+    ...(replay ? { replay: true } : {}),
+  });
+}
+
+function attemptError(d: Delivery | InFlightDelivery, err: unknown): string {
+  if (d.ifUnanswered) return 'quoted reply delivery failed';
+  return err instanceof Error ? err.message : String(err);
+}
+
+function sentCheck(d: Delivery | InFlightDelivery, res: SendResult | void): Pick<DeliveryRecord, 'replyCheck'> {
+  const check = d.ifUnanswered === true && res && res.replyCheck;
+  return check === 'checked' || check === 'unverified' ? { replyCheck: check } : {};
+}
 
 function deliveryMetaOf(r: InFlightDelivery): Pick<Delivery, 'sessionKey' | 'turnId' | 'inputIds' | 'kind' | 'requestId' | 'checked'> {
   return {

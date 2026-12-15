@@ -32,7 +32,8 @@ export interface OutboundRecord {
   /** The agent of the session (when it has one). */
   agent?: string;
   route: ReplyRoute;
-  result: 'delivered' | 'rejected' | 'unknown' | 'held';
+  result: DeliveryRecord['status'];
+  replyCheck?: DeliveryRecord['replyCheck'];
   /** A delivery no turn made that answers inputs (a system reply): which. */
   inputIds?: string[];
   /** The turn's provenance when it settled: its chain and flags, carried into a recovered input's cause. */
@@ -64,7 +65,7 @@ export class DaemonRecords implements OutboxStore, OpStore {
   readonly db: DatabaseSync;
   private readonly ownsDb: boolean;
   private q: Record<
-    | 'inPut' | 'inGet' | 'inConv' | 'inPrune' | 'outGet' | 'outPut' | 'outPrune' | 'flyPut' | 'flyGet' | 'flyAll' | 'flyDel' | 'agentGet' | 'agentPut' | 'agentDel' | 'launchGet' | 'launchPut' | 'launchKeys' | 'agentKeys'
+    | 'inPut' | 'inGet' | 'inConversation' | 'inConv' | 'inPrune' | 'outGet' | 'outPut' | 'outPrune' | 'flyPut' | 'flyGet' | 'flyAll' | 'flyDel' | 'agentGet' | 'agentPut' | 'agentDel' | 'launchGet' | 'launchPut' | 'launchKeys' | 'agentKeys'
     | 'flagGet' | 'flagPut' | 'flagDel' | 'flagRange'
     | 'obPut' | 'obByOp' | 'obByMsg' | 'obAnyMsg' | 'obAnyPart' | 'obBackendMsg' | 'obBackendPart' | 'obPrune' | 'obPartPut' | 'obByPart' | 'obPartPrune' | 'causePut' | 'causeGet' | 'causeAll' | 'causePrune'
     | 'opGet' | 'opPut' | 'opDelPrincipal'
@@ -139,6 +140,7 @@ export class DaemonRecords implements OutboxStore, OpStore {
       // First copy wins: a redelivered message keeps the record of its first arrival.
       inPut: p('INSERT INTO daemon_inputs (account, channel_ref, at, json) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING'),
       inGet: p('SELECT json FROM daemon_inputs WHERE channel_ref = ? ORDER BY account'),
+      inConversation: p("SELECT json_extract(json, '$.conversation.id') AS conversation FROM daemon_inputs WHERE account = ? AND channel_ref = ?"),
       inConv: p("SELECT json FROM daemon_inputs WHERE json_extract(json, '$.channel') = ? AND account = ? AND json_extract(json, '$.conversation.id') = ? ORDER BY at DESC LIMIT ?"),
       inPrune: p('DELETE FROM daemon_inputs WHERE at < ?'),
       outGet: p('SELECT json FROM daemon_outbox WHERE operation_id = ?'),
@@ -312,6 +314,11 @@ export class DaemonRecords implements OutboxStore, OpStore {
   verify(channelRef: string): VerifyResult {
     const records = (this.q.inGet.all(channelRef) as { json: string }[]).map((r) => JSON.parse(r.json) as VerifiedInput);
     return { channelRef, found: records.length > 0, records };
+  }
+
+  /** Check a quote without loading sender details or looking at any other account. */
+  inputConversation(account: string, channelRef: string): string | undefined {
+    return this.q.inConversation.get(account, channelRef)?.conversation as string | undefined;
   }
 
   // ---- OutboxStore --------------------------------------------------------

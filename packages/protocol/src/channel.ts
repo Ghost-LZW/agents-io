@@ -1,5 +1,5 @@
 import { Type, type Static } from '@sinclair/typebox';
-import { Evidence, ReplyRoute } from './common.js';
+import { Evidence, ReplyRoute, SentReplyCheck } from './common.js';
 import { InboundEnvelope } from './inbound.js';
 import { ItemSummary, Tier } from './events.js';
 
@@ -196,6 +196,8 @@ export type RenderedMessage = Static<typeof RenderedMessage>;
 export const SendOp = Type.Object({
   /** Idempotency key: the same operationId must never produce two platform messages. */
   operationId: Type.String(),
+  /** Skip only if this account explicitly replied to the exact quoted message. */
+  ifUnanswered: Type.Optional(Type.Boolean()),
   /** Sender identity to attach (e.g. `runner:x/run:y`). Required when caps.declaresSender. */
   as: Type.Optional(Type.String()),
   /**
@@ -215,6 +217,8 @@ export const SendOp = Type.Object({
 export type SendOp = Static<typeof SendOp>;
 
 export const SendResult = Type.Object({
+  /** Guarded sends report `checked` or, if history was unavailable, `unverified` after a successful write. */
+  replyCheck: Type.Optional(SentReplyCheck),
   /** The editable message (the last part when the adapter split a long message). */
   providerMessageId: Type.Optional(Type.String()),
   /** All platform messages produced, in order, when split. */
@@ -308,6 +312,12 @@ export type HistoryScope = 'thread' | 'chat';
 
 export interface ChannelAdapter {
   readonly id: string;
+  /**
+   * Implements SendOp.ifUnanswered in send, including deduplicated replays.
+   * Only an exact match throws an Error with retryable=false and replyCheck='already_replied'.
+   * If history is unavailable, send normally. Write failures remain send errors.
+   */
+  readonly supportsReplyCheck?: boolean;
   caps(account: string): ChannelCaps;
   /** Runs until ctx.signal aborts. Must reconnect on its own and never throw for transient errors. */
   start(ctx: ChannelContext): Promise<void>;

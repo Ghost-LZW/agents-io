@@ -1033,7 +1033,7 @@ aio topic switch <conversation> (<topic id> | --new [--title <t>]) [--op-id <id>
 aio events [--session <key>] [--tier full|card|headline|final] [--from <seq>] [--follow]
 aio machines [--json] | aio features [--json]
 aio run cancel <run id> [--reason <text>]
-aio send --route <route json> --operation-id <id> [--file message.json|-] [--text <text>] [--mention <id[=name]> …]
+aio send --route <route json> --operation-id <id> [--if-unanswered|--manual-reply] [--file message.json|-] [--text <text>] [--mention <id[=name]> …]
 aio send --update --route <route json> --operation-id <id> --provider-message-id <id> --sequence <n> [--final] [--file …|--text …] [--mention <id[=name]> …]
 aio message-ack --route <route json> --message-id <id> --state working|done|failed|none
 aio conversation create --operation-id <id> --channel <c> --account <a> --title <name> [--description <d>] [--owner <id>] [--member <id> …]
@@ -1231,6 +1231,12 @@ aio exec join <invite link> [--no-run] | run | status [--json] | observe [--foll
     `aio scopes [<scope>]` (`scopes.list` / `scopes.channels`), `aio message-ack` (`message.ack`),
     `aio send --update` (`deliver.update`; exit 1 unless `delivered`) and `aio conversation create`
     (`conversation.create`). Each prints the frame's answer as JSON.
+- For [quoted open-lark replies](../../docs/INBOUND-RECEIPTS.md#quoted-replies), `--if-unanswered`
+  or a matching `auto_verify_and_reply` receipt skips only when the same account explicitly
+  replied to that exact message in the original conversation. If history is unavailable,
+  the provider sends normally and reports `delivered` with `replyCheck: "unverified"` on success.
+  Read the saved outcome with `aio explain host:demo-1` for `--operation-id demo-1`.
+  For a deliberate follow-up, keep the quote and use `--manual-reply` with a new operation ID.
 - With Lark, `aio send --text 'Could @Lin check this?'` resolves a unique name in the destination
   group. Use `--mention ou_example=Lin` (alias `--at`) for a specific ID, repeating the flag for more
   people. A supplied target missing from the message is added at the start. The same options work

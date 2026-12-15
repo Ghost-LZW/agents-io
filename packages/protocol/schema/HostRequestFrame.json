@@ -1077,6 +1077,9 @@
             },
             "replyToMessageId": {
               "type": "string"
+            },
+            "replyTo": {
+              "type": "string"
             }
           }
         },
@@ -1450,6 +1453,12 @@
             },
             "channelData": {}
           }
+        },
+        "ifUnanswered": {
+          "type": "boolean"
+        },
+        "manualReply": {
+          "type": "boolean"
         }
       }
     },

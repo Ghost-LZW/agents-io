@@ -8,7 +8,7 @@ import type { ChannelAdapter, RenderedMessage } from './channel.js';
 import type { ActivityControl, ActivityReply } from './activity-control.js';
 import type { SessionCheckpointArgs, SessionCheckpointAnswer } from './workspace-checkpoint.js';
 import type { ClientCommand, ModelsAnswer, ModelsQuery, Placement, PlacementMachine, RunConfigApplies, SessionAdoptAnswer, SessionAdoptArgs, SessionConfig, SessionContinueAnswer, SessionContinueArgs, SessionForkArgs, SessionForkAnswer, SessionConfigSet, SessionCreateAnswer, SessionCreateArgs, SessionArchiveAnswer, SessionCloseAnswer, SessionFilesAnswer, SessionHistoryPage, SessionInfoAnswer, SessionInfoQuery, SessionRenameAnswer, SessionRoleAnswer, SessionsPastAnswer, SessionsPastQuery, WatchDraft } from './client.js';
-import type { ReplyRoute } from './common.js';
+import type { OutboundStatus, ReplyCheck, ReplyRoute } from './common.js';
 import type { DispatchedAnswer, DispatchedQuery } from './dispatch.js';
 import type { PaneStartupPolicy } from './exec-wire.js';
 import type { DeliveriesListAnswer, DeliveriesListQuery, FeedDelivery } from './deliveries.js';
@@ -744,7 +744,8 @@ export type KernelOutcome = { ok: true; value: unknown } | { ok: false; code: st
 /** How a send through the kernel's outbox ended. */
 export interface KernelSendResult {
   /** `held`: the host's check took it (U20); never sent, final. */
-  status: 'delivered' | 'rejected' | 'unknown' | 'held';
+  status: OutboundStatus;
+  replyCheck?: ReplyCheck;
   /** The platform's message id, when delivered. */
   providerMessageId?: string;
   error?: string;

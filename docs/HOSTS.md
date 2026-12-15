@@ -135,7 +135,7 @@
 | `run.start` / `run.cancel` | 宿主 → 守护进程 | 用 `mode: task` 的 agent 执行一轮：新的 session `run:<runId>`，结束即关闭；`env` 只进子进程环境；可带 `overrides`、`inputId`、`correlation`（见下）；带 `timeoutMs` 时运行的输入告诉模型它的期限（`channelContext.limits`：`timeout=<s>s, deadline=<ISO> (the run is interrupted then)`，与委派审查的提示同一个写法 `formatTimeLimit`） |
 | `run.ended` | 守护进程 → 宿主 | `{ runId, status, exitCode, error?, durationMs?, usage?, turnId?, inputId?, correlation? }`；`status` 含 `timeout`（`timeoutMs` 到期） |
 | `attention.changed` | 守护进程 → 宿主 | 一个会话现在有什么在等变了：`{ sessionKey, attention }`，不用应答；只发给 `hello` 写了 `optIn: ["attention"]` 的宿主（§4.9） |
-| `deliver` | 宿主 → 守护进程 | 推送给人，按 `operationId` 幂等；按钮点击按 `actionPrefix` 规则回到宿主。由 `route` 的 `(channel, account)` 对应的通道发出；该账号没有通道时，只有当这个通道 id 恰好一个条目才用它发，否则 `unknown_channel`（多个飞书机器人时不会以别的机器人发出，决定 8）。结果（`DeliverResult`）带平台消息 id `providerMessageId`；通道报告消息落在哪个话题时还带 `providerThreadId`（飞书：发送接口返回的 `thread_id`，例如 `reply_in_thread` 开出的新话题），重复的 `deliver` 照样带回 |
+| `deliver` | 宿主 → 守护进程 | 推送给人，按 `operationId` 幂等；按钮点击按 `actionPrefix` 规则回到宿主。由 `route` 的 `(channel, account)` 对应的通道发出；该账号没有通道时，`open-lark` 引用回复直接答 `unknown_channel`，其他投递只有当这个通道 id 恰好一个条目才用它发，否则 `unknown_channel`（多个飞书机器人时不会以别的机器人发出，决定 8）。发送成功时结果（`DeliverResult`）可带平台消息 id `providerMessageId`；通道报告消息落在哪个话题时还带 `providerThreadId`（飞书：发送接口返回的 `thread_id`，例如 `reply_in_thread` 开出的新话题），重复的 `deliver` 照样带回 |
 | `deliver.update` | 宿主 → 守护进程 | 改一条 `deliver` 过的消息：`{ operationId, route, providerMessageId, message, sequence, final? }`，`sequence` 每次加一（不大于上一次的被丢掉）；`final: true` 收尾（通道的 finalize：进度卡片的最终样子、思考气泡结束、太长的回答接着发），按 `operationId` 只做一次，重复答 `duplicate: true`；中间的更新不记录，通道拒绝时答 `status: "rejected"`。通道不能改答 `unsupported`（不变量 DL-8） |
 | `message.ack` | 宿主 → 守护进程 | 给一条渠道消息打上宿主处理到哪一步的标记：`{ route, messageId, state }`，`state` 为 `working` / `done` / `failed` / `none`（去掉），由通道的 `acknowledge` 做（飞书：表情）。只是外观，不记录；通道没有标记答 `unsupported`（DL-8） |
 | `history.read` | 宿主 → 守护进程 | 宿主自己给 agent 交上下文时，要一条队列条目所在对话更早的消息：`{ cursor, scope: "thread" \| "chat", limit? }`，由通道的 `history` 取（CHANNELS §1c），只答同一通道、同一账号、早于它的条目，从旧到新，至多 `limit`（缺省 50）；通道取不到答空。`cursor` 不在队列里答 `unknown_cursor`（DL-8） |
@@ -155,6 +155,8 @@
 | `test.replay` / `test.fault` | 宿主 → 守护进程 | 测试入口：重投一条渠道消息 / 扔掉某通道接下来几次发送的响应（§4.3；缺省关闭，只在 `AIO_TEST_HOOKS=1` 时可用） |
 
 **`deliver` 的结果没能记下时**（INVARIANTS DL-1 细节 5）：结算记录、出站索引与会话日志里的 `delivery.settled` 在一个事务里提交。消息发出之后这一步失败（磁盘满、I/O 错误）时，这次 `deliver` 答 `internal`（消息是原错误），消息可能已经发出，什么都还没记下（`explain <operationId>` 答 `unknown_input`）。同一个 operationId 再 `deliver` 不会再发：同一进程里答 `status: "unknown"`、`duplicate: false`、`error: "recording its outcome failed in this process (…); not resent"`；守护进程重启之后，启动时已把它记为 `unknown`（`error: "in flight when the previous process stopped; not resent"`），再 `deliver` 答 `duplicate: true`。按 `unknown` 处理（交给人或宿主自己的规则），不要换一个 operationId 重发：可能发两次。
+
+**飞书引用回复**（`deliver.replyCheck`）。`open-lark` 的 `deliver` 必须沿用原账号、会话和消息 ID。`route.replyTo` 是 `route.replyToMessageId` 的旧写法。匹配到原消息的 `auto_verify_and_reply` 回执或请求顶层指定 `ifUnanswered: true` 时，只有本账号已经明确引用回复过这条原消息才会跳过（`skipped` / `already_replied`）。同一话题里的其他发言不算。查不到历史时仍正常发送，成功后 `status` 为 `delivered`，`replyCheck` 为 `unverified`，检查完成并发送成功则为 `checked`。发送失败仍按失败处理。重启后可用 `aio explain host:demo-1` 查看宿主操作 `demo-1` 的[结果](INBOUND-RECEIPTS.md#quoted-replies)。有意追发时沿用同一引用，换用新的操作 ID 并指定 `manualReply: true`。两个选项互斥，都不扩大权限。
 
 **任务运行的三个可选项**（方案见 `docs/design/run-overrides`，不变量 RN-2、RN-3、EX-7；旧守护进程接受这些字段然后忽略，宿主必须先看 `features`）：
 
@@ -2255,7 +2257,7 @@ session here holds now, stays local.
 | `aio git (status <sessionKey> \| diff <sessionKey> <path>) […] [--json]` | `session.git.status` / `session.git.diff` (§4.38); exits 65 refused, 69 older daemon, 75 away, 77 not allowed |
 | `aio fs (ls <sessionKey> [<path>] \| read <sessionKey> <path> \| find <sessionKey>) […] [--json]` | `session.fs.list` / `session.fs.read` / `session.fs.find` (§4.38); exits 65 refused, 69 older daemon, 75 away, 77 not allowed |
 | `aio machines` / `aio features` | `machines` / `client.features`（§4.18） |
-| `aio send --route <json> --operation-id <id> [--mention <id[=name]> …] < message.json` | [`deliver` 和提及](#send-mentions) |
+| `aio send --route <json> --operation-id <id> [--if-unanswered\|--manual-reply] [--mention <id[=name]> …] < message.json` | [`deliver` 和提及](#send-mentions)、[飞书引用回复](INBOUND-RECEIPTS.md#quoted-replies) |
 | `aio send --update --route <json> --operation-id <id> --provider-message-id <id> --sequence <n> [--final]` | `deliver.update` |
 | `aio run cancel <runId> [--reason <文字>]` | `run.cancel`；已经结束的运行退出 0（`cancelled: false`），不认识的 65 |
 | `aio message-ack --route <json> --message-id <id> --state working\|done\|failed\|none` / `aio conversation create …` | `message.ack` / `conversation.create` |

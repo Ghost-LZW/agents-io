@@ -49,6 +49,7 @@ import {
   validSummaryCursor,
   waitReceiptQuery,
   maintenanceText,
+  normalizeDeliverRoute,
   parseRuleDuration,
   parseUntil,
   reachSocketPathFor,
@@ -429,7 +430,13 @@ host commands (authenticate with the token file next to the socket; docs/HOSTS.m
                                                                        and the answer as one object)
   aio run       cancel <run id> [--reason <text>]                     (stops a run, a --detach'ed one too; prints {runId, cancelled}; one that
                                                                        ended already: exit 0, cancelled false; 65 unknown_run)
-  aio send      --route <route json> --operation-id <id> [--file message.json|-] [--text <text>] [--mention <id[=name]> …]
+  aio send      --route <route json> --operation-id <id> [--if-unanswered|--manual-reply] [--file message.json|-] [--text <text>] [--mention <id[=name]> …]
+                                                                      (For open-lark, keep the original account and conversation. Quote the source
+                                                                       with replyToMessageId or replyTo. With --if-unanswered or a matching
+                                                                       auto_verify_and_reply receipt, aio skips only if that account explicitly
+                                                                       replied to that exact message. If history is unavailable, aio sends normally
+                                                                       and reports unverified on success. For a deliberate follow-up, use
+                                                                       --manual-reply with the same quote and a new --operation-id.)
                                                                       (Lark resolves inline @name in the destination group and @ou_… / @on_…; --at is an alias for --mention)
   aio send      --update --route <route json> --operation-id <id> --provider-message-id <id> --sequence <n> [--final] [--file …|--text …] [--mention <id[=name]> …]
                                                                       (edits a message aio send sent: deliver.update; exit 1 when not applied)
@@ -462,8 +469,8 @@ host commands (authenticate with the token file next to the socket; docs/HOSTS.m
                                                                       (owner overview & pause/resume/cancel across all follow-up timers
                                                                        and schedules; aliases: ls, remove, rm; 65 ambiguous/expired)
   aio bindings  put [--file table.json|-] | get
-  aio explain   <inputId | operationId> [--chain]                    (routing record; a delivery's turn and inputs;
-                                                                       --chain: an agent input back to the root of its chain)
+  aio explain   <inputId | operationId> [--chain]                     (routing record or a delivery's result, turn, inputs and replyCheck when present)
+                                                                      (--chain traces an agent input back to the root of its chain)
   aio verify    <channelRef>                                          (channel:<channel>/<message id>)
   aio backend   list                                                  (backends: key id, connections, backlog, send grants; never a key)
   aio backend   key <id> [--read]                                     (a first key, printed once on stdout; only its SHA-256 is kept)
@@ -574,7 +581,8 @@ const EXAMPLES: Record<string, string[]> = {
   close: ['aio close s:coder:abc123 --dry-run', 'aio close s:coder:abc123 --force --json'],
   run: ['aio run --agent exec --run-id fix-1 --cwd ~/src/app --json -- "run the tests and fix what fails"', 'aio run --agent exec --detach -- "nightly cleanup"', 'aio run cancel fix-1'],
   send: ['aio send --route \'{"channel":"lark-bot","account":"me","conversationId":"oc_123"}\' --operation-id op-1 --text "done"',
-    'aio send --route \'{"channel":"lark-bot","account":"me","conversationId":"oc_123"}\' --operation-id op-2 --mention ou_123=Lin --text "Thanks @Lin"'],
+    'aio send --route \'{"channel":"lark-bot","account":"me","conversationId":"oc_123"}\' --operation-id op-2 --mention ou_123=Lin --text "Thanks @Lin"',
+    'aio send --route \'{"channel":"open-lark","account":"demo","conversationId":"chat-1","replyToMessageId":"source-1"}\' --operation-id demo-1 --if-unanswered --text "Example reply"'],
   tail: ['aio tail --consumer worker --once'],
   ack: ['aio ack --consumer worker 42 --json'],
   history: ['aio history 42 --scope chat --limit 20'],
@@ -584,7 +592,7 @@ const EXAMPLES: Record<string, string[]> = {
   overview: ['aio overview | jq .agents'],
   scopes: ['aio scopes', 'aio scopes agent:coder'],
   schedule: ['aio schedule add --id standup --cron "0 9 * * 1-5" --tz Europe/Berlin --session main --text "standup notes"', 'aio schedule list --json'],
-  explain: ['aio explain in_abc123 --chain'],
+  explain: ['aio explain in_abc123 --chain', 'aio explain host:demo-1   # for aio send --operation-id demo-1'],
   'message-ack': ['aio message-ack --route \'{"channel":"lark-bot","account":"me","conversationId":"oc_123"}\' --message-id om_1 --state done'],
   conversation: ['aio conversation create --operation-id op-7 --channel lark-bot --account me --title "incident 42" --member ou_1'],
   tenant: ['aio tenant list --json'],
@@ -793,6 +801,8 @@ export function parseCli(argv: string[]): CliArgs {
         'message-id': { type: 'string' },
         state: { type: 'string' },
         update: { type: 'boolean' },
+        'if-unanswered': { type: 'boolean' },
+        'manual-reply': { type: 'boolean' },
         'provider-message-id': { type: 'string' },
         sequence: { type: 'string' },
         final: { type: 'boolean' },
@@ -878,6 +888,9 @@ export function parseCli(argv: string[]): CliArgs {
   // `aio <command> --help`: that command's usage (`rest` keeps the command's name for it).
   if (values.latest && (cmd !== 'listen' || !values.summary || values.once)) throw new ConfigError('--latest requires aio listen --summary');
   if (values.help) return { cmd: 'help', values, rest: positionals };
+  if ((values['if-unanswered'] || values['manual-reply']) && (cmd !== 'send' || values.update)) {
+    throw new ConfigError('--if-unanswered and --manual-reply require aio send without --update');
+  }
   if (cmd === 'send') {
     // --at is a single timestamp for scheduling commands and a repeatable target here.
     const mentions = parsed.tokens.flatMap((t) => t.kind === 'option' && (t.name === 'mention' || t.name === 'at') && t.value !== undefined ? [t.value] : []);
@@ -6738,7 +6751,13 @@ async function sendMessage(a: CliArgs, route: ReplyRoute): Promise<RenderedMessa
   if (text !== undefined) msg = { text };
   else {
     const input = !file && flags.length && process.stdin.isTTY ? '' : await readInput(file);
-    msg = !file && flags.length && !input.trim() ? { text: '' } : json(input, 'the message');
+    try {
+      msg = !file && flags.length && !input.trim() ? { text: '' } : json(input, 'the message');
+    } catch (err) {
+      // JSON.parse errors can include an excerpt of the private message.
+      if (route.channel === 'open-lark' && route.replyToMessageId) throw new ConfigError('the message is not valid JSON');
+      throw err;
+    }
   }
   if (!msg || typeof msg.text !== 'string') throw new ConfigError('the message needs a text string');
   const { mentions = [], ...body } = msg;
@@ -6785,13 +6804,34 @@ async function sendMessage(a: CliArgs, route: ReplyRoute): Promise<RenderedMessa
 
 async function send(a: CliArgs): Promise<number> {
   if (a.values.update === true) return sendUpdate(a);
-  const route = json<ReplyRoute>(need(a, 'route'), '--route');
+  const options = {
+    ...(a.values['if-unanswered'] === true ? { ifUnanswered: true } : {}),
+    ...(a.values['manual-reply'] === true ? { manualReply: true } : {}),
+  };
+  const normalized = normalizeDeliverRoute(json<ReplyRoute>(need(a, 'route'), '--route'), options);
+  if ('error' in normalized) throw new ConfigError(normalized.error);
+  const { route, sourceId } = normalized;
   const operationId = need(a, 'operation-id');
   const message = await sendMessage(a, route);
-  const client = await hostClient(a);
+  const { client, hello } = await hostClientHello(a);
   try {
-    const r = await client.deliver({ operationId, route, message });
+    if (sourceId && !hello.features?.includes('deliver.replyCheck')) {
+      console.error('This daemon cannot check open-lark quotes. Upgrade the daemon before sending.');
+      return 69;
+    }
+    const r = await client.deliver({ operationId, route, message, ...options });
     print(r);
+    if (r.status === 'skipped' && r.replyCheck === 'already_replied') {
+      const previous = r.duplicate ? 'Original result for this operation ID. ' : '';
+      console.error(previous + 'Skipped. The account already replied to this exact message. No reply sent. Do not resend.');
+      return 0;
+    }
+    if (r.status === 'delivered') {
+      const what = r.duplicate ? 'Previously delivered. Nothing sent again.' : 'Delivered.';
+      if (r.replyCheck === 'checked') console.error(`${what} Prior replies checked.`);
+      if (r.replyCheck === 'unverified') console.error(`${what} Prior replies could not be verified. Do not resend.`);
+    }
+    if (sourceId && r.status === 'unknown') console.error('Delivery is uncertain. The reply may have arrived. Check the original conversation before trying again.');
     return r.status === 'delivered' ? 0 : 1;
   } finally {
     client.close();

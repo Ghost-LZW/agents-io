@@ -80,6 +80,7 @@ import {
   type ListenKind,
   filterLaunchFlags,
   formatAddress,
+  normalizeDeliverRoute,
   parseModelContextWindow,
   sessionProviderWindow,
   recordRestoreError,
@@ -5852,6 +5853,7 @@ export class Gateway {
       ...(agent !== undefined ? { agent } : {}),
       route: rec.route,
       result: rec.status,
+      ...(rec.replyCheck ? { replyCheck: rec.replyCheck } : {}),
       ...(d.turnId === undefined && d.inputIds?.length ? { inputIds: [...d.inputIds] } : {}),
       ...(p ? { provenance: p } : {}),
       ...(external ? { external } : {}),
@@ -5921,6 +5923,7 @@ export class Gateway {
       inputIds: r.turnId !== undefined ? this.turnInputs(r.sessionKey, r.turnId) : (r.inputIds ?? []),
       route: r.route,
       result: r.result,
+      ...(r.replyCheck ? { replyCheck: r.replyCheck } : {}),
       ...(r.providerMessageId !== undefined ? { providerMessageId: r.providerMessageId } : {}),
       at: r.at,
       ...(r.external ? { external: r.external } : {}),
@@ -6083,21 +6086,38 @@ export class Gateway {
   async deliver(hostName: string, f: Extract<HostRequestFrame, { type: 'deliver' }>, backend?: string): Promise<Outcome> {
     if (this.stopped) return fail('stopped', 'daemon is stopping');
     if (!f.operationId) return fail('invalid_frame', 'operationId is empty');
+    const normalized = normalizeDeliverRoute(f.route, f);
+    if ('error' in normalized) return fail('invalid_frame', normalized.error);
+    const { route, sourceId } = normalized;
     // Host operation ids get their own namespace, apart from the compositor's and the output tools';
     // each backend's are apart from the host's and from each other's (a backend id has no colon).
     const operationId = backend !== undefined ? `backend:${backend}:${f.operationId}` : `host:${f.operationId}`;
     const settled = this.outbox.get(operationId);
     if (settled) return { ok: true, value: { ...settled, operationId: f.operationId, duplicate: true } };
-    const ch = this.channelFor(f.route);
+    const pending = sourceId && this.outbox.pending(operationId);
+    if (pending) return { ok: true, value: { ...(await pending), operationId: f.operationId, duplicate: true } };
+    // A quoted source belongs to one account. A single-entry fallback must
+    // never move that quote (or its reply policy) to another account.
+    const selected = this.channelFor(route);
+    const ch = sourceId && selected?.account !== route.account ? undefined : selected;
     if (backend !== undefined) {
-      const refused = this.backendRefusal(backend, 'deliver', f.route, ch);
+      const refused = this.backendRefusal(backend, 'deliver', route, ch);
       if (refused) return refused;
     }
-    if (!ch) return fail('unknown_channel', this.noChannelMessage(f.route));
+    if (!ch) return fail('unknown_channel', this.noChannelMessage(route));
+    if (sourceId) {
+      const known = this.records.inputConversation(route.account, channelRefOf({ channel: route.channel, id: sourceId }));
+      if (known !== undefined && known !== route.conversationId) return fail('route_not_allowed', 'the quoted message belongs to a different conversation');
+    }
+    // This observation can only add a check to an authorized send. In
+    // particular, neither a receipt nor a manual follow-up grants a route.
+    const ifUnanswered = !!sourceId && f.manualReply !== true &&
+      (f.ifUnanswered === true || this.ioItems.hasReplyPolicy(route, 'auto_verify_and_reply', backend));
+    if (ifUnanswered && ch.adapter.supportsReplyCheck !== true) return fail('unsupported', 'this channel cannot check for an earlier reply');
     let msg = f.message;
     if (backend !== undefined) {
       // PB-6: after the route check (a refused route says nothing about blobs), before anything is sent or recorded.
-      const a = await this.backendAttachments(backend, 'deliver', f.route, msg);
+      const a = await this.backendAttachments(backend, 'deliver', route, msg);
       if ('refused' in a) return a.refused;
       msg = a.msg;
       if (this.stopped) return fail('stopped', 'daemon is stopping');
@@ -6105,18 +6125,22 @@ export class Gateway {
     // A single-entry fallback sends as that entry's account (the adapter refuses routes of other accounts).
     // Not agent-authored (the host speaks): no `as`.
     // The host's own message: it checked it itself; the settlement says what it is (U20).
+    const delivery = {
+      operationId, sessionKey: `host:${hostName}`, route: { ...route, account: ch.account }, msg, kind: 'host' as const,
+      exitChecked: true, ...(ifUnanswered ? { ifUnanswered: true as const } : {}),
+    };
     if (backend === undefined) {
-      const rec = await this.outbox.send(ch.adapter, { operationId, sessionKey: `host:${hostName}`, route: { ...f.route, account: ch.account }, msg, kind: 'host', exitChecked: true });
+      const rec = await this.outbox.send(ch.adapter, delivery);
       return { ok: true, value: { ...rec, operationId: f.operationId, duplicate: false } };
     }
     this.backendSends.set(operationId, backend);
     // PB-8: from here until it has settled, an inbound message of this conversation waits (`settling`):
     // the channel may hand the echo in before the send returns and its message id is on record.
     let done!: () => void;
-    const sending: BackendSend = { backend, channel: ch.adapter.id, conversationId: f.route.conversationId, settled: new Promise<void>((r) => (done = r)), expired: false };
+    const sending: BackendSend = { backend, channel: ch.adapter.id, conversationId: route.conversationId, settled: new Promise<void>((r) => (done = r)), expired: false };
     this.delivering.add(sending);
     try {
-      const rec = await this.outbox.send(ch.adapter, { operationId, sessionKey: `host:${hostName}`, route: { ...f.route, account: ch.account }, msg, kind: 'host', exitChecked: true });
+      const rec = await this.outbox.send(ch.adapter, delivery);
       return { ok: true, value: { ...rec, operationId: f.operationId, duplicate: false } };
     } finally {
       this.backendSends.delete(operationId);
@@ -6235,6 +6259,7 @@ export class Gateway {
    */
   async deliverUpdate(hostName: string, f: Extract<HostRequestFrame, { type: 'deliver.update' }>, backend?: string): Promise<Outcome> {
     if (this.stopped) return fail('stopped', 'daemon is stopping');
+    if ('ifUnanswered' in f || 'manualReply' in f) return fail('invalid_frame', 'reply options cannot be used with deliver.update');
     if (!f.operationId) return fail('invalid_frame', 'operationId is empty');
     if (!f.providerMessageId) return fail('invalid_frame', 'providerMessageId is empty');
     const ch = this.channelFor(f.route);
@@ -6258,8 +6283,11 @@ export class Gateway {
     }
     const route = { ...f.route, account: ch.account };
     const id = f.providerMessageId;
-    const answer = (rec: { status: string; error?: string }, duplicate: boolean) =>
-      ({ ok: true as const, value: { operationId: f.operationId, providerMessageId: id, status: rec.status, ...(rec.error !== undefined ? { error: rec.error } : {}), duplicate } });
+    const answer = (rec: { status: string; error?: string }, duplicate: boolean): Outcome => {
+      // A reused reply ID cannot turn a no-write outcome into an edit receipt.
+      if (rec.status === 'skipped') return fail('invalid_frame', 'operationId already used for an unsent reply');
+      return { ok: true, value: { operationId: f.operationId, providerMessageId: id, status: rec.status, ...(rec.error !== undefined ? { error: rec.error } : {}), duplicate } };
+    };
     if (f.final) {
       const operationId = `${ns}${f.operationId}`;
       const settled = this.outbox.get(operationId);
@@ -7676,7 +7704,7 @@ ${a.summary}` }],
       onUncertain: (rec) => {
         const dest = `${rec.route.channel}/${rec.route.account} (${rec.route.conversationId})`;
         const ref = rec.turnId ? `session ${rec.sessionKey}, turn ${rec.turnId}` : `session ${rec.sessionKey}`;
-        const preview = sanitizeOutboxPreview(rec.preview);
+        const preview = rec.ifUnanswered ? undefined : sanitizeOutboxPreview(rec.preview);
         const raw = `A message to ${dest} (${ref}) was in flight during a restart and may not have arrived.${preview ? ` Preview: ${preview}` : ''}`;
         const text = Gateway.truncateHeadUtf16(raw, 2000);
         const target = Gateway.truncateHeadUtf16(rec.sessionKey, 512);
@@ -20714,6 +20742,7 @@ function fail(code: string, message = code): Outcome {
 function sendResult(rec: DeliveryRecord): KernelSendResult {
   return {
     status: rec.status,
+    ...(rec.replyCheck ? { replyCheck: rec.replyCheck } : {}),
     ...(rec.providerMessageId !== undefined ? { providerMessageId: rec.providerMessageId } : {}),
     ...(rec.error !== undefined ? { error: rec.error } : {}),
     ...(rec.reason !== undefined ? { reason: rec.reason } : {}),

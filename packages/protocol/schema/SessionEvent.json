@@ -5227,6 +5227,26 @@
                 {
                   "const": "held",
                   "type": "string"
+                },
+                {
+                  "const": "skipped",
+                  "type": "string"
+                }
+              ]
+            },
+            "replyCheck": {
+              "anyOf": [
+                {
+                  "const": "checked",
+                  "type": "string"
+                },
+                {
+                  "const": "unverified",
+                  "type": "string"
+                },
+                {
+                  "const": "already_replied",
+                  "type": "string"
                 }
               ]
             },

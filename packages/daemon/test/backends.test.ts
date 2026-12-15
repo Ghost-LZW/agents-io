@@ -89,7 +89,7 @@ describe('backends', () => {
     const w = await daemon({ raw: two() });
     // A name, callouts and opt-ins as a host would claim them: none of them counts.
     const a = await w.backend('alpha', { name: 'the-host', callouts: ['route', 'outbound', 'external'], optIn: ['attention', 'item.tool'] });
-    expect(a.hello).toEqual({ name: 'backend:alpha', protocol: 1, host: false, backend: { id: 'alpha', access: 'readwrite' }, bindings: { version: null, active: false }, features: ['backends', 'deliver.update', 'message.ack', 'host.takeover', 'binding.tag', 'blobs'], callouts: [], optIn: [] });
+    expect(a.hello).toEqual({ name: 'backend:alpha', protocol: 1, host: false, backend: { id: 'alpha', access: 'readwrite' }, bindings: { version: null, active: false }, features: ['backends', 'deliver.update', 'deliver.replyCheck', 'message.ack', 'host.takeover', 'binding.tag', 'blobs'], callouts: [], optIn: [] });
     expect(w.gw.host.info()).toBeUndefined();
     expect(w.gw.router.hostConnected).toBe(false);
     expect(w.gw.host.outboundHeldBy()).toBeUndefined();
@@ -111,7 +111,7 @@ describe('backends', () => {
     const b = await w.backend('beta', { name: 'legacy', consumer: 'beta', takeover: true, callouts: true });
     expect(b.hello).toEqual({
       name: 'backend:beta', protocol: 1, host: false, backend: { id: 'beta', access: 'readwrite' }, bindings: { version: null, active: false },
-      inbound: { consumer: 'backend:beta', acked: 0, head: 0 }, features: ['backends', 'deliver.update', 'message.ack', 'host.takeover', 'binding.tag', 'blobs'], callouts: [],
+      inbound: { consumer: 'backend:beta', acked: 0, head: 0 }, features: ['backends', 'deliver.update', 'deliver.replyCheck', 'message.ack', 'host.takeover', 'binding.tag', 'blobs'], callouts: [],
     });
     expect(w.gw.host.info()).toEqual({ name: 'legacy', consumer: 'legacy', callouts: true, hooks: ['outbound'] });
     expect(await h.bindingsGet()).toMatchObject({ hostConnected: true });
@@ -263,8 +263,8 @@ describe('backends', () => {
     ];
     const a = await w.backend('alpha');
     const b = await w.backend('beta');
-    expect(a.hello.features).toEqual(['backends', 'deliver.update', 'message.ack', 'host.takeover', 'binding.tag', 'blobs']);
-    expect(b.hello.features).toEqual(['backends', 'deliver.update', 'message.ack', 'host.takeover', 'binding.tag', 'blobs', 'history']);
+    expect(a.hello.features).toEqual(['backends', 'deliver.update', 'deliver.replyCheck', 'message.ack', 'host.takeover', 'binding.tag', 'blobs']);
+    expect(b.hello.features).toEqual(['backends', 'deliver.update', 'deliver.replyCheck', 'message.ack', 'host.takeover', 'binding.tag', 'blobs', 'history']);
     // Off (the default): forbidden, for its own item too, and the channel is not asked.
     await expect(a.c.historyRead({ cursor: 1, scope: 'chat' })).rejects.toMatchObject({ code: 'forbidden' });
     await expect(a.c.historyRead({ cursor: 3, scope: 'chat' })).rejects.toMatchObject({ code: 'forbidden' });
@@ -463,7 +463,7 @@ describe('backends', () => {
     await until(() => w.gw.hostQueue.head() === 3);
     const a = await w.backend('alpha');
     const b = await w.backend('beta');
-    expect(a.hello.features).toEqual(['backends', 'deliver.update', 'message.ack', 'host.takeover', 'binding.tag', 'blobs']);
+    expect(a.hello.features).toEqual(['backends', 'deliver.update', 'deliver.replyCheck', 'message.ack', 'host.takeover', 'binding.tag', 'blobs']);
 
     // Outside: beta's conversation, the host's, one nobody wrote in, a channel that does not exist.
     const outside = [at('c2'), at('c3'), at('c-new'), at('c1', { channel: 'nope' }), at('c-registered', { channel: 'nope' })];

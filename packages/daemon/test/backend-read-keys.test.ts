@@ -209,7 +209,7 @@ describe('backend read keys', () => {
     const aGone = closed(a.c);
     expect(a.hello).toEqual({
       name: 'backend:alpha', protocol: 1, host: false, backend: { id: 'alpha', access: 'readwrite' }, bindings: { version: null, active: false },
-      inbound: { consumer: 'backend:alpha', acked: 0, head: 0 }, features: ['backends', 'deliver.update', 'message.ack', 'host.takeover', 'binding.tag', 'blobs'],
+      inbound: { consumer: 'backend:alpha', acked: 0, head: 0 }, features: ['backends', 'deliver.update', 'deliver.replyCheck', 'message.ack', 'host.takeover', 'binding.tag', 'blobs'],
     });
     const consumers = w.gw.hostQueue.consumers();
     await sleep(5);

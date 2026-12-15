@@ -2,7 +2,7 @@ import { Type, type Static, type TObject, type TSchema } from '@sinclair/typebox
 import { InboundRouting } from './inbound-routing.js';
 export * from './inbound-routing.js';
 import { AttentionChanged } from './attention.js';
-import { ContentBlock, Evidence, OriginEvidence, ReplyRoute, V } from './common.js';
+import { ContentBlock, Evidence, OriginEvidence, OutboundStatus, ReplyCheck, ReplyRoute, V } from './common.js';
 import { Body } from './events.js';
 import { Decision, Resolver } from './requests.js';
 import { RunSpec } from './run.js';
@@ -519,7 +519,16 @@ export type RunStart = Static<typeof RunStart>;
 export const RunCancel = Type.Object({ ...Req('run.cancel'), runId: Type.String(), reason: Type.Optional(Type.String()) });
 
 /** Deliver to people; idempotent per operationId. Clicks come back through bindings (e.g. `actionPrefix`). */
-export const Deliver = Type.Object({ ...Req('deliver'), operationId: Type.String(), route: ReplyRoute, message: RenderedMessage });
+export const Deliver = Type.Object({
+  ...Req('deliver'),
+  operationId: Type.String(),
+  route: Type.Object({ ...ReplyRoute.properties, replyTo: Type.Optional(Type.String()) }),
+  message: RenderedMessage,
+  /** Check this quote even without a matching receipt. False cannot disable a receipt's check. */
+  ifUnanswered: Type.Optional(Type.Boolean()),
+  /** Deliberate follow-up on this quote. Normal route and message grants still apply. */
+  manualReply: Type.Optional(Type.Boolean()),
+});
 export type Deliver = Static<typeof Deliver>;
 
 /**
@@ -1364,7 +1373,8 @@ export const DeliverResult = Type.Object({
   operationId: Type.String(),
   sessionKey: Type.String(),
   route: ReplyRoute,
-  status: Type.Union([Type.Literal('delivered'), Type.Literal('rejected'), Type.Literal('unknown')]),
+  status: Type.Exclude(OutboundStatus, Type.Literal('held')),
+  replyCheck: Type.Optional(ReplyCheck),
   attempts: Type.Number(),
   providerMessageId: Type.Optional(Type.String()),
   /** The platform thread (topic) the message is in, when the channel reports one (`SendResult.providerThreadId`; Lark `thread_id`). */
@@ -1495,7 +1505,8 @@ export const EffectExplanation = Type.Object({
   turnId: Type.Optional(Type.String()),
   inputIds: Type.Array(Type.String()),
   route: ReplyRoute,
-  result: Type.Union([Type.Literal('delivered'), Type.Literal('rejected'), Type.Literal('unknown'), Type.Literal('held')]),
+  result: OutboundStatus,
+  replyCheck: Type.Optional(ReplyCheck),
   providerMessageId: Type.Optional(Type.String()),
   at: Type.Number(),
   /** A send by a client of the external MCP endpoint: which client, the principal it was stamped with, whom it declared it acts for. */

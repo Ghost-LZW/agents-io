@@ -455,6 +455,9 @@
             "operationId": {
               "type": "string"
             },
+            "ifUnanswered": {
+              "type": "boolean"
+            },
             "as": {
               "type": "string"
             },
@@ -912,6 +915,9 @@
           "properties": {
             "operationId": {
               "type": "string"
+            },
+            "ifUnanswered": {
+              "type": "boolean"
             },
             "as": {
               "type": "string"

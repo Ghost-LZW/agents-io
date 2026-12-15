@@ -741,7 +741,7 @@ export class HostService implements HostFrames {
       ...(f.consumer !== undefined ? { inbound: { consumer: name, acked: this.d.queue.cursor(name), head: this.d.queue.headOf(name) } } : {}),
       ...(replaced !== undefined ? { replaced: { name: replaced } } : {}),
       // Advertise only what this write key can use.
-      features: intake ? ['backends', 'host.takeover', 'binding.tag', 'inbound.receipt'] : ['backends', 'deliver.update', 'message.ack', 'host.takeover', 'binding.tag', ...(this.d.blobs ? ['blobs'] : []), ...(this.d.backends?.history(b.id) ? ['history'] : []), ...(this.d.backends?.scopes?.(b.id) ? ['inbox.scopes'] : []), ...(this.d.backends?.overview?.(b.id) ? ['overview.read'] : [])],
+      features: intake ? ['backends', 'host.takeover', 'binding.tag', 'inbound.receipt'] : ['backends', 'deliver.update', 'deliver.replyCheck', 'message.ack', 'host.takeover', 'binding.tag', ...(this.d.blobs ? ['blobs'] : []), ...(this.d.backends?.history(b.id) ? ['history'] : []), ...(this.d.backends?.scopes?.(b.id) ? ['inbox.scopes'] : []), ...(this.d.backends?.overview?.(b.id) ? ['overview.read'] : [])],
       ...(f.callouts !== undefined ? { callouts: [] } : {}),
       ...(f.optIn !== undefined ? { optIn: [] } : {}),
     });
@@ -1164,6 +1164,7 @@ export const FEATURES = [
   'callout.history',
   'item.tool',
   'deliver.update',
+  'deliver.replyCheck',
   'conversation.create',
   'message.ack',
   'schedules',

@@ -1,5 +1,5 @@
 import { Type, type Static, type TSchema } from '@sinclair/typebox';
-import { ContentBlock, ReplyRoute, V } from './common.js';
+import { ContentBlock, OutboundStatus, ReplyCheck, ReplyRoute, V } from './common.js';
 import { RunSpec } from './run.js';
 import { Decision, RequestQuestion, RequestRiskLevel, ResolvedBy, Resolver } from './requests.js';
 import { InputRecord } from './inbound.js';
@@ -1034,8 +1034,8 @@ export const Body = Type.Union([
   T('delivery.settled', {
     operationId: Type.String(),
     route: ReplyRoute,
-    /** `held`: an `outbound.content` / `outbound.scoped` host took it (or could not answer for a scoped route); never sent. */
-    result: Type.Union([Type.Literal('delivered'), Type.Literal('rejected'), Type.Literal('unknown'), Type.Literal('held')]),
+    result: OutboundStatus,
+    replyCheck: Type.Optional(ReplyCheck),
     providerMessageId: Type.Optional(Type.String()),
     /** While an `outbound.content` / `outbound.scoped` host is declared: what was sent (`OutboundKind`), its turn, the card's request. */
     kind: Type.Optional(Type.String()),

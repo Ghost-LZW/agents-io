@@ -24,6 +24,7 @@ import {
   type ItemsListQuery,
   type LetterKind,
   type Origin,
+  type ReplyRoute,
   type RouteExplanation,
   type WaitNotice,
 } from '@agents-io/protocol';
@@ -813,6 +814,8 @@ export class IoItemStore {
   private writeCount = 0;
   private readonly inboundCursor?: StatementSync;
   private readonly originals?: RoutedOriginals;
+  private readonly receiptSources?: StatementSync;
+  private readonly receiptOperations?: StatementSync;
   private readonly dirtyListenIds = new Set<string>();
 
   private readonly q: {
@@ -837,7 +840,17 @@ export class IoItemStore {
     }
     this.initSchema();
     if (d.inboundDb) {
-      if (hasTable(d.routerDb, 'router_explain')) this.originals = new RoutedOriginals(d.routerDb, d.inboundDb);
+      if (hasTable(d.routerDb, 'router_explain')) {
+        this.originals = new RoutedOriginals(d.routerDb, d.inboundDb);
+        this.receiptSources = d.inboundDb.prepare('SELECT cursor, target FROM host_inbound_trefs WHERE channel_ref = ?');
+        this.receiptOperations = d.routerDb.prepare(`
+          SELECT s.operation_id, e.input_id, e.json, e.routing
+          FROM routing_sources s
+          JOIN active_proofs p ON p.input_id = s.input_id AND p.cursor = s.cursor AND p.target = s.target
+          JOIN router_explain e ON e.input_id = s.input_id
+          WHERE s.cursor = ? AND s.target = ?
+        `);
+      }
       // Also covers pre-upgrade items.
       const key = "CASE WHEN json_valid(json) THEN json_extract(json, '$.input.inputId') END";
       d.inboundDb.exec(`CREATE INDEX IF NOT EXISTS host_inbound_input ON host_inbound (${key})`);
@@ -1019,6 +1032,27 @@ export class IoItemStore {
     } finally {
       db.exec('RELEASE init_sources');
     }
+  }
+
+  /**
+   * Exact receipt provenance, even after acked queue bodies expire. One input
+   * can span feeds and revisions. Only an operation bound to this proven copy
+   * counts. The host's opaque source labels are neither keys nor grants.
+   */
+  hasReplyPolicy(route: ReplyRoute, policy: string, backend?: string): boolean {
+    const { channel, account, conversationId, replyToMessageId: id } = route;
+    if (!id || !this.receiptSources || !this.receiptOperations) return false;
+    const key = `${account}\n${channelRefOf({ channel, id })}`;
+    for (const source of this.receiptSources.all(key)) {
+      if (backend !== undefined && backend !== source.target) continue;
+      for (const row of this.receiptOperations.iterate(source.cursor!, source.target!)) {
+        const e = storedExplanation(String(row.json));
+        if (!e || e.inputId !== row.input_id || e.channel !== channel || e.account !== account || e.conversationId !== conversationId) continue;
+        const records = routingRecords(String(row.routing));
+        if (records?.some(r => r.operationId === row.operation_id && r.replyPolicy === policy)) return true;
+      }
+    }
+    return false;
   }
 
   /** Keep owner observations but drop the backend's authority to amend them. */
