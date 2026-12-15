@@ -1508,7 +1508,6 @@ export class IoItemStore {
           if (!parsed) continue;
           const item = explanationToIoItem({ ...parsed, inputId: row.input_id, at: row.at });
           if (owner) this.enrichInbound(item, row);
-          else delete item.summary; // A route summary can preview the inbound text.
           stream.buffer.push(item);
         }
         const last = rows[rows.length - 1];

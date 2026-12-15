@@ -202,7 +202,7 @@ it('keeps each site local for a replay under two aliases, without turns, notices
   expect(records).toEqual([personal, role]);
 });
 
-it('keeps a webhook visible only to the owner with a receipt, and recovers expired metadata for an unacked source', async () => {
+it.each(['prune', 'recover'])('keeps webhook originals owner-only across queue pruning or metadata recovery (%s)', async mode => {
   const w = await daemon({ raw });
   const h = await w.host();
   await w.chat.inject({ id: 'hook', source: { kind: 'webhook', webhook: 'report' }, text: 'Report available' });
@@ -215,7 +215,8 @@ it('keeps a webhook visible only to the owner with a receipt, and recovers expir
   const live: IoItemRecord[] = [];
   const off = w.gw.onItemChange(w.gw.localOrigin(''), item => live.push(item));
   w.gw.router.record({ ...explanation, topic: 'old' });
-  w.gw.router.record({ ...explanation, topic: 'job', matched: [...explanation.matched, {
+  const summary = 'Synthetic job notice';
+  w.gw.router.record({ ...explanation, topic: 'job', summary, matched: [...explanation.matched, {
     on: 'context', sessionKey: 's:viewer', bindingId: 'context', source: 'config',
   }] });
   off();
@@ -224,14 +225,30 @@ it('keeps a webhook visible only to the owner with a receipt, and recovers expir
   expect((await h.itemsList({ topic: 'job', personalInbox: true })).items).toMatchObject([{ inputId }]);
   expect((await h.itemsList({ topic: 'old', originalId: 'in:' + inputId })).items).toEqual([]);
   expect((await h.itemsList({ topic: 'job', originalId: 'in:' + inputId })).items).toMatchObject([{ body: 'Report available' }]);
-  expect(w.gw.ioItems.listOfSession('s:other', { topic: 'job' })).toMatchObject({ value: { items: [] } });
-  const scoped = w.gw.ioItems.listOfSession('s:viewer', { topic: 'job' });
-  expect(scoped).toMatchObject({ ok: true, value: { items: [{ inputId }] } });
-  if (scoped.ok) {
-    expect(scoped.value.items[0]).not.toHaveProperty('summary');
-    expect(scoped.value.items[0]).not.toHaveProperty('routing');
-    expect(scoped.value.items[0]).not.toHaveProperty('hasBody');
-    expect(scoped.value.items[0]).not.toHaveProperty('body');
+  function checkVisibility() {
+    const items = w.gw.ioItems;
+    expect(items.listOfSession('s:other', { topic: 'job' })).toMatchObject({ ok: true, value: { items: [] } });
+    const scoped = items.listOfSession('s:viewer', { topic: 'job' });
+    expect(scoped).toMatchObject({ ok: true, value: { items: [{ inputId, summary }] } });
+    if (scoped.ok) {
+      expect(scoped.value.items[0]).not.toHaveProperty('routing');
+      expect(scoped.value.items[0]).not.toHaveProperty('hasBody');
+      expect(scoped.value.items[0]).not.toHaveProperty('body');
+    }
+    expect(items.listOfSession('s:viewer', { personalInbox: true })).toMatchObject({ ok: false, code: 'forbidden' });
+    expect(items.listOfSession('s:viewer', { originalId: 'in:' + inputId })).toMatchObject({ ok: false, code: 'forbidden' });
+    return scoped;
+  }
+  const before = checkVisibility();
+  if (mode === 'prune') {
+    w.gw.hostQueue.ack(consumer, 1);
+    w.gw.hostQueue.db.exec('UPDATE host_inbound SET at = 0');
+    expect(w.gw.hostQueue.prune()).toBe(1);
+    expect(checkVisibility()).toEqual(before);
+    expect((await h.itemsList({ originalId: 'in:' + inputId })).items).toMatchObject([
+      { routing: [personal], body: 'Report available' },
+    ]);
+    return;
   }
   expect((await h.itemsList({ personalInbox: true })).items).toHaveLength(1);
   page.exec('DELETE FROM router_explain');

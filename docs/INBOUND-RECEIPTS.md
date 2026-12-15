@@ -96,8 +96,8 @@ produces an update for that item only. Use `{personalInbox:true}` or
 `aio items --personal-inbox --json` for items with any personal record.
 Existing filters, descending order and `nextCursor` apply (default 50, max
 500). This filter selects inbound items only and cannot accompany `askId`
-or a `li:` original. Session callers get no inbound summary, body fields or
-routing data and receive `forbidden` for the personal filter or inbound originals.
+or a `li:` original. Sessions with a matching route keep the bounded
+explanation summary. Sessions get no body fields or routing data and receive `forbidden` for the personal filter or inbound originals.
 
 Use `{originalId:"in:<inputId>"}` for one item. When `hasBody:true`, the
 owner receives a redacted text projection in `body`. Blocks appear in order,
