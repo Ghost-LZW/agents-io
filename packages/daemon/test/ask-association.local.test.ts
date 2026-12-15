@@ -649,6 +649,45 @@ it('relays a quiet final answer with a distinct kind and keeps it pull-only acro
   expect(await answers(admin, next)).toEqual([]);
 });
 
+it('retains one quiet answer beyond the normal retry window, even when the remote acknowledgement is lost', async () => {
+  const w = await daemon();
+  const admin = await w.client();
+  const [from, target] = ['s:asker', 's:worker'] as const;
+  for (const sessionKey of [from, target]) await admin.createSession({ sessionKey });
+  await admin.listenHold({ target, hold: true });
+  const call = { kind: 'ask' as const, target, from, requestId: 'ask_outage', line: 'done?', topic: 'build' };
+  expect(await w.gw.listen.receiveFar('peer', call)).toMatchObject({ ok: true });
+  const worker = await asSession(w, target);
+  const [question] = (await worker.listenNext({ target, kinds: ['ask'], once: true })).items;
+  const attempts: FarCall[] = [];
+  const delays: number[] = [];
+  const retry = vi.spyOn(w.gw.listen as unknown as { retryAfter(ms: number, run: () => void): void }, 'retryAfter')
+    .mockImplementation((ms, run) => {
+      delays.push(ms);
+      if (delays.length <= 7) queueMicrotask(run);
+    });
+  const registry = w.gw.waits.dispatcher.registry;
+  w.gw.listen.setFarRelay({ send: async (_, answer) => {
+    attempts.push(answer);
+    if (attempts.length >= 7) {
+      const received = await w.gw.listen.receiveFar('back', answer);
+      if (attempts.length === 8) return received;
+    }
+    return { ok: false, code: 'unavailable', message: 'disconnected', retryable: true };
+  } });
+  try {
+    await worker.tell({ target: question!.replyTo!, line: 'checked', body: 'report', expect: 'quiet' });
+    await until(() => registry.pendingAskDeliveries().length === 0);
+    expect(delays).toEqual([2000, 10000, 30000, 60000, 120000, 120000, 120000]);
+    expect(attempts).toEqual(Array(8).fill(attempts[0]));
+    expect(inputs(w, from)).toHaveLength(0);
+    expect(await answers(admin, from)).toMatchObject([{ replyMode: 'quiet', requestId: call.requestId, body: 'report' }]);
+    expect(await answers(admin, from)).toHaveLength(0);
+  } finally {
+    retry.mockRestore();
+  }
+});
+
 it('keeps a busy asker quiet while a later default reply still wakes it', async () => {
   const { promise, resolve } = Promise.withResolvers<void>();
   const w = await daemon({ script: async () => { await promise; } });

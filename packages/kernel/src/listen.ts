@@ -276,7 +276,7 @@ const askKey = (...parts: string[]) => createHash('sha256').update(JSON.stringif
 const askRequestId = (from: string, target: string, clientId?: string) =>
   `ask_${clientId === undefined ? randomUUID().replaceAll('-', '') : askKey(from, target, clientId)}`;
 const FAR_EVENTS = new Set(['needs_you', 'turn', 'finished', 'failed']);
-/** How long an ask's answer is tried again while the link back is down (RF-25): 5 tries over about four minutes. */
+/** Linked answer backoff (RF-25). A durable quiet reply stays at the last delay while the failure is temporary. */
 const FAR_ANSWER_RETRY_MS = [2_000, 10_000, 30_000, 60_000, 120_000];
 
 export class KernelListen {
@@ -1111,8 +1111,10 @@ export class KernelListen {
     const attempt = (i: number): void => {
       void this.farSend(far.link, call).then((out) => {
         if (this.stopped) return; // the durable row is retried on the next start
-        const retry = !out.ok && out.retryable === true && i < FAR_ANSWER_RETRY_MS.length;
-        if (out.ok || !retry) {
+        // A quiet reply has no wake or separate notification. Never retire its outbox record
+        // on a temporary outage. Reuse the same client ID even if an acknowledgement was lost.
+        const delay = FAR_ANSWER_RETRY_MS[i] ?? (call.kind === 'quietAnswer' ? FAR_ANSWER_RETRY_MS.at(-1) : undefined);
+        if (out.ok || out.retryable !== true || delay === undefined) {
           if (w.ask) this.d.waits.dispatcher.registry.ackAskDelivery(w.id, d.eventId);
           const reason = !out.ok ? out.code : out.value.delivery === 'unknown_recipient' ? 'unknown_recipient' : undefined;
           try {
@@ -1123,7 +1125,7 @@ export class KernelListen {
           if (!out.ok) this.d.log('warn', `listen: the answer of ${w.child.sessionKey} to ${far.target}@${far.link} was not delivered (${out.code}: ${out.message})`);
           return;
         }
-        this.retryAfter(FAR_ANSWER_RETRY_MS[i]!, () => attempt(i + 1));
+        this.retryAfter(delay, () => attempt(i + 1));
       });
     };
     attempt(0);
