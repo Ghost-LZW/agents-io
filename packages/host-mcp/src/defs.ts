@@ -63,19 +63,20 @@ export const TOOL_DEFS = {
     },
   },
   agent_tell: {
-    description: 'Send a one-way notice from your session to a session, role:<label> or <target>@<link>. Quiet by default unless the recipient opted into push. Use urgent only for an interruption that cannot wait. Target owner writes an owner letter.',
-    input: {
+    description: 'Send a notice to a session, role:<label> or <target>@<link>. Notices are quiet unless the recipient opted into push or you set urgent for an interruption that cannot wait. Target owner writes an owner letter. To answer a delivered ask, target its exact replyTo (reply:li_<hex>). Set expect="quiet" to leave the answer for pickup without push or wake.',
+    input: z.strictObject({
       target: z.string().min(1).max(512),
       line: z.string().min(1).max(LISTEN_LIMITS.lineMaxChars),
       body: z.string().optional(),
       topic: tellTopic,
       urgent: z.boolean().optional(),
+      expect: z.literal('quiet').optional().describe('Only for a delivered ask’s replyTo. Omit for a regular answer. Cannot combine with urgent=true.'),
       clientId: z.string().min(1).max(256).optional().describe('Reuse for a retry of the same notice'),
       kind: z.literal('problem').optional().describe('Owner letters only'),
-    },
+    }),
   },
   listen_summary: {
-    description: 'Preview unread tells in your session without claiming anything. Each page groups notices by topic or sender with counts, a sample and ids. Set latest=true for newest-first subjects (default 12). Pass nextCursor as cursor with the same direction to continue. Use listen_next for the full text.',
+    description: 'Preview unread tells by topic or sender and unclaimed quiet replies by requestId without claiming them. Groups include counts, a sample and ids. Set latest=true for newest-first subjects (default 12). Pass nextCursor as cursor with the same direction to continue. Pick up a reply with listen_next using its item id.',
     input: {
       topic: tellTopic,
       latest: z.literal(true).optional(),
@@ -85,7 +86,7 @@ export const TOOL_DEFS = {
     readOnly: true,
   },
   listen_next: {
-    description: 'Claim queued tells. Repeat until items is empty at a dependency or acceptance check. For a bodyRef, supply it as item to read that message and claim it if pending. When bodyNext is present, repeat with the same item and bodyOffset set to bodyNext.',
+    description: 'Claim queued tells in batches until items is empty. Batches skip quiet replies. Set item to a reply id from listen_summary or a bodyRef to read that message and claim it if pending. When bodyNext is present, repeat with the same item and bodyOffset set to bodyNext.',
     input: {
       item: z.string().min(1).max(128).optional(),
       bodyOffset: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),

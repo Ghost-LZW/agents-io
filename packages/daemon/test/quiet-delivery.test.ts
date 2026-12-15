@@ -539,6 +539,77 @@ describe('durable agent notices #RF-16 #RF-24', () => {
     expect(inputs(w, target)).toEqual([]);
   });
 
+  it('keeps an explicit MCP reply available by request and item without waking the asker #CF-6 #RF-24', async () => {
+    const w = await daemon({ script: ok, raw: { outputTools: true } });
+    const owner = await w.client();
+    const from = 's:asker';
+    const target = 's:worker';
+    for (const key of [from, target]) {
+      await owner.input(key, 'begin');
+      await until(() => turns(w, key) === 1);
+    }
+    const binding = (key: string) => w.harness.sessions.find((s) => s.args.sessionKey === key)!.args.mcp;
+    const asker = binding(from);
+    const worker = binding(target);
+    const caller = await session(w, from);
+    const reader = await session(w, target);
+    await owner.listenHold({ target, hold: true });
+    const topic = 'project';
+    const ask = { target, waiter: { session: from }, topic };
+    const first = await caller.ask({ ...ask, line: 'report?' });
+    const second = await caller.ask({ ...ask, line: 'decision?' });
+    const questions = await reader.listenNext({ target, kinds: ['ask'], once: true });
+    expect(questions.items).toMatchObject([{ id: first.itemId }, { id: second.itemId }]);
+    const reply = { target: questions.items[0]!.replyTo!, line: 'report ready' };
+    for (const invalid of [
+      { ...reply, quiet: true },
+      { ...reply, expect: 'quiet', urgent: true },
+      { ...reply, expect: 'quiet', target: from },
+    ]) {
+      const rejected = await mcpCall(worker, 'agent_tell', invalid, JSON.stringify(invalid));
+      expect(rejected.isError, rejected.text).toBe(true);
+    }
+    const body = '完整信息🚲\n'.repeat(8_000) + '最后一条';
+    const call = async (binding: typeof worker, name: string, args: Record<string, unknown>, id: string) => {
+      const result = await mcpCall(binding, name, args, id);
+      expect(result.isError, result.text).toBe(false);
+      return JSON.parse(result.text);
+    };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect(await call(worker, 'agent_tell', { ...reply, expect: 'quiet', body }, 'report'))
+        .toMatchObject({ delivery: 'delivered', itemId: first.itemId, reason: 'quiet' });
+    }
+    await w.gw.listen.manager.idle();
+    expect(inputs(w, from)).toHaveLength(1);
+    const requestId = first.requestId;
+    const preview = await call(asker, 'listen_summary', {}, 'preview');
+    expect(preview).toMatchObject({ count: 1, groups: [{ requestId, topic, from: target, ids: [expect.any(String)] }] });
+    expect(JSON.stringify(preview)).not.toContain('完整信息');
+    const item = preview.groups[0].ids[0];
+    await call(worker, 'agent_tell', { target: from, line: 'notice' }, 'notice');
+    expect(await call(asker, 'listen_next', {}, 'batch')).toMatchObject({ items: [{ kind: 'tell', summary: 'notice' }], remaining: 1 });
+    expect(await call(asker, 'listen_summary', { latest: true, topic }, 'latest'))
+      .toMatchObject({ subjects: [{ id: item, requestId, topic }] });
+    const page = (await call(asker, 'listen_next', { item }, 'first')).items[0];
+    expect(page).toMatchObject({ id: item, requestId, topic, replyMode: 'quiet', summary: reply.line, bodyNext: expect.any(Number) });
+    const last = (await call(asker, 'listen_next', { item, bodyOffset: page.bodyNext }, 'last')).items[0];
+    expect(last.bodyNext).toBeUndefined();
+    expect(page.body + last.body === body).toBe(true);
+    expect((await call(asker, 'listen_summary', {}, 'empty')).count).toBe(0);
+    const thread = await caller.itemsList({ askId: requestId, topic });
+    expect(thread.items.filter(i => i.code === 'answer')).toMatchObject([{ id: page.bodyRef }]);
+    const original = (await caller.itemsList({ originalId: page.bodyRef })).items[0]!;
+    expect(original.body === page.body).toBe(true);
+    expect(original.bodyNext).toBe(page.bodyNext);
+    expect((await reader.listenNext({ target, item: first.itemId, once: true })).items)
+      .toMatchObject([{ id: first.itemId, summary: 'report?', topic }]);
+    await call(worker, 'agent_tell', { target: questions.items[1]!.replyTo!, line: 'decision ready' }, 'regular');
+    await until(() => turns(w, from) === 2);
+    expect(inputs(w, from)).toHaveLength(2);
+    expect(JSON.stringify(inputs(w, from)[1])).toContain('decision ready');
+    expect(JSON.stringify(inputs(w, from)[1])).not.toContain(reply.line);
+  });
+
   it('reaches the same session-scoped operations over real MCP and leaves unanswered asks out of the preview and drain #CF-6 #RF-24', async () => {
     const w = await daemon({ script: ok, raw: { outputTools: true } });
     const owner = await w.client();
