@@ -1,6 +1,10 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { fakeEnvelope } from '@agents-io/testkit';
 import { DatabaseSync } from 'node:sqlite';
 import { expect, it } from 'vitest';
-import { HostQueue, Router } from '@agents-io/session';
+import { channelRefOf, HostQueue, Router } from '@agents-io/session';
 import type { InboundRoutingRecord } from '@agents-io/protocol';
 import { IoItemStore } from '../src/io-items.js';
 
@@ -188,4 +192,135 @@ it('drops the last assignment after pruning and cannot recreate it from a later 
   expect(store.recordRouting('a', pin, [assigned]).ok).toBe(true);
   expect(w.count()).toBe(0);
   expect(original(store, 'same')).not.toHaveProperty('hasBody');
+});
+
+it.each(['edit', 'account', 'metadata'])('rejects an unproven fan-out after pruning and reopen (%s)', change => {
+  using db = new DatabaseSync(':memory:');
+  const w = setup(db);
+  const first = w.open();
+  w.explain('same');
+  const env = fakeEnvelope({ id: 'same', text: 'original' });
+  function append(to: string, envelope: typeof env) {
+    return w.queue.append({
+      account: envelope.account, channelRef: channelRefOf(envelope), envelope, to, bindingId: to, receivedAt: day,
+      input: { inputId: 'same', origin: owner, content: envelope.content, channelContext: {} },
+    }).cursor;
+  }
+  const a = append('a', env);
+  const b = append('b', change === 'edit' ? fakeEnvelope({ id: 'same', text: 'edited' })
+    : change === 'account' ? { ...env, account: 'other' } : { ...env, sender: { ...env.sender, channelUserId: 'other' } });
+  expect(first.recordRouting('a', a, [plain]).ok).toBe(true);
+  w.queue.ack('backend:a', a);
+  w.advance(day + 1);
+  expect(w.queue.prune()).toBe(1);
+  expect(w.open().recordRouting('b', b, [personal]).ok).toBe(true);
+  expect(original(w.open(), 'same')).not.toHaveProperty('hasBody');
+  expect(w.count()).toBe(0);
+});
+
+it('fences a forgotten cursor while still queued, across a cached page, new receipts and reopen', () => {
+  using db = new DatabaseSync(':memory:');
+  using queue = new DatabaseSync(':memory:');
+  const w = setup(db, queue);
+  const store = w.open();
+  const pin = w.add('same', 'x'.repeat(50000));
+  const later = w.add('same', 'revision', 'b');
+  expect(store.recordRouting('a', pin, [assigned]).ok).toBe(true);
+  const offset = original(store, 'same')!.bodyNext!;
+  expect(offset).toBe(49152);
+  w.open().forgetRoutingSources('a');
+  expect(original(store, 'same', offset)).not.toHaveProperty('hasBody');
+  expect(w.open().recordRouting('b', later, [personal]).ok).toBe(true);
+  expect(original(w.open(), 'same')).not.toHaveProperty('hasBody');
+  expect(w.count()).toBe(0);
+  const fresh = w.add('fresh');
+  expect(store.recordRouting('a', fresh, [assigned]).ok).toBe(true);
+  expect(original(store, 'fresh')?.body).toBe('fresh');
+});
+
+it('uses the authorized snapshot and cannot reselect a same-cursor replacement', () => {
+  using db = new DatabaseSync(':memory:');
+  using queue = new DatabaseSync(':memory:');
+  const w = setup(db, queue);
+  const store = w.open();
+  const pin = w.add('one', 'x'.repeat(50000));
+  db.function('swap', () => {
+    queue.exec("UPDATE host_inbound SET json = json_set(json, '$.envelope.content[0].text', 'different')");
+    return 1;
+  });
+  db.exec('CREATE TEMP TRIGGER swap AFTER INSERT ON routing_sources BEGIN SELECT swap(); END');
+  expect(store.recordRouting('a', pin, [assigned]).ok).toBe(true);
+  const page = original(store, 'one')!;
+  expect(page.body).toBe('x'.repeat(49152));
+  expect(store.recordRouting('a', pin, [plain]).ok).toBe(true);
+  expect(original(store, 'one', page.bodyNext)).not.toHaveProperty('hasBody');
+  expect(w.open().recordRouting('a', pin, [assigned]).ok).toBe(true);
+  expect(original(store, 'one')).not.toHaveProperty('hasBody');
+});
+
+it('agrees on availability for malformed and mismatched queue rows and preserves invalid offset errors', () => {
+  using db = new DatabaseSync(':memory:');
+  const w = setup(db);
+  const store = w.open();
+  const pin = w.add('one');
+  expect(store.recordRouting('a', pin, [plain]).ok).toBe(true);
+  w.add('two');
+  expect(() => original(store, 'two', 4)).toThrow('bad_request');
+  for (const json of ["json_set(json, '$.to', 'wrong')", "json_set(json, '$.to', target, '$.envelope.content', json('[null]'))",
+    "json_set(json, '$.envelope.content', json('[{\"type\":\"text\",\"text\":42}]'))", "'{'"]) {
+    db.exec(`UPDATE host_inbound SET json = ${json}`);
+    for (const id of ['one', 'two']) expect(original(store, id)).not.toHaveProperty('hasBody');
+    const list = store.list(owner, {});
+    expect(list.ok && list.value.items.every(i => !i.hasBody)).toBe(true);
+  }
+  db.exec("UPDATE router_explain SET routing = '{'");
+  expect(w.open().recordRouting('a', pin, [assigned]).ok).toBe(false);
+});
+
+it.each(['delete', 'wal'])('migrates a linkless legacy pin on a shared file (%s)', journal => {
+  const dir = mkdtempSync(join(tmpdir(), 'originals-'));
+  try {
+    const file = join(dir, 'test.db');
+    using db = new DatabaseSync(file);
+    db.exec('PRAGMA journal_mode=' + journal);
+    using second = new DatabaseSync(file);
+    const w = setup(db, journal === 'delete' ? second : db);
+    const pin = w.add('legacy');
+    db.exec('ALTER TABLE router_explain ADD COLUMN routing TEXT; ALTER TABLE router_explain ADD COLUMN routing_cursor INTEGER');
+    db.prepare('UPDATE router_explain SET routing = ?, routing_cursor = ?').run(JSON.stringify([assigned]), pin);
+    const store = w.open();
+    expect(w.count()).toBe(1);
+    expect(original(store, 'legacy')?.body).toBe('legacy');
+    store.forgetRoutingSources('a');
+    expect(original(w.open(), 'legacy')).not.toHaveProperty('hasBody');
+    expect(w.count()).toBe(0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('rolls a refused identity write back with the receipt and treats a disappearing first page as unavailable', () => {
+  using db = new DatabaseSync(':memory:');
+  const w = setup(db);
+  const store = w.open();
+  const cursor = w.add('one');
+  db.exec('CREATE TEMP TRIGGER refuse BEFORE INSERT ON routing_proofs BEGIN SELECT RAISE(IGNORE); END');
+  expect(store.recordRouting('a', cursor, [plain])).toMatchObject({ ok: false, code: 'internal' });
+  expect(db.prepare('SELECT routing_cursor FROM router_explain').get()?.routing_cursor).toBeNull();
+  expect(db.prepare('SELECT 1 FROM routing_sources').get()).toBeUndefined();
+  db.exec(`
+    DROP TRIGGER refuse;
+    CREATE TEMP TRIGGER stale AFTER INSERT ON routing_originals BEGIN
+      UPDATE router_explain SET routing_cursor = 99;
+    END;
+  `);
+  expect(store.recordRouting('a', cursor, [assigned])).toMatchObject({ ok: false, code: 'internal' });
+  expect(db.prepare('SELECT routing_cursor FROM router_explain').get()?.routing_cursor).toBeNull();
+  db.exec('DROP TRIGGER stale');
+  expect(store.recordRouting('a', cursor, [assigned]).ok).toBe(true);
+  expect(store.list(owner, {})).toMatchObject({ value: { items: [{ hasBody: true }] } });
+  db.exec("DELETE FROM host_inbound; UPDATE routing_originals SET body_json = '{'");
+  expect(original(store, 'one')).not.toHaveProperty('hasBody');
+  const list = store.list(owner, {});
+  expect(list.ok && list.value.items[0]?.hasBody).toBeUndefined();
 });

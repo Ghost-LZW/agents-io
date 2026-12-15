@@ -4033,8 +4033,10 @@ export class Gateway {
   backendForget(id: string): Outcome {
     if (!BACKEND_ID.test(id)) return fail('invalid_frame', `backend id must match ${BACKEND_ID.source}`);
     const closed = this.host.dropBackend(id, 'the backend was forgotten');
-    const r = this.hostQueue.forgetTarget(id, { consumer: `backend:${id}` });
-    this.ioItems.forgetRoutingSources(id);
+    const r = this.hostQueue.forgetTarget(id, {
+      consumer: `backend:${id}`,
+      beforeCommit: () => this.ioItems.forgetRoutingSources(id),
+    });
     this.hostBlobs.forget(id);
     if (id in (this.o.config.backends ?? {})) this.hostQueue.register(`backend:${id}`, id);
     if (r.items || r.routes || closed) this.log('info', `backend ${id} forgotten: ${r.items} queue item(s) and ${r.routes} conversation grant(s) removed${closed ? `, ${closed} connection(s) closed` : ''}`);

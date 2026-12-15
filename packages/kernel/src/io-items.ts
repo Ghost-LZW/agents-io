@@ -1,8 +1,11 @@
+import { createHash } from 'node:crypto';
+import { Value } from '@sinclair/typebox/value';
+import { channelRefOf } from '@agents-io/session';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import {
   IO_ITEM_KINDS,
   ROUTING_LIMIT,
-  type ContentBlock,
+  ContentBlock,
   type InboundItem,
   type InboundRoutingRecord,
   ITEMS_LIMIT_DEFAULT,
@@ -580,23 +583,63 @@ function originalText(source: InboundItem): string {
   return redactLine(source.envelope.content.map(originalBlock).join('\n'));
 }
 
-/** Only the router writes here. The queue may be on a different connection or database. */
+function storedExplanation(raw: string): RouteExplanation | undefined {
+  const e = safeJson<RouteExplanation | undefined>(raw, undefined);
+  if (!e || typeof e !== 'object' || ![e.matched, e.redispatched, e.deferred?.backends]
+    .every(rows => rows == null || (Array.isArray(rows) && rows.every(Boolean)))) return;
+  return e;
+}
+
+function routingRecords(raw: string | null): InboundRoutingRecord[] | undefined {
+  const records = safeJson<InboundRoutingRecord[] | undefined>(raw ?? '[]', undefined);
+  return Array.isArray(records) && records.every(r => typeof r?.operationId === 'string') ? records : undefined;
+}
+
+interface QueueSource {
+  item: InboundItem;
+  readonly digest: string;
+}
+
+/** A cursor alone proves only its own copy. Cross-target proof requires the
+ * actual ingress identity. Exclude binding, target, tag and receipt time. */
+function queueSource(cursor: number, row: Record<string, unknown>, item: InboundItem | undefined): QueueSource | undefined {
+  if (!item || typeof item.input?.inputId !== 'string' || (item.to ?? null) !== row.target ||
+      !Array.isArray(item.envelope?.content) || !item.envelope.content.every(b => Value.Check(ContentBlock, b))) return;
+  const { account, channelRef, envelope } = item;
+  const complete = typeof account === 'string' && account && account === envelope.account &&
+    typeof envelope.channel === 'string' && envelope.channel && typeof envelope.id === 'string' && envelope.id &&
+    channelRef === row.channel_ref && channelRef === channelRefOf(envelope);
+  return {
+    item,
+    get digest() {
+      return createHash('sha256').update(JSON.stringify([
+        complete ? null : cursor, row.channel_ref, account, channelRef, envelope,
+      ])).digest('hex');
+    },
+  };
+}
+
+/** Only the router writes here. The queue may be on a different database. */
 class RoutedOriginals {
+  private readonly versions: StatementSync[];
   private readonly queued: StatementSync;
   private readonly linked: StatementSync;
   private readonly present: StatementSync;
   private readonly read: StatementSync;
   private readonly insert: StatementSync;
   private readonly remove: StatementSync;
+  private readonly proof: StatementSync;
+  private readonly prove: StatementSync;
+  private readonly forgotten: StatementSync;
 
-  constructor(db: DatabaseSync, queue: DatabaseSync) {
-    this.queued = queue.prepare('SELECT target, json FROM host_inbound WHERE cursor = ?');
+  constructor(private readonly db: DatabaseSync, private readonly queue: DatabaseSync) {
+    this.versions = [...new Set([db, queue])].map(d => d.prepare('SELECT total_changes() AS writes, data_version FROM pragma_data_version'));
+    this.queued = queue.prepare('SELECT target, channel_ref, json FROM host_inbound WHERE cursor = ?');
     this.linked = db.prepare('SELECT input_id, target FROM routing_sources WHERE cursor = ? LIMIT 1');
-    const upgrade = !hasTable(db, 'routing_originals');
-    // Table creation is the migration marker. Roll it back with any failed backfill.
-    if (upgrade) db.exec('SAVEPOINT init_originals');
+    const migrate = !hasTable(db, 'routing_proofs');
+    if (migrate) db.exec('SAVEPOINT init_originals');
     try {
-      if (upgrade) db.exec(`
+      if (migrate && !hasTable(db, 'routing_originals')) db.exec(`
         CREATE TABLE routing_originals (
           input_id TEXT PRIMARY KEY, cursor INTEGER NOT NULL, target TEXT NOT NULL, body_json TEXT NOT NULL
         );
@@ -610,73 +653,147 @@ class RoutedOriginals {
           WHEN OLD.input_id IS NOT NEW.input_id OR OLD.routing_cursor IS NOT NEW.routing_cursor
           BEGIN DELETE FROM routing_originals WHERE input_id = OLD.input_id; END;
       `);
-      this.present = db.prepare('SELECT 1 FROM routing_originals WHERE input_id = ? AND cursor = ?');
+      if (migrate) db.exec(`
+        CREATE INDEX valid_originals ON routing_originals(input_id, cursor)
+          WHERE CASE WHEN json_valid(body_json) THEN json_type(body_json) = 'text' END;
+        CREATE TABLE routing_proofs (
+          input_id TEXT NOT NULL, cursor INTEGER NOT NULL, target TEXT NOT NULL, digest TEXT NOT NULL,
+          PRIMARY KEY(input_id, cursor)
+        ) WITHOUT ROWID;
+        CREATE TABLE routing_forgotten (target TEXT PRIMARY KEY, through_cursor INTEGER NOT NULL);
+        CREATE VIEW active_proofs AS SELECT p.* FROM routing_proofs p
+          LEFT JOIN routing_forgotten f USING(target) WHERE p.cursor > COALESCE(f.through_cursor, 0);
+        CREATE TRIGGER delete_proofs AFTER DELETE ON router_explain
+          BEGIN DELETE FROM routing_proofs WHERE input_id = OLD.input_id; END;
+        CREATE TRIGGER replace_proofs AFTER INSERT ON router_explain
+          BEGIN DELETE FROM routing_proofs WHERE input_id = NEW.input_id; END;
+        CREATE TRIGGER unpin_proofs AFTER UPDATE OF input_id, routing_cursor ON router_explain
+          WHEN OLD.input_id IS NOT NEW.input_id OR OLD.routing_cursor IS NOT NEW.routing_cursor
+          BEGIN DELETE FROM routing_proofs WHERE input_id = OLD.input_id; END;
+      `);
+      this.proof = db.prepare('SELECT digest, target FROM routing_proofs WHERE input_id = ? AND cursor = ?');
+      this.prove = db.prepare('INSERT INTO routing_proofs VALUES (?, ?, ?, ?)');
+      this.forgotten = db.prepare('SELECT 1 FROM routing_forgotten WHERE target = ? AND through_cursor >= ?');
+      this.present = db.prepare(`
+        SELECT 1 FROM routing_originals INDEXED BY valid_originals WHERE input_id = ? AND cursor = ?
+          AND CASE WHEN json_valid(body_json) THEN json_type(body_json) = 'text' END
+      `);
       this.read = db.prepare('SELECT body_json FROM routing_originals WHERE input_id = ? AND cursor = ?');
       this.insert = db.prepare('INSERT INTO routing_originals (input_id, cursor, target, body_json) VALUES (?, ?, ?, ?)');
       this.remove = db.prepare('DELETE FROM routing_originals WHERE input_id = ?');
-      if (upgrade) {
+      if (migrate) {
         const pins = db.prepare(`
           SELECT input_id, routing_cursor, routing FROM router_explain
           WHERE routing_cursor IS NOT NULL AND routing IS NOT NULL
             AND CASE WHEN json_valid(json) THEN json_extract(json, '$.inputId') END = input_id
         `);
+        const siblings = db.prepare('SELECT DISTINCT cursor FROM routing_sources WHERE input_id = ? AND cursor <> ?');
         for (const row of pins.iterate()) {
-          const records = safeJson<InboundRoutingRecord[]>(String(row.routing), []);
-          if (Array.isArray(records) && selected(records)) this.keep(String(row.input_id), Number(row.routing_cursor));
+          const records = routingRecords(String(row.routing));
+          const id = String(row.input_id);
+          const pin = Number(row.routing_cursor);
+          const source = this.load(id, pin);
+          if (!records || !source) continue;
+          this.sync(id, pin, records, pin, source, true);
+          for (const sibling of siblings.iterate(id, pin)) {
+            const cursor = Number(sibling.cursor);
+            const copy = this.load(id, cursor);
+            if (copy) this.sync(id, pin, records, cursor, copy);
+          }
         }
       }
     } catch (e) {
-      if (upgrade) db.exec('ROLLBACK TO init_originals');
+      if (migrate) db.exec('ROLLBACK TO init_originals');
       throw e;
     } finally {
-      if (upgrade) db.exec('RELEASE init_originals');
+      if (migrate) db.exec('RELEASE init_originals');
     }
   }
 
-  has(id: string, cursor: number): boolean {
+  // Invalidate a paged read on local writes or commits from any other handle.
+  version(): string {
+    return JSON.stringify(this.versions.map(q => q.get()));
+  }
+
+  forget(target: string): void {
+    // Queue cursors are AUTOINCREMENT. Fence even unlinked legacy rows that
+    // are still readable on an independent queue connection.
+    const last = this.queue.prepare('SELECT max(cursor) AS n FROM host_inbound WHERE target = ?').get(target);
+    const fence = this.db.prepare(`
+      INSERT INTO routing_forgotten VALUES (?, max(?, COALESCE((SELECT max(cursor) FROM routing_proofs WHERE target = ?), 0)))
+      ON CONFLICT(target) DO UPDATE SET through_cursor = max(through_cursor, excluded.through_cursor)
+    `).run(target, Number(last?.n), target);
+    if (!fence.changes) throw new Error('routing forget was not stored');
+    this.db.prepare(`
+      UPDATE routing_originals AS o SET target = (
+        SELECT target FROM active_proofs WHERE input_id = o.input_id LIMIT 1
+      ) WHERE target = ? AND EXISTS (SELECT 1 FROM active_proofs WHERE input_id = o.input_id)
+    `).run(target);
+    this.db.prepare(`
+      DELETE FROM routing_originals WHERE target = ?
+        AND NOT EXISTS (SELECT 1 FROM active_proofs WHERE input_id = routing_originals.input_id)
+    `).run(target);
+    if (this.db.prepare('SELECT 1 FROM routing_originals WHERE target = ?').get(target)) throw new Error('original forget failed');
+  }
+
+  private has(id: string, cursor: number): boolean {
     return !!this.present.get(id, cursor);
   }
 
-  matches(id: string, cursor: number, target: unknown): boolean {
-    if (typeof target !== 'string' || !target) return false;
-    // Legacy pins can lack operation links. Never create authority from a body.
+  private load(id: string, cursor: number): QueueSource | undefined {
+    const row = this.queued.get(cursor);
+    const source = row && queueSource(cursor, row, safeJson(String(row.json), undefined));
+    if (!source || source.item.input.inputId !== id || this.forgotten.get(source.item.to ?? null, cursor)) return;
     const link = this.linked.get(cursor);
-    return !link || (link.input_id === id && link.target === target);
+    if (link && (link.input_id !== id || link.target !== source.item.to)) return;
+    return source;
   }
 
-  get(id: string, cursor: number): string | undefined {
-    const row = this.read.get(id, cursor);
+  private exact(id: string, cursor: number, pinned: boolean): QueueSource | undefined {
+    const source = this.load(id, cursor);
+    if (!pinned) return source;
+    const pin = this.proof.get(id, cursor);
+    return source && pin && pin.digest === source.digest && pin.target === source.item.to ? source : undefined;
+  }
+
+  available(id: string, cursor: number, pinned: boolean): boolean {
+    return (pinned && this.has(id, cursor)) || !!this.exact(id, cursor, pinned);
+  }
+
+  get(id: string, cursor: number, pinned: boolean): string | undefined {
+    const row = pinned && this.has(id, cursor) && this.read.get(id, cursor);
     if (row) {
       const text = safeJson<unknown>(String(row.body_json), undefined);
       return typeof text === 'string' ? text : undefined;
     }
-    const queued = this.queued.get(cursor);
-    if (!queued) return undefined;
-    const source = this.source(id, queued);
-    return source && originalText(source);
+    const source = this.exact(id, cursor, pinned);
+    return source && originalText(source.item);
   }
 
-  sync(id: string, cursor: number, records: InboundRoutingRecord[]): void {
-    if (selected(records)) this.keep(id, cursor);
-    else if (!this.remove.run(id).changes && this.has(id, cursor)) {
-      throw new Error('inbound original was not removed');
+  sync(id: string, pin: number, records: InboundRoutingRecord[], cursor: number, source?: QueueSource, first = false): void {
+    // Only a first pin (including one-time legacy migration) can establish
+    // identity. A missing proof must never be filled by a subsequent edit.
+    const proof = this.proof.get(id, pin);
+    const target = source?.item.to;
+    const digest = source?.digest;
+    const matches = target && !this.forgotten.get(target, cursor) &&
+      (first || (proof && digest === proof.digest && (cursor !== pin || target === proof.target)));
+    if (matches && digest && !(cursor === pin ? proof : this.proof.get(id, cursor))) {
+      if (!this.prove.run(id, cursor, target, digest).changes || this.proof.get(id, cursor)?.digest !== digest) {
+        throw new Error('original proof was not stored');
+      }
     }
-  }
-
-  private source(id: string, row: { json?: unknown; target?: unknown }): InboundItem | undefined {
-    const source = safeJson<InboundItem | undefined>(String(row.json), undefined);
-    if (source?.input?.inputId !== id || (source.to ?? null) !== row.target || !Array.isArray(source.envelope?.content)) return;
-    return source;
-  }
-
-  private keep(id: string, cursor: number): void {
-    if (this.has(id, cursor)) return;
-    const row = this.queued.get(cursor);
-    if (!row || typeof row.target !== 'string') return;
-    const source = this.source(id, row);
-    if (!source || !this.matches(id, cursor, row.target)) return;
+    if (!selected(records)) {
+      this.remove.run(id);
+      if (this.has(id, pin)) throw new Error('inbound original was not removed');
+      return;
+    }
+    if (this.has(id, pin)) return;
+    const copy = matches ? source : cursor !== pin ? this.exact(id, pin, true) : undefined;
+    if (!copy?.item.to) return;
     // JSON preserves embedded NULs and UTF-16 code units through SQLite TEXT.
-    if (this.insert.run(id, cursor, row.target, JSON.stringify(originalText(source))).changes !== 1) {
+    const write = this.insert.run(id, pin, copy.item.to, JSON.stringify(originalText(copy.item)));
+    if (write.changes !== 1 || !this.has(id, pin)) {
       throw new Error('inbound original was not stored');
     }
   }
@@ -695,7 +812,6 @@ export class IoItemStore {
   private writeCount = 0;
   private readonly inboundCursor?: StatementSync;
   private readonly originals?: RoutedOriginals;
-  private readonly pinnedCursor?: StatementSync;
   private readonly dirtyListenIds = new Set<string>();
 
   private readonly q: {
@@ -710,15 +826,20 @@ export class IoItemStore {
   constructor(private readonly d: IoItemStoreDeps) {
     this.now = d.now ?? Date.now;
     this.retentionMs = d.retentionMs ?? DEFAULT_RETENTION_MS;
+    // A second handle can lock itself out during the schema backfill in rollback mode.
+    if (d.inboundDb && d.inboundDb !== d.routerDb) {
+      const file = d.routerDb.location();
+      if (file && file === d.inboundDb.location()) {
+        d = { ...d, inboundDb: d.routerDb };
+        this.d = d;
+      }
+    }
     this.initSchema();
     if (d.inboundDb) {
       if (hasTable(d.routerDb, 'router_explain')) this.originals = new RoutedOriginals(d.routerDb, d.inboundDb);
-      // Also covers pre-upgrade items. Never load the envelope for a list or stream.
+      // Also covers pre-upgrade items.
       const key = "CASE WHEN json_valid(json) THEN json_extract(json, '$.input.inputId') END";
       d.inboundDb.exec(`CREATE INDEX IF NOT EXISTS host_inbound_input ON host_inbound (${key})`);
-      this.pinnedCursor = d.inboundDb.prepare(`
-        SELECT target FROM host_inbound INDEXED BY host_inbound_input WHERE ${key} = ? AND cursor = ?
-      `);
       this.inboundCursor = d.inboundDb.prepare(`SELECT cursor FROM host_inbound WHERE ${key} = ? ORDER BY cursor LIMIT 1`);
     }
     const p = (sql: string) => d.recordsDb.prepare(sql);
@@ -883,9 +1004,10 @@ export class IoItemStore {
         for (const row of rows.iterate()) {
           const target = targets.get(Number(row.routing_cursor));
           const explanation = safeJson<RouteExplanation | undefined>(String(row.json), undefined);
-          const recipients = new Set(explanation?.matched?.filter(m => m.on === 'host' && !m.rejected && m.to).map(m => m.to));
+          if (!Array.isArray(explanation?.matched)) continue;
+          const recipients = new Set(explanation.matched.filter(m => m?.on === 'host' && !m.rejected && m.to).map(m => m.to));
           if (!target || explanation?.inputId !== row.input_id || recipients.size !== 1 || !recipients.has(target)) continue;
-          for (const op of safeJson<InboundRoutingRecord[]>(String(row.routing), [])) {
+          for (const op of routingRecords(String(row.routing)) ?? []) {
             bind.run(row.input_id!, op.operationId, row.routing_cursor!, target);
           }
         }
@@ -903,8 +1025,9 @@ export class IoItemStore {
     const db = this.d.routerDb;
     db.exec('SAVEPOINT forget_sources');
     try {
-      if (this.originals) db.prepare('DELETE FROM routing_originals WHERE target = ?').run(target);
+      this.originals?.forget(target);
       db.prepare('DELETE FROM routing_sources WHERE target = ?').run(target);
+      if (db.prepare('SELECT 1 FROM routing_sources WHERE target = ?').get(target)) throw new Error('routing source forget failed');
     } catch (e) {
       db.exec('ROLLBACK TO forget_sources');
       throw e;
@@ -1025,14 +1148,10 @@ export class IoItemStore {
 
   // The queue can outlive the explanation. Recover only verifiable metadata
   // for a still-pending item. Never copy its envelope or invent a rule source.
-  private recoverPending(inputId: string, cursor: number, target: string): void {
-    const row = this.d.inboundDb!.prepare(`
-      SELECT json FROM host_inbound WHERE cursor = ? AND EXISTS (
-        SELECT 1 FROM host_consumers WHERE name = ? AND target = ? AND acked < ?
-      )
-    `).get(cursor, `backend:${target}`, target, cursor);
-    if (!row) return;
-    const item: InboundItem = JSON.parse(String(row.json));
+  private recoverPending(inputId: string, cursor: number, target: string, item: InboundItem): void {
+    if (!item.input.origin || !item.envelope.conversation || !item.envelope.sender || !Number.isFinite(item.receivedAt)) return;
+    if (!this.d.inboundDb!.prepare('SELECT 1 FROM host_consumers WHERE name = ? AND target = ? AND acked < ?')
+      .get(`backend:${target}`, target, cursor)) return;
     const { input, envelope, receivedAt: at } = item;
     const recovered: RouteExplanation & { queued: { bindingId: string; target: string } } = {
       inputId, at, tableVersions: [], matched: [], queued: { bindingId: item.bindingId, target },
@@ -1051,30 +1170,31 @@ export class IoItemStore {
     let changed: (RouteExplanation & { at: number }) | undefined;
     let inputId: string;
     try {
-      const source = this.d.inboundDb.prepare(`
-        SELECT target, json_extract(json, '$.to') AS recipient, json_extract(json, '$.input.inputId') AS input_id
-        FROM host_inbound WHERE cursor = ?
-      `).get(cursor);
+      const queued = this.d.inboundDb.prepare('SELECT target, channel_ref, json FROM host_inbound WHERE cursor = ?').get(cursor);
+      const item = queued && safeJson<InboundItem | undefined>(String(queued.json), undefined);
+      const source = queued && queueSource(cursor, queued, item);
       const missing = { ok: false as const, code: 'not_found', message: 'inbound source is unavailable' };
       const forbidden = { ok: false as const, code: 'forbidden', message: 'cursor or operation belongs to another source' };
-      if (source && (source.target !== target || source.recipient !== target)) return forbidden;
+      if (queued && (queued.target !== target || (item && item.to !== target))) return forbidden;
+      if (queued && !source) return missing;
       if (!source && requireQueued) return missing;
       const link = db.prepare('SELECT input_id, target FROM routing_sources WHERE cursor = ? LIMIT 1').get(cursor);
-      if (link && (link.target !== target || (source && link.input_id !== source.input_id))) return forbidden;
-      const id = source ? source.input_id : link?.input_id;
+      if (link && (link.target !== target || (source && link.input_id !== source.item.input.inputId))) return forbidden;
+      const id = source ? source.item.input.inputId : link?.input_id;
       if (typeof id !== 'string' || !id) return missing;
       inputId = id;
       const lookup = db.prepare('SELECT * FROM router_explain WHERE input_id = ?');
       let row = lookup.get(inputId) as unknown as RawExplainRow | undefined;
       if (!row && source) {
-        this.recoverPending(inputId, cursor, target);
+        this.recoverPending(inputId, cursor, target, source.item);
         row = lookup.get(inputId) as unknown as RawExplainRow | undefined;
       }
-      const explanation: RouteExplanation | undefined = row && JSON.parse(row.json);
+      const explanation = row && storedExplanation(row.json);
       if (!row || explanation?.inputId !== inputId) {
         return { ok: false as const, code: 'not_found', message: 'source explanation is unavailable' };
       }
-      const previous: InboundRoutingRecord[] = JSON.parse(row.routing ?? '[]');
+      const previous = routingRecords(row.routing);
+      if (!previous) return missing;
       const records = new Map(previous.map(r => [r.operationId, r]));
       const owner = db.prepare('SELECT cursor, target FROM routing_sources WHERE input_id = ? AND operation_id = ?');
       const bind = db.prepare('INSERT INTO routing_sources (input_id, operation_id, cursor, target) VALUES (?, ?, ?, ?)');
@@ -1116,13 +1236,17 @@ export class IoItemStore {
         const personal = merged.some(r => r.personalInbox);
         const write = db.prepare(`
           UPDATE router_explain SET routing = ?, personal = ?, routing_cursor = COALESCE(routing_cursor, ?)
-          WHERE input_id = ?
-        `).run(routing, Number(personal), cursor, inputId);
+          WHERE input_id = ? AND routing IS ? AND routing_cursor IS ?
+        `).run(routing, Number(personal), cursor, inputId, row.routing, row.routing_cursor);
         if (write.changes !== 1) return { ok: false as const, code: 'internal', message: 'receipt was not stored' };
         try {
-          this.originals!.sync(inputId, row.routing_cursor ?? cursor, merged);
+          this.originals!.sync(inputId, row.routing_cursor ?? cursor, merged, cursor, source, row.routing_cursor === null);
         } catch {
           return { ok: false as const, code: 'internal', message: 'inbound original was not updated' };
+        }
+        const saved = lookup.get(inputId);
+        if (saved?.routing !== routing || saved.routing_cursor !== (row.routing_cursor ?? cursor)) {
+          return { ok: false as const, code: 'internal', message: 'receipt changed during write' };
         }
         changed = { ...explanation, at: row.at };
       }
@@ -1135,18 +1259,19 @@ export class IoItemStore {
   }
 
   // A revision can share an input id. Pin the original to the first recorded cursor.
-  private readonly sourceCursors = new WeakMap<IoItemRecord, number>();
+  private readonly sourceCursors = new WeakMap<IoItemRecord, { cursor: number; pinned: boolean; version: string }>();
 
-  private enrichInbound(item: IoItemRecord, row: Pick<RawExplainRow, 'routing' | 'routing_cursor'>): void {
-    if (row.routing) item.routing = JSON.parse(row.routing);
+  private enrichInbound(item: IoItemRecord, row: Pick<RawExplainRow, 'routing' | 'routing_cursor'>, exact = false): void {
+    if (row.routing) item.routing = routingRecords(row.routing);
     const cursor = row.routing_cursor ?? this.inboundCursor?.get(item.inputId!)?.cursor;
-    if (typeof cursor !== 'number') return;
-    if (row.routing_cursor !== null && !this.originals?.has(item.inputId!, cursor)) {
-      const queued = this.pinnedCursor?.get(item.inputId!, cursor);
-      if (!this.originals?.matches(item.inputId!, cursor, queued?.target)) return;
+    if (typeof cursor !== 'number' || !this.originals) return;
+    const pinned = row.routing_cursor !== null;
+    if (exact) {
+      // Defer the source check until after all filters. Fetch the page once.
+      this.sourceCursors.set(item, { cursor, pinned, version: this.originals.version() });
+    } else if (this.originals.available(item.inputId!, cursor, pinned)) {
+      item.hasBody = true;
     }
-    item.hasBody = true;
-    this.sourceCursors.set(item, cursor);
   }
 
   /** Live emission hook for `Router.record`. */
@@ -1260,19 +1385,23 @@ export class IoItemStore {
 
   // The stores keep an immutable body per id. Avoid reloading and re-redacting
   // an entire message per page. Cache one in-flight read, never the access decision.
-  private reading?: { id: string; at: number; cursor?: number; text: string };
+  private reading?: { id: string; at: number; cursor?: number; version?: string; text: string };
   private readingExpiry?: NodeJS.Timeout;
 
   private originalPage(item: IoItemRecord, start: number): boolean {
     const { id, at } = item;
-    const cursor = this.sourceCursors.get(item);
+    const source = this.sourceCursors.get(item);
+    const cursor = source?.cursor;
+    const version = source?.version;
     let text: string;
-    if (start && this.reading?.id === id && this.reading.at === at && this.reading.cursor === cursor) {
+    if (start && this.reading?.id === id && this.reading.at === at && this.reading.cursor === cursor && this.reading.version === version) {
+      item.hasBody = true;
       text = this.reading.text;
     } else if (id.startsWith('in:')) {
-      if (cursor === undefined) return false;
-      const original = this.originals?.get(item.inputId!, cursor);
-      if (original === undefined) return false;
+      if (!source) return true;
+      const original = this.originals?.get(item.inputId!, source.cursor, source.pinned);
+      if (original === undefined) return true;
+      item.hasBody = true;
       text = original;
     } else {
       const sent = id.startsWith('li:sent_');
@@ -1292,7 +1421,7 @@ export class IoItemStore {
     item.body = text.slice(start, end);
     if (end < text.length) {
       item.bodyNext = end;
-      this.reading = { id, at, cursor, text };
+      this.reading = { id, at, cursor, version, text };
       clearTimeout(this.readingExpiry);
       this.readingExpiry = setTimeout(() => { this.reading = undefined; }, 30_000).unref();
     } else if (this.reading?.id === id) {
@@ -1448,7 +1577,8 @@ export class IoItemStore {
       if (query.addressee !== undefined && !matchesAddressee(candidate, query.addressee)) continue;
 
       // Every page passes the same scope, kind, time and recipient checks.
-      if (original && candidate.id === original && candidate.hasBody && !this.originalPage(candidate, query.bodyOffset ?? 0)) {
+      if (original && candidate.id === original && (candidate.hasBody || this.sourceCursors.has(candidate)) &&
+          !this.originalPage(candidate, query.bodyOffset ?? 0)) {
         return { ok: false, code: 'bad_request', message: 'bodyOffset is not a valid position in this message' };
       }
       results.push(candidate);
@@ -1504,10 +1634,10 @@ export class IoItemStore {
         ) as unknown as RawExplainRow[];
         if (rows.length < chunkSize) stream.exhausted = true;
         for (const row of rows) {
-          const parsed = safeJson<RouteExplanation & { at?: number } | undefined>(row.json, undefined);
+          const parsed = storedExplanation(row.json);
           if (!parsed) continue;
           const item = explanationToIoItem({ ...parsed, inputId: row.input_id, at: row.at });
-          if (owner) this.enrichInbound(item, row);
+          if (owner) this.enrichInbound(item, row, !!inputId);
           stream.buffer.push(item);
         }
         const last = rows[rows.length - 1];

@@ -123,18 +123,30 @@ Status and `receiptRef` alone never qualify. A skipped operation with a null
 handler and no personal flag therefore keeps no text.
 
 The decision uses the accepted operations after merging each successful batch.
-Removing the last qualifying selection removes the copy. A later selection
-can copy only the first pinned queue item, even if another revision or target
-has the same input ID. On upgrade the router makes this same check once for
-existing receipts before queue pruning. If the pinned item is already gone
-and no copy exists, the owner item has no body fields.
+Removing the last qualifying selection removes the copy. The first receipt
+also stores a SHA-256 digest of the account, channel reference and serialized
+envelope, even for an ordinary observation. This lets another backend select
+the same input after the first queue row expires. The digest must match
+exactly, including envelope metadata. Target, binding, tag and queue time
+are outside the envelope. A shared input ID or channel reference alone
+never proves a match. Incomplete legacy identities qualify only at their
+own cursor.
+
+On upgrade the router checks existing pins once, before queue pruning.
+A missing pinned row cannot establish a digest from a later copy. An
+existing saved projection remains readable. A missing or malformed source
+with no usable projection leaves the owner item without body fields.
 
 The copy expires when the router removes or replaces the explanation
 (default seven days, swept every 1000 records). Updating an explanation in
-place keeps the original pin. Forgetting the pinned backend removes its copy.
+place keeps the original pin. Forgetting a backend excludes its old cursors
+even if a separate queue still holds the rows. Another backend with an
+independently verified receipt for the same envelope can keep the projection.
+Forgetting the last such source removes it. Queue and receipt cleanup commit
+together when they share SQLite. Separate databases cannot roll back together.
 The projection adds no queue history, backend access, reply or media grants.
-Only an authorized original lookup loads the saved text. Lists and streams
-still omit bodies.
+Lists and streams validate queue content when needed and omit bodies. Only
+an authorized original lookup returns the saved text.
 
 Each operation retains its own cursor and backend with the explanation.
 After queue pruning, only existing operations on that exact copy can be

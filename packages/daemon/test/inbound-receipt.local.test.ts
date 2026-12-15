@@ -463,3 +463,53 @@ it('exits 65 with only the recovery JSON on the built CLI pipe and leaves the qu
   expect(err).toBe('');
   expect(w.gw.hostQueue.cursor(consumer)).toBe(0);
 });
+
+it.each([true, false])('keeps the same ingress original when beta selects (alpha pruned first=%s)', async prune => {
+  const config = { ...raw, bindings: [...raw.bindings, { ...raw.bindings[0], id: 'copy', to: 'beta' }] };
+  const w = await daemon({ raw: config });
+  const h = await w.host();
+  await w.chat.inject({ id: 'fan-out', text: 'shared Bearer secret' });
+  await until(() => w.gw.hostQueue.head() === 2);
+  const { inputId } = await h.inboundReceipt(consumer, 1, [{ ...role, handler: null }]);
+  const db = w.gw.hostQueue.db;
+  expect(db.prepare('SELECT 1 FROM routing_originals').get()).toBeUndefined();
+  await h.inboundAck(consumer, 1);
+  if (prune) {
+    db.exec('UPDATE host_inbound SET at = 0 WHERE cursor = 1');
+    expect(w.gw.hostQueue.prune()).toBe(1);
+  }
+  await w.stop();
+  const next = await daemon({ raw: config, dir: w.dir });
+  const host = await next.host();
+  const other = 'backend:beta';
+  await host.inboundReceipt(other, 2, [personal]);
+  await host.backendsForget('alpha');
+  await host.inboundAck(other, 2);
+  next.gw.hostQueue.db.exec('UPDATE host_inbound SET at = 0');
+  expect(next.gw.hostQueue.prune()).toBe(1);
+  const query = { originalId: 'in:' + inputId };
+  expect((await host.itemsList(query)).items).toMatchObject([{ body: 'shared Bearer [redacted]' }]);
+  expect(next.gw.ioItems.listOfSession('s:viewer', query)).toMatchObject({ code: 'forbidden' });
+  expect(next.gw.router.explanationDb.prepare('SELECT routing_cursor FROM router_explain WHERE input_id = ?').get(inputId)?.routing_cursor).toBe(1);
+  await host.backendsForget('beta');
+  expect((await host.itemsList(query)).items[0]).not.toHaveProperty('hasBody');
+});
+
+it('rolls backend queue, grants and receipt cleanup back together on a refused delete', async () => {
+  const w = await daemon({ raw });
+  const h = await w.host();
+  const inputId = await inject(w);
+  await h.inboundReceipt(consumer, 1, [personal]);
+  const db = w.gw.hostQueue.db;
+  expect(db).toBe(w.gw.router.explanationDb);
+  for (const table of ['routing_sources', 'routing_originals', 'host_inbound']) {
+    db.exec(`CREATE TEMP TRIGGER refuse BEFORE DELETE ON ${table} BEGIN SELECT RAISE(IGNORE); END`);
+    expect(() => w.gw.backendForget('alpha')).toThrow();
+    db.exec('DROP TRIGGER refuse');
+    for (const t of ['host_inbound', 'host_routes', 'host_consumers', 'routing_sources', 'routing_originals']) {
+      expect(db.prepare(`SELECT 1 FROM ${t} WHERE target = 'alpha'`).get(), t).toBeDefined();
+    }
+    expect(db.prepare('SELECT 1 FROM routing_forgotten').get()).toBeUndefined();
+    expect((await h.itemsList({ originalId: 'in:' + inputId })).items[0]?.hasBody).toBe(true);
+  }
+});

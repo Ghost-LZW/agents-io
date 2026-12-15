@@ -512,8 +512,9 @@ export class HostQueue {
    * `o.consumer`: a consumer name to remove as well, whatever it walks (the name a
    * target's consumer goes by, registered without the target before targets existed:
    * such a row counts for the untargeted items' retention and nothing else removes it).
+   * `beforeCommit` lets the gateway remove receipt sources in this same transaction.
    */
-  forgetTarget(target: string, o: { consumer?: string } = {}): { items: number; routes: number } {
+  forgetTarget(target: string, o: { consumer?: string; beforeCommit?: () => void } = {}): { items: number; routes: number } {
     for (const c of this.q.consumersOf.all(target) as { name: string }[]) this.pushes.get(c.name)?.close();
     if (o.consumer !== undefined) this.pushes.get(o.consumer)?.close();
     this.db.exec('BEGIN');
@@ -526,6 +527,8 @@ export class HostQueue {
       this.q.forgetMsgs.run(target);
       this.q.forgetBlobs.run(target);
       this.q.forgetDeferred.run(target);
+      if (this.q.headTarget.get(target)?.head != null) throw new Error('queue item forget failed');
+      o.beforeCommit?.();
       this.db.exec('COMMIT');
       return { items, routes };
     } catch (e) {
