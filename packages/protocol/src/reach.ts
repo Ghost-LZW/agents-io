@@ -136,6 +136,7 @@ export const ListenItem = Type.Object({
   from: Type.String({ minLength: 1, maxLength: 512 }),
   summary: Type.String({ maxLength: LISTEN_LIMITS.lineMaxChars }),
   ...TellMetadata,
+  replyMode: Type.Optional(Type.Literal('quiet')),
   body: Type.Optional(Type.String({ maxLength: LISTEN_LIMITS.ruleBodyMaxChars })),
   /** Long reach bodies stay in the ledger. Use items.list with this exact originalId. */
   bodyRef: Type.Optional(Type.String({ minLength: 4, maxLength: 128 })),
@@ -214,7 +215,8 @@ export const SessionTellFields = {
   from: Type.Optional(Type.String({ minLength: 1, maxLength: 512 })),
   clientId: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
   hop: Type.Optional(Type.Integer({ minimum: 0, maximum: 64 })),
-  expect: Type.Optional(Type.Literal('none')),
+  /** quiet is only legal for an explicit reply. Older peers reject this literal. */
+  expect: Type.Optional(Type.Union([Type.Literal('none'), Type.Literal('quiet')])),
   /** A letter to the owner (`target: "owner"`) only: its kind (`problem`). Refused on a tell to a session. */
   kind: Type.Optional(LetterKind),
 };
@@ -440,7 +442,7 @@ export type ListenSummaryResult = Static<typeof ListenSummaryResult>;
  */
 export const ListenNextFields = {
   target: Type.String({ minLength: 1, maxLength: 512 }),
-  /** Limit a batch to tells bearing this exact task or flow id. */
+  /** Limit a tell or session batch to items bearing this exact task or flow id. */
   topic: Type.Optional(TellTopic),
   waitMs: Type.Optional(Type.Integer({ minimum: 0, maximum: LISTEN_LIMITS.maxWaitMs })),
   once: Type.Optional(Type.Boolean()),

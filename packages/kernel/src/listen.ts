@@ -442,6 +442,7 @@ export class KernelListen {
     // Pulls and pane pointers have no answerable turn. An exact item address uses the existing
     // tell surface, never the displayed sender (which need not even be the waiter).
     const reply = /^reply:(li_(?:[0-9a-f]{12}|[0-9a-f]{32}))$/.exec(f.target);
+    if (f.expect === 'quiet' && (!reply || f.urgent)) return fail('bad_request', 'quiet requires a reply target without urgent');
     if (reply) return this.answerAsk(origin, f, reply[1]!);
     // `<target>@<link>` (RF-25): a session or role of a deployment a module links this one to.
     const far = this.farOf(f.target);
@@ -681,11 +682,12 @@ export class KernelListen {
     if (!line) return fail('bad_request', 'an answer needs a line');
     const body = f.body;
     const text = body ? `${line}\n${body}` : line;
-    const eventId = `reply:${itemId}:${askKey(f.clientId === undefined ? 'text' : 'client', f.clientId ?? text)}`;
-    if (!this.d.waits.dispatcher.answerAsk(this.manager.legacyAskWait(itemId) ?? askWaitId(itemId), item.target, line, eventId, body)) {
+    const replyMode = f.expect === 'quiet' ? f.expect : undefined;
+    const eventId = `reply:${itemId}:${replyMode ? 'quiet:' : ''}${askKey(f.clientId === undefined ? 'text' : 'client', f.clientId ?? text)}`;
+    if (!this.d.waits.dispatcher.answerAsk(this.manager.legacyAskWait(itemId) ?? askWaitId(itemId), item.target, line, eventId, body, replyMode)) {
       return fail('bad_state', 'this question is no longer waiting for an answer');
     }
-    return ok({ delivery: 'delivered', itemId } satisfies SessionTellResult);
+    return ok({ delivery: 'delivered', itemId, ...(replyMode ? { reason: replyMode } : {}) } satisfies SessionTellResult);
   }
 
   /**
@@ -921,7 +923,7 @@ export class KernelListen {
   }
 
   /** Keep one sender-side receipt per acknowledged peer item. It never becomes an inbound message. */
-  private async sendLinked(link: string, call: Exclude<FarCall, { kind: 'answer' }>): Promise<Outcome> {
+  private async sendLinked(link: string, call: Exclude<FarCall, { kind: 'answer' | 'quietAnswer' }>): Promise<Outcome> {
     const result = await this.farSend(link, call);
     if (result.ok && typeof result.value.itemId === 'string') {
       const target = `${typeof result.value.to === 'string' ? result.value.to : call.target}@${link}`;
@@ -973,7 +975,10 @@ export class KernelListen {
   private async receiveFarCall(from: string, call: FarCall): Promise<Outcome> {
     if (call.body !== undefined && typeof call.body !== 'string') return fail('bad_request', 'body must be a string');
     if (invalidTopic(call.topic)) return fail('bad_request', `topic must be a nonblank single-line id of at most ${TELL_TOPIC_MAX} characters`);
-    if (call.kind === 'answer') {
+    if (call.kind === 'answer' || call.kind === 'quietAnswer') {
+      if (call.kind === 'quietAnswer' && (!call.requestId || call.event !== 'turn' || ('urgent' in call && call.urgent))) {
+        return fail('bad_request', 'a quiet answer requires a question and a turn without urgency');
+      }
       if (call.topic !== undefined && !call.requestId) return fail('bad_request', 'answer topic requires a question');
       if (call.body !== undefined && !call.requestId) return fail('bad_request', 'answer body requires a question');
       if (!FAR_EVENTS.has(call.event)) return fail('bad_request', `an answer's event is needs_you, turn, finished or failed`);
@@ -989,6 +994,7 @@ export class KernelListen {
         child: from,
         localSender: false,
         event: call.event,
+        ...(call.kind === 'quietAnswer' ? { replyMode: 'quiet' as const } : {}),
         requestId: call.requestId,
         // Untrusted display metadata only. Never resolve a wait or fetch an original from this frame.
         ...workTopic(call.topic),
@@ -1094,9 +1100,11 @@ export class KernelListen {
   /** An answer for another deployment, retried with the same event and question identity. */
   private sendAnswerFar(w: Wait, d: WaitDelivery, far: { target: string; link: string }, event: 'needs_you' | 'turn' | 'finished' | 'failed', summary: string): void {
     const call: FarCall = {
-      kind: 'answer', target: far.target, from: w.child.sessionKey, event, line: summary,
+      ...(d.answer?.replyMode && w.ask
+        ? { kind: 'quietAnswer' as const, requestId: w.ask.requestId, event: 'turn' as const }
+        : { kind: 'answer' as const, event, ...(w.ask ? { requestId: w.ask.requestId } : {}) }),
+      target: far.target, from: w.child.sessionKey, line: summary,
       clientId: `wait:${w.id}:${askKey(d.eventId)}`,
-      ...(w.ask ? { requestId: w.ask.requestId } : {}),
       ...workTopic(w.ask?.topic),
       ...(w.ask && d.answer?.body ? { body: d.answer.body } : {}),
     };
@@ -1257,8 +1265,9 @@ export class KernelListen {
     if (f.waitId !== undefined && (f.item !== undefined || !f.child || f.kinds?.length !== 1 || f.kinds[0] !== 'session')) {
       return fail('bad_request', 'waitId filters session events from one child only');
     }
-    if (f.topic !== undefined && (f.item !== undefined || f.child !== undefined || f.kinds?.some((k) => k !== 'tell'))) {
-      return fail('bad_request', 'topic filters a batch of tells only');
+    const topicBatch = !f.kinds || (f.kinds.length === 1 && (f.kinds[0] === 'tell' || f.kinds[0] === 'session'));
+    if (f.topic !== undefined && (f.item !== undefined || f.child !== undefined || !topicBatch)) {
+      return fail('bad_request', 'topic filters a batch of tells or session events');
     }
     if (f.item !== undefined) {
       // items.list prefixes the stable listen id with its source namespace.
@@ -1821,6 +1830,7 @@ export class KernelListen {
       localSender: true,
       event,
       summary,
+      replyMode: d.answer?.replyMode,
       requestId,
       ...workTopic(w.ask?.topic),
       ...(w.ask && d.answer?.body ? { body: d.answer.body } : {}),

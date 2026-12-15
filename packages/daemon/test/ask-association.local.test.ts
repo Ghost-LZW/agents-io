@@ -576,3 +576,109 @@ it('pages sparse topic history at one timestamp without trimming or matching sum
     expect(w.gw.ioItems.listOfSession('s:reader', { topic: invalid as string })).toMatchObject({ ok: false, code: 'bad_request' });
   }
 });
+
+it('claims only the selected quiet answer and replays its durable delivery without waking the asker', async () => {
+  const w = await daemon();
+  const admin = await w.client();
+  const from = 's:quiet';
+  const target = 's:reader';
+  for (const sessionKey of [from, target]) await admin.createSession({ sessionKey });
+  await admin.listenHold({ target, hold: true });
+  const sender = await asSession(w, from);
+  const reader = await asSession(w, target);
+  const q = { target, waiter: { session: from }, line: 'first?', topic: 'project' };
+  const first = await sender.ask(q);
+  const other = await sender.ask({ ...q, line: 'second?', topic: 'other' });
+  await reader.listenNext({ target, kinds: ['ask'], once: true });
+  const body = report('all work');
+  const message = { target: 'reply:' + first.itemId, line: 'done', body, clientId: 'done1', expect: 'quiet' as const };
+  await expect(sender.tell(message)).rejects.toMatchObject({ code: 'forbidden' });
+  await expect(reader.tell({ ...message, target: from })).rejects.toMatchObject({ code: 'bad_request' });
+  await expect(reader.tell({ ...message, urgent: true })).rejects.toMatchObject({ code: 'bad_request' });
+  const registry = w.gw.waits.dispatcher.registry;
+  const ack = vi.spyOn(registry, 'ackAskDelivery').mockImplementation(() => {});
+  const reply = await cli(['tell', message.target, message.line, '--quiet', '--body', body, '--id', message.clientId, '--socket', w.config.socketPath, '--json']);
+  expect(reply.code, reply.err).toBe(0);
+  expect(JSON.parse(reply.out)).toMatchObject({ delivery: 'delivered', reason: 'quiet' });
+  expect(registry.pendingAskDeliveries()).toMatchObject([{ delivery: { answer: { replyMode: 'quiet', body } } }]);
+  expect(registry.get(other.waitId!)?.state).toBe('active');
+  ack.mockRestore();
+  await w.stop();
+  const next = await daemon({ dir: w.dir });
+  const recipient = await asSession(next, target);
+  const asker = await asSession(next, from);
+  await until(() => !next.gw.waits.dispatcher.registry.pendingAskDeliveries().length);
+  expect(await recipient.tell(message)).toMatchObject({ reason: 'quiet' });
+  await expect(recipient.tell({ ...message, expect: 'none' })).rejects.toMatchObject({ code: 'bad_state' });
+  await next.gw.listen.manager.idleTarget(from);
+  expect(inputs(next, from)).toEqual([]);
+  const thread = await asker.itemsList({ askId: first.requestId, topic: q.topic });
+  const answers = thread.items.filter(i => i.code === 'answer');
+  expect(answers).toHaveLength(1);
+  expect((await asker.itemsList({ originalId: answers[0]!.id })).items[0]?.body).toBe(body);
+  const pull = { target: from, kinds: ['session' as const], once: true, topic: q.topic };
+  expect((await asker.listenNext({ ...pull, topic: 'other' })).items).toEqual([]);
+  expect((await asker.listenNext(pull)).items).toMatchObject([{ replyMode: 'quiet', event: 'turn', requestId: first.requestId, child: target, summary: 'done', bodyRef: answers[0]!.id, createdAt: expect.any(Number) }]);
+  expect((await asker.listenNext(pull)).items).toEqual([]);
+});
+
+it('relays a quiet final answer with a distinct kind and keeps it pull-only across handover', async () => {
+  const w = await daemon();
+  const admin = await w.client();
+  const [from, target, next] = ['s:leader', 's:worker', 's:replacement'] as const;
+  for (const sessionKey of [from, target, next]) await admin.createSession({ sessionKey });
+  await admin.setSessionRole(from, 'leader');
+  await admin.listenHold({ target, hold: true });
+  const call = { kind: 'ask' as const, target, from, requestId: 'ask_remote', line: 'done?', topic: 'remote' };
+  const sent: FarCall[] = [];
+  w.gw.listen.setFarRelay({ send: async (_, answer) => {
+    sent.push(answer);
+    return w.gw.listen.receiveFar('back', answer);
+  } });
+  expect(await w.gw.listen.receiveFar('peer', call)).toMatchObject({ ok: true });
+  const worker = await asSession(w, target);
+  const [question] = (await worker.listenNext({ target, kinds: ['ask'], once: true })).items;
+  await worker.tell({ target: question!.replyTo!, line: 'done', body: 'full', expect: 'quiet' });
+  await until(() => sent.length === 1);
+  expect(sent[0]).toMatchObject({ kind: 'quietAnswer', target: from, from: target, event: 'turn', requestId: call.requestId, topic: call.topic, body: 'full' });
+  await admin.roleHandover({ role: 'leader', to: next });
+  await w.gw.listen.receiveFar('back', sent[0]!);
+  await w.gw.listen.manager.idle();
+  expect(await answers(admin, from)).toEqual([]);
+  expect(await answers(admin, next)).toMatchObject([{ replyMode: 'quiet', requestId: call.requestId, from: target + '@back', body: 'full' }]);
+  expect(await answers(admin, next)).toEqual([]);
+});
+
+it('keeps a busy asker quiet while a later default reply still wakes it', async () => {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  const w = await daemon({ script: async () => { await promise; } });
+  const admin = await w.client();
+  const from = 's:active';
+  const target = 's:recipient';
+  await admin.createSession({ sessionKey: target });
+  await admin.listenHold({ target, hold: true });
+  await admin.input(from, 'working');
+  await until(() => !!w.gw.hub.snapshot(from).turn);
+  const caller = await asSession(w, from);
+  const reader = await asSession(w, target);
+  const q = { target, waiter: { session: from }, topic: 'busy' };
+  const first = await caller.ask({ ...q, line: 'report?' });
+  const second = await caller.ask({ ...q, line: 'decision?' });
+  await reader.listenNext({ target, kinds: ['ask'], once: true });
+  try {
+    await reader.tell({ target: 'reply:' + first.itemId, line: 'private report', expect: 'quiet' });
+    await w.gw.listen.manager.idle();
+    expect(inputs(w, from)).toHaveLength(1);
+  } finally {
+    resolve();
+  }
+  await until(() => done(w, from) === 1);
+  await reader.tell({ target: 'reply:' + second.itemId, line: 'decision ready' });
+  await until(() => done(w, from) === 2);
+  expect(inputs(w, from)).toHaveLength(2);
+  expect(inputs(w, from)[1]).toContain('decision ready');
+  expect(inputs(w, from)[1]).not.toContain('private report');
+  const pull = await cli(['listen', '--once', '--for', 'session', '--topic', 'busy', '--target', from, '--socket', w.config.socketPath, '--json']);
+  expect(pull.code, pull.err).toBe(0);
+  expect(JSON.parse(pull.out).items).toMatchObject([{ requestId: first.requestId, replyMode: 'quiet' }]);
+});

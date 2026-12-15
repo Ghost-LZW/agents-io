@@ -226,6 +226,7 @@ export interface EnqueueItemInput {
   hop?: number;
   /** Internal kernel/timer/wait producers skip sender/pair rate caps. */
   skipRateCheck?: boolean;
+  replyMode?: 'quiet';
   /** A question or its answer keeps its identity when the holder changes. Bind a new question before delivery. */
   ask?: { itemId: string; register?: () => { ok: true } | Extract<EnqueueItemResult, { ok: false }> };
   /**
@@ -905,7 +906,7 @@ export class ListenManager {
     // Questions and their answers deduplicate by their original address, including across a move
     // to another holder. Their public clientId need not be unique among the successor's items.
     const reach = (r.kind === 'ask' || r.kind === 'session') && r.meta_json
-      ? JSON.parse(r.meta_json) as { clientId?: string; legacyWaitId?: string; historical?: boolean } : undefined;
+      ? JSON.parse(r.meta_json) as { replyMode?: 'quiet'; clientId?: string; legacyWaitId?: string; historical?: boolean } : undefined;
     const clientId = reach?.clientId ?? r.client_id;
     const byRef = r.has_body && hasOriginal(r.kind, r.request_id, r.event)
       && (r.body === null || r.body.length > this.limits.bodyMaxChars);
@@ -917,6 +918,7 @@ export class ListenManager {
       expect: reach?.historical ? 'none' : r.expect,
       from: r.from_id,
       summary: r.summary,
+      ...(reach?.replyMode ? { replyMode: reach.replyMode } : {}),
       ...(r.topic !== null ? { topic: r.topic } : {}),
       ...(r.urgent !== null ? { urgent: r.urgent === 1 } : {}),
       ...(byRef ? { bodyRef: `li:${r.id}` } : r.body !== null ? { body: r.body } : {}),
@@ -1261,19 +1263,22 @@ export class ListenManager {
   }
 
   /** Filter before LIMIT. Never scan a prefix of quiet tells looking for a different kind. */
-  private candidates(target: string, source: 'typed' | 'pending' | 'interactive' | 'unreadTell', f: ListenFilter = {}): Generator<RawItem> {
+  private candidates(target: string, source: 'push' | 'typed' | 'pending' | 'interactive' | 'unreadTell', f: ListenFilter = {}): Generator<RawItem> {
     const kinds = f.kinds?.length ? dedupeKinds(f.kinds) : LISTEN_KINDS;
-    const interactive = source === 'interactive' || (source === 'pending' && !kinds.includes('tell') && !kinds.includes('ask'));
+    // Both quiet tells and historical asks still support explicit push. Quiet answers never
+    // leave pull-only history through a listener, even one subscribed to several kinds.
+    const interactive = source === 'interactive' || (source === 'push' && !kinds.includes('tell') && !kinds.includes('ask'));
     const where = source === 'typed' ? TYPED_UNREAD : source === 'unreadTell' ? UNREAD_TELLS
       : interactive ? INTERACTIVE : "state = 'pending'";
     const args = [target];
     const filters: string[] = [where];
+    if (source === 'push' && !interactive) filters.push("(delivery_mode IS NULL OR kind <> 'session')");
     let index = source === 'typed' ? 'listen_items_typed_unread' : source === 'unreadTell' ? 'listen_tell_unread'
       : interactive ? 'listen_interactive' : 'listen_items_target_state';
     if (f.topic !== undefined) {
       filters.push('topic = ?');
       args.push(f.topic);
-      index = 'listen_topic';
+      if (source === 'unreadTell') index = 'listen_topic';
     }
     if (f.child !== undefined) {
       filters.push('child = ?');
@@ -1289,7 +1294,7 @@ export class ListenManager {
     if (kinds.length !== LISTEN_KINDS.length && source !== 'unreadTell') {
       filters.push(`kind IN (${kinds.map(() => '?').join(',')})`);
       args.push(...kinds);
-      if (source === 'pending' && kinds.length === 1 && !f.child) index = 'listen_pending_kind';
+      if ((source === 'pending' || source === 'push') && kinds.length === 1 && !f.child) index = 'listen_pending_kind';
     }
     // Only the filter shape varies. Every caller value (including each kind) is a bound parameter.
     const sql = `SELECT ${ITEM_COLUMNS} FROM listen_items INDEXED BY ${index}
@@ -1302,7 +1307,7 @@ export class ListenManager {
     for (const listener of this.activeListeners(target)) {
       if (!PUSH_CHANNELS.has(listener.channel.via)) continue;
       const batch: ListenItem[] = [];
-      for (const raw of this.candidates(target, 'pending', { kinds: listener.kinds })) {
+      for (const raw of this.candidates(target, 'push', { kinds: listener.kinds })) {
         if (this.inFlightItems.has(raw.id)) continue;
         const item = this.toItem(raw);
         // A direct timer/rule delivery must not also go to a generic push listener.
@@ -1330,7 +1335,7 @@ export class ListenManager {
     for (const f of this.pullWaiters.get(target)?.values() ?? []) {
       if (f.kinds?.length && !f.kinds.includes(kind)) continue;
       if (f.child !== undefined && item && f.child !== item.child) continue;
-      if (f.topic !== undefined && (kind !== 'tell' || (item && f.topic !== item.topic))) continue;
+      if (f.topic !== undefined && (kind !== (f.kinds?.[0] ?? 'tell') || (item && f.topic !== item.topic))) continue;
       return true;
     }
     if (item?.urgent) return false;
@@ -1345,7 +1350,8 @@ export class ListenManager {
   private notePull(target: string, f: ListenFilter): void {
     const times = this.lastPulledAt.get(target) ?? new Map<ListenKind, number>();
     const now = this.now();
-    for (const k of f.topic !== undefined ? ['tell' as const] : f.kinds?.length ? f.kinds : LISTEN_KINDS) times.set(k, now);
+    const kinds = f.kinds?.length ? f.kinds : f.topic !== undefined ? ['tell' as const] : LISTEN_KINDS;
+    for (const k of kinds) times.set(k, now);
     this.lastPulledAt.set(target, times);
   }
 
@@ -1580,7 +1586,8 @@ export class ListenManager {
 
     const now = this.now();
     const id = input.ask?.itemId ?? mintId('li');
-    const quiet = input.kind === 'tell' && input.expect === 'none' && input.agentTell === true && input.urgent !== true;
+    const quietAnswer = input.kind === 'session' && input.replyMode === 'quiet';
+    const quiet = quietAnswer || (input.kind === 'tell' && input.expect === 'none' && input.agentTell === true && input.urgent !== true);
     let queueFull = false;
     let refused: Extract<EnqueueItemResult, { ok: false }> | undefined;
 
@@ -1630,6 +1637,7 @@ export class ListenManager {
         now,
         'pending',
         input.ask || input.localSender !== undefined ? JSON.stringify({
+          ...(quietAnswer ? { replyMode: input.replyMode } : {}),
           ...(input.ask && input.clientId !== undefined ? { clientId: input.clientId } : {}),
           ...(input.localSender !== undefined ? { localSender: input.localSender } : {}),
         }) : null,
@@ -1656,7 +1664,7 @@ export class ListenManager {
     // Kick push delivery FIRST (claims into `inFlightItems` synchronously before any await)
     // so concurrent pullers never claim the same item twice.
     // A parked notice alone must never kick an unrelated wake (including a deferred wake).
-    if (!quiet || this.activeListeners(target, 'tell').some((l) => PUSH_CHANNELS.has(l.channel.via))) this.triggerDelivery(target);
+    if (!quiet || (!quietAnswer && this.activeListeners(target, 'tell').some((l) => PUSH_CHANNELS.has(l.channel.via)))) this.triggerDelivery(target);
     this.wakePullers(target);
 
     return { ok: true, item, duplicate: false, pendingCount };
@@ -1971,7 +1979,7 @@ export class ListenManager {
     const items: ListenItem[] = [];
     const claimedTimers: ListenItem[] = [];
     const f = { kinds, child, topic, waitId };
-    const tells = topic !== undefined || (kinds?.length === 1 && kinds[0] === 'tell');
+    const tells = kinds?.length ? kinds.length === 1 && kinds[0] === 'tell' : topic !== undefined;
     this.tx(() => {
       for (const source of tells ? ['unreadTell'] as const : ['typed', 'pending'] as const) {
         for (const raw of this.candidates(target, source, f)) {

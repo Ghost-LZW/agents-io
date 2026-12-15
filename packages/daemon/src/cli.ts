@@ -185,11 +185,12 @@ local ends (as the local principal)
                                                                        listeners expire)
   aio agents    [--json]                                              (the sessions you can reach, one line each; \`you\` marks yours;
                                                                        --json: AgentsListAnswer; 69 older daemon, 77 forbidden)
-  aio tell      <target> <line…> [--urgent] [--topic <id>] [--body <text>] [--from <session>] [--id <id>] [--kind problem] [--json]
+  aio tell      <target> <line…> [--urgent | --quiet] [--topic <id>] [--body <text>] [--from <session>] [--id <id>] [--kind problem] [--json]
                                                                       (send a fire-and-forget NOTICE (expect: none) to another session, or target \`owner\`
                                                                        to write a one-line letter (<=200 chars) delivered by the owner's rules;
                                                                        --kind problem: the letter reports what is wrong with your task or environment;
                                                                        agent notices stay quiet until pulled unless a push listener takes them.
+                                                                       aio tell reply:li_… "done" --quiet  saves a session answer for pull only (--for session --topic <id>).
                                                                        --urgent requests a wake even after a recent pull. Holds and listeners still apply.
                                                                        --topic groups a task or flow by exact id (1-256 characters). Neither flag changes owner letters.
                                                                        never requires a waiter; reports delivered, queued, or unknown_recipient;
@@ -5309,13 +5310,14 @@ function listenErrorExit(e: CommandError, a?: CliArgs): number {
 }
 
 /**
- * `aio tell <target> <line…> [--urgent] [--topic <id>] [--body <text>] [--from <session>] [--id <id>] [--kind problem] [--json]`
+ * `aio tell <target> <line…> [--urgent | --quiet] [--topic <id>] [--body <text>] [--from <session>] [--id <id>] [--kind problem] [--json]`
  * Fire-and-forget notice (`expect: "none"`). Never requires a waiter. `--kind`: a letter to the owner's kind.
  */
 async function tellCmd(a: CliArgs): Promise<number> {
   const [target, ...words] = a.rest;
   const line = words.join(' ').trim();
-  if (!target || !target.trim() || !line) throw new ConfigError('usage: aio tell <target> <line…> [--urgent] [--topic <id>] [--body <text>] [--from <session>] [--id <id>] [--kind problem] [--json]');
+  if (a.values.quiet && (a.values.urgent || !target?.startsWith('reply:li_'))) throw new ConfigError('--quiet requires a reply target without --urgent');
+  if (!target || !target.trim() || !line) throw new ConfigError('usage: aio tell <target> <line…> [--urgent | --quiet] [--topic <id>] [--body <text>] [--from <session>] [--id <id>] [--kind problem] [--json]');
   const letterKind = str(a, 'kind');
   if (letterKind !== undefined) {
     if (!(LETTER_KINDS as readonly string[]).includes(letterKind)) {
@@ -5342,6 +5344,7 @@ async function tellCmd(a: CliArgs): Promise<number> {
       ...(str(a, 'id') !== undefined ? { clientId: str(a, 'id')! } : {}),
       ...(hop !== undefined ? { hop } : {}),
       ...(a.values.urgent ? { urgent: true } : {}),
+      ...(a.values.quiet ? { expect: 'quiet' } : {}),
       ...(str(a, 'topic') !== undefined ? { topic: str(a, 'topic')! } : {}),
       ...(letterKind !== undefined ? { kind: letterKind as LetterKind } : {}),
     });
@@ -5536,8 +5539,8 @@ async function listenCmd(a: CliArgs): Promise<number> {
   const op = !sub || a.values.once === true ? 'next' : sub;
   const args = !sub ? rest : sub === 'next' ? rest : op === 'next' ? a.rest : rest;
   const topic = str(a, 'topic');
-  if (topic !== undefined && (op !== 'next' && op !== 'wait' || str(a, 'item') !== undefined || str(a, 'child') !== undefined || (str(a, 'for') ?? 'tell') !== 'tell')) {
-    throw new ConfigError('aio listen: --topic filters a batch of tells only');
+  if (topic !== undefined && (op !== 'next' && op !== 'wait' || str(a, 'item') !== undefined || str(a, 'child') !== undefined || !['tell', 'session'].includes(str(a, 'for') ?? 'tell'))) {
+    throw new ConfigError('aio listen: --topic filters a batch of tells or session events');
   }
   if (a.values.summary && !validSummaryCursor(str(a, 'cursor'), a.values.latest === true)) throw new ConfigError('invalid summary cursor for this direction');
   if (!a.values.summary && (a.values.cursor !== undefined || a.values.limit !== undefined)) {
@@ -5574,7 +5577,7 @@ async function listenCmd(a: CliArgs): Promise<number> {
         const maxRaw = str(a, 'max');
         const maxBatch = maxRaw !== undefined ? Number(maxRaw) : undefined;
         if (maxBatch !== undefined && (!Number.isInteger(maxBatch) || maxBatch < 1)) throw new ConfigError('--max must be a positive integer');
-        const kinds = topic !== undefined ? ['tell' as const] : str(a, 'for') !== undefined ? parseListenKinds(str(a, 'for')!) : undefined;
+        const kinds = str(a, 'for') !== undefined ? parseListenKinds(str(a, 'for')!) : topic !== undefined ? ['tell' as const] : undefined;
         const child = str(a, 'child');
         const item = str(a, 'item');
         const once = a.values.once === true;
@@ -5627,7 +5630,7 @@ async function listenCmd(a: CliArgs): Promise<number> {
         const maxRaw = str(a, 'max');
         const maxBatch = maxRaw !== undefined ? Number(maxRaw) : undefined;
         if (maxBatch !== undefined && (!Number.isInteger(maxBatch) || maxBatch < 1)) throw new ConfigError('--max must be a positive integer');
-        const kinds = topic !== undefined ? ['tell' as const] : str(a, 'for') !== undefined ? parseListenKinds(str(a, 'for')!) : undefined;
+        const kinds = str(a, 'for') !== undefined ? parseListenKinds(str(a, 'for')!) : topic !== undefined ? ['tell' as const] : undefined;
         const child = str(a, 'child');
         const deadline = Date.now() + totalMs;
         let lastResult: { target: string; items: unknown[]; remaining: number; timedOut?: boolean } = { target, items: [], remaining: 0, timedOut: true };

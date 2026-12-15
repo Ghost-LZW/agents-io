@@ -4141,8 +4141,16 @@
           "type": "integer"
         },
         "expect": {
-          "const": "none",
-          "type": "string"
+          "anyOf": [
+            {
+              "const": "none",
+              "type": "string"
+            },
+            {
+              "const": "quiet",
+              "type": "string"
+            }
+          ]
         },
         "kind": {
           "const": "problem",

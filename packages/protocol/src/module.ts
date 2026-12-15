@@ -1060,12 +1060,15 @@ export type KernelMethodOutcome =
  * `<from>@<link>`, `<link>` being what the receiving side calls the link back. `hop` carries the loop guard across.
  * Relay a tell's `topic` and `urgent` verbatim, including false. The receiver applies its own listener and hold.
  * An ask carries its original timeout. Return its requestId on each answer, including explicit replies.
- * Older relays may omit the optional fields.
+ * Relay quietAnswer unchanged or reject it. An optional flag on answer could be ignored by an older peer.
  */
 export type FarCall =
   | { kind: 'tell'; target: string; from: string; line: string; body?: string; hop?: number; clientId?: string; urgent?: boolean; topic?: string }
   | { kind: 'ask'; topic?: string; target: string; from: string; line: string; body?: string; hop?: number; clientId?: string; requestId: string; timeoutMs?: number }
-  | { kind: 'answer'; topic?: string; target: string; from: string; event: 'needs_you' | 'turn' | 'finished' | 'failed'; line: string; body?: string; clientId: string; requestId?: string };
+  | (FarAnswer & { kind: 'answer'; event: 'needs_you' | 'turn' | 'finished' | 'failed'; requestId?: string })
+  | (FarAnswer & { kind: 'quietAnswer'; event: 'turn'; requestId: string });
+
+type FarAnswer = { target: string; from: string; topic?: string; line: string; body?: string; clientId: string };
 
 /** What the far side answered a `FarCall`: the `session.tell` / `session.ask` result there, or why not. */
 export type FarOutcome =

@@ -106,6 +106,10 @@
           "urgent": {
             "type": "boolean"
           },
+          "replyMode": {
+            "const": "quiet",
+            "type": "string"
+          },
           "body": {
             "maxLength": 16384,
             "type": "string"

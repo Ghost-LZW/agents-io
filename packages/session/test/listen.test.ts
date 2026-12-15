@@ -1078,3 +1078,35 @@ describe('quiet tell history #RF-16 #RF-24', () => {
     mgr.close();
   });
 });
+
+it.each(['input', 'line'] as const)('excludes quiet answers from %s push, hints and the interactive cap after restart', async (via) => {
+  const path = tempDb();
+  const target = 's:asker';
+  const input = { target, from: 's:worker', kind: 'session', expect: 'none', event: 'turn', skipRateCheck: true } as const;
+  const first = new ListenManager({ path });
+  for (let i = 0; i < first.limits.pendingCap; i++) {
+    expect(first.enqueue({ ...input, requestId: 'a' + i, summary: 'ordinary' }).ok).toBe(true);
+  }
+  for (let i = 0; i < 60; i++) {
+    expect(first.enqueue({ ...input, requestId: 'q' + i, summary: 'quiet', replyMode: 'quiet', topic: 'report', ask: { itemId: 'li_q' + i } }).ok).toBe(true);
+  }
+  expect(first.claimBatch(target, 1, ['session'], undefined, 'report').items[0]?.requestId).toBe('q0');
+  expect(first.claimBatch(target, 50, ['session'], undefined, undefined, 'missing').items).toEqual([]);
+  for (let i = 0; i < first.limits.pendingCap; i++) expect(first.claimBatch(target, 1, ['session']).items[0]?.summary).toBe('ordinary');
+  first.close();
+  const seen: string[] = [];
+  const mgr = new ListenManager({
+    path, mayWake: () => true,
+    onWake: (_, items) => { seen.push(...items.map(i => i.summary)); return 'delivered'; },
+    onDeliver: (_, items) => { seen.push(...items.map(i => i.summary)); return 'delivered'; },
+  });
+  mgr.start();
+  mgr.addListener({ target, channel: { via }, kinds: ['tell', 'session'], madeBy: 'cli' });
+  const later = mgr.enqueue({ ...input, requestId: 'new', summary: 'ordinary' });
+  if (!later.ok) throw new Error(later.message);
+  expect(mgr.quietHint(target, [later.item.id])).toBeUndefined();
+  await mgr.idleTarget(target);
+  expect(seen).toEqual(['ordinary']);
+  expect(mgr.pendingCount(target)).toBe(59);
+  mgr.close();
+});

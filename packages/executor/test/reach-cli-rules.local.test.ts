@@ -250,3 +250,13 @@ describe('executor reach-cli aio rules and aio tell owner', () => {
     expect(forbidHit.code).toBe(77);
   });
 });
+
+it('sends quiet only on explicit replies and prints the result', async () => {
+  const { calls, env } = await startReachStub(() => ({ ok: true, value: { delivery: 'delivered', reason: 'quiet' } }));
+  const target = 'reply:li_123456789012';
+  const args = ['tell', target, 'done', '--quiet', '--id', '1', '--body', 'report'];
+  expect((await runReach([...args, '--urgent'], env)).code).toBe(2);
+  expect((await runReach(['tell', 'owner', 'done', '--quiet'], env)).code).toBe(2);
+  expect((await runReach(args, env)).out).toContain('(quiet)');
+  expect(calls).toEqual([{ type: 'session.tell', body: { target, line: 'done', expect: 'quiet', clientId: '1', body: 'report' } }]);
+});

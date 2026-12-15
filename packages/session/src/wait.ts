@@ -27,7 +27,7 @@ export interface WaitDelivery {
   event: WaitEvent;
   block: WaitNoticeBlock;
   /** Only a bound ask may carry an original for a session waiter. Never append this to a general notice. */
-  answer?: { line?: string; body?: string };
+  answer?: { line?: string; body?: string; replyMode?: 'quiet' };
   /** The wait ends with it (`done`). */
   final: boolean;
   /** Written to the feed (an event the wait does not ask for only moves the cursor, unless it ends the wait). */
@@ -900,12 +900,12 @@ export class WaitDispatcher {
   }
 
   /** A pulled question can be answered by its recipient without assigning any of its turns to the asker. */
-  answerAsk(id: string, child: string, line: string, eventId: string, body?: string): boolean {
+  answerAsk(id: string, child: string, line: string, eventId: string, body?: string, replyMode?: 'quiet'): boolean {
     this.pumpChild(child);
     const w = this.registry.get(id);
-    if (!w?.ask || w.child.sessionKey !== child) return false;
+    if (!w?.ask || w.child.sessionKey !== child || (replyMode && !('session' in w.waiter))) return false;
     if (w.state !== 'active') return w.state === 'done' && this.registry.claimed(id, eventId);
-    this.finishAsk(w, { status: 'completed', lastText: this.cut(body ? `${line}\n${body}` : line) }, eventId, { line, body });
+    this.finishAsk(w, { status: 'completed', lastText: this.cut(body ? `${line}\n${body}` : line) }, eventId, { line, body, replyMode });
     return true;
   }
 

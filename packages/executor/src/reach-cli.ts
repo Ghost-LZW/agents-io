@@ -154,7 +154,7 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   of your listeners expires (times in ms since the epoch)`,
   agents: `usage: aio agents [--json]
   the sessions you can reach, one line each; \`you\` marks yours; --json: { agents, truncated? }`,
-  tell: `usage: aio tell <target> <line…> [--urgent] [--topic <id>] [--body <text>] [--id <clientId>] [--hop <n>] [--from <session>] [--kind problem] [--json]
+  tell: `usage: aio tell <target> <line…> [--urgent | --quiet] [--topic <id>] [--body <text>] [--id <clientId>] [--hop <n>] [--from <session>] [--kind problem] [--json]
   send a notice (expect: none) to another session; never needs a waiter; prints delivered, queued or
   unknown_recipient (exit 65); target owner: a one-line letter (<=200 chars) delivered by the owner's rules;
   target role:<label> (e.g. "role:app lead"): whichever session holds that role now (aio role list); while
@@ -162,6 +162,7 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   If the host reports no live holder, default output warns on stderr even with --urgent.
   target <session|role:label>@<link> reaches the linked deployment. Agent notices are quiet by
   default and need no listener. A matching push listener can deliver them immediately.
+  aio tell reply:li_… "done" --quiet  saves a session answer for pull only (--for session --topic <id>).
   --urgent          request a wake even after a recent pull. Holds and listeners still apply.
   --topic <id>      group notices by exact task or flow id (1-256 characters). Neither flag changes owner letters.
   --kind problem    a letter to the owner only: it reports what is wrong with your task, brief or environment
@@ -757,6 +758,7 @@ export const REACH_CLI_OPTIONS = {
   summary: { type: 'boolean' },
   latest: { type: 'boolean' },
   urgent: { type: 'boolean' },
+  quiet: { type: 'boolean' },
   topic: { type: 'string' },
   item: { type: 'string' },
   wait: { type: 'boolean' },
@@ -1102,6 +1104,7 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
       case 'tell': {
         const [target, ...words] = rest;
         const line = words.join(' ').trim();
+        if (values.quiet && (values.urgent || !target?.startsWith('reply:li_'))) throw new ReachCliError('usage', '--quiet requires a reply target without --urgent', 2);
         if (!target || !line) throw new ReachCliError('usage', 'usage: aio tell <target> <line…>', 2);
         const hop = values.hop !== undefined ? Number(values.hop) : undefined;
         if (hop !== undefined && (!Number.isInteger(hop) || hop < 0)) throw new ReachCliError('usage', '--hop must be a non-negative integer', 2);
@@ -1117,6 +1120,7 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
           ...(values.id !== undefined ? { clientId: values.id } : {}),
           ...(hop !== undefined ? { hop } : {}),
           ...(values.urgent ? { urgent: true } : {}),
+          ...(values.quiet ? { expect: 'quiet' } : {}),
           ...(values.topic !== undefined ? { topic: values.topic } : {}),
           ...(values.kind !== undefined ? { kind: values.kind as LetterKind } : {}),
         });
@@ -1188,8 +1192,8 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
         const args = !sub ? lrest : sub === 'next' ? lrest : op === 'next' ? rest : lrest;
         const targetOf = async (pos?: string) => pos ?? values.target ?? values.session ?? (await selfOf());
         const topic = values.topic;
-        if (topic !== undefined && (op !== 'next' && op !== 'wait' || values.item !== undefined || values.child !== undefined || (values.for ?? 'tell') !== 'tell')) {
-          throw new ReachCliError('usage', '--topic filters a batch of tells only', 2);
+        if (topic !== undefined && (op !== 'next' && op !== 'wait' || values.item !== undefined || values.child !== undefined || !['tell', 'session'].includes(values.for ?? 'tell'))) {
+          throw new ReachCliError('usage', '--topic filters a batch of tells or session events', 2);
         }
         if (values.summary && !validSummaryCursor(values.cursor, values.latest)) throw new ReachCliError('usage', 'invalid summary cursor for this direction', 2);
         if (!values.summary && (values.cursor !== undefined || values.limit !== undefined)) {
@@ -1218,7 +1222,7 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
             const totalMs = values.timeout !== undefined ? parseDurationMs(values.timeout) : values.wait ? EXEC_RPC_LIMITS.maxPollWaitMs : 0;
             const maxBatch = values.max !== undefined ? Number(values.max) : undefined;
             if (maxBatch !== undefined && (!Number.isInteger(maxBatch) || maxBatch < 1)) throw new ReachCliError('usage', '--max must be positive', 2);
-            const kinds = topic !== undefined ? ['tell' as const] : values.for !== undefined ? parseKinds(values.for) : undefined;
+            const kinds = values.for !== undefined ? parseKinds(values.for) : topic !== undefined ? ['tell' as const] : undefined;
             return await pollListenNext(client, {
               target,
               totalMs,
@@ -1236,7 +1240,7 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
             const totalMs = values.timeout !== undefined ? parseDurationMs(values.timeout) : EXEC_RPC_LIMITS.maxPollWaitMs;
             const maxBatch = values.max !== undefined ? Number(values.max) : undefined;
             if (maxBatch !== undefined && (!Number.isInteger(maxBatch) || maxBatch < 1)) throw new ReachCliError('usage', '--max must be positive', 2);
-            const kinds = topic !== undefined ? ['tell' as const] : values.for !== undefined ? parseKinds(values.for) : undefined;
+            const kinds = values.for !== undefined ? parseKinds(values.for) : topic !== undefined ? ['tell' as const] : undefined;
             return await pollListenNext(client, {
               target,
               totalMs,

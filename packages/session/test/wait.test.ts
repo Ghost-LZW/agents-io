@@ -649,6 +649,8 @@ describe('input-scoped wait associations', () => {
     w.waits.pumpChild('s');
     expect(w.feed()).toEqual([]);
     expect(w.waits.answerAsk('wt_ask', 'other', 'wrong', 'r1')).toBe(false);
+    expect(w.waits.answerAsk('wt_ask', 's', 'separate', 'r2', undefined, 'quiet')).toBe(false);
+    expect(w.feed()).toEqual([]);
     expect(w.waits.answerAsk('wt_ask', 's', 'separate', 'r2')).toBe(true);
     expect(w.feed()).toMatchObject([{ block: { lastText: 'separate', requestId } }]);
     w.log.close();
