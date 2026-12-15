@@ -87,6 +87,7 @@ import type {
   SessionAdoptAnswer,
   SessionAdoptArgs,
   SessionHistoryAnswer,
+  SessionHistoryQuery,
   SessionCaps,
   SessionCompactResult,
   SessionPrewarmResult,
@@ -1012,13 +1013,14 @@ export class LocalClient {
    * Page backwards through a session's durable event log (`session.history`, feature
    * `session.history`, docs/HOSTS.md §4.31).
    */
-  async sessionHistory(sessionKey: string, o: { before?: number; limit?: number; tier?: Tier } = {}): Promise<SessionHistoryAnswer> {
+  async sessionHistory(sessionKey: string, o: Omit<SessionHistoryQuery, 'sessionKey'> = {}): Promise<SessionHistoryAnswer> {
     const r = (await this.request({
       type: 'session.history',
       sessionKey,
       ...(o.before !== undefined ? { before: o.before } : {}),
       ...(o.limit !== undefined ? { limit: o.limit } : {}),
       ...(o.tier !== undefined ? { tier: o.tier } : {}),
+      ...(o.verifyReadiness !== undefined ? { verifyReadiness: o.verifyReadiness } : {}),
     })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
     if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
     return r.value as SessionHistoryAnswer;

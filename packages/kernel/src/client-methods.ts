@@ -40,7 +40,7 @@ export async function answerMethod(
   f: ClientFrame,
   origin: (sessionKey: string) => Origin,
   signal: AbortSignal,
-  opts: { onSessionReady?: (sessionKey: string) => void } = {},
+  opts: { onSessionReady?: (sessionKey: string) => void; localHistory?: true } = {},
 ): Promise<MethodAnswer> {
   // A retry of a frame whose `opId` is honoured gets the first answer (client.opId, PR-3).
   if (host.clientOp && (f.type === 'watch.add' || f.type === 'topic.switch') && f.opId !== undefined) {
@@ -366,12 +366,13 @@ export async function answerMethod(
   if (f.type === 'session.history') {
     if (!host.sessionHistory) return { ok: false, code: 'unsupported', message: 'session.history is not supported by this server' };
     try {
-      return (host.sessionHistory({
-          sessionKey: f.sessionKey,
-          ...(f.before !== undefined ? { before: f.before } : {}),
-          ...(f.limit !== undefined ? { limit: f.limit } : {}),
-          ...(f.tier !== undefined ? { tier: f.tier } : {}),
-        }));
+      return host.sessionHistory({
+        sessionKey: f.sessionKey,
+        ...(f.before !== undefined ? { before: f.before } : {}),
+        ...(f.limit !== undefined ? { limit: f.limit } : {}),
+        ...(f.tier !== undefined ? { tier: f.tier } : {}),
+        ...(opts.localHistory && f.verifyReadiness === true ? { verifyReadiness: true } : {}),
+      });
     } catch (e) {
       return { ok: false, code: 'internal', message: (e as Error).message };
     }

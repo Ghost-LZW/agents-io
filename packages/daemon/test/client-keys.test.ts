@@ -23,6 +23,8 @@ import {
   ClientsListResult,
   PROTOCOL_VERSION,
   errors,
+  ServerFrame,
+  SessionHistoryAnswer,
   type ClientKeyScope,
   type HarnessAdapter,
   type HarnessPlace,
@@ -211,6 +213,76 @@ function fakeRemoteBoxes(names: string[], o: { catalog?: { name: string; harness
 }
 
 describe('scoped client keys (CK-1..CK-4)', () => {
+  it('session.history verifies pane readiness on the authorized full wire only #CK-2 #CK-3 #DL-7', async () => {
+    const w = await daemon({ console: true, raw: {
+      harnesses: { cx: { use: 'codex' } },
+      agents: { worker: { harness: 'cx', sessionParams: { cwdRoots: ['work'], envKeys: [] } } },
+      defaultAgent: 'worker',
+    } });
+    const host = await w.host();
+    const connect = async (name: string, scopes: ClientKeyScope[]) =>
+      connectWs(wsUrlOf(w.gw.console!.url), { token: (await host.clientsKey(name, 'issue', { scopes })).key! });
+    const launcher = await connect('launcher', ['sessions:create', 'sessions:read']);
+    const created = await launcher.ask({ type: 'session.create', opId: 'launch', agent: 'worker' });
+    expect(created).toMatchObject({ ok: true });
+    const { sessionKey } = created.value as { sessionKey: string };
+    const { log } = w.gw.hub;
+    const base = { ts: 1, level: 'primary', audience: 'status', durability: 'durable', harness: 'cx', generation: 1 } as const;
+    const nativeId = 'machine/original';
+    const observe = { origin: 'pane', pane: { mux: 'herdr', server: 'work', id: 'p1' },
+      input: 'pane', interrupt: 'keys', answers: 'screen', fidelity: 'transcript' };
+    const bound = { ...base, body: { t: 'session.bound', nativeId, observe } } as const;
+    const fill = (through: number) => {
+      while (log.head(sessionKey) < through) log.append(sessionKey, { ...base, body: { t: 'usage', usage: {} } });
+    };
+    w.gw.hub.batch(() => {
+      fill(6);
+      log.append(sessionKey, bound);
+      log.append(sessionKey, bound);
+      log.append(sessionKey, { ...base, visibility: 'internal', level: 'debug', audience: 'internal',
+        body: { t: 'session.ready', nativeId, model: 'never-forward-this' } });
+      log.append(sessionKey, { ...base, turnId: 'turn', body: { t: 'input.consumed', turnId: 'turn', inputIds: ['input'] } });
+      fill(139);
+      log.append(sessionKey, { ...bound, generation: 2 });
+    });
+
+    const frame = { type: 'session.history', sessionKey, limit: 200, tier: 'full' } as const;
+    const request = { ...frame, verifyReadiness: true };
+    const plain = (await launcher.ask(frame)).value as SessionHistoryAnswer;
+    expect(plain.events).toHaveLength(139);
+    expect(plain.events.slice(6, 9).map(e => e.seq)).toEqual([7, 8, 10]);
+    expect(plain).not.toHaveProperty('verifiedReadyBefore');
+    const reply = await launcher.ask(request);
+    expect(reply.value).toEqual({ ...plain, verifiedReadyBefore: [10] });
+    expect(check(ServerFrame, reply)).toBe(true);
+    expect(check(SessionHistoryAnswer, reply.value)).toBe(true);
+    expect(check(SessionHistoryAnswer, { ...plain, verifiedReadyBefore: ['10'] })).toBe(false);
+    expect(JSON.stringify(reply)).not.toContain('never-forward-this');
+    expect(await host.sessionHistory(sessionKey, { tier: 'full', verifyReadiness: true })).toEqual(reply.value);
+    expect((await launcher.ask({ ...request, before: 11, limit: 1 })).value).toEqual({
+      sessionKey, events: [plain.events[8]], from: 8, more: true, verifiedReadyBefore: [10],
+    });
+    for (const change of [{ tier: undefined }, { tier: 'card' }, { verifyReadiness: false }, { before: 10 }, { limit: 1 }]) {
+      const other = await launcher.ask({ ...request, ...change });
+      expect(other.ok).toBe(true);
+      expect(other.value).not.toHaveProperty('verifiedReadyBefore');
+    }
+    expect(await launcher.ask({ ...request, verifyReadiness: 'true' })).toMatchObject({ ok: false, error: { code: 'invalid_frame' } });
+    expect(w.gw.sessionHistoryExternal(sessionKey, request)).toEqual({ events: plain.events, more: false });
+    expect(await w.gw.callMethod(frame.type, request, w.gw.localOrigin(sessionKey))).toEqual({ ok: true, value: plain });
+    const subscription = await host.subscribe({ sessionKey, tier: 'full', fromSeq: 6 });
+    const replay = [];
+    for await (const event of subscription) {
+      replay.push(event);
+      if (event.seq >= 10) break;
+    }
+    await subscription.close();
+    expect(replay).toEqual(plain.events.slice(6, 9));
+    for (const other of [await connect('foreign', ['sessions:read']), await connect('no-read', [])]) {
+      expect(await other.ask(request)).toMatchObject({ ok: false, error: { code: 'forbidden' } });
+    }
+  });
+
   it('CLI creates, lists, rotates and revokes with --json; only SHA-256 is stored; secret never logged/listed/persisted; rotate & revoke close live /ws connections and survive restart #CK-1 #CK-4', async () => {
     const logs: string[] = [];
     const logger = (level: string, msg: string, data?: unknown) => {

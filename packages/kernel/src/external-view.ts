@@ -1,5 +1,6 @@
-import { SESSION_HISTORY_LIMIT_DEFAULT, SESSION_HISTORY_LIMIT_MAX, type KernelContext, type KernelSubscription, type SessionEvent, type SessionHistoryPage, type Tier } from '@agents-io/protocol';
+import { PROTOCOL_VERSION, SESSION_HISTORY_LIMIT_DEFAULT, SESSION_HISTORY_LIMIT_MAX, parseExecSrc, type KernelContext, type KernelSubscription, type SessionEvent, type SessionHistoryAnswer, type SessionHistoryPage, type SessionHistoryQuery, type Tier } from '@agents-io/protocol';
 import { passes, withholdingFold, type SessionLog, type WithholdingFold } from '@agents-io/session';
+import { launchedHere } from './session-caps.js';
 
 /*
  * A session's events as a reader outside the daemon may see them while they come (the north
@@ -167,6 +168,46 @@ export function replay(k: ExternalSource, sessionKey: string, fromSeq: number): 
   return { shown, waiting, head };
 }
 
+type HistoryLog = Pick<SessionLog, 'read' | 'readBefore' | 'head' | 'hasChecked'>;
+type HistoryOptions = { before?: number; limit?: number; tier?: Tier; external?: boolean };
+
+function nonblank(id: unknown): id is string {
+  return typeof id === 'string' && id.trim().length > 0;
+}
+
+/** The binding and consumption must both be visible. Only the intervening ready can be hidden. */
+function matchesPaneReady(key: string, bound: SessionEvent, ready: SessionEvent, consumed: SessionEvent): boolean {
+  const binding = bound.body;
+  const input = consumed.body;
+  if (binding.t !== 'session.bound' || ready.body.t !== 'session.ready' || input.t !== 'input.consumed' ||
+      ready.visibility !== 'internal' || !passes(consumed, 'full')) return false;
+  const obs = binding.observe;
+  if (!launchedHere(obs) || !nonblank(obs?.pane?.mux) || !nonblank(obs.pane.id) ||
+      obs.starting || obs.parent !== undefined || obs.sessionKind !== undefined ||
+      !nonblank(binding.nativeId) || binding.nativeId.startsWith('pending:') || ready.body.nativeId !== binding.nativeId) return false;
+  if (!nonblank(input.turnId) || consumed.turnId !== input.turnId ||
+      !Array.isArray(input.inputIds) || !input.inputIds.length || !input.inputIds.every(nonblank)) return false;
+  if (!Number.isSafeInteger(consumed.seq) || consumed.seq < 3 || !nonblank(consumed.harness) ||
+      !Number.isSafeInteger(consumed.generation) || consumed.generation < 0 ||
+      ![bound, ready, consumed].every((e, i) => e.v === PROTOCOL_VERSION && e.sessionKey === key &&
+        e.seq === consumed.seq - 2 + i && e.durability === 'durable' && e.harness === consumed.harness &&
+        e.generation === consumed.generation && e.parentItemId === undefined &&
+        (e.turnId === undefined || e.turnId === input.turnId))) return false;
+  // When the executor supplied cursors they must agree on the journal and binding.
+  // A folded turn.started can advance the executor cursor without a new log row.
+  if (bound.src === undefined && ready.src === undefined && consumed.src === undefined) return true;
+  const a = bound.src && parseExecSrc(bound.src);
+  const b = ready.src && parseExecSrc(ready.src);
+  const c = consumed.src && parseExecSrc(consumed.src);
+  return !!a && !!b && !!c && a.jid === b.jid && b.jid === c.jid && a.bid === b.bid && b.bid === c.bid && a.x < b.x && b.x < c.x;
+}
+
+/** Only the authorized local client method can request a proof, even though the default tier is full. */
+export function historyLocal(log: HistoryLog, { sessionKey, before, limit, tier, verifyReadiness }: SessionHistoryQuery): SessionHistoryAnswer {
+  const page = readHistoryPage(log, sessionKey, { before, limit, tier }, tier === 'full' && verifyReadiness === true);
+  return { sessionKey, ...page };
+}
+
 /**
  * One page of durable events strictly before `before` (`seq < before`), ascending, bounded to
  * `limit` (default 200, max 500). `from` is the highest eligible `seq` left out (next page:
@@ -176,11 +217,11 @@ export function replay(k: ExternalSource, sessionKey: string, fromSeq: number): 
  * is false); when `external` is true and the session has checked turns, applies the exact same U20
  * withholding gate as `replay()`.
  */
-export function historyPage(
-  log: Pick<SessionLog, 'read' | 'readBefore' | 'head' | 'hasChecked'>,
-  sessionKey: string,
-  o: { before?: number; limit?: number; tier?: Tier; external?: boolean } = {},
-): SessionHistoryPage {
+export function historyPage(log: HistoryLog, sessionKey: string, o: HistoryOptions = {}): SessionHistoryPage {
+  return readHistoryPage(log, sessionKey, o, false);
+}
+
+function readHistoryPage(log: HistoryLog, sessionKey: string, o: HistoryOptions, verify: boolean): Omit<SessionHistoryAnswer, 'sessionKey'> {
   const limit = Math.min(Math.max(o.limit ?? SESSION_HISTORY_LIMIT_DEFAULT, 1), SESSION_HISTORY_LIMIT_MAX);
   const before = o.before ?? log.head(sessionKey) + 1;
   if (before <= 0) return { events: [], more: false };
@@ -193,32 +234,43 @@ export function historyPage(
     return { events: eligible.slice(cut), from: eligible[cut - 1]!.seq, more: true };
   }
 
-  if (!log.readBefore) {
-    const eligible = log.read(sessionKey, 0).filter((e) => e.seq < before && passes(e, tier));
-    if (eligible.length <= limit) return { events: eligible, more: false };
-    const cut = eligible.length - limit;
-    return { events: eligible.slice(cut), from: eligible[cut - 1]!.seq, more: true };
-  }
-
   const chunkSize = Math.min(Math.max(limit * 2, 64), 1000);
   let cursor = before;
-  let collected: SessionEvent[] = [];
-  for (;;) {
-    const chunk = log.readBefore(sessionKey, cursor, chunkSize);
-    if (!chunk.events.length) break;
-    const kept = chunk.events.filter((e) => passes(e, tier));
-    if (kept.length) collected = [...kept, ...collected];
+  const events: SessionEvent[] = [];
+  const verified: number[] = [];
+  let next: SessionEvent | undefined;
+  let second: SessionEvent | undefined;
+  let from: number | undefined;
+  scan: for (;;) {
+    const chunk = log.readBefore ? log.readBefore(sessionKey, cursor, chunkSize) : { events: log.read(sessionKey, 0), more: false };
+    for (let i = chunk.events.length - 1; i >= 0; i--) {
+      const e = chunk.events[i]!;
+      if (e.seq >= before) continue;
+      const visible = passes(e, tier);
+      if (verify) {
+        // Carry two raw neighbors across chunks. The extra visible row needed for "from"
+        // can itself be the binding for the oldest consumption on the returned page.
+        if (visible && next && second && matchesPaneReady(sessionKey, e, next, second)) verified.push(second.seq);
+        second = next;
+        next = e;
+      }
+      if (!visible) continue;
+      if (events.length >= limit) {
+        from = e.seq;
+        break scan;
+      }
+      events.push(e);
+    }
+    if (!chunk.more || !chunk.events.length) break;
     cursor = chunk.events[0]!.seq;
-    if (collected.length > limit || !chunk.more) break;
   }
-  if (collected.length <= limit) return { events: collected, more: false };
-  const cut = collected.length - limit;
-  return { events: collected.slice(cut), from: collected[cut - 1]!.seq, more: true };
+  return { events: events.reverse(), ...(from !== undefined ? { from } : {}), more: from !== undefined,
+    ...(verified.length ? { verifiedReadyBefore: verified.reverse() } : {}) };
 }
 
 /** One backward page of durable events as an external reader may see them (U20, DL-7). */
 export function historyExternal(
-  log: Pick<SessionLog, 'read' | 'readBefore' | 'head' | 'hasChecked'>,
+  log: HistoryLog,
   sessionKey: string,
   o: { before?: number; limit?: number } = {},
 ): SessionHistoryPage {

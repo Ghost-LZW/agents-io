@@ -4,7 +4,7 @@ import { createConnection, createServer, type Server, type Socket } from 'node:n
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { FrameDecoder, HOST_REQUEST_FRAME_TYPES, HostBlobPut, HostRequestFrame, PROTOCOL_VERSION, check, encodeFrame, errors, type AgentsListAnswer, type AppointedDecisionsListQuery, type AppointmentDraft, type BackendAccess, type DeliveriesListQuery,
-  type DispatchedQuery, type IoRuleDraft, type IoRuleTestSample, type MachineStateSetRequest, type ItemsListQuery, type ListenHoldRequest, type ListenTimerPauseRequest, type ListenTimerResumeRequest, type ModuleConnection, type ModelsQuery, type Origin, type Placement, type PlacementMachine, type RequestOverturnArgs, type ResultFrame, type RulesListArgs, type SettingsDefaultsSetArgs, type PresetsSaveArgs, type PresetsRemoveArgs, type SessionAdoptArgs, type SessionConfigSet, type SessionCreateArgs, type SessionDiffFileQuery, type SessionFsFindQuery, type SessionFsListQuery, type SessionFsReadQuery, type SessionGitDiffQuery, type SessionGitStatusQuery, type SessionInfoQuery, type SessionItemDiffQuery, type SessionItemFullQuery, type SessionItemChildrenQuery, type SessionsPastQuery, type SessionReadQuery, type SessionRetireRequest, type SessionRoleHandoverRequest, type ArchivedFilter, type SessionCaps, type Tier, type Topic, type TopicSwitchFrame, type Watch, type WatchDraft, type WatchListFilter } from '@agents-io/protocol';
+  type DispatchedQuery, type IoRuleDraft, type IoRuleTestSample, type MachineStateSetRequest, type ItemsListQuery, type ListenHoldRequest, type ListenTimerPauseRequest, type ListenTimerResumeRequest, type ModuleConnection, type ModelsQuery, type Origin, type Placement, type PlacementMachine, type RequestOverturnArgs, type ResultFrame, type RulesListArgs, type SettingsDefaultsSetArgs, type PresetsSaveArgs, type PresetsRemoveArgs, type SessionAdoptArgs, type SessionConfigSet, type SessionCreateArgs, type SessionDiffFileQuery, type SessionFsFindQuery, type SessionFsListQuery, type SessionFsReadQuery, type SessionGitDiffQuery, type SessionGitStatusQuery, type SessionHistoryQuery, type SessionInfoQuery, type SessionItemDiffQuery, type SessionItemFullQuery, type SessionItemChildrenQuery, type SessionsPastQuery, type SessionReadQuery, type SessionRetireRequest, type SessionRoleHandoverRequest, type ArchivedFilter, type SessionCaps, type Topic, type TopicSwitchFrame, type Watch, type WatchDraft, type WatchListFilter } from '@agents-io/protocol';
 import type { AddWatchResult, RemoveWatchResult } from '@agents-io/session';
 import type { Hub, Subscription } from '@agents-io/session';
 import { classifyClientKeyFrame } from './client-key-gate.js';
@@ -175,7 +175,7 @@ export interface LocalHost {
   /** `session.read` (docs/HOSTS.md §4.28): another session's brief, page or turn, as the connection's origin; without it the frame is `unsupported`. */
   sessionRead?(q: SessionReadQuery, origin: Origin): Promise<Outcome>;
   /** Feature `session.history`: page backwards through a session's durable event log. */
-  sessionHistory?(args: { sessionKey: string; before?: number; limit?: number; tier?: Tier }): Outcome;
+  sessionHistory?(args: SessionHistoryQuery): Outcome;
   /** Feature `session.config`: the `session.config.set` frame (once per principal and `opId`). */
   setSessionConfig?(args: SessionConfigSet & { sessionKey: string; opId: string }, origin: Origin): Promise<Outcome & { seq?: number; replayed?: true }>;
   addWatch(by: Origin, watch: WatchDraft): Promise<AddWatchResult>;
@@ -848,7 +848,9 @@ export class FrameConn implements Peer {
       }
     }
     if (f.type !== 'command') {
-      const o = await answerMethod(this.host, f, (key) => this.origin(key), this.signal);
+      // Only client frames past the scope and ownership checks can opt in, never a module's call.
+      const o = await answerMethod(this.host, f, (key) => this.origin(key), this.signal,
+        f.type === 'session.history' ? { localHistory: true } : undefined);
       if (f.type === 'machines' && ck !== undefined && o.ok) {
         // CK-3: never expose owner's hand-opened observed terminal sessions or internal executor metadata to scoped client keys.
         const allowed = ckCurrent?.bounds?.machines;

@@ -180,8 +180,8 @@ import {
   type SessionCaps,
   type SessionAdoptAnswer,
   type SessionAdoptArgs,
-  type SessionHistoryAnswer,
   type SessionHistoryPage,
+  type SessionHistoryQuery,
   type Placement,
   type PlacementMachine,
   type PlacementObserved,
@@ -468,7 +468,7 @@ import { SessionLifecycle } from './session-lifecycle.js';
 import { retentionVerdict, SessionRetention, type RetentionFacts, type RetentionKeep, type RetentionLimits, type RetentionRule, type SessionRetentionTiming } from './session-retention.js';
 import { HostBlobs, MAX_ATTACHMENTS, type HostBlobsLimits } from './host-blobs.js';
 import { HostLock } from './host-lock.js';
-import { historyExternal, historyPage } from './external-view.js';
+import { historyExternal, historyLocal } from './external-view.js';
 import { LocalServer, type Peer } from './local-server.js';
 import { privateDb, privateDir } from './private.js';
 import { DaemonRecords, type CauseRecord, type OutboundRecord } from './records.js';
@@ -11593,16 +11593,9 @@ ${a.summary}` }],
    * one backward page of durable events for a known session (`seq < before`, ascending, at most
    * `limit`, filtered by `tier`). Local clients / host connections only (same standing as `subscribe`).
    */
-  sessionHistory(args: { sessionKey: string; before?: number; limit?: number; tier?: Tier }): Outcome {
+  sessionHistory(args: SessionHistoryQuery): Outcome {
     if (!this.isOurSession(args.sessionKey)) return refusal('not_found', `no such session: ${args.sessionKey}`);
-    const page = historyPage(this.hub.log, args.sessionKey, {
-      ...(args.before !== undefined ? { before: args.before } : {}),
-      ...(args.limit !== undefined ? { limit: args.limit } : {}),
-      ...(args.tier !== undefined ? { tier: args.tier } : {}),
-      external: false,
-    });
-    const value: SessionHistoryAnswer = { sessionKey: args.sessionKey, events: page.events, ...(page.from !== undefined ? { from: page.from } : {}), more: page.more };
-    return { ok: true, value };
+    return { ok: true, value: historyLocal(this.hub.log, args) };
   }
 
   /**

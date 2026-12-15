@@ -219,8 +219,11 @@ export const SessionHistoryFrame = Type.Object({
   before: Type.Optional(Type.Integer({ minimum: 0 })),
   limit: Type.Optional(Type.Integer({ minimum: 1, maximum: SESSION_HISTORY_LIMIT_MAX })),
   tier: Type.Optional(Tier),
+  /** Only an explicit `full` client request can ask for `verifiedReadyBefore`. */
+  verifyReadiness: Type.Optional(Type.Boolean()),
 });
 export type SessionHistoryFrame = Static<typeof SessionHistoryFrame>;
+export type SessionHistoryQuery = Omit<SessionHistoryFrame, 'v' | 'type' | 'id'>;
 
 /** One backward page of durable events (without sessionKey; used by `KernelContext.historyExternal`). */
 export const SessionHistoryPage = Type.Object(
@@ -238,9 +241,9 @@ export type SessionHistoryPage = Static<typeof SessionHistoryPage>;
 export const SessionHistoryAnswer = Type.Object(
   {
     sessionKey: Type.String(),
-    events: Type.Array(SessionEvent),
-    from: Type.Optional(Type.Integer({ minimum: 1 })),
-    more: Type.Boolean(),
+    ...SessionHistoryPage.properties,
+    /** Visible input.consumed seqs on this page immediately after a verified internal ready for the preceding pane binding. */
+    verifiedReadyBefore: Type.Optional(Type.Array(Type.Integer({ minimum: 3 }), { minItems: 1, maxItems: SESSION_HISTORY_LIMIT_MAX, uniqueItems: true })),
   },
   { additionalProperties: true },
 );

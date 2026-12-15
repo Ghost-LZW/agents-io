@@ -3950,6 +3950,9 @@
               "type": "string"
             }
           ]
+        },
+        "verifyReadiness": {
+          "type": "boolean"
         }
       }
     },
