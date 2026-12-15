@@ -59,6 +59,8 @@ export interface BriefTurn {
   prompts: BriefPrompt[];
   /** The turn's last assistant text (a hosted turn's final `text.snapshot`). */
   answer?: string;
+  /** Time of the final text itself. Finishing a turn can happen much later. */
+  answerAt?: number;
   status: BriefTurnStatus;
   /** When it started and ended (epoch ms); header only. */
   at?: number;
@@ -378,6 +380,7 @@ export function turnsFromTranscript(turns: readonly TranscriptTurn[], owners: re
     return {
       prompts,
       ...(t.answer !== undefined ? { answer: t.answer } : {}),
+      ...(t.answerAt !== undefined ? { answerAt: t.answerAt } : {}),
       status: t.status,
       ...(t.at !== undefined ? { at: t.at } : {}),
       ...(t.endedAt !== undefined ? { endedAt: t.endedAt } : {}),
@@ -447,7 +450,11 @@ export class LogTurns {
       case 'text.snapshot': {
         if (!b.final || e.audience === 'internal') return;
         const t = e.turnId !== undefined ? this.byId.get(e.turnId) : this.open;
-        if (t) t.turn.answer = b.text;
+        if (t) {
+          t.turn.answer = b.text;
+          if (e.ts > 0) t.turn.answerAt = e.ts;
+          else delete t.turn.answerAt;
+        }
         return;
       }
       case 'turn.completed': {
@@ -699,7 +706,7 @@ export function reduceSearch(turns: readonly BriefTurn[], o: ReduceOptions & {
 }) {
   const { list, working } = ended(turns);
   const last = Math.min(list.length, (o.before ?? list.length + 1) - 1);
-  const hits: { turn: number; field: 'prompt' | 'answer'; quote: string }[] = [];
+  const hits: { turn: number; field: 'prompt' | 'answer'; quote: string; answerAt?: number }[] = [];
   let first = last + 1;
   let partial = !!o.partial;
   function match(turn: number, field: 'prompt' | 'answer', text: string) {
@@ -709,7 +716,9 @@ export function reduceSearch(turns: readonly BriefTurn[], o: ReduceOptions & {
     const end = at + o.search.length;
     const right = cutHead(text.slice(end, end + 128), 48);
     const passage = (left.length < at ? '…' : '') + left + o.search + right + (end + right.length < text.length ? '…' : '');
-    hits.push({ turn, field, quote: passage });
+    const source = list[turn - 1]!;
+    const answerAt = source.answer ? source.answerAt : undefined;
+    hits.push({ turn, field, quote: passage, ...(answerAt && answerAt > 0 && Number.isSafeInteger(answerAt) ? { answerAt } : {}) });
     return true;
   }
   while (first > 1 && hits.length < o.limit) {

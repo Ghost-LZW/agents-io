@@ -152,7 +152,10 @@ class Reader {
     const c = this.cur;
     // The last turn ended when its last message ended the turn; else it is still running, or was cut off (the host tells them apart).
     if (c && !c.ended) this.end(c.stop === 'end_turn' ? 'completed' : 'running', undefined);
-    return this.turns.map(({ prompts, answer, status, at, endedAt }) => ({ prompts, ...(answer !== undefined ? { answer } : {}), status, ...(at !== undefined ? { at } : {}), ...(endedAt !== undefined ? { endedAt } : {}) }));
+    return this.turns.map(({ prompts, answer, answerAt, status, at, endedAt }) => ({
+      prompts, ...(answer !== undefined ? { answer } : {}), ...(answerAt !== undefined ? { answerAt } : {}),
+      status, ...(at !== undefined ? { at } : {}), ...(endedAt !== undefined ? { endedAt } : {}),
+    }));
   }
 
   private open(at: number | undefined): void {
@@ -235,10 +238,13 @@ class Reader {
       if (b?.type === 'text' && typeof b.text === 'string') {
         // The last message's text: blocks of the same message join; a new message's text replaces it.
         c.answer = c.msg === id && c.answer !== undefined ? `${c.answer}\n\n${b.text}` : b.text;
+        if (at !== undefined) c.answerAt = at;
+        else if (c.msg !== id) delete c.answerAt;
         c.msg = id;
       } else if (b?.type === 'tool_use' || b?.type === 'server_tool_use' || b?.type === 'mcp_tool_use') {
         // What it said before a call is not its answer.
         delete c.answer;
+        delete c.answerAt;
         delete c.msg;
       }
     }

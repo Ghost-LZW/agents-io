@@ -249,6 +249,8 @@ export interface TranscriptPrompt {
 export interface TranscriptTurn {
   prompts: TranscriptPrompt[];
   answer?: string;
+  /** Timestamp of the answer's own last text block, when the source supplies one. */
+  answerAt?: number;
   status: 'completed' | 'interrupted' | 'failed' | 'running';
   at?: number;
   endedAt?: number;

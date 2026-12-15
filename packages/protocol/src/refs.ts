@@ -93,6 +93,8 @@ export const SessionReadAnswer = Type.Object(
       turn: Type.Integer({ minimum: 1 }),
       field: Type.Union([Type.Literal('prompt'), Type.Literal('answer')]),
       quote: Type.String({ maxLength: 226 }),
+      /** Time of the answer in the matched turn, in epoch ms. Absent without an answer timestamp. */
+      answerAt: Type.Optional(Type.Integer({ minimum: 1 })),
     }), { maxItems: READ_PAGE_LIMIT_MAX })),
     next: Type.Optional(Type.Integer({ minimum: 1 })),
     partial: Type.Optional(Type.Literal(true)),

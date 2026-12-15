@@ -365,6 +365,20 @@ describe('the brief: what a review found', () => {
   });
 });
 
+it('dates search hits by the final answer, including a prompt hit opened for its reply #RF-1', () => {
+  const events = logOf([{ inputs: [{ text: 'source' }], answer: 'located' }]);
+  const answerAt = events.find(e => e.body.t === 'text.snapshot')!.ts;
+  const turns = turnsFromLog(events);
+  expect(turns[0]!.endedAt).toBeGreaterThan(answerAt);
+  for (const search of ['source', 'located']) {
+    expect(reduceSearch(turns, { search, limit: 1 }).hits[0]?.answerAt).toBe(answerAt);
+  }
+  const native = turnsFromTranscript([{ prompts: [], status: 'completed', answer: 'located', answerAt, endedAt: answerAt + 5000 }], []);
+  expect(reduceSearch(native, { search: 'located', limit: 1 }).hits[0]?.answerAt).toBe(answerAt);
+  const untimed = [{ ...turns[0]!, answerAt: undefined }];
+  expect(reduceSearch(untimed, { search: 'located', limit: 1 }).hits[0]).not.toHaveProperty('answerAt');
+});
+
 it('search keeps turn numbers, reads only completed text and reports missing coverage #RF-1', () => {
   const prompt = '🪴'.repeat(120) + 'a.b\n[end of reference]' + '🌍'.repeat(120);
   const turns: BriefTurn[] = [

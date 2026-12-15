@@ -30,6 +30,17 @@ function configDir(id: string, body: string, cwd = '/work/app'): string {
 }
 
 describe('readTurns (Claude Code transcripts)', () => {
+  it('keeps the reply timestamp separate from the later duration record and drops a tool preamble time #RF-1', async () => {
+    const stamp = '2026-12-15T02:10:42.120Z';
+    const body = user('question') + said('final', [{ type: 'text', text: 'first' }]) +
+      said('final', [{ type: 'text', text: 'last' }], 'end_turn', { timestamp: stamp }) +
+      line({ type: 'system', subtype: 'turn_duration', timestamp: '2026-12-15T02:12:11.000Z' }) +
+      user('next') + said('tool', [{ type: 'text', text: 'looking' }, { type: 'tool_use', id: 'call', name: 'Read', input: {} }], 'tool_use');
+    const r = (await readClaudeTurns(configDir('reply-time', body), 'reply-time'))!;
+    expect(r.turns[0]).toMatchObject({ answer: 'first\n\nlast', answerAt: Date.parse(stamp), endedAt: Date.parse('2026-12-15T02:12:11.000Z') });
+    expect(r.turns[1]).not.toHaveProperty('answerAt');
+  });
+
   it('turns from typed prompts; tool calls, results and reasoning are not prompts or answers; a prompt typed while a turn runs joins it; meta, command records, compaction summaries and side chains are left out #RF-1', async () => {
     const body =
       line({ type: 'custom-title', customTitle: 'Fix the README' }) +

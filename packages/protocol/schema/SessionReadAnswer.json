@@ -68,6 +68,10 @@
           "quote": {
             "maxLength": 226,
             "type": "string"
+          },
+          "answerAt": {
+            "minimum": 1,
+            "type": "integer"
           }
         }
       }

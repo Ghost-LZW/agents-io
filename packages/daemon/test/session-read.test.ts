@@ -100,7 +100,7 @@ describe('session.read', () => {
     const result = await c.sessionRead({ ref, search: 'Correction [v2]' });
     expect(errors(SessionReadAnswer, result)).toEqual([]);
     expect(result).toMatchObject({ mode: 'search', turns: { first: 1, last: 41, total: 41 },
-      hits: [{ turn: 21, field: 'answer', quote: 'echo: Correction [v2]: use port 8080' }] });
+      hits: [{ turn: 21, field: 'answer', quote: 'echo: Correction [v2]: use port 8080', answerAt: expect.any(Number) }] });
     expect((await c.sessionRead({ ref, search: 'TOOL OUTPUT' })).hits).toEqual([]);
     const first = await c.sessionRead({ ref, search: 'port', limit: 1 });
     expect(first).toMatchObject({ next: 21, more: true, turns: { first: 21, last: 41 } });
