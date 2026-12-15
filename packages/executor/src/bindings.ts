@@ -3245,13 +3245,15 @@ export class HostRuntime {
    */
   private observedHello(): Pick<ExecHello, 'observed' | 'observedRev' | 'observedState'> {
     const obs = this.observer!;
-    this.lastObservedAt = Date.now();
     this.sentStale = undefined;
     this.sentHerdrStaleRefs = obs.herdrStaleRefs;
     if (!obs.known) {
       this.sentRev = -1;
       return { observedState: 'unknown' };
     }
+    // Only a hello carrying a list starts the throttle. After 'unknown' the first
+    // good scan must replace the host's stale list as soon as the link is synced.
+    this.lastObservedAt = Date.now();
     const list = this.observedEntries(true);
     this.sentRev = obs.rev;
     return { observed: list, observedRev: obs.rev };

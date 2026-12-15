@@ -4,11 +4,50 @@ import { expect, it } from 'vitest';
 import { ancestry, Discovery, type PsRow } from '../../src/observe/discover.js';
 import { closePane, type CloseDeps } from '../../src/pane/close.js';
 import { PaneHerdr } from '../../src/pane/herdr.js';
-import { psText, tmp } from './helpers.js';
+import { claudeDir, psText, tmp } from './helpers.js';
 
 const start = 1_790_000_000;
 const native = '11111111-1111-4111-8111-111111111111';
 const other = '22222222-2222-4222-8222-222222222222';
+
+it('a hand resume can prove only the driven conversation in its own Claude profile and server #RS-10 #OV-2', async ({ onTestFinished }) => {
+  const home = tmp(), c = claudeDir(home);
+  onTestFinished(() => rmSync(home, { recursive: true, force: true }));
+  const transcript = c.transcript(home, native, [{ type: 'user', message: { content: 'hi' } }]);
+  c.transcript(home, other, [{ type: 'user', message: { content: 'other' } }]);
+  c.registry(31, { sessionId: native, cwd: home, procStartSec: start });
+  c.registry(32, { sessionId: other, cwd: home, procStartSec: start });
+  const homes = new Map([[native, { home: c.dir, server: 'work' }]]);
+  let startSec = start, secondHint = other;
+  const discovery = new Discovery({
+    home, cwdRoots: [home], claudeConfigDirs: [], codexHomes: [], agyHomes: [], codexApp: 'off',
+    claudePaneHomes: () => homes,
+    ps: () => psText([
+      { pid: 10, ppid: 1, tty: null, startSec: start - 5, command: 'herdr --session work server' },
+      { pid: 31, ppid: 10, startSec, command: `claude --resume ${native}` },
+      { pid: 32, ppid: 10, startSec: start, command: `claude --resume ${secondHint}` },
+    ]),
+    herdrExec: async (_, args) => {
+      switch (args.join(' ')) {
+        case 'session list --json': return JSON.stringify({ sessions: [{ name: 'work' }] });
+        case '--session work agent list': return JSON.stringify({ agents: [{ pane_id: 'w1:p9' }, { pane_id: 'w1:p2' }] });
+        case '--session work pane process-info --pane w1:p9': return JSON.stringify({ shell_pid: 31 });
+        case '--session work pane process-info --pane w1:p2': return JSON.stringify({ shell_pid: 32 });
+      }
+    },
+  });
+  expect(await discovery.scan()).toMatchObject([
+    { pid: 31, path: transcript, entry: { nativeId: native, bound: true, where: { server: 'work', pane: 'w1:p9' } } },
+    { pid: 32, entry: { bound: false } },
+  ]);
+  expect(discovery.heldBy('claude-code', native)).toMatchObject([{ pid: 31, agentsIo: false }]);
+  homes.get(native)!.server = 'other';
+  expect((await discovery.scan()).some((row) => row.entry.bound)).toBe(false);
+  homes.get(native)!.server = 'work';
+  startSec += 60; // Reused pid. The second process's argv now also claims the id, but its registry disagrees.
+  secondHint = native;
+  expect((await discovery.scan()).some((row) => row.entry.bound)).toBe(false);
+});
 
 it('named herdr lists the launched agy and a hand resume, never the Codex clients spawned by agy #OV-2 #EX-9 #RF-18', async ({ onTestFinished }) => {
   const home = tmp(), project = join(home, 'project'), codex = join(home, 'codex');

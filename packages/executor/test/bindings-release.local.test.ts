@@ -535,6 +535,30 @@ describe('exited bindings release and live-only maxBindings limit', () => {
     expect(rt.journal.bindings.has(`b_obs${'2'.padStart(23, '0')}`)).toBe(true);
   });
 
+  it('an unknown hello leaves the first good pane list due immediately, then updates are throttled #RS-10 #OV-9', async () => {
+    const observer = new Observer({ claudeConfigDirs: [], codexHomes: [], agyHomes: [] });
+    const nativeId = '5b1e0c2a-1111-4c2d-9e3f-0a1b2c3d4e5f';
+    let present = true;
+    observer.discovery.scan = async () => present ? [{
+      owner: 'pid:101:1000', pid: 101, startSec: 1000,
+      entry: {
+        ref: 'd_aaaaaaaaaa', harness: 'observe-claude', kind: 'claude-code', nativeId, bound: true, live: true,
+        startedAt: 1_000_000, where: { mux: 'herdr', server: 'default', pane: 'w1:p9' }, state: 'idle', input: 'pane',
+      },
+    }] : [];
+    const { rt } = makeRuntime({ observer });
+    const link = await connect(rt);
+    expect(link.frames.find((f) => f.t === 'hello')).toMatchObject({ observedState: 'unknown' });
+    const lists = () => link.frames.filter((f) => f.t === 'observed');
+    await observer.scan();
+    expect(lists()).toMatchObject([{ rev: 1, list: [{ nativeId, bound: true, where: { pane: 'w1:p9' } }] }]);
+    present = false;
+    await observer.scan();
+    expect(lists()).toHaveLength(1);
+    expect(rt.flushObservedIfNeeded()).toBe(true);
+    expect(lists()[1]).toMatchObject({ rev: 2, list: [] });
+  });
+
   it('caps hello.observed at 64 for older hosts without observed.512, sends up to 512 with observed.512, and enforces frame byte budget', async () => {
     const fakeEntries = Array.from({ length: 80 }, (_, i) => ({
       ownerKey: `claude:p${i}`,

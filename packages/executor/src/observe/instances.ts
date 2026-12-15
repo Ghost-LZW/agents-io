@@ -80,6 +80,7 @@ export function addObserveInstances(
     env?: NodeJS.ProcessEnv;
     excluded?: () => Iterable<string>;
     launched?: () => Iterable<LaunchedPane>;
+    claudePaneHomes?: DiscoverOptions['claudePaneHomes'];
     scanMs?: number;
     pace?: Partial<ObservePace>;
     alive?: (pid: number) => boolean;
@@ -113,6 +114,7 @@ export function addObserveInstances(
     ...(o.ps ? { ps: o.ps } : {}),
     ...(o.excluded ? { excluded: o.excluded } : {}),
     ...(o.launched ? { launched: o.launched } : {}),
+    ...(o.claudePaneHomes ? { claudePaneHomes: o.claudePaneHomes } : {}),
     ...(o.scanMs !== undefined ? { scanMs: o.scanMs } : {}),
     ...(o.log ? { log: o.log } : {}),
     ...(herdr ? { input: 'pane' as const } : {}),

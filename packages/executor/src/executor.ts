@@ -18,7 +18,7 @@ import type { ObservePace } from './observe/session.js';
 import { blobsDir, journalDir, reachSocketPath, readExecutorVersion, selfCommand, tokenPath } from './paths.js';
 import { ReachServer, type ReachServerWitnessHost } from './reach-server.js';
 import { proveCallerProcess, type ProofSource, type PsRunner } from './reach-proof.js';
-import { paneDriverFor } from './pane/drivers.js';
+import { claudeLaunchHome, paneDriverFor } from './pane/drivers.js';
 import { PaneHerdr, type PaneHerdrExec } from './pane/herdr.js';
 import { LaunchServer, socketPathFor } from './pane/launch.js';
 import type { PacePane, PaneDeps, PaneHolder } from './pane/session.js';
@@ -233,6 +233,22 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
       env,
       excluded: driven,
       launched,
+      // Keep a former launch's home available for this conversation after its tab
+      // exits. Do not expose other sessions in that profile, or pick between hosts.
+      claudePaneHomes: () => {
+        const homes = new Map<string, { server: string; home: string } | undefined>();
+        for (const r of runtimes.values()) {
+          for (const b of r.journal.bindings.values()) {
+            if (!b.open.pane || !b.nativeId) continue;
+            const p = r.journal.panes.get(b.bid);
+            const inst = config.instances.get(b.harness);
+            if (p?.step !== 'launch' || p.left || !p.server || p.uuid !== b.nativeId || inst?.kind !== 'claude-code' || inst.mode === 'observe') continue;
+            const home = claudeLaunchHome(inst, env);
+            homes.set(b.nativeId, home && !homes.has(b.nativeId) ? { server: p.server, home } : undefined);
+          }
+        }
+        return homes;
+      },
       log: o.log,
       herdr,
       sessionFiles,

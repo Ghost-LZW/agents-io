@@ -722,6 +722,8 @@ export interface DiscoverOptions {
   excluded?: () => Iterable<string>;
   /** Terminal UIs agents-io started in herdr tabs (its pane bindings): `claude-code:<nativeId>` and the pid it runs as. */
   launched?: () => Iterable<LaunchedPane>;
+  /** A driven Claude conversation's own launch home, scoped to its herdr server. */
+  claudePaneHomes?: () => ReadonlyMap<string, { server: string; home: string } | undefined>;
   now?: () => number;
   /** `observe.herdr`: `auto` (default: ask the machine's herdr when a listed process runs under one) or `off`. */
   herdr?: 'auto' | 'off';
@@ -1191,13 +1193,11 @@ export class Discovery {
     // Live subagent children discovered from process inspection / open FDs during this scan (attributed to parents below).
     const detectedChildren: Array<{ kind: ObservedKind; child: ExecObservedChild }> = [];
     const openCodexSubagentPaths = new Set<string>();
+    let paneHomes: ReturnType<NonNullable<DiscoverOptions['claudePaneHomes']>> | undefined;
     for (const { row, anc } of agents) {
       const kind = harnessOf(row.command)!;
       if (anc.parentSame) continue; // the outermost one only (walks full ancestor chain)
       const owner = `pid:${row.pid}:${row.startSec}`;
-      const found = kind === 'claude-code' ? this.registry(row.pid, row.startSec) : undefined;
-      const live = found?.live === true;
-      const reg = live ? found!.reg : undefined;
       const p: BindProc = { owner, kind, startSec: row.startSec };
       if (anc.agentsIo) p.agentsIo = true;
       const hint = argvSessionId(row.command, kind);
@@ -1209,6 +1209,19 @@ export class Discovery {
       const ownHooks = hooks.byOwner.get(owner) ?? [];
       const hookId = (k: ObservedKind): string | undefined =>
         ownHooks.find((r) => r.harness === k && (k !== 'agy' || !this.detectAgySubagent({ kind: 'id', value: r.session }, now)))?.session;
+      let found = kind === 'claude-code' ? this.registry(row.pid, row.startSec) : undefined;
+      // A hand resume can use the driven pane's own CLAUDE_CONFIG_DIR outside the
+      // observer's search path. Argv only selects a lookup, never proves a binding.
+      if (kind === 'claude-code' && !found?.live && hint && pane && !anc.agentsIo && this.o.claudePaneHomes &&
+          (herdrId ?? hint) === hint && (hookId(kind) ?? hint) === hint) {
+        const scope = (paneHomes ??= this.o.claudePaneHomes()).get(hint);
+        if (scope?.server === pane.server && !this.dirs.includes(scope.home)) {
+          const own = this.registry(row.pid, row.startSec, [scope.home]);
+          if (own?.live && own.reg.sessionId === hint) found = own;
+        }
+      }
+      const live = found?.live === true;
+      const reg = live ? found!.reg : undefined;
       const prevBound = this.binder.bound.get(owner);
       let openPath: string | undefined;
       if (nativeKind(kind)) {
@@ -2359,7 +2372,7 @@ export class Discovery {
    * process's start (live) wins, wherever it is; else the first one found (stale). Read again only
    * when it changed.
    */
-  private registry(pid: number, startSec: number): { dir: string; reg: ClaudeRegistry; live: boolean; ambiguous?: boolean } | undefined {
+  private registry(pid: number, startSec: number, dirs: readonly string[] = this.dirs): { dir: string; reg: ClaudeRegistry; live: boolean; ambiguous?: boolean } | undefined {
     let stale: { dir: string; reg: ClaudeRegistry; live: boolean } | undefined;
     let matched: typeof stale;
     const consider = (dir: string, reg: ClaudeRegistry) => {
@@ -2368,7 +2381,7 @@ export class Discovery {
       else if (!matched) matched = { dir, reg, live };
       else if (realOrSelf(matched.dir) !== realOrSelf(dir)) return { ...matched, ambiguous: true };
     };
-    for (const dir of this.dirs) {
+    for (const dir of dirs) {
       const path = join(dir, 'sessions', `${pid}.json`);
       let st;
       try {
