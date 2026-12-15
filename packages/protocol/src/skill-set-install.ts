@@ -8,6 +8,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -279,7 +280,36 @@ export function installSkillSet(o: SkillSetInstallOptions): SkillSetTargetResult
     }
   }
   writeRecords(o.recordFile, records);
+  // A whole-folder update can replace the directory after an alias was visited.
+  // Compare only this run's results after all writes, keeping a single install record.
+  const conflicts = out.filter((t) => t.state === 'conflict' && !records[t.path]);
+  if (conflicts.length) {
+    const installed = new Map<string, string>();
+    for (const t of out) {
+      if (t.state !== 'installed' && t.state !== 'updated' && t.state !== 'unchanged') continue;
+      if (records[t.path]?.owner !== o.owner) continue;
+      const dir = safePhysicalDir(t.path);
+      if (dir) installed.set(dir, t.skill);
+    }
+    for (const t of conflicts) {
+      const dir = safePhysicalDir(t.path);
+      if (dir && installed.get(dir) === t.skill) {
+        t.state = 'unchanged';
+        delete t.note;
+      }
+    }
+  }
   return out;
+}
+
+// Both bases passed preparation. Never follow a link at the skill itself.
+function safePhysicalDir(path: string): string | undefined {
+  try {
+    if (!ownDirProblem(path)) return realpathSync.native(path);
+  } catch {
+    // Keep the refusal if folder identity is uncertain.
+  }
+  return undefined;
 }
 
 const LEFT: ReadonlySet<string> = new Set(['conflict', 'modified', 'unsafe', 'failed']);

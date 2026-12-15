@@ -1,6 +1,6 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   check,
@@ -90,6 +90,69 @@ describe('a skill set is checked and versioned by its content #SK-2', () => {
 
 describe('an executor installs its host set, keeps it current, removes what left, never touches what it did not install #SK-2', () => {
   const dirs = () => ({ claude: join(root, 'home', '.claude', 'skills'), agents: join(root, 'home', '.agents', 'skills'), record: join(root, 'state', 'agent-tools', 'skill-sets.json') });
+
+  it.each([true, false])('reports a shared folder once per path with alias first = %s #SK-2', (aliasFirst) => {
+    const { agents, claude, record } = dirs();
+    mkdirSync(agents, { recursive: true });
+    symlinkSync(dirname(agents), dirname(claude));
+    const options = { owner: 'h_1', recordFile: record };
+    const bases = [agents, claude];
+    const run = (text: string) => installSkillSet({ ...options, bases, skills: [skill('deploy', text)] });
+    const entries = () => Object.keys(JSON.parse(readFileSync(record, 'utf8')).entries);
+    expect(run('one').map((t) => t.state)).toEqual(['installed', 'unchanged']);
+    if (aliasFirst) bases.reverse();
+    const targets = run('two');
+    expect(targets).toEqual(bases.map((base) => ({
+      skill: 'deploy', path: join(base, 'deploy'), state: base === agents ? 'updated' : 'unchanged',
+    })));
+    expect(skillSetReport({ targets })).toMatchObject({ state: 'ok', counts: { updated: 1, unchanged: 1 } });
+    for (const base of bases) expect(readFileSync(join(base, 'deploy/SKILL.md'), 'utf8')).toBe('two');
+    expect(run('two').map((t) => t.state)).toEqual(['unchanged', 'unchanged']);
+    expect(entries()).toEqual([join(agents, 'deploy')]);
+    expect(installSkillSet({ ...options, bases, skills: [] }).map((t) => t.state)).toEqual(['removed']);
+    for (const base of bases) expect(existsSync(join(base, 'deploy'))).toBe(false);
+    expect(entries()).toEqual([]);
+  });
+
+  it('refuses an identical manual copy and a direct skill link without recording either #SK-2', () => {
+    const { agents, claude, record } = dirs();
+    const manual = join(claude, 'deploy');
+    mkdirSync(manual, { recursive: true });
+    writeFileSync(join(manual, 'SKILL.md'), 'one');
+    const linked = join(root, 'linked');
+    mkdirSync(linked);
+    symlinkSync(join(agents, 'deploy'), join(linked, 'deploy'));
+    const options = { owner: 'h_1', recordFile: record, bases: [agents, claude, linked] };
+    const targets = installSkillSet({ ...options, skills: [skill('deploy', 'one')] });
+    expect(targets.map((t) => t.state)).toEqual(['installed', 'conflict', 'conflict']);
+    expect(skillSetReport({ targets }).state).toBe('refused');
+    expect(Object.keys(JSON.parse(readFileSync(record, 'utf8')).entries)).toEqual([join(agents, 'deploy')]);
+    installSkillSet({ ...options, skills: [] });
+    expect(readFileSync(join(manual, 'SKILL.md'), 'utf8')).toBe('one');
+  });
+
+  it('preserves another host’s record even when its path aliases a successful target #SK-2', () => {
+    const { agents, claude, record } = dirs();
+    mkdirSync(agents, { recursive: true });
+    symlinkSync(dirname(agents), dirname(claude));
+    const options = { owner: 'h_1', recordFile: record, bases: [agents, claude], skills: [skill('deploy')] };
+    installSkillSet(options);
+    const saved = JSON.parse(readFileSync(record, 'utf8'));
+    saved.entries[join(claude, 'deploy')] = { ...saved.entries[join(agents, 'deploy')], owner: 'h_2' };
+    writeFileSync(record, JSON.stringify(saved));
+    expect(installSkillSet(options).map((t) => t.state)).toEqual(['unchanged', 'conflict']);
+    expect(JSON.parse(readFileSync(record, 'utf8'))).toEqual(saved);
+  });
+
+  it('keeps an edited shared folder refused through both paths #SK-2', () => {
+    const { agents, claude, record } = dirs();
+    mkdirSync(agents, { recursive: true });
+    symlinkSync(dirname(agents), dirname(claude));
+    const options = { owner: 'h_1', recordFile: record, bases: [agents, claude], skills: [skill('deploy')] };
+    installSkillSet(options);
+    writeFileSync(join(agents, 'deploy/SKILL.md'), 'mine');
+    expect(installSkillSet(options).map((t) => t.state)).toEqual(['modified', 'conflict']);
+  });
 
   it('installs, updates, removes, and reports a conflict for a folder it did not write #SK-2', () => {
     const d = dirs();
