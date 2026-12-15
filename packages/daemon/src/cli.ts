@@ -205,6 +205,7 @@ local ends (as the local principal)
                                                                       (items typed into your terminal and not read yet, with their bodies, then pending ones)
                 --summary [--latest] [--target <key>] [--topic <id>] [--cursor <c>] [--limit <1..100>] [--json]
                                                                       (unread tells by topic or sender and quiet replies by requestId. Pull replies with --item <id>. Consumes nothing.
+                                                                       Check answerDue for received questions awaiting explicit replies.
                                                                        --latest lists individual subjects newest first (default 12). Keep --latest with its cursor.
                                                                        At dependency or acceptance, repeat aio listen --once --for tell until empty.
                                                                        Add --topic <id> to drain only that task. Requests stay untouched.)
@@ -5569,7 +5570,7 @@ async function listenCmd(a: CliArgs): Promise<number> {
             ...(str(a, 'limit') !== undefined ? { limit: Number(str(a, 'limit')) } : {}),
           });
           if (a.values.json) print(r);
-          else for (const line of listenSummaryLines(r, args[0] ?? str(a, 'target') ?? str(a, 'session'), topic)) console.log(line);
+          else for (const line of listenSummaryLines(r, args[0] ?? str(a, 'target') ?? str(a, 'session'), topic, str(a, 'cursor'))) console.log(line);
           return 0;
         }
         const timeoutRaw = str(a, 'timeout');

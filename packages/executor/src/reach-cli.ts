@@ -218,6 +218,7 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   listener lives (each listener's expiry: aio whoami --json); a hand-opened terminal is typed into
   (line, input) as one framed line while it is idle, at most 4 an hour, and asks no consent;
   --summary shows unread tells by topic or sender and quiet replies by requestId. Pull replies with --item <id>. Consumes nothing.
+  Check answerDue for received questions awaiting explicit replies.
   --latest lists individual subjects newest first (default 12). Keep --latest with its cursor.
   At dependency or acceptance, repeat aio listen --once --for tell until empty. Add --topic <id>
   to drain only that task. Requests stay untouched. Asks, urgent tells and role cards can wake you.
@@ -1212,7 +1213,7 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
             ...(values.limit !== undefined ? { limit: Number(values.limit) } : {}),
           });
           if (jsonOut) print(r);
-          else for (const line of listenSummaryLines(r, args[0] ?? values.target ?? values.session, topic)) process.stdout.write(line + '\n');
+          else for (const line of listenSummaryLines(r, args[0] ?? values.target ?? values.session, topic, values.cursor)) process.stdout.write(line + '\n');
           return 0;
         }
 

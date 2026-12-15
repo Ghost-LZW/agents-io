@@ -265,7 +265,7 @@
     },
     {
       "name": "listen_summary",
-      "description": "Preview unread tells by topic or sender and unclaimed quiet replies by requestId without claiming them. Groups include counts, a sample and ids. Set latest=true for newest-first subjects (default 12). Pass nextCursor as cursor with the same direction to continue. Pick up a reply with listen_next using its item id.",
+      "description": "Preview unread tells by topic or sender and unclaimed quiet replies by requestId without claiming them. Groups include counts, a sample and ids. Set latest=true for newest-first subjects (default 12). Pass nextCursor as cursor with the same direction to continue. Pick up a reply with listen_next using its item id. Check answerDue even at count zero. Page it separately with answerDue.nextCursor. Inspect each original with listen_next(item=id), then answer its replyTo via agent_tell. Use quiet only for routine results.",
       "inputSchema": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "type": "object",
@@ -283,7 +283,7 @@
           },
           "cursor": {
             "type": "string",
-            "pattern": "^b?[0-9]{1,16}$"
+            "pattern": "^(?:b?[0-9]{1,16}|d[1-9][0-9]{0,15}\\.[a-f0-9]{32})$"
           },
           "limit": {
             "type": "integer",

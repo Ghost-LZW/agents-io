@@ -67,6 +67,10 @@
               }
             ]
           },
+          "awaitingAgentReply": {
+            "const": true,
+            "type": "boolean"
+          },
           "at": {
             "type": "number"
           },

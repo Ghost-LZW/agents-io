@@ -3,6 +3,7 @@ import {
   roleAddress,
   ROLE_ADDRESS_PREFIX,
   roleOfAddress,
+  ANSWER_DUE_MAX,
   LISTEN_KINDS,
   LETTER_KINDS,
   LISTEN_LIMITS,
@@ -24,6 +25,7 @@ import {
   type ListenNextRequest,
   type ListenNextResult,
   type ListenSummaryRequest,
+  type ListenSummaryResult,
   type ListenStopRequest,
   type ListenTimer,
   type ListenTimerAddRequest,
@@ -273,6 +275,9 @@ export function splitFarAddress(address: string): { target: string; link: string
 // Names supplied by callers are data, never the routing key. Scope retries to the original address
 // (not its current role holder), sender and direction. A link can retry even without a clientId.
 const askKey = (...parts: string[]) => createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 32);
+const REPLY_ADDRESS = /^reply:(li_(?:[0-9a-f]{12}|[0-9a-f]{32}))$/;
+const dueCursor = (f: ListenSummaryRequest, seq: number) =>
+  `d${seq}.${askKey('answerDue', f.target, f.topic ?? '', String(seq))}`;
 const askRequestId = (from: string, target: string, clientId?: string) =>
   `ask_${clientId === undefined ? randomUUID().replaceAll('-', '') : askKey(from, target, clientId)}`;
 const FAR_EVENTS = new Set(['needs_you', 'turn', 'finished', 'failed']);
@@ -441,7 +446,7 @@ export class KernelListen {
     if (f.body !== undefined && typeof f.body !== 'string') return fail('bad_request', 'body must be a string');
     // Pulls and pane pointers have no answerable turn. An exact item address uses the existing
     // tell surface, never the displayed sender (which need not even be the waiter).
-    const reply = /^reply:(li_(?:[0-9a-f]{12}|[0-9a-f]{32}))$/.exec(f.target);
+    const reply = REPLY_ADDRESS.exec(f.target);
     if (f.expect === 'quiet' && (!reply || f.urgent)) return fail('bad_request', 'quiet requires a reply target without urgent');
     if (reply) return this.answerAsk(origin, f, reply[1]!);
     // `<target>@<link>` (RF-25): a session or role of a deployment a module links this one to.
@@ -1263,11 +1268,67 @@ export class KernelListen {
     return ok(this.manager.stopListener(f.listenerId));
   }
 
+  /** A receipt is actionable only through the very address answerAsk would resolve.
+   * The current holder of a session waiter can differ from the original sender. */
+  answerDue(id: string) {
+    if (!REPLY_ADDRESS.test(`reply:${id}`)) return;
+    const waitId = this.manager.legacyAskWait(id) ?? askWaitId(id);
+    const wait = this.d.waits.dispatcher.registry.get(waitId);
+    if (!wait?.ask || wait.state !== 'active' || wait.ask.itemId !== id ||
+        !wait.waiter || 'person' in wait.waiter || typeof wait.waiter.session !== 'string' || !wait.waiter.session ||
+        (wait.ask.far && !splitFarAddress(wait.waiter.session)) ||
+        !wait.until || typeof wait.until !== 'object' || wait.until.inputId !== `wake:${id}`) return;
+    const item = this.manager.receivedAsk(id, true);
+    if (!item || invalidTopic(item.topic) || item.expect !== 'reply' || item.replyTo !== `reply:${id}` ||
+        item.target !== wait.child?.sessionKey || !item.requestId || item.requestId !== wait.ask.requestId ||
+        !/^[A-Za-z0-9_.:-]{1,300}$/.test(item.requestId)) return;
+    const { seq, target, requestId, replyTo, createdAt, summary, topic } = item;
+    return { seq, target, id, requestId, replyTo, createdAt, summary, topic };
+  }
+
+  private duePage(f: ListenSummaryRequest, before: number): ListenSummaryResult['answerDue'] {
+    const size = Math.min(f.limit ?? ANSWER_DUE_MAX, ANSWER_DUE_MAX);
+    const rows: NonNullable<ReturnType<KernelListen['answerDue']>>[] = [];
+    // Only probe active waits for this child by primary key. Keep at most one page plus lookahead.
+    for (const id of this.d.waits.dispatcher.registry.activeAskItems(f.target)) {
+      const item = this.answerDue(id);
+      if (!item || item.target !== f.target || item.seq >= before || (f.topic !== undefined && item.topic !== f.topic)) continue;
+      if (rows.some(r => r.id === id)) continue;
+      rows.push(item);
+      rows.sort((a, b) => b.seq - a.seq);
+      if (rows.length > size + 1) rows.pop();
+    }
+    if (!rows.length) return;
+    const items: NonNullable<ListenSummaryResult['answerDue']>['items'] = [];
+    let bytes = 0;
+    for (const { id, requestId, replyTo, createdAt, summary, topic } of rows.slice(0, size)) {
+      const entry = { id, requestId, replyTo, createdAt, ...workTopic(topic),
+        summary: cleanOneLine(summary.replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, ''), 120) };
+      bytes += Buffer.byteLength(JSON.stringify(entry));
+      if (items.length && bytes > 2048) break;
+      items.push(entry);
+    }
+    const last = rows[items.length - 1]!;
+    return { items, ...(rows.length > items.length ? { nextCursor: dueCursor(f, last.seq) } : {}) };
+  }
+
   async summary(origin: Origin, f: ListenSummaryRequest): Promise<Outcome> {
     const authErr = await this.checkAccess(origin, f.target);
     if (authErr) return authErr;
     if (!validSummaryCursor(f.cursor, f.latest)) return fail('bad_request', 'invalid summary cursor');
-    return ok(this.manager.summary(f));
+    const continuation = f.cursor?.startsWith('d') ? f.cursor : undefined;
+    const before = continuation ? Number(continuation.slice(1, continuation.indexOf('.'))) : Infinity;
+    const allowed = clientKeyIdOfOrigin(origin) === undefined &&
+      (agentSessionOf(origin) === f.target || isHost(origin) || (origin.kind === 'human' && isOwner(origin)));
+    if (continuation && (!allowed || f.cursor !== dueCursor(f, before))) return fail('bad_request', 'invalid summary cursor');
+    const page: ListenSummaryResult = continuation
+      ? { target: f.target, count: 0, groups: [], hasMore: false }
+      : this.manager.summary(f);
+    if (allowed && (!f.cursor || continuation)) {
+      const due = this.duePage(f, before);
+      if (due) page.answerDue = due;
+    }
+    return ok(page);
   }
 
   async next(origin: Origin, f: ListenNextRequest, signal?: AbortSignal): Promise<Outcome> {

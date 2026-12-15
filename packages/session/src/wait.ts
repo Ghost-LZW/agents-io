@@ -52,6 +52,8 @@ export interface NoticeQuery {
 export const waiterKey = (w: Waiter): string => ('person' in w ? `person:${w.person}` : `session:${w.session}`);
 
 export interface WaitRegistryOptions {
+  /** Invalidate the original item projection after a binding or lifecycle change. */
+  onAskDirty?: (itemId: string) => void;
   /** SQLite file, or `:memory:` (default). Ignored when `db` is given. */
   path?: string;
   /** Share an open database (`SqliteSessionLog.db`); the registry then never closes it. */
@@ -105,11 +107,14 @@ export class WaitRegistry {
   private readonly now: () => number;
   private readonly canon: (person: string) => string;
   private readonly waits = new Map<string, Wait>();
+  private readonly activeAsks = new Map<string, Set<string>>();
+  private readonly onAskDirty?: (itemId: string) => void;
   private readonly readListeners = new Set<(person: string, notices: WaitNotice[]) => void>();
   private readonly q: Record<Q, StatementSync>;
   private depth = 0;
 
   constructor(o: WaitRegistryOptions = {}) {
+    this.onAskDirty = o.onAskDirty;
     this.ownsDb = !o.db;
     this.db = o.db ?? new DatabaseSync(o.path ?? ':memory:');
     this.now = o.now ?? Date.now;
@@ -174,7 +179,7 @@ export class WaitRegistry {
       (r) => {
         const w = JSON.parse(r.json) as Wait;
         if (!w || typeof w.id !== 'string') throw new Error('malformed wait row');
-        this.waits.set(w.id, w);
+        this.replace(w.id, w);
       },
       {
         kind: 'wait',
@@ -292,6 +297,40 @@ export class WaitRegistry {
     return { folded, rehomed };
   }
 
+  /** Secondary index of registry ids only. Receipt and reply eligibility are checked at read time. */
+  *activeAskItems(child: string): Iterable<string> {
+    for (const id of this.activeAsks.get(child) ?? []) {
+      const item = this.waits.get(id)?.ask?.itemId;
+      if (item) yield item;
+    }
+  }
+
+  private replace(id: string, next?: Wait): void {
+    const old = this.waits.get(id);
+    if (next) this.waits.set(id, next);
+    else this.waits.delete(id);
+    const before = old?.state === 'active' && old.ask ? old : undefined;
+    const after = next?.state === 'active' && next.ask ? next : undefined;
+    if (!before && !after) return;
+    if (before && after && before.child.sessionKey === after.child.sessionKey &&
+        before.ask!.itemId === after.ask!.itemId && before.ask!.requestId === after.ask!.requestId &&
+        waiterKey(before.waiter) === waiterKey(after.waiter)) return; // cursor advance
+    if (before) {
+      const ids = this.activeAsks.get(before.child.sessionKey);
+      ids?.delete(id);
+      if (!ids?.size) this.activeAsks.delete(before.child.sessionKey);
+    }
+    if (after) {
+      const ids = this.activeAsks.get(after.child.sessionKey) ?? new Set<string>();
+      ids.add(id);
+      this.activeAsks.set(after.child.sessionKey, ids);
+    }
+    // Restoration has no subscribers. New asks already announce their own enqueue.
+    if (!old) return;
+    if (before) this.onAskDirty?.(before.ask!.itemId);
+    if (after && after.ask!.itemId !== before?.ask?.itemId) this.onAskDirty?.(after.ask!.itemId);
+  }
+
   get(id: string): Wait | undefined {
     const w = this.waits.get(id);
     return w && structuredClone(w);
@@ -310,7 +349,7 @@ export class WaitRegistry {
     const prior = this.waits.get(w.id);
     if (prior) return { wait: structuredClone(prior), created: false };
     this.q.put.run(w.id, w.child.sessionKey, JSON.stringify(w));
-    this.waits.set(w.id, structuredClone(w));
+    this.replace(w.id, structuredClone(w));
     return { wait: structuredClone(w), created: true };
   }
 
@@ -318,7 +357,7 @@ export class WaitRegistry {
   update(w: Wait): void {
     if (!this.waits.has(w.id)) return;
     this.q.put.run(w.id, w.child.sessionKey, JSON.stringify(w));
-    this.waits.set(w.id, structuredClone(w));
+    this.replace(w.id, structuredClone(w));
   }
 
   /** Forget a wait and its claims (a run that never started); its feed rows stay until pruned. */
@@ -329,7 +368,7 @@ export class WaitRegistry {
       this.q.delClaims.run(id);
       this.db.prepare('DELETE FROM wait_ask_delivery WHERE wait_id = ?').run(id);
     });
-    this.waits.delete(id);
+    this.replace(id);
     return true;
   }
 
@@ -352,7 +391,7 @@ export class WaitRegistry {
       }
       this.q.put.run(w.id, w.child.sessionKey, JSON.stringify(next));
     });
-    this.waits.set(w.id, structuredClone(next));
+    this.replace(w.id, structuredClone(next));
     return seq;
   }
 
@@ -374,7 +413,7 @@ export class WaitRegistry {
       }
       this.q.put.run(w.id, w.child.sessionKey, JSON.stringify(next));
     });
-    this.waits.set(w.id, structuredClone(next));
+    this.replace(w.id, structuredClone(next));
     return tell;
   }
 
@@ -552,7 +591,7 @@ export class WaitRegistry {
       this.q.pruneNotices.run(before);
       this.q.pruneRates.run(before);
     });
-    for (const id of gone) this.waits.delete(id);
+    for (const id of gone) this.replace(id);
     return gone;
   }
 

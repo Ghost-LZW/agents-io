@@ -148,6 +148,7 @@ export const IoItemRecord = Type.Object(
   {
     id: Type.String({ minLength: 1 }),
     kind: IoItemKind,
+    awaitingAgentReply: Type.Optional(Type.Literal(true)),
     at: Type.Number(),
     code: Type.Optional(Type.String()),
     sessionKey: Type.Optional(Type.String()),

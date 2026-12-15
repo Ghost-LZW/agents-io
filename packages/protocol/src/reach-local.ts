@@ -54,9 +54,12 @@ export const LETTER_KINDS = ['problem'] as const;
 export const TELL_TOPIC_PATTERN = /^(?=.*\S)[^\x00-\x1f\x7f-\x9f]+$/;
 export const TELL_TOPIC_MAX = 256;
 export const LISTEN_SUMMARY_MAX = 100;
+export const ANSWER_DUE_MAX = 5;
+export const SUMMARY_CURSOR = /^(?:b?[0-9]{1,16}|d[1-9][0-9]{0,15}\.[a-f0-9]{32})$/;
 
 export function validSummaryCursor(cursor?: string, latest = false): boolean {
   if (cursor === undefined) return true;
+  if (cursor.startsWith('d')) return SUMMARY_CURSOR.test(cursor) && Number.isSafeInteger(Number(cursor.slice(1, cursor.indexOf('.'))));
   if (cursor.startsWith('b') !== latest) return false;
   const digits = latest ? cursor.slice(1) : cursor;
   return /^[0-9]{1,16}$/.test(digits) && Number.isSafeInteger(Number(digits));
@@ -185,11 +188,24 @@ export function listenItemLines(items: readonly Pick<ListenItem, 'id' | 'kind' |
 }
 
 /** Human-facing counterpart to listen.summary. Forward mode prints samples. Latest mode prints every subject. */
-export function listenSummaryLines(r: ListenSummaryResult, target?: string, topic?: string): string[] {
+export function listenSummaryLines(r: ListenSummaryResult, target?: string, topic?: string, cursor?: string): string[] {
   const quote = (s: string) => /^[\w.:/@-]+$/.test(s) ? s : "'" + s.replaceAll("'", "'\\''") + "'";
   const scope = target ? ` --target ${quote(cleanOneLine(target, 512))}` : '';
   const filter = topic ? ` --topic ${quote(topic)}` : '';
   const replyLabel = (id: string) => '[quiet reply requestId=' + cleanOneLine(id, 300) + ']';
+  const due: string[] = [];
+  if (r.answerDue) {
+    due.push('Received questions awaiting separate answers:');
+    for (const q of r.answerDue.items) {
+      due.push([q.id, q.replyTo, 'requestId=' + q.requestId, new Date(q.createdAt).toISOString(),
+        ...(q.topic ? ['topic=' + cleanOneLine(q.topic, 256)] : []), JSON.stringify(cleanOneLine(q.summary, 120))].join('\t'));
+    }
+    const first = r.answerDue.items[0]!;
+    due.push(`Inspect each original with aio items --original li:${first.id}`,
+      `Answer explicitly with aio tell ${first.replyTo} "your answer" (use --quiet only for routine results).`);
+    if (r.answerDue.nextCursor) due.push(`More questions: aio listen --summary${scope}${filter} --cursor ${r.answerDue.nextCursor}`);
+  }
+  if (cursor?.startsWith('d')) return due.length ? due : ['No more questions awaiting answers on this page.'];
   if (r.subjects) {
     const lines = r.subjects.map(s => [
       s.id, cleanOneLine(s.from, 512), ...(s.topic ? ['topic=' + cleanOneLine(s.topic, 256)] : []),
@@ -198,7 +214,7 @@ export function listenSummaryLines(r: ListenSummaryResult, target?: string, topi
     ].join('\t'));
     if (!lines.length) lines.push('No unread tells or quiet replies on this page.');
     if (r.hasMore && r.nextCursor) lines.push(`More (earlier): aio listen --summary --latest${scope}${filter} --cursor ${r.nextCursor}`);
-    return lines;
+    return [...lines, ...due];
   }
   const noun = r.groups.some(g => g.requestId) ? 'item' : 'tell';
   const lines = [`${r.count} unread ${noun}${r.count === 1 ? '' : 's'} on this page for ${cleanOneLine(r.target, 512)}`];
@@ -215,7 +231,7 @@ export function listenSummaryLines(r: ListenSummaryResult, target?: string, topi
     if (r.groups.some(g => g.requestId)) lines.push('Claim quiet replies by item id or use --for session --topic <id> for a session batch.');
     if (r.groups.some(g => !g.requestId)) lines.push(`At a dependency or acceptance check, repeat aio listen --once --for tell${scope}${filter} until empty`);
   }
-  return lines;
+  return [...lines, ...due];
 }
 
 /**

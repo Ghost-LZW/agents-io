@@ -1949,6 +1949,7 @@ export class Gateway {
       mirror: (child, turnId, route) => this.mirrorForWait(child, turnId, route),
       send: (route, l) => this.sendWaitLine(route, l),
       mayOperate: async (child, origin) => (await this.policy.control({ sessionKey: child, op: 'interrupt', origin })) === 'allow',
+      onAskDirty: (id) => this.ioItems?.noteListenChange(id),
       onWaitStopped: (waitId, deleted) => {
         try {
           if (deleted) this.dispatches.markWaitDeleted(waitId);
@@ -2297,6 +2298,7 @@ export class Gateway {
       inboundDb: this.hostQueue.db,
       waitsDb: this.waits.dispatcher.registry.db,
       listenDb: this.listen.manager.db,
+      awaitingAgentReply: (id) => !!this.listen.answerDue(id),
       ...(log instanceof SqliteSessionLog ? { logDb: log.db } : {}),
       authorize: (origin) => this.authorizeOwnerOrHost(origin, 'items.list'),
     });

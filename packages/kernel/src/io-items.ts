@@ -83,6 +83,7 @@ export interface IoItemStoreDeps {
   waitsDb: DatabaseSync;
   /** DB holding `listen_items` and `listen_timers`. */
   listenDb: DatabaseSync;
+  awaitingAgentReply?: (id: string) => boolean;
   /** Optional DB holding `session_requests` (absent when `MemorySessionLog` is used). */
   logDb?: DatabaseSync;
   /** Authorization check for `items.list` and `onChange` (owner / host only). */
@@ -1708,6 +1709,7 @@ export class IoItemStore {
             ? r.from_id : undefined;
           stream.buffer.push({
             id: `li:${r.id}`,
+            ...(r.kind === 'ask' && this.d.awaitingAgentReply?.(r.id) ? { awaitingAgentReply: true as const } : {}),
             kind: r.kind === 'ask' ? 'ask' : r.kind === 'session' ? 'notice' : 'tell',
             ...(r.request_id && r.kind !== 'tell' ? { requestId: r.request_id } : {}),
             ...(r.topic !== null ? { topic: r.topic } : {}),

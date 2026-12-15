@@ -575,6 +575,10 @@ describe('durable agent notices #RF-16 #RF-24', () => {
       expect(result.isError, result.text).toBe(false);
       return JSON.parse(result.text);
     };
+    const due = await call(worker, 'listen_summary', { topic, latest: true, limit: 1 }, 'questions');
+    expect(due).toMatchObject({ count: 0, answerDue: { items: [{ id: second.itemId }] } });
+    expect(await call(worker, 'listen_summary', { topic, cursor: due.answerDue.nextCursor }, 'more-questions'))
+      .toMatchObject({ answerDue: { items: [{ id: first.itemId, replyTo: reply.target }] } });
     for (const mode of [{ quiet: true }, { expect: 'quiet' }]) {
       expect(await call(worker, 'agent_tell', { ...reply, ...mode, body, extra: 'ignored' }, 'report'))
         .toMatchObject({ delivery: 'delivered', itemId: first.itemId, reason: 'quiet' });

@@ -81,6 +81,7 @@ export interface KernelWaitsDeps {
   /** Feature `dispatches` (EX-9): called when `wait.resume` reactivates a stopped wait. */
   onWaitResumed?(wait: Wait): void;
   /** Feature `dispatches` (EX-9): called when a wait finishes (`state` becomes `"done"`). */
+  onAskDirty?(itemId: string): void;
   onWaitDone?(wait: Wait, delivery: WaitDelivery): void;
   settings?: WaitsSettings;
   log: LogFn;
@@ -119,6 +120,7 @@ export class KernelWaits {
     const send = d.send;
     this.dispatcher = new WaitDispatcher({
       registry: new WaitRegistry({
+        onAskDirty: d.onAskDirty,
         ...(d.db ? { db: d.db } : {}),
         ...(d.now ? { now: d.now } : {}),
         canonicalPerson: (p) => this.canonicalPerson(p),

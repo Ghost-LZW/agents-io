@@ -2,7 +2,7 @@ import { Type, type Static } from '@sinclair/typebox';
 import { SessionTaskCounts } from './task-runs.js';
 import { ObservePane } from './events.js';
 import { WakeStandingKind } from './inbound.js';
-import { LISTEN_LIMITS, LISTEN_SUMMARY_MAX, TELL_TOPIC_MAX, TELL_TOPIC_PATTERN } from './reach-local.js';
+import { ANSWER_DUE_MAX, SUMMARY_CURSOR, LISTEN_LIMITS, LISTEN_SUMMARY_MAX, TELL_TOPIC_MAX, TELL_TOPIC_PATTERN } from './reach-local.js';
 import { LetterKind, Waiter } from './wait.js';
 
 export * from './reach-local.js';
@@ -393,11 +393,11 @@ export const ListenStopFields = {
 export const ListenStopRequest = Type.Object(ListenStopFields);
 export type ListenStopRequest = Static<typeof ListenStopRequest>;
 
-/** A non-consuming page of unread tells and pending quiet replies, grouped within that page. No pull grace or listener required. */
+/** A non-consuming page of unread tells and pending quiet replies, plus received questions awaiting answers. No pull grace or listener required. */
 export const ListenSummaryFields = {
   target: Type.String({ minLength: 1, maxLength: 512 }),
   latest: Type.Optional(Type.Literal(true)),
-  cursor: Type.Optional(Type.String({ pattern: '^b?[0-9]{1,16}$' })),
+  cursor: Type.Optional(Type.String({ pattern: SUMMARY_CURSOR.source })),
   limit: Type.Optional(Type.Integer({ minimum: 1, maximum: LISTEN_SUMMARY_MAX })),
   topic: Type.Optional(TellTopic),
 };
@@ -405,6 +405,18 @@ export const ListenSummaryRequest = Type.Object(ListenSummaryFields);
 export type ListenSummaryRequest = Static<typeof ListenSummaryRequest>;
 
 export const ListenSummaryResult = Type.Object({
+  /** Already received. Independent of unread counts and quiet pagination. */
+  answerDue: Type.Optional(Type.Object({
+    items: Type.Array(Type.Object({
+      requestId: Type.String({ maxLength: 300 }),
+      id: Type.String(),
+      replyTo: Type.String(),
+      summary: Type.String({ maxLength: 120 }),
+      topic: Type.Optional(TellTopic),
+      createdAt: Type.Number(),
+    }), { minItems: 1, maxItems: ANSWER_DUE_MAX }),
+    nextCursor: Type.Optional(Type.String()),
+  })),
   subjects: Type.Optional(Type.Array(Type.Object({
     requestId: Type.Optional(Type.String({ maxLength: 300 })),
     id: Type.String(),

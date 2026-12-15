@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { LISTEN_LIMITS, LISTEN_SUMMARY_MAX, TELL_TOPIC_MAX, TELL_TOPIC_PATTERN } from '@agents-io/protocol';
+import { SUMMARY_CURSOR, LISTEN_LIMITS, LISTEN_SUMMARY_MAX, TELL_TOPIC_MAX, TELL_TOPIC_PATTERN } from '@agents-io/protocol';
 
 const tellTopic = z.string().min(1).max(TELL_TOPIC_MAX).regex(TELL_TOPIC_PATTERN).optional().describe('Stable task or flow id, matched exactly');
 
@@ -77,11 +77,11 @@ export const TOOL_DEFS = {
     },
   },
   listen_summary: {
-    description: 'Preview unread tells by topic or sender and unclaimed quiet replies by requestId without claiming them. Groups include counts, a sample and ids. Set latest=true for newest-first subjects (default 12). Pass nextCursor as cursor with the same direction to continue. Pick up a reply with listen_next using its item id.',
+    description: 'Preview unread tells by topic or sender and unclaimed quiet replies by requestId without claiming them. Groups include counts, a sample and ids. Set latest=true for newest-first subjects (default 12). Pass nextCursor as cursor with the same direction to continue. Pick up a reply with listen_next using its item id. Check answerDue even at count zero. Page it separately with answerDue.nextCursor. Inspect each original with listen_next(item=id), then answer its replyTo via agent_tell. Use quiet only for routine results.',
     input: {
       topic: tellTopic,
       latest: z.literal(true).optional(),
-      cursor: z.string().regex(/^b?[0-9]{1,16}$/).optional(),
+      cursor: z.string().regex(SUMMARY_CURSOR).optional(),
       limit: z.number().int().min(1).max(LISTEN_SUMMARY_MAX).optional(),
     },
     readOnly: true,

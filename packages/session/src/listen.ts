@@ -750,6 +750,10 @@ export class ListenManager {
       iInsert: p(
         'INSERT INTO listen_items (id, target, kind, expect, from_id, summary, body, child, event, request_id, timer_id, client_id, hop, created_at, delivered_at, state, meta_json, standing, topic, urgent, delivery_mode) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)',
       ),
+      iAskMetadata: p(`SELECT seq, id, target, kind, expect, from_id, substr(summary, 1, 200) AS summary,
+        topic, urgent, NULL AS body, child, event, request_id, timer_id, client_id, hop, created_at,
+        delivered_at, state, typed_at, read_at, meta_json FROM listen_items WHERE id = ? AND kind = 'ask'
+        AND (meta_json IS NULL OR json_valid(meta_json))`),
       iById: p(`SELECT ${ITEM_COLUMNS} FROM listen_items WHERE id = ?`),
       iDelivery: p('SELECT state, delivery_mode AS mode FROM listen_items WHERE id = ?'),
       iRetarget: p("UPDATE listen_items SET target = ? WHERE id = ? AND state = 'pending'"),
@@ -954,14 +958,14 @@ export class ListenManager {
   /** Older questions used random wait ids. Only a verified migration records the association here. */
   legacyAskWait(id: string): string | undefined {
     if (!/^li_[0-9a-f]{12}$/.test(id)) return;
-    const raw = this.q.iById!.get(id) as RawItem | undefined;
+    const raw = this.q.iAskMetadata!.get(id) as RawItem | undefined;
     if (raw?.kind === 'ask' && raw.meta_json) return (JSON.parse(raw.meta_json) as { legacyWaitId?: string }).legacyWaitId;
     return;
   }
 
   /** Only a delivered item is a receipt. A pane line alone just names an unread item. */
-  receivedAsk(id: string): ListenItem | undefined {
-    const r = this.q.iById!.get(id) as RawItem | undefined;
+  receivedAsk(id: string, metadataOnly = false): ListenItem | undefined {
+    const r = (metadataOnly ? this.q.iAskMetadata : this.q.iById)!.get(id) as RawItem | undefined;
     return r?.kind === 'ask' && r.state === 'delivered' && (r.typed_at == null || r.read_at != null) ? this.toItem(r) : undefined;
   }
 
@@ -2003,6 +2007,7 @@ export class ListenManager {
           if (raw.state === 'delivered') {
             // A pane line pointed at this body. Keep its original delivery time and method.
             this.q.iMarkRead!.run(now, raw.id);
+            if (raw.kind === 'ask') this.noteItem(raw.id);
             items.push(this.toItem(raw));
           } else if (this.claimable(raw) && Number(this.q.iClaim!.run(now, now, raw.id).changes) > 0) {
             const claimed = { ...this.toItem(raw), state: 'delivered' as const, deliveredAt: now };
@@ -2052,7 +2057,10 @@ export class ListenManager {
       item = this.toItem(raw);
       claimed = raw.state === 'pending' && !this.inFlightItems.has(id) && Number(this.q.iClaim!.run(now, now, id).changes) > 0;
       if (claimed) item = { ...item, state: 'delivered', deliveredAt: now };
-      else this.q.iMarkRead!.run(now, id);
+      else {
+        this.q.iMarkRead!.run(now, id);
+        if (raw.kind === 'ask' && raw.typed_at != null && raw.read_at == null) this.noteItem(id);
+      }
     });
     if (claimed) {
       this.noteItem(id);
