@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import type { ExecObserved } from '@agents-io/protocol';
-import { formatObservedJson } from '../src/observe.js';
+import type { ExecObserved, KernelContext } from '@agents-io/protocol';
+import { placementMachines } from '../src/feature.js';
+import { clearAutoAdopt, formatObservedJson, reconcileAutoAdopt } from '../src/observe.js';
 import { enrolled, FakeLink, hello, newHost } from './helpers.js';
 
 /*
@@ -24,6 +25,38 @@ const entry = (n: number): ExecObserved => ({
 });
 
 describe('a kept list of terminal agents on the host', () => {
+  it('keeps stale and non-live entries out of placement, automatic adoption and driven re-follow #SI-7 #OV-8', async ({ onTestFinished }) => {
+    const { db, host } = newHost();
+    const { machineId } = await enrolled(host);
+    const link = new FakeLink(host, machineId);
+    const opened: string[] = [];
+    const kernel = {
+      lanes: { open: async (key: string) => { opened.push(key); } },
+      reopenDrivenPane: async (key: string) => { opened.push(key); return true; },
+    } as unknown as KernelContext;
+    onTestFinished(() => {
+      clearAutoAdopt(kernel);
+      link.close(1001, 'done');
+      db.close();
+    });
+    link.connect(hello());
+    const driven = { ...entry(1), where: { mux: 'herdr', server: 'work', pane: 'w1:p1' } };
+    const row = host.pin('worker', '@box-a/claude', host.machine('box-a')!);
+    host.setBinding(row.bid, { esid: `e_${'a'.repeat(26)}`, nativeId: driven.nativeId });
+    host.observed(link, { t: 'observed', rev: 2, list: [driven, entry(2)], stale: { since: 1, reason: 'ps failed' } });
+    reconcileAutoAdopt(kernel, host);
+    expect(placementMachines(host)[0]).not.toHaveProperty('observed');
+    expect(opened).toEqual([]);
+    host.observed(link, { t: 'observed', rev: 3, list: [driven, entry(2)].map((e) => ({ ...e, live: false })) });
+    reconcileAutoAdopt(kernel, host);
+    expect(placementMachines(host)[0]!.observed).toEqual([]);
+    expect(opened).toEqual([]);
+    host.observed(link, { t: 'observed', rev: 4, list: [driven] });
+    reconcileAutoAdopt(kernel, host);
+    expect(opened).toEqual(['worker']);
+    expect(host.observeRows()).toHaveLength(0);
+  });
+
   it('a hello without a list (unknown) keeps the stored list, marked stale; the next list replaces it', async () => {
     const h = newHost();
     const { machineId } = await enrolled(h.host);

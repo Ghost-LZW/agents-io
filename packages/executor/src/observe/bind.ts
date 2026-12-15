@@ -56,6 +56,7 @@ export interface BindProc {
 /** A terminal UI agents-io started in a herdr tab: `kind:nativeId` and the pid it runs as (the tab's shell's, kept by `exec`). */
 export interface LaunchedPane {
   id: string;
+  server?: string;
   pid?: number;
   startSec?: number;
 }
@@ -120,6 +121,20 @@ const key = (kind: ObservedKind, id: string) => `${kind}:${id}`;
 const sameCwd = (q: BindProc, p: BindProc) => q.cwd === p.cwd || (q.cwdReal !== undefined && q.cwdReal === p.cwdReal);
 /** The pid of an owner (`pid:<pid>:<start>`). */
 const pidOf = (owner: string) => Number(owner.split(':')[1]);
+
+/** The launch still held by this process. Only a launch without a recorded start may fall back to
+ * its id alone at the same pid. An explicit change of conversation releases it (decision 68). */
+export function heldLaunch(p: BindProc, launched: readonly LaunchedPane[]): LaunchedPane | undefined {
+  const pid = pidOf(p.owner);
+  return launched.find((l) => {
+    if (l.pid !== pid) return false;
+    if (l.id && p.explicitId !== undefined && key(p.kind, p.explicitId) !== l.id) return false;
+    if (l.startSec !== undefined) return Math.abs(l.startSec - p.startSec) <= 1;
+    const id = p.explicitId ?? p.argvId;
+    return id !== undefined && key(p.kind, id) === l.id;
+  });
+}
+
 /** How close a process start and the birth of the conversation it began must be (seconds). */
 export const WINDOW_SEC = 5;
 
@@ -169,13 +184,7 @@ export class Binder {
     const mine = [...launched];
     for (const p of procs) {
       if (hidden.has(p.owner)) continue;
-      const pid = pidOf(p.owner);
-      const ids = [p.argvId, p.explicitId].filter((i): i is string => i !== undefined).map((i) => key(p.kind, i));
-      // Hidden while it holds the launched conversation, or none explicitly yet (a startup screen, argv
-      // only); once its explicit id is another (a `/clear`, a `/resume`), it is listed as any terminal is
-      // (decision 68): its binding ended, the new conversation is followed like a hand-opened one.
-      const holds = (l: LaunchedPane) => p.explicitId === undefined || l.id === '' || key(p.kind, p.explicitId) === l.id;
-      if (!mine.some((l) => l.pid === pid && ((l.startSec !== undefined && Math.abs(l.startSec - p.startSec) <= 1) || (l.id !== '' && ids.includes(l.id))) && holds(l))) continue;
+      if (!heldLaunch(p, mine)) continue;
       hidden.add(p.owner);
       out.set(p.owner, { owner: p.owner, listed: false, reason: 'agents-io started it in a pane' });
     }

@@ -38,7 +38,7 @@ export interface HerdrPane {
   /** The pane id its API uses (`w1:p1`), unique only within `server`. */
   pane: string;
   terminal?: string;
-  /** Changes whenever herdr's view of the pane changes: process-info is asked again only then. */
+  /** Changes when herdr's view of this pane changes, within the lifetime of a server. */
   revision?: number;
   /** The agent herdr detected in the pane (`claude`, `codex`), if any. */
   agent?: string;
@@ -59,6 +59,9 @@ export interface HerdrServer {
   name: string;
   isDefault: boolean;
 }
+
+/** Shell lifetime from the same process snapshot as the ancestor chains. */
+type StartOf = (pid: number) => number | undefined;
 
 /** Runs the binary; `undefined` when it is missing, fails or times out. Tests replace it. */
 export type HerdrExec = (path: string, args: readonly string[], timeoutMs: number) => Promise<string | undefined>;
@@ -202,8 +205,9 @@ export class HerdrClient {
   private latencyMs = 0;
   /** The running scan (one at a time). */
   private scanning: Promise<HerdrScan> | undefined;
-  /** `server\0pane` → the revision and shell pid last read: process-info is asked again only when the revision moved. */
-  private readonly shells = new Map<string, { revision: number | undefined; shellPid: number | undefined }>();
+  /** A restarted server can reuse both the pane number and its revision. Check the terminal
+   * and the shell's lifetime in the existing ps snapshot before reusing process-info. */
+  private readonly shells = new Map<string, { revision: number; terminal?: string; shellPid: number; startSec?: number }>();
   /** Last workspace/tab label snapshot per server (bounded cache for `resolveTabPlace`). */
   private readonly places = new Map<string, { at: number; workspaces: Map<string, string>; tabs: Map<string, { workspaceId?: string; label?: string }>; paneTab: Map<string, string> }>();
   /** Every argv this client ran (the #OV-9 test reads it). */
@@ -349,16 +353,22 @@ export class HerdrClient {
     return (await this.shellPidStatus(server, p, deadline)).shellPid;
   }
 
-  private async shellPidStatus(server: HerdrServer, p: HerdrPane, deadline = Infinity): Promise<{ shellPid: number | undefined; failed: boolean }> {
+  private async shellPidStatus(server: HerdrServer, p: HerdrPane, deadline = Infinity, startOf?: StartOf): Promise<{ shellPid: number | undefined; failed: boolean }> {
     const key = `${server.name}\0${p.pane}`;
     const cached = this.shells.get(key);
-    if (cached && p.revision !== undefined && cached.revision === p.revision) return { shellPid: cached.shellPid, failed: false };
+    if (cached && cached.revision === p.revision && cached.terminal === p.terminal && (!startOf || cached.startSec === startOf(cached.shellPid))) {
+      return { shellPid: cached.shellPid, failed: false };
+    }
+    this.shells.delete(key);
     const r = resultOf(await this.run(server, ['pane', 'process-info', '--pane', p.pane], deadline));
     if (!r) return { shellPid: undefined, failed: true };
     const info = r.process_info && typeof r.process_info === 'object' ? (r.process_info as Json) : r;
     const shellPid = num(info?.shell_pid);
-    // A call that did not answer is not cached: the next scan asks again.
-    this.shells.set(key, { revision: p.revision, shellPid });
+    // A starting pane may not have a shell yet, even when the call succeeded.
+    if (shellPid !== undefined && p.revision !== undefined) {
+      const startSec = startOf?.(shellPid);
+      this.shells.set(key, { revision: p.revision, shellPid, ...(p.terminal ? { terminal: p.terminal } : {}), ...(startSec !== undefined ? { startSec } : {}) });
+    }
     return { shellPid, failed: false };
   }
 
@@ -369,9 +379,9 @@ export class HerdrClient {
    * One scan at a time (a second caller waits for the first to end); the whole scan is bounded by
    * `budgetMs`.
    */
-  async scan(pids: readonly number[], ancestors: (pid: number) => readonly number[]): Promise<HerdrScan> {
+  async scan(pids: readonly number[], ancestors: (pid: number) => readonly number[], startOf?: StartOf): Promise<HerdrScan> {
     while (this.scanning) await this.scanning.catch(() => undefined);
-    const p = this.scanOnce(pids, ancestors);
+    const p = this.scanOnce(pids, ancestors, startOf);
     this.scanning = p;
     try {
       return await p;
@@ -380,7 +390,7 @@ export class HerdrClient {
     }
   }
 
-  private async scanOnce(pids: readonly number[], ancestors: (pid: number) => readonly number[]): Promise<HerdrScan> {
+  private async scanOnce(pids: readonly number[], ancestors: (pid: number) => readonly number[], startOf?: StartOf): Promise<HerdrScan> {
     const deadline = Date.now() + this.budgetMs;
     const byPid = new Map<number, HerdrMatch>();
     const servers = await this.servers(deadline);
@@ -397,7 +407,7 @@ export class HerdrClient {
         if (p.tabId) pt.set(p.pane, p.tabId);
         if (seen.has(`${server.name}\0${p.pane}`)) continue;
         if (![...chains.keys()].some((pid) => !byPid.has(pid))) return;
-        const { shellPid: shell, failed } = await this.shellPidStatus(server, p, deadline);
+        const { shellPid: shell, failed } = await this.shellPidStatus(server, p, deadline, startOf);
         if (failed) incomplete = true;
         if (shell === undefined) continue;
         seen.add(`${server.name}\0${p.pane}`);

@@ -1204,6 +1204,7 @@ export function placementMachines(host: ExecutorHost): PlacementMachine[] {
       const observeTrusted = isLocal || host.isObserveTrusted(m.machineId);
       const limits = info?.limits;
       const activeHarnesses = host.activeHarnessesOf(m.machineId);
+      const entries = observed.filter((e) => e.machineId === m.machineId && e.live);
       return {
         name: m.name,
         machineId: m.machineId,
@@ -1220,7 +1221,9 @@ export function placementMachines(host: ExecutorHost): PlacementMachine[] {
         instances: driven.map((i) => ({ target: i.name, kind: i.kind, ...(i.native ? { native: i.native } : {}), ...(i.flavor ? { flavor: i.flavor } : {}) })),
         // Feature `session.pane`: it can open an agent in a new herdr tab (as its executor said at its last hello).
         ...(info?.pane ? { pane: { mux: 'herdr', state: info.pane.state, ...(info.pane.servers ? { servers: [...info.pane.servers] } : {}), default: info.pane.default, kinds: [...info.pane.kinds] } } : {}),
-        observed: observed.filter((e) => e.machineId === m.machineId).map(observedEntry),
+        // A retained list after a failed scan or restart remains available to `aio observe`
+        // with its stale marker. Placement has no such marker, so it cannot assert liveness.
+        ...(entries.some((e) => e.stale) ? {} : { observed: entries.map(observedEntry) }),
         ...(version !== undefined ? { version } : {}),
         ...(versionRelation !== undefined ? { versionRelation } : {}),
         ...(update ? { update } : {}),

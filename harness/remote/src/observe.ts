@@ -293,6 +293,7 @@ const autoAdoptStates = new WeakMap<KernelContext, AutoAdoptState>();
  * that same session.
  */
 function shouldAutoAdopt(host: ExecutorHost, e: ObservedView): boolean {
+  if (!e.live || e.stale) return false;
   const v = adoptabilityOf(e, { host });
   if (!v.ok || v.status !== 'adoptable') return false;
   return !host.isForgottenNative(e.machineId, v.nativeId);
@@ -316,6 +317,7 @@ function drainAutoAdopt(kernel: KernelContext, state: AutoAdoptState): void {
             e.machineId === nextDriven.machineId &&
             e.machineLive &&
             e.live &&
+            !e.stale &&
             e.bound &&
             e.nativeId === nextDriven.nativeId &&
             e.where.mux === 'herdr' &&
@@ -425,6 +427,7 @@ export function reconcileAutoAdopt(kernel: KernelContext, host: ExecutorHost, ma
       kernel.reopenDrivenPane &&
       e.machineLive &&
       e.live &&
+      !e.stale &&
       e.bound &&
       e.nativeId !== undefined &&
       e.where.mux === 'herdr' &&

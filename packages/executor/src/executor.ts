@@ -223,31 +223,9 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
           if (inst && inst.mode !== 'observe' && b.nativeId !== undefined) yield `${inst.kind}:${b.nativeId}`;
         }
     };
-    // Terminal UIs agents-io started in herdr tabs (pane bindings), §5.2 step 4: from the journals'
-    // `launch` records, the uuid and the pid it runs as while live; ended/exited tabs are not excluded
-    // so a person resuming that conversation by hand with `/resume` is observed.
+    // Snapshot all hosts' pane launches at scan time, including those opened since hello.
     const launched = function* () {
-      for (const r of runtimes.values()) {
-        for (const p of r.journal.panes.values()) {
-          const b = r.journal.bindings.get(p.bid);
-          const active = r.hasLiveBinding(p.bid) || (b !== undefined && !b.ended && p.step === 'launch' && !p.again);
-          // A process that left its binding's conversation (decision 68) is another conversation's: listed as any terminal is.
-          if (!active || p.left) continue;
-          if (p.uuid !== undefined || p.pid !== undefined) {
-            const harness = b?.harness;
-            const inst = harness !== undefined ? config.instances.get(harness) : undefined;
-            const kind = p.kind ?? inst?.kind ?? 'claude-code';
-            // A former launch still identifies its own pid. Once we follow a different, hand-opened
-            // process, its conversation id alone must no longer exclude that process from observation.
-            const screenKind = r.isHandPane(p.bid) ? undefined : paneDriverFor(kind)?.screenKind(inst);
-            yield {
-              id: p.uuid !== undefined && screenKind ? `${screenKind}:${p.uuid}` : '',
-              ...(p.pid !== undefined ? { pid: p.pid } : {}),
-              ...(p.start !== undefined ? { startSec: p.start } : {}),
-            };
-          }
-        }
-      }
+      for (const r of runtimes.values()) yield* r.launchedPanes();
     };
     // One herdr client for tabs and for typed input (its own timeouts, outside the observe scan's budget).
     const herdr = new PaneHerdr({ ...(config.pane?.herdrPath ? { path: config.pane.herdrPath } : {}), ...(o.pane?.exec ? { exec: o.pane.exec } : {}) });

@@ -9,7 +9,7 @@ import { base32 } from '../ids.js';
 import { transcriptKinds, transcriptLocator, type TranscriptLocator } from '../transcripts.js';
 import { NativeCatalog, validSession } from './native-history.js';
 import { terminalKind, nativeKind, nativeHint, type NativeKind } from './native-kind.js';
-import { Binder, WINDOW_SEC, type BindCandidate, type BindChoice, type BindFiles, type BindProc, type Binding, type LaunchedPane, type ObservedKind } from './bind.js';
+import { Binder, heldLaunch, WINDOW_SEC, type BindCandidate, type BindChoice, type BindFiles, type BindProc, type Binding, type LaunchedPane, type ObservedKind } from './bind.js';
 import { HerdrClient, type HerdrExec, type HerdrMatch } from './herdr.js';
 import { hookReporter, pruneHookRecords, readHookRecords, type HookRecord } from './hook-records.js';
 
@@ -317,6 +317,12 @@ export interface Where {
   tabLabel?: string;
 }
 
+/** The detached server started by PaneHerdr.startNamed keeps the executor as its parent until
+ * the executor exits. That parent runs the multiplexer, not the programs inside its terminals. */
+function namedHerdrServer(command: string): boolean {
+  return /^\S+\s+--session\s+\S+\s+server$/.test(command) && programOf(command) === 'herdr';
+}
+
 /** Walk up at most 30 parents: an agents-io ancestor, the first multiplexer, the first terminal, and any same-kind harness ancestor. */
 export function ancestry(row: PsRow, byPid: ReadonlyMap<number, PsRow>): { agentsIo: boolean; where: Where; parentSame: boolean; parentHarnessPid?: number } {
   const kind = harnessOf(row.command);
@@ -336,7 +342,7 @@ export function ancestry(row: PsRow, byPid: ReadonlyMap<number, PsRow>): { agent
     const prog = programOf(p.command);
     if (!mux && MUX[prog]) mux = MUX[prog];
     else if (!terminal && !SHELLS.has(prog) && !MUX[prog] && !ROOTS.has(prog) && pKind === undefined) terminal = TERMINALS[prog] ?? prog;
-    if (p.ppid === p.pid) break;
+    if (p.ppid === p.pid || namedHerdrServer(p.command)) break;
     p = byPid.get(p.ppid);
   }
   return { agentsIo, where: { mux: mux ?? 'none', ...(terminal ? { terminal } : {}) }, parentSame, ...(parentHarnessPid !== undefined ? { parentHarnessPid } : {}) };
@@ -716,7 +722,7 @@ export interface HeldBy {
   owner: string;
   pid: number;
   startSec: number;
-  /** It runs under an agents-io process (a driven binding of some host session). */
+  /** It runs under agents-io or still holds a journaled pane launch. Never a hand-opened holder. */
   agentsIo: boolean;
   where: Where;
   herdr?: HerdrMatch;
@@ -981,7 +987,9 @@ export class Discovery {
       return !!kind && (!nativeKind(kind) || !this.o.kinds || this.o.kinds.includes(kind));
     }).map((row) => ({ row, anc: ancestry(row, byPid) }));
     const inHerdr = agents.filter((a) => !a.anc.parentSame && !a.anc.agentsIo && a.anc.where.mux === 'herdr').map((a) => a.row.pid);
-    const herdrAnswer = inHerdr.length && this.herdr ? await this.herdr.scan(inHerdr, (pid) => chainOf(pid, byPid)) : undefined;
+    const herdrAnswer = inHerdr.length && this.herdr
+      ? await this.herdr.scan(inHerdr, (pid) => chainOf(pid, byPid), (pid) => byPid.get(pid)?.startSec)
+      : undefined;
     // A copy: the panes kept from herdr's last word below are this scan's, never written into herdr's answer.
     const herdr = herdrAnswer ? { ...herdrAnswer, byPid: new Map(herdrAnswer.byPid) } : undefined;
     // herdr that did not answer (or not for every pane) is no news about a pane: a process it answered
@@ -998,9 +1006,10 @@ export class Discovery {
         herdrStale.add(pid);
       }
     }
-    const inHerdrOwners = new Set(inHerdr.map((pid) => `pid:${pid}:${byPid.get(pid)!.startSec}`));
-    for (const owner of [...this.herdrLast.keys()]) if (!inHerdrOwners.has(owner)) this.herdrLast.delete(owner);
-    if (herdr) for (const [pid, m] of herdr.byPid) if (!herdrStale.has(pid) && byPid.has(pid)) this.herdrLast.set(`pid:${pid}:${byPid.get(pid)!.startSec}`, m);
+    // A complete miss supersedes the last match too. A later timeout must not restore a pane
+    // that a successful scan already saw disappear while the process was still around.
+    this.herdrLast.clear();
+    if (herdr) for (const [pid, m] of herdr.byPid) this.herdrLast.set(`pid:${pid}:${byPid.get(pid)!.startSec}`, m);
     // Batch open-file / cwd lookup once per scan for Codex processes (including same-kind descendants
     // such as npm wrapper `node .../codex.js` -> native `codex` binary; async, non-blocking).
     const codexAgents = agents.filter((a) => !a.anc.agentsIo && harnessOf(a.row.command) === 'codex');
@@ -1577,20 +1586,22 @@ export class Discovery {
         p.unlisted = 'its working directory is outside cwdRoots';
       }
     }
+    const launchedList = [...(this.o.launched?.() ?? [])];
+    const excluded = new Set(this.o.excluded?.() ?? []);
+    const bindings = this.binder.round(procs, this.files(meta), excluded, launchedList);
+    this.saveBinder();
     const holders = new Map<string, HeldBy[]>();
     for (const p of procs) {
       const m = meta.get(p.owner)!;
-      const held: HeldBy = { owner: p.owner, pid: m.row.pid, startSec: p.startSec, agentsIo: p.agentsIo === true, where: m.where, ...(m.herdr ? { herdr: m.herdr } : {}) };
+      const b = bindings.get(p.owner);
+      const agentsIo = p.agentsIo === true || (b?.listed === false && b.reason === 'agents-io started it in a pane');
+      const held: HeldBy = { owner: p.owner, pid: m.row.pid, startSec: p.startSec, agentsIo, where: m.where, ...(m.herdr ? { herdr: m.herdr } : {}) };
       for (const id of new Set([p.explicitId, p.argvId].filter((i): i is string => i !== undefined))) holders.set(`${p.kind}:${id}`, [...(holders.get(`${p.kind}:${id}`) ?? []), held]);
     }
     for (const h of headlessHolders) {
       holders.set(h.key, [...(holders.get(h.key) ?? []), h.held]);
     }
     this.holders = holders;
-    const launchedList = [...(this.o.launched?.() ?? [])];
-    const excluded = new Set(this.o.excluded?.() ?? []);
-    const bindings = this.binder.round(procs, this.files(meta), excluded, launchedList);
-    this.saveBinder();
     const hiddenHosted = new Set<string>();
     for (const [owner, b] of bindings) {
       if (
@@ -1614,21 +1625,21 @@ export class Discovery {
     // A terminal UI agents-io started in a tab is listed as every terminal is (decision 68: one kind of session; the host
     // tells it runs from this list), bound to the conversation it was launched on; it stays hidden from the binder (never a
     // candidate, never adopted: its host session already follows it) and from process proofs (`hiddenHostedOwners`).
-    const launchedId = (p: BindProc): string | undefined => {
-      const pid = Number(p.owner.split(':')[1]);
-      const l = launchedList.find((x) => x.pid === pid && (x.startSec === undefined || Math.abs(x.startSec - p.startSec) <= 1));
-      const id = p.explicitId ?? p.argvId ?? (l?.id ? l.id.slice(l.id.indexOf(':') + 1) : undefined);
-      return id || undefined;
-    };
     const list: ObservedLocal[] = [];
     for (const p of procs) {
       let b = bindings.get(p.owner);
+      const m = meta.get(p.owner)!;
       if (b && !b.listed && b.reason === 'agents-io started it in a pane') {
-        const nativeId = launchedId(p);
-        if (nativeId !== undefined) b = { owner: p.owner, listed: true, bound: true, kind: p.kind, nativeId, path: '' };
+        // Wait for pane.native before publishing a new launch. A pending id could otherwise
+        // be adopted as a second session. A bare pane number never identifies its server.
+        const launch = heldLaunch(p, launchedList);
+        if (!launch?.id.startsWith(`${p.kind}:`) || (launch.server !== undefined && launch.server !== m.herdr?.server)) continue;
+        const nativeId = launch.id.slice(p.kind.length + 1);
+        const reported = p.explicitId ?? p.argvId;
+        if (!nativeId || (reported !== undefined && reported !== nativeId)) continue;
+        b = { owner: p.owner, listed: true, bound: true, kind: p.kind, nativeId, path: '' };
       }
       if (!b || !b.listed) continue;
-      const m = meta.get(p.owner)!;
       const status = m.reg?.status;
       const registryState: ObservedEntry['state'] = status === 'busy' || status === 'shell' ? 'running' : status === 'idle' ? 'idle' : 'unknown';
       // herdr's state first (§3.1); a pane herdr has not detected an agent in has none.
@@ -2467,11 +2478,12 @@ function applyPaneCwd(p: BindProc, pane: HerdrMatch | undefined): void {
   } catch {}
 }
 
-/** A pid and its ancestors in the snapshot, nearest first (at most 30 steps). */
+/** A pid and its ancestors inside its server. An outer pane may contain the executor itself. */
 function chainOf(pid: number, byPid: ReadonlyMap<number, PsRow>): number[] {
   const out: number[] = [];
   let p = byPid.get(pid);
   for (let i = 0; p && i < 31; i++) {
+    if (namedHerdrServer(p.command)) break;
     out.push(p.pid);
     if (p.ppid === p.pid) break;
     p = byPid.get(p.ppid);

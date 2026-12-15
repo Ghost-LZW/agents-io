@@ -17493,17 +17493,23 @@ ${a.summary}` }],
     const version = row?.start?.version ?? (instance !== undefined ? this.instanceVersion.get(instance) : undefined);
     const flavor = place?.flavor ?? (instance && this.o.config.harnesses[instance] ? acpInstanceFlavor(this.o.config.harnesses[instance]!) : undefined);
     // SI-7: every terminal UI runs while its machine's latest `observed` list (the executor's pane scan) has it.
-    const machinesList = tui && !fallback && state !== 'away' && !(observed && row?.endedAt !== undefined) ? this.machineList() : undefined;
-    const conversations = [row?.observeNative, nativeId];
+    const source = tui && !fallback && state !== 'away' && !(observed && row?.endedAt !== undefined)
+      ? this.machineList().find((m) => m.name === machine) : undefined;
+    const match = source && source.state !== 'away' && source.observeTrusted !== false
+      ? observedEntryOf(source, {
+          sessionKey, machineId: place?.machineId, nativeId: row?.observeNative ?? nativeId, kind: flavor ?? kind,
+          pane: row?.pane, requestedServer: placeBox.value?.pane?.server,
+        })
+      : undefined;
     // A live startup screen precedes the transcript and therefore the executor's first
     // observed entry. Only the active binding can vouch for that pane during this gap.
     const starting = laneOpen && row?.observe?.starting === true && row.pane !== undefined && !fallback && state !== 'away';
-    const running = starting || this.runningOf(sessionKey, { tui, observed, launched: launchedHere(row?.observe) || placedInPane, state, fallback, machine, conversations, pane: row?.pane, endedAt: row?.endedAt, machines: machinesList });
-    const liveMachine = tui && running === true ? (machinesList ?? this.machineList()).find((x) => x.name === machine && x.observeTrusted !== false) : undefined;
-    const liveObsEntry = liveMachine ? observedEntryOf(liveMachine, sessionKey, conversations, row?.pane) : undefined;
+    const running = starting || this.runningOf(sessionKey, { tui, observed, launched: launchedHere(row?.observe) || placedInPane, state, fallback, machine, source, matched: match !== undefined, endedAt: row?.endedAt });
+    const liveObsEntry = running === true ? match : undefined;
     // PL-1: a pane is said only while the terminal runs there (herdr may have given its id to another tab since); the live
     // entry's first, so a moved pane shows at once.
-    const paneShown = liveObsEntry?.pane ?? (row?.pane && (running === true || (running === undefined && (laneOpen || !placedInPane))) ? row.pane : undefined);
+    const unknownPane = running === undefined && (laneOpen || !placedInPane) && (!source || source.observed !== undefined);
+    const paneShown = liveObsEntry?.pane ?? (running === true || unknownPane ? row?.pane : undefined);
     const hosting: Placement['hosting'] = takeover ? 'terminal' : !tui ? 'headless' : paneShown || row?.pane || placedInPane || row?.observe?.pane ? 'pane' : 'terminal';
     let tabShown: Placement['tab'];
     if (running === true) {
@@ -17519,8 +17525,8 @@ ${a.summary}` }],
       canonicalHarnessKind(kind) ??
       canonicalHarnessKind(liveObsEntry?.kind);
     const conversationId =
-      authoritativeConversationId(liveObsEntry?.conversationId, liveMachine?.machineId ?? place?.machineId) ??
-      authoritativeConversationId(liveObsEntry?.nativeId, liveMachine?.machineId ?? place?.machineId) ??
+      authoritativeConversationId(liveObsEntry?.conversationId, source?.machineId ?? place?.machineId) ??
+      authoritativeConversationId(liveObsEntry?.nativeId, source?.machineId ?? place?.machineId) ??
       authoritativeConversationId(nativeId, place?.machineId);
     return {
       machine,
@@ -17564,7 +17570,7 @@ ${a.summary}` }],
    *    (§1.2: nothing of that machine can be read now);
    *  - a terminal UI whose machine sends no `observed` list at all (no observe there).
    */
-  private runningOf(sessionKey: string, o: { tui: boolean; observed: boolean; launched: boolean; state: 'ready' | 'away' | undefined; fallback: boolean; machine: string; conversations: (string | undefined)[]; pane?: ObservePane; endedAt?: number; machines?: PlacementMachine[] }): boolean | undefined {
+  private runningOf(sessionKey: string, o: { tui: boolean; observed: boolean; launched: boolean; state: 'ready' | 'away' | undefined; fallback: boolean; machine: string; source?: PlacementMachine; matched: boolean; endedAt?: number }): boolean | undefined {
     // Once a followed terminal has recorded `session_ended` (and not been re-bound since), it is known not running even if its machine is now away.
     if (o.observed && o.endedAt !== undefined) return false;
     if (o.fallback || o.state === 'away') return undefined;
@@ -17572,15 +17578,14 @@ ${a.summary}` }],
     if (this.takeovers.get(sessionKey)?.takeover.connected) return true;
     if (o.tui) {
       // It runs while its machine's latest `observed` list still has it, whatever its `state` (an idle terminal runs); the
-      // executor lists only live ones, those it started in a tab too. Matched by the key it is listed under, else by the
-      // conversation its binding carries, else by the pane its binding declared.
-      const m = (o.machines ?? this.machineList()).find((x) => x.name === o.machine);
+      // executor lists only live ones, those it started in a tab too. Use the same match for liveness and location.
+      const m = o.source;
+      if (o.matched) return true;
       // An executor older than `observe.panes` lists none of the tabs it started: for one of those, its lane here says, as before.
-      if (o.launched && !((o.machine === LOCAL_MACHINE ? this.execFeaturesOf(LOCAL_MACHINE) : m?.features) ?? []).includes(EXEC_FEATURES.observePanes) && (m === undefined || !observedEntryOf(m, sessionKey, o.conversations, o.pane))) {
+      if (o.launched && !((o.machine === LOCAL_MACHINE ? this.execFeaturesOf(LOCAL_MACHINE) : m?.features) ?? []).includes(EXEC_FEATURES.observePanes)) {
         return this.lanes.get(sessionKey)?.harnessOpen() === true;
       }
       if (m === undefined || m.state === 'away' || m.observed === undefined) return undefined;
-      if (observedEntryOf(m, sessionKey, o.conversations, o.pane)) return true;
       return m.observeTrusted === false ? undefined : false;
     }
     // Headless: the lane that drives it, here (a remote session's lane is this host's too: its adapter holds the binding).
@@ -17767,7 +17772,7 @@ ${a.summary}` }],
       instances: all,
       // Feature `session.pane`: this machine opens herdr tabs through its local executor child (its pane-only instances).
       ...(own?.pane && own.state === 'ready' ? { pane: own.pane } : {}),
-      ...(own?.observed ? { observed: own.observed } : {}),
+      ...(own?.state === 'ready' && own.observed ? { observed: own.observed } : {}),
       // What the local executor child keeps for the agents here (the aio skill per target, `aio`).
       ...(own?.agentTools ? { agentTools: own.agentTools } : {}),
       // When the local executor child said hello: its new run or reconnect.
@@ -21580,22 +21585,37 @@ function principalKind(by: string | undefined, owners: readonly string[]): strin
   return 'holder';
 }
 
-/**
- * The entry of a machine's `observed` list (the executor's pane scan) that holds a session: listed
- * under its key, else holding one of its conversations (its binding's native id, without the machine
- * prefix), else, bound to none, in the pane its binding declared (the `(server, id)` join key: a
- * terminal there whose conversation the scan cannot tell yet).
- */
-function observedEntryOf(m: PlacementMachine, sessionKey: string, conversations: readonly (string | undefined)[], pane?: ObservePane): PlacementObserved | undefined {
-  const ids = new Set(conversations.map((c) => authoritativeConversationId(c, m.machineId)).filter((c): c is string => c !== undefined));
-  const conv = (e: PlacementObserved) => authoritativeConversationId(e.conversationId, m.machineId) ?? authoritativeConversationId(e.nativeId, m.machineId);
-  const samePane = (e: PlacementObserved) => pane !== undefined && e.pane !== undefined && e.pane.id === pane.id && (e.pane.server ?? 'default') === (pane.server ?? 'default');
-  const list = m.observed ?? [];
-  return (
-    list.find((e) => e.sessionKey === sessionKey) ??
-    (ids.size > 0 ? list.find((e) => { const id = conv(e); return id !== undefined && ids.has(id); }) : undefined) ??
-    list.find((e) => e.sessionKey === undefined && conv(e) === undefined && samePane(e))
-  );
+/** Pane numbers can be reused, and can move within a server. Match the live holder of the
+ * conversation on this machine and server, preferring the host's join to its session key. */
+function observedEntryOf(m: PlacementMachine, scope: {
+  sessionKey: string; machineId?: string; nativeId?: string; kind?: string; pane?: ObservePane; requestedServer?: string;
+}): PlacementObserved | undefined {
+  const { machineId, nativeId, sessionKey, pane } = scope;
+  if (machineId && m.machineId && machineId !== m.machineId) return undefined;
+  const machine = m.machineId ?? machineId;
+  const conversation = (raw?: string) => {
+    // Normalization alone strips even a different machine's prefix.
+    if (machine && raw && /^m_[a-z2-7]{20}\//.test(raw) && !raw.startsWith(`${machine}/`)) return undefined;
+    return authoritativeConversationId(raw, machine);
+  };
+  const id = conversation(nativeId);
+  if (nativeId !== undefined && id === undefined) return undefined;
+  const server = pane ? pane.server ?? 'default' : scope.requestedServer;
+  const harness = canonicalHarnessKind(scope.kind);
+  let byId: PlacementObserved | undefined;
+  for (const e of m.observed ?? []) {
+    if (!e.bound || (e.sessionKey !== undefined && e.sessionKey !== sessionKey)) continue;
+    if (server !== undefined && (!e.pane || (e.pane.server ?? 'default') !== server || e.pane.mux !== (pane?.mux ?? 'herdr'))) continue;
+    const current = conversation(e.conversationId ?? e.nativeId);
+    if (current === undefined || (id !== undefined && current !== id)) continue;
+    if (e.nativeId !== undefined && e.conversationId !== undefined && conversation(e.nativeId) !== current) continue;
+    // A driven adapter can expose a different kind than its terminal client. Without
+    // the host's session key, require the observed kind to agree as well as the id.
+    if (e.sessionKey === sessionKey) return e;
+    if (harness && canonicalHarnessKind(e.harnessKind ?? e.kind) !== harness) continue;
+    if (current === id) byId ??= e;
+  }
+  return byId;
 }
 
 /** Infer `hosting` for a never-hosted native session from its live flag and `client` (`entrypoint`/`source`). */

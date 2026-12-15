@@ -109,7 +109,7 @@ import type { Observer } from './observe/observer.js';
 import type { InputRes, InputState } from './observe/input.js';
 import { INPUT_OPTION, isObsCursor, OBSERVE_CURSOR_OPTION, OBSERVE_REOPEN_OPTION, type InputOption, type ObsCursor } from './observe/session.js';
 import { findClaudeTranscriptInDirs, harnessOf, isDesktopOwner, launchPathKey, procChildren, procStat, procState, type ClaudeOrigin } from './observe/discover.js';
-import type { ObservedKind } from './observe/bind.js';
+import type { LaunchedPane, ObservedKind } from './observe/bind.js';
 import { claudeLaunchHome, paneDriverFor, type PaneDriver } from './pane/drivers.js';
 import { transcriptLocator, type TranscriptLocator } from './transcripts.js';
 import { carryTranscript, targetHomeOf } from './transcript-copy.js';
@@ -869,6 +869,26 @@ export class HostRuntime {
     return this.paneShown.has(bid) || this.journal.panes.get(bid)?.hand !== undefined;
   }
 
+  /** Launches to keep out of ordinary adoption (§5.2 step 4). A process that left its
+   * conversation is observed like any other terminal (decision 68). */
+  *launchedPanes(): Iterable<LaunchedPane> {
+    for (const p of this.journal.panes.values()) {
+      const b = this.journal.bindings.get(p.bid);
+      const active = this.hasLiveBinding(p.bid) || (b !== undefined && !b.ended && p.step === 'launch' && !p.again);
+      if (!active || p.left || (p.uuid === undefined && p.pid === undefined)) continue;
+      const inst = b && this.cfg.instances.get(b.harness);
+      // A former launch still identifies its own pid. Once we follow a different, hand-opened
+      // process, its conversation id alone must no longer exclude that process from observation.
+      const screenKind = this.isHandPane(p.bid) ? undefined : this.driverForTab(p, inst)?.screenKind(inst);
+      yield {
+        id: p.uuid !== undefined && screenKind ? `${screenKind}:${p.uuid}` : '',
+        ...(p.server !== undefined ? { server: p.server } : {}),
+        ...(p.pid !== undefined ? { pid: p.pid } : {}),
+        ...(p.start !== undefined ? { startSec: p.start } : {}),
+      };
+    }
+  }
+
   /** `herdr w1:p3` of a pane binding: the pane it follows now when that is not its journaled tab's (a hand-started one, step 1c), else its journaled start. */
   private paneWhere(bid: string): string {
     const shown = this.paneShown.get(bid);
@@ -913,7 +933,7 @@ export class HostRuntime {
     return paneDriverFor(inst.kind) ?? paneDriverFor('claude-code')!;
   }
 
-  private driverForTab(t: TabRecord, inst?: Instance): PaneDriver | undefined {
+  private driverForTab(t: Pick<TabRecord, 'bid' | 'kind'>, inst?: Instance): PaneDriver | undefined {
     const b = this.journal.bindings.get(t.bid);
     const resolved = inst ?? (b ? this.cfg.instances.get(b.harness) : undefined);
     return paneDriverFor(t.kind ?? resolved?.kind ?? 'claude-code');
