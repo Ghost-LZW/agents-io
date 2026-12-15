@@ -385,11 +385,23 @@ it('keeps the actual recipient after a pull while the asking role hands off the 
   const sender = await asSession(w, old);
   const ask = await sender.ask({ target: 'role:expert', line: 'Question for expert', waiter: { session: old } });
   const [item] = (await owner.listenNext({ target: recipient, item: ask.itemId! })).items;
+  const originalId = 'li:' + ask.itemId;
+  expect((await sender.itemsList({ originalId })).items).toMatchObject([{ id: originalId, awaitingAgentReply: true }]);
   await owner.roleHandover({ role: 'expert', to: another });
   await owner.roleHandover({ role: 'requester', to: next });
   const substitute = await asSession(w, another);
   await expect(substitute.tell({ target: item!.replyTo!, line: 'not mine' })).rejects.toMatchObject({ code: 'forbidden' });
   const actual = await asSession(w, recipient);
+  const visible = [{ id: originalId, awaitingAgentReply: true }];
+  expect((await owner.itemsList({ sessionKey: old, originalId })).items).toMatchObject(visible);
+  expect((await actual.itemsList({ originalId })).items).toMatchObject(visible);
+  for (const query of [{ originalId }, { askId: ask.requestId }, { sessionKey: old, kinds: ['ask'] as 'ask'[] }]) {
+    const { items } = await sender.itemsList(query);
+    expect(items).toMatchObject([{ id: originalId, from: { sessionKey: old } }]);
+    expect(items[0]).not.toHaveProperty('awaitingAgentReply');
+  }
+  await expect(sender.itemsList({ originalId, sessionKey: recipient })).rejects.toMatchObject({ code: 'forbidden' });
+  expect((await (await asSession(w, next)).itemsList({ originalId })).items).toEqual([]);
   expect(await substitute.listenSummary({ target: another })).not.toHaveProperty('answerDue');
   expect((await actual.listenSummary({ target: recipient })).answerDue?.items).toMatchObject([{ id: item!.id }]);
   await actual.tell({ target: item!.replyTo!, line: 'original answer' });
@@ -860,6 +872,17 @@ it('requires a read receipt and exact active session wait on both projections', 
   await check(true);
   const registry = w.gw.waits.dispatcher.registry;
   const active = registry.get(ask.waitId!)!;
+  registry.update({ ...active, waiter: { session: 's:different' } });
+  const originalId = 'li:' + ask.itemId;
+  const sent = (await sender.itemsList({ originalId })).items;
+  expect(sent).toMatchObject([{ id: originalId }]);
+  expect(sent[0]).not.toHaveProperty('awaitingAgentReply');
+  expect((await reader.itemsList({ askId: ask.requestId })).items).toMatchObject([{ id: originalId, awaitingAgentReply: true }]);
+  const far = 's:from@peer';
+  registry.update({ ...active, waiter: { session: far }, ask: { ...active.ask!, far: true } });
+  await check(true);
+  expect(w.gw.listen.answerDue(ask.itemId!, far)).toBeUndefined();
+  expect(w.gw.listen.answerDue(ask.itemId!, target)).toMatchObject({ id: ask.itemId });
   for (const change of [
     { ask: { ...active.ask!, requestId: person.requestId } },
     { ask: { ...active.ask!, itemId: person.itemId! } },

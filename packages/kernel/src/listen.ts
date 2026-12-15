@@ -1270,7 +1270,7 @@ export class KernelListen {
 
   /** A receipt is actionable only through the very address answerAsk would resolve.
    * The current holder of a session waiter can differ from the original sender. */
-  answerDue(id: string) {
+  answerDue(id: string, reader?: string) {
     if (!REPLY_ADDRESS.test(`reply:${id}`)) return;
     const waitId = this.manager.legacyAskWait(id) ?? askWaitId(id);
     const wait = this.d.waits.dispatcher.registry.get(waitId);
@@ -1278,6 +1278,8 @@ export class KernelListen {
         !wait.waiter || 'person' in wait.waiter || typeof wait.waiter.session !== 'string' || !wait.waiter.session ||
         (wait.ask.far && !splitFarAddress(wait.waiter.session)) ||
         !wait.until || typeof wait.until !== 'object' || wait.until.inputId !== `wake:${id}`) return;
+    if (reader !== undefined && reader !== wait.child?.sessionKey &&
+        (wait.ask.far || wait.waiter.session !== reader)) return;
     const item = this.manager.receivedAsk(id, true);
     if (!item || invalidTopic(item.topic) || item.expect !== 'reply' || item.replyTo !== `reply:${id}` ||
         item.target !== wait.child?.sessionKey || !item.requestId || item.requestId !== wait.ask.requestId ||

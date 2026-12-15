@@ -83,7 +83,7 @@ export interface IoItemStoreDeps {
   waitsDb: DatabaseSync;
   /** DB holding `listen_items` and `listen_timers`. */
   listenDb: DatabaseSync;
-  awaitingAgentReply?: (id: string) => boolean;
+  awaitingAgentReply?: (id: string, reader: string | undefined) => boolean;
   /** Optional DB holding `session_requests` (absent when `MemorySessionLog` is used). */
   logDb?: DatabaseSync;
   /** Authorization check for `items.list` and `onChange` (owner / host only). */
@@ -1072,7 +1072,7 @@ export class IoItemStore {
       if (!this.listeners.size || !this.d.listenDb.isOpen) return;
       for (let i = 0; i < ids.length; i += 256) {
         const batch = ids.slice(i, i + 256);
-        const stream = this.createListenItemsStream(0, Number.MAX_SAFE_INTEGER, undefined, batch.length, {}, batch);
+        const stream = this.createListenItemsStream(0, Number.MAX_SAFE_INTEGER, undefined, batch.length, undefined, {}, batch);
         stream.nextChunk();
         for (const item of stream.buffer) this.emit(item);
       }
@@ -1493,6 +1493,8 @@ export class IoItemStore {
       return { ok: false, code: 'bad_request', message: 'bodyOffset requires originalId and a non-negative integer' };
     }
     const askId = query.askId;
+    // listOfSession pins the session filter. Owner filters never change the reader.
+    const reader = owner ? undefined : query.sessionKey;
     const wantReceipt = letterKind === undefined && (wantKind('tell') || wantKind('ask') || wantKind('notice'));
     if (query.personalInbox && (askId !== undefined || (original !== undefined && (typeof original !== 'string' || !original.startsWith('in:'))))) {
       return { ok: false, code: 'bad_request', message: 'personalInbox selects inbound items only' };
@@ -1501,7 +1503,7 @@ export class IoItemStore {
       if (typeof askId !== 'string' || !/^ask_(?:[0-9a-f]{12}|[0-9a-f]{32})$/.test(askId) || original !== undefined) {
         return { ok: false, code: 'bad_request', message: 'askId takes one ask_ id, separately from originalId' };
       }
-      if (wantReceipt) streams.push(this.createListenItemsStream(since, until, effectiveCursor, chunkSize, query));
+      if (wantReceipt) streams.push(this.createListenItemsStream(since, until, effectiveCursor, chunkSize, reader, query));
       if (wantKind('notice') || wantKind('ask')) streams.push(this.createOutcomesStream(since, until, effectiveCursor, chunkSize, query));
     } else if (original !== undefined) {
       if (typeof original !== 'string' || !/^(?:li|in):[a-zA-Z0-9_.:-]{1,125}$/.test(original)) {
@@ -1515,7 +1517,7 @@ export class IoItemStore {
         if (original.startsWith('li:sent_')) {
           streams.push(this.createOutcomesStream(since, until, effectiveCursor, chunkSize, query));
         } else {
-          streams.push(this.createListenItemsStream(since, until, effectiveCursor, chunkSize, query, original.slice(3)));
+          streams.push(this.createListenItemsStream(since, until, effectiveCursor, chunkSize, reader, query, original.slice(3)));
         }
       }
     } else if (query.personalInbox) {
@@ -1525,7 +1527,7 @@ export class IoItemStore {
         streams.push(this.createExplainStream(since, until, effectiveCursor, chunkSize, owner, query));
       }
       if (wantReceipt) {
-        streams.push(this.createListenItemsStream(since, until, effectiveCursor, chunkSize, query));
+        streams.push(this.createListenItemsStream(since, until, effectiveCursor, chunkSize, reader, query));
       }
       if (topic === undefined && wantKind('timer')) {
         streams.push(this.createListenTimersStream(since, until, effectiveCursor, chunkSize));
@@ -1654,7 +1656,7 @@ export class IoItemStore {
 
   private createListenItemsStream(
     since: number, until: number, initialCursor: Cursor | undefined, chunkSize: number,
-    { askId, topic }: ItemsListQuery, lookup?: string | readonly string[],
+    reader: string | undefined, { askId, topic }: ItemsListQuery, lookup?: string | readonly string[],
   ): SourceStream {
     const original = typeof lookup === 'string';
     if (!hasTable(this.d.listenDb, 'listen_items')) {
@@ -1709,7 +1711,7 @@ export class IoItemStore {
             ? r.from_id : undefined;
           stream.buffer.push({
             id: `li:${r.id}`,
-            ...(r.kind === 'ask' && this.d.awaitingAgentReply?.(r.id) ? { awaitingAgentReply: true as const } : {}),
+            ...(r.kind === 'ask' && this.d.awaitingAgentReply?.(r.id, reader) ? { awaitingAgentReply: true as const } : {}),
             kind: r.kind === 'ask' ? 'ask' : r.kind === 'session' ? 'notice' : 'tell',
             ...(r.request_id && r.kind !== 'tell' ? { requestId: r.request_id } : {}),
             ...(r.topic !== null ? { topic: r.topic } : {}),

@@ -2298,7 +2298,7 @@ export class Gateway {
       inboundDb: this.hostQueue.db,
       waitsDb: this.waits.dispatcher.registry.db,
       listenDb: this.listen.manager.db,
-      awaitingAgentReply: (id) => !!this.listen.answerDue(id),
+      awaitingAgentReply: (id, reader) => !!this.listen.answerDue(id, reader),
       ...(log instanceof SqliteSessionLog ? { logDb: log.db } : {}),
       authorize: (origin) => this.authorizeOwnerOrHost(origin, 'items.list'),
     });
