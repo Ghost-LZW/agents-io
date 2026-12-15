@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
-import { formatListenLine, LISTEN_LIMITS, type ListenItem } from '@agents-io/protocol';
+import { formatListenLine, listenSummaryLines, LISTEN_LIMITS, type ListenItem } from '@agents-io/protocol';
 import { ListenManager, SelfWakeLimitError, SqliteSessionLog, WaitDispatcher, WaitRegistry, Hub, waitNoticeLine } from '../src/index.js';
 
 const dirs: string[] = [];
@@ -989,6 +989,57 @@ describe('quiet tell history #RF-16 #RF-24', () => {
     expect(mgr.pendingCount(target)).toBe(50);
     expect(mgr.db.prepare("SELECT summary FROM listen_items WHERE state = 'dropped' ORDER BY seq").all())
       .toEqual([{ summary: 'live-0' }, { summary: 'live-1' }, { summary: 'live-2' }]);
+    mgr.close();
+  });
+
+  it('merges quiet replies with tells in both directions and claims them separately #RF-24', () => {
+    const mgr = new ListenManager({ path: tempDb() });
+    const target = 's:lead';
+    const session = { target, from: 's:builder', kind: 'session', expect: 'none', event: 'turn', summary: 'done', body: 'private body' } as const;
+    const add = (input: Parameters<ListenManager['enqueue']>[0]) => {
+      const r = mgr.enqueue(input);
+      if (!r.ok) throw new Error(r.message);
+      return r.item.id;
+    };
+    const quiet = { ...session, replyMode: 'quiet' } as const;
+    const a = add(progress(target, 'one'));
+    const b = add({ ...quiet, requestId: 'q1', topic: 'build' });
+    add({ ...session, requestId: 'ordinary' });
+    add({ ...quiet });
+    const c = add(progress(target, 'two', 'other'));
+    const d = add({ ...quiet, requestId: 'q2' });
+    const e = add({ ...quiet, requestId: 'q3', topic: 'build' });
+    const f = add({ ...quiet, requestId: 'q1', topic: 'build' });
+    const preview = mgr.summary({ target });
+    expect(preview).toMatchObject({ count: 6, groups: [
+      { ids: [a], topic: 'build' }, { ids: [b, f], requestId: 'q1', topic: 'build', from: session.from },
+      { ids: [c] }, { ids: [d], requestId: 'q2', from: session.from }, { ids: [e], requestId: 'q3' },
+    ] });
+    expect(JSON.stringify(preview)).not.toContain('private body');
+    expect(listenSummaryLines(preview).join('\n')).toContain('[quiet reply requestId=q2]');
+    const newest = mgr.summary({ target, latest: true });
+    expect(newest.subjects?.[2]).toMatchObject({ id: d, requestId: 'q2' });
+    expect(listenSummaryLines(newest)[2]).toContain('[quiet reply requestId=q2]');
+    for (const topic of [undefined, 'build']) {
+      const ids = topic ? [a, b, e, f] : [a, b, c, d, e, f];
+      for (const latest of [undefined, true] as const) {
+        const seen: string[] = [];
+        let cursor: string | undefined;
+        do {
+          const page = mgr.summary({ target, topic, latest, limit: 2, cursor });
+          seen.push(...(page.subjects?.map(s => s.id) ?? page.groups.flatMap(g => g.ids)));
+          cursor = page.hasMore ? page.nextCursor : undefined;
+        } while (cursor);
+        expect(seen).toEqual(latest ? [...ids].reverse() : ids);
+      }
+    }
+    expect(mgr.summary({ target })).toEqual(preview);
+    expect(mgr.claimBatch(target, 10, ['tell']).items.map(i => i.id)).toEqual([a, c]);
+    expect(mgr.summary({ target }).count).toBe(4);
+    expect(mgr.readItem(target, d)?.body).toBe(session.body);
+    expect(mgr.summary({ target }).count).toBe(3);
+    expect(mgr.claimBatch(target, 10, ['session'], undefined, 'build').items.map(i => i.id)).toEqual([b, e, f]);
+    expect(mgr.summary({ target }).count).toBe(0);
     mgr.close();
   });
 

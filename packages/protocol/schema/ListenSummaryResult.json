@@ -21,6 +21,10 @@
           "createdAt"
         ],
         "properties": {
+          "requestId": {
+            "maxLength": 300,
+            "type": "string"
+          },
           "id": {
             "type": "string"
           },
@@ -64,6 +68,10 @@
           "sample"
         ],
         "properties": {
+          "requestId": {
+            "maxLength": 300,
+            "type": "string"
+          },
           "topic": {
             "minLength": 1,
             "maxLength": 256,

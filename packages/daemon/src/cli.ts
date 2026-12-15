@@ -204,7 +204,7 @@ local ends (as the local principal)
   aio listen    [--once] [--wait] [--timeout <dur>] [--target <key>] [--for <kinds>] [--topic <id>] [--child <key>] [--max <n>] [--json]
                                                                       (items typed into your terminal and not read yet, with their bodies, then pending ones)
                 --summary [--latest] [--target <key>] [--topic <id>] [--cursor <c>] [--limit <1..100>] [--json]
-                                                                      (unread tells by topic or sender, one page with sample and ids. Consumes nothing.
+                                                                      (unread tells by topic or sender and quiet replies by requestId. Pull replies with --item <id>. Consumes nothing.
                                                                        --latest lists individual subjects newest first (default 12). Keep --latest with its cursor.
                                                                        At dependency or acceptance, repeat aio listen --once --for tell until empty.
                                                                        Add --topic <id> to drain only that task. Requests stay untouched.)

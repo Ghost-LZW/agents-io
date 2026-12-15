@@ -393,7 +393,7 @@ export const ListenStopFields = {
 export const ListenStopRequest = Type.Object(ListenStopFields);
 export type ListenStopRequest = Static<typeof ListenStopRequest>;
 
-/** A non-consuming page of unread tells, grouped within that page. No pull grace or listener required. */
+/** A non-consuming page of unread tells and pending quiet replies, grouped within that page. No pull grace or listener required. */
 export const ListenSummaryFields = {
   target: Type.String({ minLength: 1, maxLength: 512 }),
   latest: Type.Optional(Type.Literal(true)),
@@ -406,6 +406,7 @@ export type ListenSummaryRequest = Static<typeof ListenSummaryRequest>;
 
 export const ListenSummaryResult = Type.Object({
   subjects: Type.Optional(Type.Array(Type.Object({
+    requestId: Type.Optional(Type.String({ maxLength: 300 })),
     id: Type.String(),
     from: Type.String(),
     summary: Type.String({ maxLength: LISTEN_LIMITS.lineMaxChars }),
@@ -416,7 +417,8 @@ export const ListenSummaryResult = Type.Object({
   target: Type.String(),
   count: Type.Integer({ minimum: 0 }),
   groups: Type.Array(Type.Object({
-    /** Group by topic where given, otherwise by sender. */
+    /** Quiet replies group by request. Tells group by topic or sender. */
+    requestId: Type.Optional(Type.String({ maxLength: 300 })),
     topic: Type.Optional(TellTopic),
     from: Type.Optional(Type.String()),
     count: Type.Integer({ minimum: 1 }),

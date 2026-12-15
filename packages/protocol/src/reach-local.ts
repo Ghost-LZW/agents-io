@@ -189,27 +189,31 @@ export function listenSummaryLines(r: ListenSummaryResult, target?: string, topi
   const quote = (s: string) => /^[\w.:/@-]+$/.test(s) ? s : "'" + s.replaceAll("'", "'\\''") + "'";
   const scope = target ? ` --target ${quote(cleanOneLine(target, 512))}` : '';
   const filter = topic ? ` --topic ${quote(topic)}` : '';
+  const replyLabel = (id: string) => '[quiet reply requestId=' + cleanOneLine(id, 300) + ']';
   if (r.subjects) {
     const lines = r.subjects.map(s => [
       s.id, cleanOneLine(s.from, 512), ...(s.topic ? ['topic=' + cleanOneLine(s.topic, 256)] : []),
+      ...(s.requestId ? [replyLabel(s.requestId)] : []),
       (s.urgent ? '[urgent] ' : '') + cleanOneLine(s.summary, LISTEN_LIMITS.lineMaxChars),
     ].join('\t'));
-    if (!lines.length) lines.push('No unread tells on this page.');
+    if (!lines.length) lines.push('No unread tells or quiet replies on this page.');
     if (r.hasMore && r.nextCursor) lines.push(`More (earlier): aio listen --summary --latest${scope}${filter} --cursor ${r.nextCursor}`);
     return lines;
   }
-  const lines = [`${r.count} unread tell${r.count === 1 ? '' : 's'} on this page for ${cleanOneLine(r.target, 512)}`];
+  const noun = r.groups.some(g => g.requestId) ? 'item' : 'tell';
+  const lines = [`${r.count} unread ${noun}${r.count === 1 ? '' : 's'} on this page for ${cleanOneLine(r.target, 512)}`];
   for (const group of r.groups) {
     const sample = group.sample;
     const sender = cleanOneLine(sample.from, 512);
     const label = group.topic ? `topic=${group.topic} (sample from ${sender})` : `from=${sender}`;
-    lines.push(`${group.count}\t${label}\t${sample.id}\t${sample.urgent ? '[urgent] ' : ''}${sample.summary}`);
+    lines.push(`${group.count}\t${group.requestId ? replyLabel(group.requestId) + ' ' : ''}${label}\t${sample.id}\t${sample.urgent ? '[urgent] ' : ''}${sample.summary}`);
   }
   if (r.nextCursor) lines.push(`${r.hasMore ? 'Next page' : 'New arrivals'}: aio listen --summary${scope}${filter} --cursor ${r.nextCursor}`);
   if (r.count) {
     lines.push(`Inspect without claiming with aio items --original li:${r.groups[0]!.sample.id}`);
     lines.push(`Claim one with aio listen --once${scope} --item ${r.groups[0]!.sample.id}`);
-    lines.push(`At a dependency or acceptance check, repeat aio listen --once --for tell${scope}${filter} until empty`);
+    if (r.groups.some(g => g.requestId)) lines.push('Claim quiet replies by item id or use --for session --topic <id> for a session batch.');
+    if (r.groups.some(g => !g.requestId)) lines.push(`At a dependency or acceptance check, repeat aio listen --once --for tell${scope}${filter} until empty`);
   }
   return lines;
 }

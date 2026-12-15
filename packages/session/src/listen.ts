@@ -392,6 +392,7 @@ type DeliveryWork =
 
 const INTERACTIVE = "state = 'pending' AND delivery_mode IS NULL";
 const TYPED_UNREAD = "state = 'delivered' AND typed_at IS NOT NULL AND read_at IS NULL";
+const QUIET_REPLIES = `kind = 'session' AND delivery_mode = 'quiet' AND request_id IS NOT NULL AND state = 'pending'`;
 const UNREAD_TELLS = `kind = 'tell' AND (state = 'pending' OR (${TYPED_UNREAD}))`;
 const PENDING_QUIET = "target = ? AND state = 'pending' AND kind = 'tell' AND delivery_mode = 'quiet'";
 const DROPPABLE = `${INTERACTIVE} AND expect = 'none' AND kind NOT IN ('timer', 'request') AND NOT (kind = 'session' AND request_id IS NOT NULL)`;
@@ -676,6 +677,8 @@ export class ListenManager {
       CREATE INDEX IF NOT EXISTS listen_by_timer ON listen_items (timer_id, seq) WHERE timer_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS listen_pending_kind ON listen_items (target, kind, seq) WHERE state = 'pending';
       CREATE INDEX IF NOT EXISTS listen_pending_child ON listen_items (target, child, seq) WHERE state = 'pending' AND child IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS listen_quiet_reply ON listen_items (target, seq) WHERE ${QUIET_REPLIES};
+      CREATE INDEX IF NOT EXISTS listen_quiet_reply_topic ON listen_items (target, topic, seq) WHERE topic IS NOT NULL AND (${QUIET_REPLIES});
       CREATE INDEX IF NOT EXISTS listen_tell_unread ON listen_items (target, seq) WHERE ${UNREAD_TELLS};
       CREATE INDEX IF NOT EXISTS listen_topic ON listen_items (target, topic, seq) WHERE topic IS NOT NULL AND (${UNREAD_TELLS});
     `);
@@ -717,6 +720,17 @@ export class ListenManager {
     this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS listen_timers_dedup ON listen_timers (target, made_by, client_id) WHERE client_id IS NOT NULL');
 
     const p = (sql: string) => this.db.prepare(sql);
+    // Merge two ordered index ranges under one LIMIT, preserving the old tell indexes.
+    const preview = (latest: boolean, byTopic: boolean) => {
+      const range = `target = ? AND ${byTopic ? 'topic = ? AND ' : ''}seq ${latest ? '<' : '>'} ?`;
+      const columns = 'seq, id, topic, urgent, from_id, summary, created_at';
+      return p(`SELECT ${columns}, NULL AS request_id FROM listen_items INDEXED BY ${byTopic ? 'listen_topic' : 'listen_tell_unread'}
+        WHERE ${UNREAD_TELLS} AND ${range}
+        UNION ALL
+        SELECT ${columns}, request_id FROM listen_items INDEXED BY ${byTopic ? 'listen_quiet_reply_topic' : 'listen_quiet_reply'}
+        WHERE ${QUIET_REPLIES} AND ${range}
+        ORDER BY seq ${latest ? 'DESC' : 'ASC'} LIMIT ?`);
+    };
     this.q = {
       // Listeners
       lPut: p(
@@ -753,14 +767,10 @@ export class ListenManager {
       iDropByTimer: p("UPDATE listen_items SET state = 'dropped', delivered_at = NULL WHERE timer_id = ?"),
       iDropPendingForPause: p("UPDATE listen_items SET state = 'dropped', client_id = NULL WHERE id = ? AND state = 'pending'"),
       iMove: p("SELECT seq, id, kind, from_id, client_id, meta_json FROM listen_items WHERE target = ? AND state = 'pending' AND seq > ? ORDER BY seq LIMIT ?"),
-      iSummary: p(`SELECT seq, id, topic, urgent, from_id, summary, created_at FROM listen_items INDEXED BY listen_tell_unread
-        WHERE target = ? AND ${UNREAD_TELLS} AND seq > ? ORDER BY seq LIMIT ?`),
-      iSummaryTopic: p(`SELECT seq, id, topic, urgent, from_id, summary, created_at FROM listen_items INDEXED BY listen_topic
-        WHERE target = ? AND ${UNREAD_TELLS} AND topic = ? AND seq > ? ORDER BY seq LIMIT ?`),
-      iLatest: p(`SELECT seq, id, topic, urgent, from_id, summary, created_at FROM listen_items INDEXED BY listen_tell_unread
-        WHERE target = ? AND ${UNREAD_TELLS} AND seq < ? ORDER BY seq DESC LIMIT ?`),
-      iLatestTopic: p(`SELECT seq, id, topic, urgent, from_id, summary, created_at FROM listen_items INDEXED BY listen_topic
-        WHERE target = ? AND ${UNREAD_TELLS} AND topic = ? AND seq < ? ORDER BY seq DESC LIMIT ?`),
+      iSummary: preview(false, false),
+      iSummaryTopic: preview(false, true),
+      iLatest: preview(true, false),
+      iLatestTopic: preview(true, true),
       iPendingTimers: p(`SELECT ${ITEM_COLUMNS} FROM listen_items INDEXED BY listen_pending_kind WHERE target = ? AND state = 'pending' AND kind = 'timer' ORDER BY seq ASC LIMIT ?`),
       iPendingRuleItems: p(`SELECT ${ITEM_COLUMNS} FROM listen_items INDEXED BY listen_pending_kind WHERE target = ? AND state = 'pending' AND kind = 'request' AND meta_json IS NOT NULL ORDER BY seq ASC LIMIT ?`),
       iPendingRuleItemsByTarget: p("SELECT id FROM listen_items WHERE target = ? AND state = 'pending' AND kind = 'request'"),
@@ -1933,13 +1943,15 @@ export class ListenManager {
     const query = topic === undefined
       ? (latest ? this.q.iLatest : this.q.iSummary)
       : (latest ? this.q.iLatestTopic : this.q.iSummaryTopic);
-    const rows = query!.all(target, ...(topic === undefined ? [] : [topic]), bound, size + 1) as RawItem[];
+    const range = topic === undefined ? [target, bound] : [target, topic, bound];
+    const rows = query!.all(...range, ...range, size + 1) as RawItem[];
     const subjects: ListenSummaryResult['subjects'] = latest ? [] : undefined;
     const hasMore = rows.length > size;
     if (hasMore) rows.pop();
     const groups = new Map<string, ListenSummaryResult['groups'][number]>();
     for (const r of rows) {
-      const key = r.topic === null ? 'from:' + r.from_id : 'topic:' + r.topic;
+      const reply = r.request_id === null ? {} : { requestId: r.request_id };
+      const key = r.request_id !== null ? 'reply:' + r.request_id : r.topic === null ? 'from:' + r.from_id : 'topic:' + r.topic;
       const sample = {
         id: r.id,
         from: r.from_id,
@@ -1947,10 +1959,15 @@ export class ListenManager {
         createdAt: r.created_at,
         ...(r.urgent !== null ? { urgent: r.urgent === 1 } : {}),
       };
-      subjects?.push({ ...sample, ...(r.topic === null ? {} : { topic: r.topic }) });
+      subjects?.push({ ...sample, ...reply, ...(r.topic === null ? {} : { topic: r.topic }) });
       let group = groups.get(key);
       if (!group) {
-        group = { ...(r.topic === null ? { from: r.from_id } : { topic: r.topic }), ids: [], count: 0, sample };
+        group = {
+          ...reply,
+          ...(r.topic === null ? {} : { topic: r.topic }),
+          ...(r.topic === null || r.request_id !== null ? { from: r.from_id } : {}),
+          ids: [], count: 0, sample,
+        };
         groups.set(key, group);
       }
       group.ids.push(r.id);

@@ -125,7 +125,7 @@ const REACH_CLI_USAGE = `usage: aio <command> [options]      aio <command> --hel
   tell       send a quiet notice to another session (--urgent to wake it)
   ask        send a request to another session (needs a waiter)
   retire     your work is done (archived) or parked (waits on the owner or an event; resumed by the reply)
-  listen     check unread tells with --summary, pull items or manage listeners
+  listen     preview tells and quiet replies with --summary, pull items or manage listeners
   timer      durable follow-up timers that wake you
   wait       block until another session's turn or run ends
   schedule   recurring turns for your session
@@ -217,7 +217,7 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   --for: a comma list of tell, session, timer, ask, answer, mail, ref.read, request; --ttl: how long a
   listener lives (each listener's expiry: aio whoami --json); a hand-opened terminal is typed into
   (line, input) as one framed line while it is idle, at most 4 an hour, and asks no consent;
-  --summary shows a page of unread tells by topic or sender with sample and ids. Consumes nothing.
+  --summary shows unread tells by topic or sender and quiet replies by requestId. Pull replies with --item <id>. Consumes nothing.
   --latest lists individual subjects newest first (default 12). Keep --latest with its cursor.
   At dependency or acceptance, repeat aio listen --once --for tell until empty. Add --topic <id>
   to drain only that task. Requests stay untouched. Asks, urgent tells and role cards can wake you.
