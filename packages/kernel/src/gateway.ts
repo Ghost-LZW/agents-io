@@ -12822,13 +12822,14 @@ ${a.summary}` }],
     let answerable = false;
     if (liveInLane) {
       if (req.resolver?.kind === 'human') {
-        if (req.resolver.principals.length === 0) {
-          // Screen-card requests have empty principals and allow owner resolution via Policy.control.
-          answerable = isOwner && req.allowedDecisions.length > 0;
-        } else if (req.resolver.principals.some((p) => owners.includes(p))) {
-          answerable = isOwner && req.allowedDecisions.length > 0;
-        } else if (principal !== undefined && req.resolver.principals.includes(principal)) {
-          answerable = req.allowedDecisions.length > 0;
+        // A pane can name only its launching client. Lane.resolveCommand also lets an owner
+        // answer the live screen card via Policy.control. Use that card's path, never placement.
+        const pending = lane.pendingRequest(req.requestId);
+        if (pending && pending.turnId === meta?.turnId && !pending.inTerminal && req.allowedDecisions.length > 0) {
+          const ids = req.resolver.principals;
+          const ownerRequest = ids.length === 0 || ids.some((p) => owners.includes(p));
+          const ownerScreen = pending.screen === true && origin.kind === 'human' && isOwner;
+          answerable = ownerScreen || (ownerRequest ? isOwner : principal !== undefined && ids.includes(principal));
         }
       } else if (req.resolver?.kind === 'host') {
         answerable = origin.kind === 'system';

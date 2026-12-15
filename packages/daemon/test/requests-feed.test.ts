@@ -21,6 +21,46 @@ import { cli } from './cli-helpers.js';
 import { cleanups, daemon as startDaemon, tmp, until } from './helpers.js';
 
 describe('requests.list, ResolvedBy.where, owner tell, and module request/attention/feed hooks', () => {
+  it.each(['screen', 'terminal', 'no-options', 'require-human', 'headless'])(
+    'reports a client-launched %s question consistently to the owner in the feed and list #RQ-1 #ID-10',
+    async (mode) => {
+      const sessionKey = 's:worker';
+      const requestId = 'worker-question';
+      const w = await startDaemon({
+        policy: { resolve: () => ({ kind: 'human', principals: ['client:launcher'], routes: [] }) },
+        script: async (t) => {
+          if (mode !== 'headless') {
+            t.emit({
+              t: 'session.bound', nativeId: 'worker-pane',
+              observe: { input: 'pane', answers: mode === 'terminal' ? 'none' : 'screen', interrupt: 'keys', fidelity: 'transcript' },
+            });
+          }
+          t.emit({
+            t: 'request.opened', requestId, kind: 'question', title: 'Select a target', risk: {},
+            questions: [{ id: 'answer', text: 'Which target?', options: [{ label: 'blue' }, { label: 'green' }] }],
+            ...(mode === 'require-human' ? { requireHuman: true } : {}),
+            allowedDecisions: mode === 'no-options' ? [] : ['answer'], allowAlways: false, defaultDeny: false,
+          });
+          await t.waitDecision(requestId);
+        },
+      });
+      const feed: RequestChangeEvent[] = [];
+      cleanups.push(w.gw.onRequestChange(w.gw.localOrigin(sessionKey), (ev) => feed.push(ev)));
+      const c = await w.client();
+      await c.input(sessionKey, 'start');
+      await until(() => feed.some((ev) => ev.type === 'opened'));
+      const [request] = (await c.requestsList({ sessionKey })).requests;
+      const expected = { requestId, resolverKind: 'human', answerable: mode === 'screen' };
+      expect(request).toMatchObject(expected);
+      expect(feed[0]).toMatchObject({ type: 'opened', request: { ...expected, turnId: request!.turnId } });
+      if (mode === 'screen') {
+        await c.command({ type: 'resolve', sessionKey, requestId, expectedTurnId: request!.turnId!,
+          decision: { kind: 'answer', answers: { answer: 'blue' } } });
+        expect((await c.requestsList({ sessionKey })).requests).toEqual([]);
+      }
+    },
+  );
+
   it('advertises requests.list, lists open requests across sessions with openedAt/answerable, records ResolvedBy.where, and supports aio requests CLI #LN-11 #ID-10', async () => {
     expect(FEATURES).toContain('requests.list');
 
