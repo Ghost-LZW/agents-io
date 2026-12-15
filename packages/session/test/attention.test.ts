@@ -116,6 +116,68 @@ describe('attention fixtures', () => {
     await runScenario(f.scenario, { start: async () => ({ log: (k) => log.read(k, 0), attention: (k) => log.attention(k), append: (k, e) => void log.append(k, draftOf(e as unknown as FixtureEvent)), stop: async () => {} }) }, { settleMs: 0 });
   });
 
+  it('a question, its answer and unrelated work do not discharge a real tool block #LN-11', () => {
+    const f = load('blocked-completion-only.ndjson');
+    const [notice, step, question, answer] = f.input;
+    if (!notice || !step || step.body.t !== 'item.completed' || !question || !answer) throw new Error('bad fixture');
+    const item = step.body.item;
+    const log = new MemorySessionLog();
+    const push = (e: FixtureEvent) => log.append(KEY, draftOf(e));
+    push(notice);
+    const blocked = log.attention(KEY);
+    for (const unrelated of [
+      { ...step, parentItemId: 'worker' }, { ...step, turnId: 'other' }, { ...step, turnId: undefined },
+      ...[{ itemId: 'first' }, { status: 'failed' }, { status: 'declined' }, { type: 'reasoning' }, { type: 'subagent' },
+        { type: 'compaction' }, { execution: { background: true } }, { execution: { durationMs: 400 } }, { execution: { exitCode: 1 } },
+      ].map(x => ({ ...step, body: { t: 'item.completed', item: { ...item, ...x } } } as FixtureEvent)),
+    ]) push(unrelated);
+    expect(log.attention(KEY)).toEqual(blocked);
+    push(question);
+    push(answer);
+    expect(log.attention(KEY).reasons).toEqual(blocked.reasons);
+    push(question);
+    push(step);
+    expect(log.attention(KEY)).toMatchObject({ state: 'needs_you', reasons: [{ kind: 'request', requestId: 'r1' }] });
+    push(answer);
+    expect(log.attention(KEY).state).toBe('idle');
+  });
+
+  it('requires explicit same-turn proof for a late receipt, while a foreground launch remains a step #LN-11', () => {
+    const f = load('blocked-agent-went-on.ndjson');
+    const log = new MemorySessionLog();
+    for (const e of f.input.slice(0, 3)) log.append(KEY, draftOf(e));
+    const before = log.attention(KEY);
+    const item = { type: 'command' as const, itemId: 'uncorrelated', title: 'pwd', status: 'completed' as const };
+    log.append(KEY, draftOf({ ts: 1700, body: { t: 'item.completed', item } }));
+    expect(log.attention(KEY)).toStrictEqual(before);
+    log.append(KEY, draftOf({ ts: 1800, turnId: 't1', body: { t: 'item.started', item: { ...item, type: 'subagent', status: 'running' } } }));
+    expect(log.attention(KEY).reasons).toEqual([]);
+  });
+
+  it('repairs a cached legacy block on reopen, including while an approval is outstanding, without a new event #LN-11', () => {
+    const f = load('blocked-completion-only.ndjson');
+    const path = join(tmp, 'stale-block.db');
+    const log = new SqliteSessionLog({ path });
+    for (const n of [1, 3, 4]) {
+      const key = String(n);
+      for (const e of f.input.slice(0, n)) log.append(key, draftOf(e));
+      const snap = log.snapshot(key);
+      const request = snap.attention.reasons.filter(r => r.kind === 'request');
+      snap.attention = { state: 'needs_you', since: 1000, seq: n, reasons: [...request, { kind: 'blocked', turnId: 'native', since: 1000, by: 'harness' }] };
+      log.db.prepare('UPDATE session_heads SET snapshot_json = ? WHERE session_key = ?').run(JSON.stringify(snap), key);
+    }
+    log.close();
+    const reopened = new SqliteSessionLog({ path });
+    try {
+      expect(reopened.attention('1').reasons).toMatchObject([{ kind: 'blocked', itemId: 'first' }]);
+      expect(reopened.activeSessions?.().find(s => s.sessionKey === '3')?.snapshot.attention).toMatchObject({ state: 'needs_you', reasons: [{ kind: 'request' }] });
+      expect(reopened.attention('4')).toStrictEqual(f.expected);
+      expect(reopened.head('4')).toBe(4);
+    } finally {
+      reopened.close();
+    }
+  });
+
   it('a snapshot stored before snapshots had an attention gives one from what it shows: its human requests, queued inputs and turn, with since unknown #LN-11', () => {
     const path = join(tmp, 'legacy.db');
     const a = new SqliteSessionLog({ path });

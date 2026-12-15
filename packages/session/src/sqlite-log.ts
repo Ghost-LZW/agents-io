@@ -748,6 +748,7 @@ export class SqliteSessionLog extends BaseSessionLog {
     insert: StatementSync;
     range: StatementSync;
     before: StatementSync;
+    blockNotices: StatementSync;
     anyChecked: StatementSync;
     upTo: StatementSync;
     snapGet: StatementSync;
@@ -881,6 +882,8 @@ export class SqliteSessionLog extends BaseSessionLog {
         insert: this.db.prepare('INSERT INTO events (session_key, seq, json) VALUES (?, ?, ?)'),
         range: this.db.prepare('SELECT json FROM events WHERE session_key = ? AND seq > ? ORDER BY seq LIMIT ?'),
         before: this.db.prepare('SELECT json FROM events WHERE session_key = ? AND seq < ? ORDER BY seq DESC LIMIT ?'),
+        blockNotices: this.db.prepare(`SELECT json FROM events WHERE session_key = ? AND seq <= ?
+          AND instr(json, '"blocked"') > 0 ORDER BY seq DESC`),
         anyChecked: this.db.prepare('SELECT 1 FROM events WHERE session_key = ? AND (json LIKE ? OR json LIKE ?) LIMIT 1'),
         upTo: this.db.prepare('SELECT json FROM events WHERE session_key = ? AND seq > ? AND seq <= ? ORDER BY seq'),
         snapGet: this.db.prepare('SELECT seq, json FROM snapshots WHERE session_key = ?'),
@@ -1567,8 +1570,7 @@ export class SqliteSessionLog extends BaseSessionLog {
             snapCursor = floor;
             ctxCursor = Math.max(row.lane_ctx_seq, floor);
           } else {
-            fold = row.snapshot_json ? (JSON.parse(row.snapshot_json) as SessionSnapshot) : emptySnapshot(key);
-            fold.attention ??= attentionFromSnapshot(fold);
+            fold = row.snapshot_json ? this.readHead(key, row.snapshot_json) : emptySnapshot(key);
             ctx = row.lane_ctx_json ? (JSON.parse(row.lane_ctx_json) as LaneContextSnapshot) : emptyLaneContext();
             snapCursor = row.snapshot_seq;
             ctxCursor = row.lane_ctx_seq;
@@ -1643,8 +1645,7 @@ export class SqliteSessionLog extends BaseSessionLog {
       | undefined;
     if (!fold) {
       if (row?.snapshot_json) {
-        fold = JSON.parse(row.snapshot_json) as SessionSnapshot;
-        fold.attention ??= attentionFromSnapshot(fold);
+        fold = this.readHead(sessionKey, row.snapshot_json);
       } else {
         fold = this.storedSnapshot(sessionKey) ?? emptySnapshot(sessionKey);
       }
@@ -1893,6 +1894,34 @@ export class SqliteSessionLog extends BaseSessionLog {
     return hit;
   }
 
+  /** A pre-itemId fast-start head can outlive the block it cached. Only inspect such a head
+   * when it is read. Find the original notice backwards in this session's index, then recover
+   * attention from durable events, without replaying inputs or changing any other cached data.
+   * A compacted-away notice cannot establish which call was blocked: keep its original state. */
+  private readHead(key: string, json: string): SessionSnapshot {
+    const snap = JSON.parse(json) as SessionSnapshot;
+    snap.attention ??= attentionFromSnapshot(snap);
+    const block = snap.attention.reasons.find(r => r.kind === 'blocked');
+    if (!block?.turnId || block.itemId) return snap;
+    for (const row of this.q.blockNotices.iterate(key, snap.attention.seq)) {
+      const e = JSON.parse(row.json as string) as SessionEvent;
+      const b = e.body;
+      if (b.t !== 'notice' || b.code !== 'blocked' || !b.blocked || b.blocked.wentOn) continue;
+      if (e.ts !== block.since || b.blocked.what !== 'tool' || !b.blocked.itemId || b.blocked.stopped) break;
+      if (e.seq === snap.seq) {
+        block.itemId = b.blocked.itemId;
+        break;
+      }
+      const restored = this.storedSnapshot(key) ?? emptySnapshot(key);
+      for (const record of this.q.upTo.iterate(key, restored.seq, snap.seq)) {
+        foldSnapshot(restored, JSON.parse(record.json as string) as SessionEvent);
+      }
+      snap.attention = restored.attention;
+      break;
+    }
+    return snap;
+  }
+
   private storedSnapshot(sessionKey: string): SessionSnapshot | undefined {
     const row = this.q.snapGet.get(sessionKey) as { seq: number; json: string } | undefined;
     if (!row) return undefined;
@@ -1910,8 +1939,7 @@ export class SqliteSessionLog extends BaseSessionLog {
         | undefined;
       if (!row) return { head: 0, fold: emptySnapshot(sessionKey) };
       if (row.snapshot_json !== null && row.snapshot_seq === row.head_seq) {
-        const fold = JSON.parse(row.snapshot_json) as SessionSnapshot;
-        fold.attention ??= attentionFromSnapshot(fold);
+        const fold = this.readHead(sessionKey, row.snapshot_json);
         this.durableFolds.set(sessionKey, structuredClone(fold));
         return { head: row.head_seq, fold };
       }
@@ -2038,8 +2066,7 @@ export class SqliteSessionLog extends BaseSessionLog {
       rows,
       (r) => {
         if (prefix !== undefined && !r.session_key.startsWith(prefix)) return;
-        const snap = r.snapshot_json ? (JSON.parse(r.snapshot_json) as SessionSnapshot) : this.snapshot(r.session_key);
-        snap.attention ??= attentionFromSnapshot(snap);
+        const snap = r.snapshot_json ? this.readHead(r.session_key, r.snapshot_json) : this.snapshot(r.session_key);
         out.push({ sessionKey: r.session_key, snapshot: snap });
       },
       {

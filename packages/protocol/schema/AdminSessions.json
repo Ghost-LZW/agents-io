@@ -166,6 +166,9 @@
                         "turnId": {
                           "type": "string"
                         },
+                        "itemId": {
+                          "type": "string"
+                        },
                         "since": {
                           "type": "number"
                         }

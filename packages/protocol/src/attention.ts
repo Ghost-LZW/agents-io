@@ -40,10 +40,11 @@ export const AttentionReason = Type.Union([
   Type.Object({ kind: Type.Literal('failed'), turnId: Type.String(), code: Type.Optional(Type.String()), since: Type.Number() }),
   /**
    * The harness's side blocked something (a `notice` with code `blocked`, feature `notice.blocked`)
-   * and the agent started no step after it: who (`by`), its turn, until the next turn starts. While
+   * and no later step has shown progress. A resumable tool block carries the tool's `itemId`
+   * so that its own completion cannot be mistaken for a different step. While
    * that turn still runs the session is `working`; once it ended on the block, `needs_you`.
    */
-  Type.Object({ kind: Type.Literal('blocked'), by: Type.String(), turnId: Type.Optional(Type.String()), since: Type.Number() }),
+  Type.Object({ kind: Type.Literal('blocked'), by: Type.String(), turnId: Type.Optional(Type.String()), itemId: Type.Optional(Type.String()), since: Type.Number() }),
   /** The last `session.state` said `stalled`, until another state or a turn starts or ends. */
   Type.Object({ kind: Type.Literal('stalled'), since: Type.Number() }),
   /**

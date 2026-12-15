@@ -5,4 +5,4 @@
 {"emit":{"end":"log","event":{"ts":1600,"turnId":"t1","itemId":"sub_1","parentItemId":"toolu_0","body":{"t":"item.started","item":{"itemId":"sub_1","type":"command","title":"ls","status":"running"}}}}}
 {"emit":{"end":"log","event":{"ts":1700,"turnId":"t1","itemId":"msg_1","body":{"t":"item.started","item":{"itemId":"msg_1","type":"agent_message","title":"I could not push","status":"running"}}}}}
 {"emit":{"end":"log","event":{"ts":2000,"body":{"t":"turn.completed","turnId":"t1","status":"completed"}}}}
-{"expect":{"end":"attention","exact":true,"match":{"state":"needs_you","reasons":[{"kind":"blocked","by":"hook","turnId":"t1","since":1500}],"since":2000,"seq":6}}}
+{"expect":{"end":"attention","exact":true,"match":{"state":"needs_you","reasons":[{"kind":"blocked","by":"hook","turnId":"t1","itemId":"toolu_1","since":1500}],"since":2000,"seq":6}}}

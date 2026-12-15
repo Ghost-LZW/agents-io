@@ -1,0 +1,6 @@
+{"scenario":"blocked-completion-only","description":"An observer reports only completed commands on a still-active native turn. A different successful step supersedes the tool block. Resolving the later question leaves nothing pending.","invariants":["LN-11"]}
+{"emit":{"end":"log","event":{"ts":1000,"turnId":"native","itemId":"first","body":{"t":"notice","code":"blocked","message":"Command blocked","blocked":{"by":"harness","what":"tool","itemId":"first","remedy":"allow"}}}}}
+{"emit":{"end":"log","event":{"ts":1200,"turnId":"native","itemId":"second","body":{"t":"item.completed","item":{"itemId":"second","type":"command","title":"pwd","status":"completed","execution":{"exitCode":0,"durationMs":50}}}}}}
+{"emit":{"end":"log","event":{"ts":1800,"turnId":"native","audience":"approval","body":{"t":"request.opened","requestId":"r1","kind":"question","title":"Which?","risk":{},"allowedDecisions":["answer"],"allowAlways":false,"defaultDeny":false,"resolver":{"kind":"human","principals":["owner"],"routes":[]}}}}}
+{"emit":{"end":"log","event":{"ts":1900,"turnId":"native","audience":"approval","body":{"t":"request.resolved","requestId":"r1","decision":{"kind":"answer","answers":{"q":"B"}},"by":{"kind":"human","id":"owner"}}}}}
+{"expect":{"end":"attention","exact":true,"match":{"state":"idle","reasons":[],"since":1900,"seq":4}}}

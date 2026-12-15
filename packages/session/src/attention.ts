@@ -101,9 +101,9 @@ function dropInputs(p: Parts, ids: readonly string[]): void {
  * - `session.state` `stalled`: `stalled`; any other state ends it.
  * - `notice` `blocked` (feature `notice.blocked`; not one the harness went on after by itself,
  *   `blocked.wentOn`): `blocked` (its `by`, its turn). A step the agent starts after it in the same
- *   turn (`item.started` of a tool, not a subagent's, not a message) ends it: the turn did not end on
- *   the block. The next `turn.started` / `turn.adopted` ends it; the turn's own `turn.completed`
- *   keeps it. Any other notice changes nothing.
+ *   turn ends it. Completion-only observers can also prove progress past a tool block with a
+ *   different successful foreground step in that turn, even if the local turn handle has gone.
+ *   The next `turn.started` / `turn.adopted` ends it. Its own `turn.completed` keeps it.
  *
  * `state` follows from the reasons (a request > `working` > `blocked` (`needs_you`) > `failed` > `idle`); `since` is the
  * `ts` of the event that moved it to its `state`; `seq` the seq of the event that last changed it.
@@ -112,6 +112,7 @@ export function foldAttention(a: Attention, e: Pick<SessionEvent, 'seq' | 'ts' |
   const b = e.body;
   // Every event of the log comes through here (deltas too): the others are done with at once.
   if (!FOLDED.has(b.t)) return a;
+  if ((b.t === 'item.started' || b.t === 'item.completed') && !a.reasons.some(r => r.kind === 'blocked')) return a;
   const p = partsOf(a);
   switch (b.t) {
     case 'notice': {
@@ -121,15 +122,30 @@ export function foldAttention(a: Attention, e: Pick<SessionEvent, 'seq' | 'ts' |
       }
       const blocked = b.code === 'blocked' ? b.blocked : undefined;
       if (!blocked || blocked.wentOn === true) return a;
-      const turnId = p.turnId ?? e.turnId;
-      p.blocked = { kind: 'blocked', by: typeof blocked.by === 'string' ? blocked.by : 'harness', ...(turnId !== undefined ? { turnId } : {}), since: e.ts };
+      if (p.turnId !== undefined && e.turnId !== undefined && e.turnId !== p.turnId) return a;
+      const turnId = e.turnId ?? p.turnId;
+      const itemId = blocked.what === 'tool' && !blocked.stopped ? blocked.itemId : undefined;
+      p.blocked = { kind: 'blocked', by: typeof blocked.by === 'string' ? blocked.by : 'harness', ...(turnId !== undefined ? { turnId } : {}), ...(itemId ? { itemId } : {}), since: e.ts };
       break;
     }
     case 'item.started':
-      // The agent went on past the block (another step of its own, not a subagent's): the turn did not end on it.
-      if (!p.blocked || p.turnId === undefined || e.parentItemId !== undefined || WORDS.has(b.item.type)) return a;
+    case 'item.completed': {
+      const block = p.blocked;
+      const item = b.item;
+      const launch = b.t === 'item.started' && item.type === 'subagent' && !(item.detail?.kind === 'subagent' && item.detail.background);
+      if (!block || e.parentItemId !== undefined || (!launch && !STEPS.has(item.type)) || item.execution?.background) return a;
+      const turnId = e.turnId ?? p.turnId;
+      if (turnId === undefined || turnId !== block.turnId || item.itemId === block.itemId) return a;
+      // A transcript may only report ends. A failed/rejected call, an older overlapping command,
+      // or a late background result is not proof that the agent did something after this block.
+      if (b.t === 'item.completed') {
+        if (!block.itemId || !e.turnId || item.status !== 'completed' || item.result?.isError) return a;
+        if (item.execution?.run && item.execution.run !== 'completed') return a;
+        if (item.execution?.exitCode || e.ts - (item.execution?.durationMs ?? 0) < block.since) return a;
+      }
       delete p.blocked;
       break;
+    }
     case 'session.state':
       if (b.state === 'stalled') p.stalled ??= { kind: 'stalled', since: e.ts };
       else delete p.stalled;
@@ -189,13 +205,14 @@ export function foldAttention(a: Attention, e: Pick<SessionEvent, 'seq' | 'ts' |
   return settle(a, p, e);
 }
 
-/** Items that are words, not steps: starting one is not going on past a block. */
-const WORDS: ReadonlySet<string> = new Set(['user_message', 'agent_message', 'reasoning']);
+/** Foreground actions. Words, housekeeping and detached activity are not progress past a block. */
+const STEPS: ReadonlySet<string> = new Set(['command', 'file_change', 'tool', 'mcp_tool', 'web_search']);
 
 /** The event kinds the fold reads; every other leaves the attention as it is. */
 const FOLDED: ReadonlySet<SessionEvent['body']['t']> = new Set<SessionEvent['body']['t']>([
   'notice',
   'item.started',
+  'item.completed',
   'session.state',
   'input.admitted',
   'input.consumed',
