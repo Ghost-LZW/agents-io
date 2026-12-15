@@ -1147,6 +1147,7 @@ describe('scoped client keys (CK-1..CK-4)', () => {
 // Synthetic placement and item store, real scoped WebSocket, remote proxy,
 // lane and gateway. Only the enrolled in-memory executor link supplies events.
 it.each([
+  'refresh chain', 'refresh pane', 'refresh native', 'refresh caps', 'refresh duplicate', 'refresh late', 'refresh gap', 'middle bind',
   'chain', 'middle historic item', 'middle historic job', 'late binding', 'middle gap', 'middle owner', 'middle reuse', 'middle admission', 'middle process', 'middle reset', 'middle trim',
   'valid', 'owner', 'missing', 'mismatch', 'nested', 'intervening', 'other engine', 'injected', 'failed',
   'reissue', 'role', 'legacy', 'wrong cursor', 'generation', 'downgrade', 'event', 'no marker', 'foreign job',
@@ -1230,16 +1231,33 @@ it.each([
               if (frame.task && mode === 'event') send({ ts: 1, level: 'primary', audience: 'status', durability: 'durable',
                 body: { t: 'notice', code: 'other', message: 'unrelated' } });
             }
-            feed = value => input.lineEvents(value, x, parser.line(value)).forEach(send);
+            const refresh = mode.startsWith('refresh ') || mode === 'middle bind';
+            function bind(updated: boolean) {
+              const where = updated && mode !== 'refresh duplicate' ? 'herdr w1:p1 (work)' : 'herdr w1:p1';
+              send({ ts: 1, level: 'primary', audience: 'status', durability: 'durable',
+                body: { t: 'session.bound', nativeId: !updated && mode === 'refresh native' ? native.slice(0, -1) + '6' : native,
+                  observe: { ...{ origin: 'pane' }, input: updated && mode === 'refresh caps' ? 'none' : 'pane', answers: 'none', interrupt: 'none',
+                    fidelity: 'transcript', where, ...(refresh ? { note: 'messages are typed into ' + where, attachments: [] } : {}),
+                    pane: { mux: 'herdr', ...(refresh ? { server: 'default' } : {}), id: updated && mode === 'refresh pane' ? 'w1:p2' : 'w1:p1' } } } });
+            }
+            let rebound = false;
+            feed = value => {
+              input.lineEvents(value, x, parser.line(value)).forEach(send);
+              if (mode === 'middle bind' && parser.turnId === 'o:abcdefgh:s5' && !rebound) { rebound = true; bind(false); }
+            };
             const start = session.startTurn.bind(session);
             session.startTurn = async (id, inputs, run) => {
               await start(id, inputs, run);
-              send({ ts: 1, level: 'primary', audience: 'status', durability: 'durable',
-                body: { t: 'session.bound', nativeId: native, observe: { ...{ origin: 'pane' }, input: 'pane', answers: 'none', interrupt: 'none',
-                  fidelity: 'transcript', where: 'herdr', pane: { mux: 'herdr', id: 'w1:p1' } } } });
+              bind(false);
               input.expectFirst(id, inputs.map(i => i.inputId));
               feed({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'start' });
-              feed({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command', args: { command_line: 'echo test' } }] });
+              if (refresh && mode !== 'refresh late') bind(true);
+
+              feed({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', ...(refresh ? { thinking: 'plan', input_tokens: 10 } : {}),
+                tool_calls: [{ name: 'run_command', args: { command_line: 'echo test' } }] });
+              if (mode === 'refresh late') bind(true);
+              if (refresh) send({ ts: 1, level: 'debug', audience: 'internal', durability: 'durable',
+                body: { t: 'session.ready', nativeId: native, model: 'test' } });
               feed({ step_index: 2, type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: ' + task });
               if (mode === 'steer during launch') return;
               feed({ step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Interim answer' });
@@ -1293,6 +1311,12 @@ it.each([
     body: { t: 'notice', code: 'session_ended', message: 'gone' } });
   if (mode === 'new input') w.gw.hub.append(sessionKey, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable',
     body: { t: 'input.admitted', disposition: 'queued', inputId: 'other' } });
+  if (mode === 'refresh gap') {
+    const log = w.gw.hub.log;
+    const read = log.read.bind(log);
+    log.read = (key, from, limit) => read(key, from, limit).map(r =>
+      key === sessionKey && r.body.t === 'session.ready' ? { ...r, src: undefined } : r);
+  }
   if (mode === 'late binding') {
     const log = w.gw.hub.log;
     const read = log.read.bind(log);
@@ -1322,7 +1346,8 @@ it.each([
 Command exited with code 0.
 </SYSTEM_MESSAGE>` });
   finish(4, task);
-  if (mode === 'chain' || mode.startsWith('middle ')) {
+  const chain = mode === 'chain' || mode === 'refresh chain';
+  if (chain || mode.startsWith('middle ')) {
     for (const step of [5, 9, 13]) {
       const job = mode === 'middle reuse' && step === 5 ? task : native + '/task-' + step;
       if (mode === 'middle gap' && step === 9) feed({ step_index: step, type: 'UNKNOWN' });
@@ -1340,11 +1365,18 @@ Command exited with code 0.
     }
     feed({ step_index: 17, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Final answer', truncated_fields: ['content'] });
     await until(() => rows().filter(r => r.body.t === 'turn.completed').length === 5);
+    if (mode === 'refresh chain') {
+      expect(rows().filter(r => r.src).slice(0, 13).map(r => [Number(r.src!.split(':').at(-1)), r.body.t])).toEqual([
+        [1, 'session.bound'], [3, 'input.consumed'], [4, 'item.completed'], [5, 'session.bound'],
+        [6, 'item.completed'], [7, 'item.started'], [8, 'session.ready'], [9, 'item.completed'],
+        [10, 'text.snapshot'], [11, 'usage'], [12, 'turn.completed'], [13, 'item.completed'], [14, 'turn.started'],
+      ]);
+    }
     const starts = rows().map(r => r.body).filter(b => b.t === 'turn.started');
-    expect(starts.map(b => b.owner)).toEqual(['client:alpha', 'client:alpha', ...Array(3).fill(mode === 'chain' ? 'client:alpha' : undefined)]);
+    expect(starts.map(b => b.owner)).toEqual(['client:alpha', 'client:alpha', ...Array(3).fill(chain ? 'client:alpha' : undefined)]);
     for (const b of starts.slice(1)) expect(b).toMatchObject({ initiator: 'harness', inputIds: [], replyRoute: null });
     expect(await other.ask(history)).toMatchObject(forbidden);
-    if (mode === 'chain') {
+    if (chain) {
       expect(rows().filter(r => r.body.t === 'input.admitted')).toHaveLength(1);
       const receipts = rows().filter(r => r.turnId === undefined).map(r => r.body)
         .flatMap(b => b.t === 'item.completed' && b.item.execution?.run === 'completed' ? [b.item.execution.jobId] : []);
@@ -1360,7 +1392,7 @@ Command exited with code 0.
       await until(() => rows().filter(r => r.body.t === 'turn.started').length === 6);
     }
     expect(await client.ask(history)).toMatchObject(forbidden);
-    expect(seen.join('')).not.toContain(mode === 'chain' ? 'independent turn' : 'Final answer');
+    expect(seen.join('')).not.toContain(chain ? 'independent turn' : 'Final answer');
     return;
   }
   if (mode === 'reuse') feed({ step_index: 2, type: 'GENERIC', status: 'DONE', content: 'duplicate update' });

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { createHash } from 'node:crypto';
 import { backgroundRun, parseExecSrc, type AgyContinuation } from '@agents-io/protocol';
 import type { SessionLog } from '@agents-io/session';
@@ -66,7 +67,7 @@ export function matchesAgyLaunch(log: SessionLog, p: AgyContinuation, client: st
   if (!opening || opening.parentItemId !== undefined || opening.turnId !== p.turnId ||
       start?.t !== 'turn.started' || start.turnId !== p.turnId || start.owner !== owner) return false;
   const { inputId } = p.dispatch;
-  let boundSeq = 0;
+  let boundSeq = 0, initialSeq = 0;
   if (prior) {
     // The receipt must be immediately followed by the exact start the proxy
     // proved and the lane attributed. An owner in history alone proves nothing.
@@ -90,8 +91,20 @@ export function matchesAgyLaunch(log: SessionLog, p: AgyContinuation, client: st
     const bindingSrc = bound?.src && parseExecSrc(bound.src);
     if (!bound || bound.harness !== instance || !bindingSrc || bindingSrc.bid !== launch.bid || bindingSrc.jid !== launch.jid ||
         bindingSrc.x >= launch.x || bound.generation !== p.gen || binding?.t !== 'session.bound' || binding.nativeId !== p.nativeId ||
-        !launchedHere(binding.observe) || binding.observe?.sessionKind !== undefined || binding.observe?.parent !== undefined || binding.observe?.pane?.mux !== 'herdr' ||
-        rows.some(r => r.seq >= opening.seq && r.body.t === 'session.bound' && r !== bound && !r.body.nativeId.startsWith('pending:'))) return false;
+        !launchedHere(binding.observe) || binding.observe?.sessionKind !== undefined || binding.observe?.parent !== undefined || binding.observe?.pane?.mux !== 'herdr') return false;
+    // PaneSession.followMove can rediscover labels on the same terminal.
+    // Only the display strings may differ from the original declaration.
+    const initial = rows.find(r => r.seq >= opening.seq && r.body.t === 'session.bound' && !r.body.nativeId.startsWith('pending:'));
+    if (initial && initial !== bound) {
+      const first = initial.body;
+      const { where, note, ...stable } = binding.observe;
+      if (first.t !== 'session.bound' || !first.observe || first.nativeId !== p.nativeId || !initial.src ||
+          !stable.pane?.server || !stable.pane.id || initial.turnId !== undefined || bound.turnId !== undefined) return false;
+      const { where: oldWhere, note: oldNote, ...original } = first.observe;
+      if (!where || !note || !oldWhere || !oldNote || where === oldWhere || note === oldNote ||
+          !isDeepStrictEqual(original, stable)) return false;
+      initialSeq = initial.seq;
+    }
     boundSeq = bound.seq;
   }
 
@@ -124,10 +137,20 @@ export function matchesAgyLaunch(log: SessionLog, p: AgyContinuation, client: st
       if (row.src || b.t !== 'session.state' || b.state !== 'idle') return false;
       continue;
     }
+    if (initialSeq) {
+      if (b.t === 'session.bound' && row.seq >= initialSeq && row.seq !== initialSeq && row.seq !== boundSeq) return false;
+      if (row.seq === initialSeq && consumed) return false;
+      if (row.seq === boundSeq && !prompt) return false;
+      if (row.seq < boundSeq && b.t !== 'session.bound' && b.t !== 'session.state' && b.t !== 'input.consumed' &&
+          !(b.t === 'item.completed' && b.item.type === 'user_message') && row !== opening) return false;
+      if (b.t === 'session.ready' && b.nativeId !== undefined && b.nativeId !== p.nativeId) return false;
+    }
     if (row.src) {
       const cursor = parseExecSrc(row.src);
-      if (!cursor || cursor.jid !== launch.jid || cursor.bid !== launch.bid || cursor.x <= lastX ||
-          (prior && lastX && cursor.x !== lastX + 1)) return false;
+      if (!cursor || cursor.jid !== launch.jid || cursor.bid !== launch.bid || cursor.x <= lastX) return false;
+      // The executor's host turn.started is folded into the existing host start.
+      const handshake = !prior && !consumed && b.t === 'input.consumed' && cursor.x === lastX + 2;
+      if (lastX && cursor.x !== lastX + 1 && !handshake) return false;
       lastX = cursor.x;
     }
     if (b.t === 'input.consumed') {
