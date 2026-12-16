@@ -414,7 +414,7 @@ function applyLaneContextEvent(
       if (b.disposition === 'observe_only' && chCtx?.watchMode !== 'digest') {
         const id = b.input.inputId;
         const sentAt = typeof chCtx?.sentAt === 'number' ? chCtx.sentAt : undefined;
-        const isExt = isExternalInput(b.input);
+        const isExt = isExternalInput(b.input, e.sessionKey);
         const isGrp = isGroupInput(b.input);
         const idx = ctx.pendingCtx.findIndex((p) => p.inputId === id);
         if (idx >= 0) {
@@ -1184,7 +1184,7 @@ export class SqliteSessionLog extends BaseSessionLog {
         const obsHash = isObserve ? observeContentHash(b.input) : null;
         const obsIsHistory = isObserve && b.input.channelContext?.history !== undefined ? 1 : 0;
         const watched = isWatchedInput(b.input) ? 1 : 0;
-        const external = isExternalInput(b.input) ? 1 : 0;
+        const external = isExternalInput(b.input, key) ? 1 : 0;
         const group = isGroupInput(b.input) ? 1 : 0;
         q4.inputUpsertWithRec.run(
           key,
@@ -1446,7 +1446,7 @@ export class SqliteSessionLog extends BaseSessionLog {
             curInputs.set(b.inputId, {
               wasHanded: prev?.wasHanded === true,
               isWatched: isWatchedInput(b.input),
-              isExternal: isExternalInput(b.input),
+              isExternal: isExternalInput(b.input, e.sessionKey),
               isGroup: isGroupInput(b.input),
             });
           }

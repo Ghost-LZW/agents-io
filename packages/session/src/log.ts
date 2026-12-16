@@ -7,6 +7,7 @@ import {
   type InputRecord,
   type ItemSummary,
   type ObserveDeclaration,
+  type Origin,
   type ReplyRoute,
   type RunSpec,
   type SessionEvent,
@@ -91,9 +92,20 @@ const carriedFlag = (i: InputRecord, k: 'external' | 'watched' | 'group') => i.c
 /** Arrived through a watch (context, trigger), is a digest of watched items, or relays a watched turn. */
 export const isWatchedInput = (i: InputRecord): boolean => i.channelContext?.watch !== undefined || carriedFlag(i, 'watched');
 
+/**
+ * HX-13 (decision 68): a prompt typed by the person at `sessionKey`'s own terminal
+ * (`kind: "human"`, `principal: null`, `adapter: "terminal"`, `via: "terminal:<sessionKey>"`).
+ * Never matches another agent's message (`kind: "agent"`) or another session's terminal line.
+ */
+export const isOwnTerminalHumanOrigin = (o: Origin | undefined, sessionKey: string): boolean =>
+  o?.kind === 'human' && !o.self && o.principal === null && o.adapter === 'terminal' && o.via === `terminal:${sessionKey}`;
+
 /** From a sender without a principal (a digest carries its senders' content), or relays an external turn. */
-export const isExternalInput = (i: InputRecord): boolean =>
-  (i.origin.principal === null && (i.origin.kind !== 'system' || i.origin.adapter === 'watch')) || carriedFlag(i, 'external');
+export const isExternalInput = (i: InputRecord, sessionKey?: string): boolean =>
+  (i.origin.principal === null &&
+    (i.origin.kind !== 'system' || i.origin.adapter === 'watch') &&
+    !(sessionKey !== undefined && isOwnTerminalHumanOrigin(i.origin, sessionKey))) ||
+  carriedFlag(i, 'external');
 
 /** From a group/thread/meeting/call conversation or watched group. */
 export const isGroupInput = (i: InputRecord): boolean => {

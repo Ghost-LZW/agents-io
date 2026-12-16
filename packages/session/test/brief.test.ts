@@ -118,6 +118,29 @@ describe('the brief: speaker classes (§3.1)', () => {
     ]);
   });
 
+  it('from the log: an HX-13 human prompt typed at the session\'s own terminal is classed as owner; another session\'s terminal line or an agent terminal message stays someone else #RF-1 #HX-13', () => {
+    const ownTerminal: Origin = { kind: 'human', principal: null, evidence: 'none', via: 'terminal:s:dev:k1', adapter: 'terminal' };
+    const otherTerminal: Origin = { kind: 'human', principal: null, evidence: 'none', via: 'terminal:s:dev:other', adapter: 'terminal' };
+    const agentTerminal: Origin = { kind: 'agent', principal: null, evidence: 'none', via: 'terminal:s:dev:k1', adapter: 'terminal' };
+    const events = logOf([
+      {
+        inputs: [
+          { origin: ownTerminal, text: 'typed at own terminal' },
+          { origin: otherTerminal, text: 'from another terminal' },
+          { origin: agentTerminal, text: 'from an outside terminal agent' },
+        ],
+        answer: 'ok',
+      },
+    ]);
+    const r = reduceBrief(turnsFromLog(events), { ref: REF });
+    expect(bodyLines(r.body)).toEqual([
+      '| owner: typed at own terminal',
+      '| someone else: from another terminal',
+      '| someone else: from an outside terminal agent',
+      '| answer: ok',
+    ]);
+  });
+
   it('from a transcript: typed (no preamble) is the owner\'s; a preamble names an owner, an agent of this deployment or anyone else; a context-only input is not a prompt #RF-1', () => {
     const turns: TranscriptTurn[] = [
       {

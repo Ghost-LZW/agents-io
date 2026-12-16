@@ -434,6 +434,7 @@ import {
   type Reduced,
   isExternalInput,
   isGroupInput,
+  isOwnTerminalHumanOrigin,
 } from '@agents-io/session';
 import { HostMcpServer, HostTools, SessionBlobRefs, ToolError, agentIdentity, agentOrigin, scheduleRouteRefusal, toolCatalog, type AnswerRequestResult, type TopicHandover } from '@agents-io/host-mcp';
 import { NO_REGISTRIES } from './core.js';
@@ -13174,6 +13175,10 @@ ${a.summary}` }],
         if (origin.kind === 'peer') {
           return `session ${sessionKey} admitted input from an external peer`;
         }
+        if (inp.cause?.carried?.external === true) {
+          return `session ${sessionKey} carries external/stranger input`;
+        }
+        if (isOwnTerminalHumanOrigin(origin, sessionKey)) continue;
         if (origin.kind === 'human') {
           const id = origin.principal?.id;
           const isOwnerOrigin =
@@ -13184,9 +13189,6 @@ ${a.summary}` }],
         }
         if (origin.principal === null && (origin.kind !== 'system' || origin.adapter === 'watch')) {
           return `session ${sessionKey} admitted external input`;
-        }
-        if (inp.cause?.carried?.external === true) {
-          return `session ${sessionKey} carries external/stranger input`;
         }
       }
     }
@@ -13239,14 +13241,15 @@ ${a.summary}` }],
         if (inp.origin.kind === 'peer') {
           return { ok: false, code: 'forbidden', message: `session ${sessionKey} turn was triggered by an external peer` };
         }
+        if (inp.cause?.carried?.external === true) {
+          return { ok: false, code: 'forbidden', message: `session ${sessionKey} turn carries external/stranger input` };
+        }
+        if (isOwnTerminalHumanOrigin(inp.origin, sessionKey)) continue;
         if (inp.origin.kind === 'human' && !inp.origin.principal?.labels.includes(OWNER_LABEL)) {
           return { ok: false, code: 'forbidden', message: `session ${sessionKey} turn was triggered by a guest or stranger` };
         }
         if (inp.origin.principal === null && (inp.origin.kind !== 'system' || inp.origin.adapter === 'watch')) {
           return { ok: false, code: 'forbidden', message: `session ${sessionKey} turn carries external input` };
-        }
-        if (inp.cause?.carried?.external === true) {
-          return { ok: false, code: 'forbidden', message: `session ${sessionKey} turn carries external/stranger input` };
         }
       }
     } else {
@@ -15534,7 +15537,7 @@ ${a.summary}` }],
         const o = e.body.input?.origin;
         // A prompt typed at the session's own terminal (HX-13: `principal: null`, adapter `terminal`) is the person at that
         // terminal, the owner's as `sessionPrincipal` says (decision 68): it makes no conversation shared.
-        if (o?.adapter === 'terminal' && o.via === `terminal:${target}`) continue;
+        if (isOwnTerminalHumanOrigin(o, target)) continue;
         if (o?.kind === 'human' && (o.principal === null || o.principal === undefined || !owners.has(o.principal.id))) {
           read.shared = true;
           break;
@@ -19830,7 +19833,7 @@ ${a.summary}` }],
       for (const e of batch) {
         if (e.body.t !== 'input.admitted' || !e.body.input) continue;
         const i = e.body.input;
-        if (i.origin.kind === 'peer' || isExternalInput(i) || isGroupInput(i)) return false;
+        if (i.origin.kind === 'peer' || isExternalInput(i, S) || isGroupInput(i)) return false;
         const from = i.cause?.from?.sessionKey;
         if (from !== undefined && from !== S) {
           if (!this.sessionKnownHere(from)) return false;
