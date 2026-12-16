@@ -52,7 +52,7 @@ export interface PlaceRecord {
    * `required: true` only when the caller passed `pane: "required"` (`--pane-required`); absent for
    * `pane: true`, machine defaults, and event-started sessions so a start-time tab failure falls back to headless.
    */
-  pane?: { server?: string; label?: string; required?: true };
+  pane?: { server?: string; managed?: true; label?: string; required?: true };
   /**
    * Its first open followed a conversation a module found running (`lanes.open` with `place` and
    * `resume`: a terminal a person started, adopted). Who started it, for display only

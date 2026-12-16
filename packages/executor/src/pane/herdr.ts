@@ -176,7 +176,7 @@ export interface PaneHerdrOptions {
 
 export class PaneHerdr {
   readonly path: string;
-  private readonly managedServer: string;
+  private readonly managedServer: string | undefined;
   private readonly exec: PaneHerdrExec;
   private readonly readMs: number;
   private readonly tabMs: number;
@@ -188,7 +188,7 @@ export class PaneHerdr {
 
   constructor(o: PaneHerdrOptions = {}) {
     this.path = o.path ?? 'herdr';
-    this.managedServer = o.managedServer ?? 'muster';
+    this.managedServer = o.managedServer;
     this.exec = o.exec ?? execPaneHerdr;
     this.readMs = o.readMs ?? 2000;
     this.tabMs = o.tabMs ?? 10_000;
@@ -209,13 +209,20 @@ export class PaneHerdr {
    * one. `not_installed`: no binary; `not_running`: it did not answer, or no server runs;
    * `server_unknown`: servers run, but not that one (or none is the default).
    */
-  async check(want?: string, mode?: 'plan' | 'open'): Promise<{ ok: true; server: PaneServer } | HerdrUnavailable> {
+  async check(want?: string, mode?: 'plan' | 'open', managed = false): Promise<{ ok: true; server: PaneServer } | HerdrUnavailable> {
     const r = await this.run(undefined, ['session', 'list', '--json'], this.readMs);
     if (!r.ok) return r.missing ? { ok: false, reason: 'not_installed', message: 'herdr is not installed' } : { ok: false, reason: 'not_running', message: 'herdr is not running' };
     const v = resultOf(r.stdout);
     if (!v || !Array.isArray(v.sessions)) return { ok: false, reason: 'not_running', message: 'herdr is not running' };
     const running = (v.sessions as Json[]).filter((s) => str(s?.name) && s.running !== false).map((s) => ({ name: str(s.name)!, isDefault: s.default === true, ...serverId(s) }));
-    if (mode && want === this.managedServer && want !== 'default' && !running.some((s) => s.name === want)) {
+    if (
+      mode &&
+      want &&
+      want !== 'default' &&
+      (managed || (this.managedServer !== undefined && want === this.managedServer)) &&
+      /^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(want) &&
+      !running.some((s) => s.name === want)
+    ) {
       // Only a successful session inventory can authorize startup. Planning stays read-only.
       if (mode === 'plan') return { ok: true, server: { name: want, isDefault: false } };
       return this.serial(want, () => this.startNamed(want));

@@ -51,10 +51,16 @@ describe('herdr, as the executor runs it for a pane #PL-9', () => {
     const work = await h.check('work');
     expect(work).toEqual({ ok: true, server: { name: 'work', isDefault: false } });
     expect(await h.check('nope')).toMatchObject({ ok: false, reason: 'server_unknown' });
+    expect(await h.check('nope', 'plan', false)).toMatchObject({ ok: false, reason: 'server_unknown' });
+    expect(await h.check('worker-hub', 'plan', true)).toEqual({ ok: true, server: { name: 'worker-hub', isDefault: false } });
+    expect(await h.check('--bad', 'plan', true)).toMatchObject({ ok: false, reason: 'server_unknown' });
     const tab = await h.tabCreate({ name: 'work', isDefault: false }, { cwd: '/w', label: 'Fix it' });
     expect(tab).toMatchObject({ ok: true, tab: { pane: 'w1:p2', terminal: expect.any(String) } });
     expect(state.tabs).toEqual([{ server: 'work', cwd: '/w', label: 'Fix it', pane: 'w1:p2' }]);
     expect(h.calls).toEqual([
+      ['session', 'list', '--json'],
+      ['session', 'list', '--json'],
+      ['session', 'list', '--json'],
       ['session', 'list', '--json'],
       ['session', 'list', '--json'],
       ['session', 'list', '--json'],

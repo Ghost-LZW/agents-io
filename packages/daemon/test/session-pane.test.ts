@@ -231,8 +231,8 @@ describe('session.create with pane', () => {
     const launcher = clientKeyOrigin('muster');
     const req = { opId: 'route-1', machine: 'box-a', input: hi, declares: ['session.pane'] };
     expect(await w.gw.createSession(req, launcher)).toMatchObject({ ok: true, value: { hosting: 'pane' } });
-    expect(box.asked.at(-1)).toMatchObject({ pane: true, server: 'muster' });
-    expect(box.opened.at(-1)?.pane).toMatchObject({ server: 'muster' });
+    expect(box.asked.at(-1)).toMatchObject({ pane: true, server: 'muster', managed: true });
+    expect(box.opened.at(-1)?.pane).toMatchObject({ server: 'muster', managed: true });
     // Even when the binding and scan agree on a default-server pane, neither
     // can override the server selected by the authenticated create.
     const key = box.opened[0]!.args.sessionKey;
@@ -259,6 +259,7 @@ describe('session.create with pane', () => {
     expect(box.opened).toHaveLength(1);
     await w.gw.createSession({ ...req, opId: 'route-2', paneServer: 'other' }, launcher);
     expect(box.opened.at(-1)?.pane).toMatchObject({ server: 'other' });
+    expect(box.opened.at(-1)?.pane).not.toHaveProperty('managed');
     const c = await w.client();
     await c.createSession({ ...req, title: 'muster' });
     expect(box.opened.at(-1)?.pane).not.toHaveProperty('server');

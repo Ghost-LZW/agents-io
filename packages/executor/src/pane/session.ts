@@ -327,7 +327,8 @@ async function openTab(d: PaneDeps, pace: PacePane, cwd: string, opt: PaneOpenOp
   // 1. Check.
   if (d.settings.herdr === 'off') throw coded('herdr_unavailable', 'herdr is off on this machine (observe.herdr: "off")', { reason: 'off' });
   const want = opt.pane.server ?? d.settings.server;
-  const check = await d.herdr.check(want, 'open');
+  const managedServer = opt.pane.managed === true && typeof opt.pane.server === 'string' && opt.pane.server !== '';
+  const check = await d.herdr.check(want, 'open', managedServer);
   if (!check.ok) throw coded('herdr_unavailable', `${check.message} on this machine`, { reason: check.reason, ...(want !== undefined ? { server: want } : {}) });
   const server = check.server;
   // 2. Tab: one per command, never asked again (the binding allows a start again one per open, PL-9).

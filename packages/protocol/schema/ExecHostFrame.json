@@ -407,6 +407,9 @@
                   "maxLength": 128,
                   "type": "string"
                 },
+                "managed": {
+                  "type": "boolean"
+                },
                 "label": {
                   "maxLength": 40,
                   "type": "string"
