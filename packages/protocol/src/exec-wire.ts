@@ -1105,6 +1105,8 @@ export function mergePaneStartupPolicy(
  */
 export const ExecPaneOpen = Type.Object({
   server: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+  /** When true, the executor may start the named server on demand if it is not running yet. */
+  managed: Type.Optional(Type.Boolean()),
   label: Type.Optional(Type.String({ maxLength: 40 })),
   start: Type.Union([Type.Literal('now'), Type.Literal('turn')]),
   /** Optional per-agent startup prompt policy layered over the machine's `pane.startupPolicy`. */

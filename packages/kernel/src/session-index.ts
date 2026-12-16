@@ -2268,7 +2268,7 @@ export function standaloneInput(input: InputRecord | undefined): input is InputR
 
 // A dispatch or setup preface can arrive through a local client with the same origin as a
 // person. Unlike a command, path or attachment, it must not enable a later harness title.
-const WORKER_MESSAGE = /^(?:\[(?:from (?:agent|worker)|worker|dispatch|agents-io (?:wake|peer message)|aio (?:notice|request)|muster)\b|from (?:agent|worker) \S+\s*:|<?task[- ]notification\b|a background task finished|a system prompt|a message from another agent)/i;
+const WORKER_MESSAGE = /^(?:\[(?:from (?:agent|worker)|worker|dispatch|agents-io (?:wake|peer message)|aio (?:notice|request))\b|from (?:agent|worker) \S+\s*:|<?task[- ]notification\b|a background task finished|a system prompt|a message from another agent)/i;
 const WORKER_BRIEF = /^(?:#+\s*(?:task|brief|job|role)\b|(?:#{1,6}\s*)?(?:agents\.md|facts at dispatch|the brief\b|how to answer\b|(?:worker task|assigned task|task brief|job(?: instructions)?|critical rules|instructions|system(?: prompt)?|assistant|developer|user|tool|task|role|context)\s*[:：]))/i;
 const WORKER_SETUP = /^(?:#{1,6}\s*)?(?:you (?:are|will act as|have been (?:assigned|dispatched|tasked))|follow these instructions|do not respond to this message|act as|your (?:role|task|job) is|you continue the work of session|你是|你的角色|请扮演|あなたは)/i;
 

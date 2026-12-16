@@ -18657,11 +18657,15 @@ ${a.summary}` }],
     if (managedHere && child?.state !== 'ready') return refusal('away', this.offlineText(machine), { machine });
     // Feature `session.pane`: what the create asked (`pane`), else the target machine's `pane.default`
     // (`headless` unless its owner set it; a default never fails a create).
-    // The launcher authenticates with a dedicated scoped client key. Neither a title nor
-    // a caller-supplied session key identifies it. Keep this decision on the durable place.
-    const paneServer = args.paneServer ?? agent.paneServer ??
-      (clientId === 'muster' || origin.principal?.id === 'backend:muster' ? 'muster' : undefined);
-    const paneRoute = paneServer ? { server: paneServer } : {};
+    // An authenticated launcher (scoped client key or backend principal) routes to its own named
+    // server by default and authorizes on-demand startup. Neither a title nor a caller-supplied
+    // session key identifies it. Keep this decision on the durable place.
+    const launcherServer =
+      clientId ?? (origin.principal?.id.startsWith('backend:') ? origin.principal.id.slice('backend:'.length) : undefined);
+    const paneServer = args.paneServer ?? agent.paneServer ?? launcherServer;
+    const managedServer =
+      paneServer !== undefined && args.paneServer === undefined && agent.paneServer === undefined && paneServer === launcherServer;
+    const paneRoute = paneServer ? { server: paneServer, ...(managedServer ? { managed: true as const } : {}) } : {};
     let wantPane = args.pane;
     let defaulted = false;
     const targetPane = local ? child?.pane : m.pane;

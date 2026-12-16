@@ -12,7 +12,7 @@ const SHELL = /^(?:[!$>%@/\x60{<❯›~-]|\.\.?\/|[A-Za-z_]\w*=|[\w.-]+@[\w.-]+[
 // Words that are also ordinary requests ("make it faster", "find the cause") need shell syntax.
 const SHELL_ARGS = /^(?:find(?:$|\s+[-./~])|kill\s+[-\d%]|make(?:\s+\S+)?$|make\s+(?:[-./]|\S+\s+[A-Z_]+=))/;
 const COMMAND = /(?:^|\s)--?[a-z][\w-]*(?:=|\s|$)|&&|\|\||\$\(|\s[|;>]\s|^\[\s*[{"]|^\[(?:system|assistant|user|tool|agent)\b|^\[\d{2,4}[-:]/i;
-const DISPATCH = /^(?:\[(?:from (?:agent|worker)|worker|dispatch|agents-io wake|muster)\b|from (?:agent|worker) \S+\s*:|(?:worker task|assigned task|task brief)\s*[:：]|#+\s*(?:task|brief)\b)/i;
+const DISPATCH = /^(?:\[(?:from (?:agent|worker)|worker|dispatch|agents-io wake)\b|from (?:agent|worker) \S+\s*:|(?:worker task|assigned task|task brief)\s*[:：]|#+\s*(?:task|brief)\b)/i;
 const SETUP = /^(?:#{1,6}\s*)?(?:you (?:are|will act as|have been (?:assigned|dispatched|tasked))|follow these instructions|do not respond to this message|act as|your (?:role|task) is|you continue the work of session|(?:critical rules|instructions|system(?: prompt)?|assistant|developer|user|tool|task|role|context|environment|working directory|session id|cwd|model|usage)\s*[:：]|agents\.md|facts at dispatch|the brief\b|how to answer\b|task notification|a background task finished|a system prompt|a message from another agent|你是|你的角色|请扮演|あなたは)/i;
 const POINTER = /^(?:(?:(?:please|pls)\s+)?(?:read|do|implement|open|see|follow|check|review|run|execute|look at)\s+|请?(?:读(?:取)?|阅读|看|查看|按(?:照)?|执行)\s*)?["'\x60]?(?:[a-z][\w+.-]*:\/\/|~?\/|\.\.?\/|[\w.-]+\/[\w.-]+|[\w.-]+\.md(?:\s|$))/i;
 const DEFAULT_NAME = /^(?:#?\d+|(?:tab|window)(?:[ _-]*\d+)?|default|untitled|new (?:chat|conversation|session|thread)|(?:ba|z|fi)?sh|terminal|\(empty\)|\[\d+ images?\])$/i;
