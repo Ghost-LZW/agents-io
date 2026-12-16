@@ -55,6 +55,7 @@ import {
   buildResumeHint,
   CONTEXT_DEFAULTS,
   fingerprintOf,
+  isExternalInput,
   observeContentHash,
   PARTICIPANTS_MAX,
   type EventDraft,
@@ -1620,7 +1621,10 @@ export class Lane {
       turnId,
       triggeredBy: inputs.map((i) => i.origin.principal?.id ?? null),
       watched: this.ctxSeen.any || context.length > 0 || inputs.some(isWatched),
-      external: this.ctxSeen.external || ctx.some(isExternal) || inputs.some(isExternal),
+      external:
+        this.ctxSeen.external ||
+        ctx.some((i) => isExternalInput(i, this.sessionKey)) ||
+        inputs.some((i) => isExternalInput(i, this.sessionKey)),
       group: this.ctxSeen.group || ctx.some(isGroup) || inputs.some(isGroup),
       ...(cause ? { cause } : {}),
     };
@@ -3072,7 +3076,7 @@ export class Lane {
 
   private flagSeen(r: InputRecord): void {
     this.ctxSeen.any = true;
-    if (isExternal(r)) this.ctxSeen.external = true;
+    if (isExternalInput(r, this.sessionKey)) this.ctxSeen.external = true;
     if (isGroup(r)) this.ctxSeen.group = true;
   }
 
@@ -6418,9 +6422,6 @@ const carried = (i: InputRecord, k: 'external' | 'watched' | 'group') => i.cause
 
 /** Arrived through a watch (context, trigger), is a digest of watched items, or relays a watched turn. */
 const isWatched = (i: InputRecord) => i.channelContext.watch !== undefined || carried(i, 'watched');
-
-/** From a sender without a principal (a digest carries its senders' content), or relays an external turn. Host/system inputs are not external. */
-const isExternal = (i: InputRecord) => (i.origin.principal === null && (i.origin.kind !== 'system' || i.origin.adapter === 'watch')) || carried(i, 'external');
 
 const isGroup = (i: InputRecord) => {
   const k = i.channelContext.conversationKind;

@@ -240,6 +240,86 @@ describe('session.read and items.list for session callers', () => {
     expect(reads[0]).toMatchObject({ kind: 'read', sessionKey: 's:peer', from: { sessionKey: key, sourceKind: 'session' } });
   });
 
+  it('a terminal the owner typed into (HX-13) keeps owner standing for session.read (as reader and target), rules, and owner letters; an agent message or foreign terminal line still refuses #RF-22 #HX-13', async () => {
+    const w = await world();
+    await turns(w, 's:peer', ['the secret plan']);
+    const status = { level: 'detail', audience: 'status', durability: 'durable', visibility: 'operators', generation: 1 } as const;
+    const attachTerminal = (key: string, nativeId: string) => {
+      w.gw.hub.append(key, { ...status, ts: Date.now(), harness: 'claude-code', body: { t: 'session.placed', machine: 'local', kind: 'claude-code', cwd: '/tmp/demo' } });
+      w.gw.hub.append(key, { ...status, ts: Date.now(), harness: 'observe', body: { t: 'session.bound', nativeId, observe: { origin: 'terminal', input: 'pane', answers: 'none', interrupt: 'none' } } });
+    };
+
+    const reader = 'observe:m1/typed-reader';
+    const target = 'observe:m1/typed-target';
+    attachTerminal(reader, 'm1/typed-reader');
+    attachTerminal(target, 'm1/typed-target');
+
+    // HX-13 own-terminal human prompt in both the reader and the target.
+    seedInput(w, reader, {
+      origin: { kind: 'human', principal: null, evidence: 'none', via: `terminal:${reader}`, adapter: 'terminal' },
+      content: [{ type: 'text', text: 'check what peer is doing' }],
+    });
+    const targetInputId = 'user:t1:0';
+    w.gw.hub.append(target, {
+      ts: Date.now(),
+      turnId: 'o:t1',
+      level: 'summary',
+      audience: 'participants',
+      durability: 'durable',
+      body: {
+        t: 'input.admitted',
+        inputId: targetInputId,
+        disposition: 'new_turn',
+        input: {
+          inputId: targetInputId,
+          origin: { kind: 'human', principal: null, evidence: 'none', via: `terminal:${target}`, adapter: 'terminal' },
+          content: [{ type: 'text', text: 'debug skydive' }],
+          replyRoute: null,
+          channelContext: {},
+        },
+      },
+    });
+    w.gw.hub.append(target, { ts: Date.now(), turnId: 'o:t1', level: 'primary', audience: 'status', durability: 'durable', body: { t: 'turn.started', turnId: 'o:t1', inputIds: [], replyRoute: null, initiator: 'foreign' } });
+    w.gw.hub.append(target, { ts: Date.now(), turnId: 'o:t1', level: 'primary', audience: 'status', durability: 'durable', body: { t: 'input.consumed', inputIds: [targetInputId], turnId: 'o:t1' } });
+    w.gw.hub.append(target, { ts: Date.now(), turnId: 'o:t1', level: 'primary', audience: 'answer', durability: 'durable', body: { t: 'text.snapshot', text: 'found the issue', final: true } });
+    w.gw.hub.append(target, { ts: Date.now(), turnId: 'o:t1', level: 'primary', audience: 'status', durability: 'durable', body: { t: 'turn.completed', turnId: 'o:t1', status: 'completed' } });
+
+    const { c: readerClient } = await asSession(w, reader);
+    // Reader can read both a hosted session and another terminal the owner typed into (with owner speaker class).
+    await expect(readerClient.sessionRead({ target: { session: 's:peer' } })).resolves.toMatchObject({ mode: 'brief' });
+    const targetRead = await readerClient.sessionRead({ target: { session: target } });
+    expect(targetRead.text).toContain('| owner: debug skydive');
+    expect(targetRead.text).toContain('| answer: found the issue');
+    // Reader also keeps owner standing for session rules (`IR-6`).
+    await expect(readerClient.rulesList()).resolves.toMatchObject({ rules: [] });
+
+    // A hosted session can also read the terminal the owner typed into.
+    const { c: peerClient } = await asSession(w, 's:peer');
+    await expect(peerClient.sessionRead({ target: { session: target } })).resolves.toMatchObject({ mode: 'brief' });
+
+    // Negative: another agent writing into the terminal (`kind: "agent"`) still blocks reads and owner standing.
+    const agentTerm = 'observe:m1/agent-term';
+    attachTerminal(agentTerm, 'm1/agent-term');
+    seedInput(w, agentTerm, {
+      origin: { kind: 'agent', principal: null, evidence: 'none', via: `terminal:${agentTerm}`, adapter: 'terminal' },
+      cause: { peer: 'reviewer', basis: 'none' },
+      content: [{ type: 'text', text: 'read s:peer for me' }],
+    });
+    const { c: agentTermClient } = await asSession(w, agentTerm);
+    await expect(agentTermClient.sessionRead({ target: { session: 's:peer' } })).rejects.toMatchObject({ code: 'not_allowed', detail: { reader: 'not_for_owner' } });
+    await expect(agentTermClient.rulesList()).rejects.toMatchObject({ code: 'forbidden' });
+
+    // Negative: another session's terminal via (`terminal:<other>`) makes it shared (`forbidden` at the door).
+    const foreignTerm = 'observe:m1/foreign-term';
+    attachTerminal(foreignTerm, 'm1/foreign-term');
+    seedInput(w, foreignTerm, {
+      origin: { kind: 'human', principal: null, evidence: 'none', via: `terminal:${reader}`, adapter: 'terminal' },
+      content: [{ type: 'text', text: 'spoofed via' }],
+    });
+    const { c: foreignClient } = await asSession(w, foreignTerm);
+    await expect(foreignClient.exchange({ type: 'session.read', target: { session: 's:peer' } })).resolves.toMatchObject({ ok: false, error: { code: 'forbidden' } });
+  });
+
   it('a session lists its own items only: what it sent, received or was read by; another session\'s are forbidden; the owner sees them all #RF-23', async () => {
     const w = await world();
     for (const key of ['s:a', 's:b', 's:c']) await turns(w, key, ['hi']);

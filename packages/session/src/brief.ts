@@ -1,4 +1,5 @@
 import { redactWords, safeAttachmentLabel, type InputRecord, type Origin, type SessionEvent, type TranscriptTurn } from '@agents-io/protocol';
+import { isOwnTerminalHumanOrigin } from './log.js';
 
 /*
  * The brief (docs/design/session-references §3; docs/HOSTS.md §4.28; INVARIANTS RF-1): a bounded,
@@ -313,8 +314,9 @@ export function reducePrompt(p: Pick<BriefPrompt, 'content'>, o: ReduceOptions =
 // ---------- speaker classes ----------
 
 /** An input's speaker class (§3.1), from its stamped origin. */
-export function speakerOfOrigin(o: Origin): Speaker {
+export function speakerOfOrigin(o: Origin, sessionKey?: string): Speaker {
   if (o.principal?.labels.includes('owner')) return 'owner';
+  if (sessionKey !== undefined && isOwnTerminalHumanOrigin(o, sessionKey)) return 'owner';
   if (o.kind === 'system' || (o.kind === 'agent' && o.evidence === 'daemon')) return 'agent';
   return 'someone else';
 }
@@ -430,15 +432,15 @@ export class LogTurns {
         return;
       case 'turn.started':
         this.start(b.turnId, e.ts, b.initiator);
-        for (const id of b.inputIds) this.take(this.open!, id);
+        for (const id of b.inputIds) this.take(this.open!, id, e.sessionKey);
         return;
       case 'turn.adopted':
         if (this.open?.turnId !== b.turnId) this.start(b.turnId, e.ts, undefined);
-        for (const id of b.inputIds) this.take(this.open!, id);
+        for (const id of b.inputIds) this.take(this.open!, id, e.sessionKey);
         return;
       case 'input.consumed': {
         const t = this.byId.get(b.turnId);
-        if (t) for (const id of b.inputIds) this.take(t, id);
+        if (t) for (const id of b.inputIds) this.take(t, id, e.sessionKey);
         return;
       }
       case 'item.completed': {
@@ -490,12 +492,12 @@ export class LogTurns {
     this.open = t;
   }
 
-  private take(t: OpenTurn, inputId: string): void {
+  private take(t: OpenTurn, inputId: string, sessionKey?: string): void {
     if (t.inputIds.has(inputId)) return;
     t.inputIds.add(inputId);
     const i = this.inputs.get(inputId);
     if (!i || i.channelContext.context === true || i.channelContext.nativeCommand === true) return;
-    t.turn.prompts.push({ speaker: speakerOfOrigin(i.origin), content: i.content as BriefBlock[] });
+    t.turn.prompts.push({ speaker: speakerOfOrigin(i.origin, sessionKey), content: i.content as BriefBlock[] });
   }
 
   private typed(t: OpenTurn, title: string, fromAgent = false): void {

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import type { SessionEvent } from '@agents-io/protocol';
+import type { InputRecord, SessionEvent } from '@agents-io/protocol';
+import { isExternalInput } from '../src/index.js';
 import { ManualHarness, bodies, draft, input, setup, until } from './helpers.js';
 
 /*
@@ -63,6 +64,11 @@ describe('a prompt the host did not admit is recorded as an input (HX-13)', () =
     expect(itemAt).toBeGreaterThan(at + 1);
     // The turn typed in the terminal ends as it ran: its input is its own, not one it was not given.
     expect(bodies(evs, 'turn.completed').at(-1)).toMatchObject({ turnId: 'o:p-1', status: 'completed' });
+    // A human prompt typed at this session's own terminal is not external for its own session,
+    // while another session's terminal input still is.
+    const typedInput = (e.body as { input: InputRecord }).input;
+    expect(isExternalInput(typedInput, 's1')).toBe(false);
+    expect(isExternalInput(typedInput, 's-other')).toBe(true);
   });
 
   it('a message another agent wrote into the terminal is an agent input with its sender #HX-13', async () => {
@@ -72,9 +78,12 @@ describe('a prompt the host did not admit is recorded as an input (HX-13)', () =
     s.push({ t: 'turn.started', turnId: 'o:p-2', inputIds: [], replyRoute: null, initiator: 'harness' }, { turnId: 'o:p-2' });
     s.push({ t: 'item.completed', item: { itemId: 'user:u-2:0', type: 'user_message', title: 'please review', status: 'completed', from: { kind: 'agent', name: 'reviewer', nativeId: 'n-9' } } }, { turnId: 'o:p-2' });
     await until(() => admitted(events()).length === 2);
-    expect(admitted(events())[1]!.body).toMatchObject({
+    const agentAdmitted = admitted(events())[1]!.body as { inputId: string; input: InputRecord };
+    expect(agentAdmitted).toMatchObject({
       inputId: 'user:u-2:0',
       input: { origin: { kind: 'agent', principal: null }, cause: { peer: 'reviewer', basis: 'none' }, content: [{ type: 'text', text: 'please review' }], channelContext: { senderName: 'reviewer', senderNativeId: 'n-9' } },
     });
+    // Another agent's message in the terminal still counts as external (unknown chain).
+    expect(isExternalInput(agentAdmitted.input, 's1')).toBe(true);
   });
 });
