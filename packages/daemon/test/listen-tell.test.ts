@@ -36,6 +36,7 @@ async function startWorld(opts: {
   dir?: string;
   reachListen?: Parameters<typeof Gateway.start>[0]['reachListen'];
   harness?: FakeHarness;
+  allowSharedReach?: boolean;
 } = {}) {
   const dir = opts.dir ?? tmpDir();
   const harness =
@@ -54,7 +55,10 @@ async function startWorld(opts: {
         main: { harness: 'claude-code', mode: 'interactive' },
         exec: { harness: 'claude-code', mode: 'task' },
       },
-      policy: { owners: ['local:me'] },
+      policy: {
+        owners: ['local:me'],
+        ...(opts.allowSharedReach ? { reach: { allowShared: true } } : {}),
+      },
       local: { principal: 'me', session: 'main' },
     },
     { env: {}, baseDir: dir, cwd: dir, harnessRegistry: builtinHarnesses, moduleRegistry: builtinModules },
@@ -239,6 +243,84 @@ describe('Wake, listen, timers, tell, ask, and pane consent (RF-16, RF-17, WN-9)
       },
     });
     await expect(c.tell({ target: 's:late-shared', line: 'should refuse' })).rejects.toMatchObject({ code: 'shared_session' });
+  });
+
+  it('does not falsely flag an owner session as shared_session when an agent channel (e.g. mailbox) sends to it without senderIsBot #RF-16', async () => {
+    const w = await startWorld();
+    const c = await w.connect();
+    await c.input('s:lead', 'hello from owner');
+    const lane = (w.gw as unknown as { lanes: Map<string, { observe: (input: unknown) => Promise<unknown> }> }).lanes.get('s:lead');
+    expect(lane).toBeDefined();
+    await lane!.observe({
+      inputId: 'in_mailbox_agent',
+      origin: {
+        kind: 'agent',
+        principal: { id: 'mailbox:p_peer1', labels: ['agent'] },
+        evidence: 'platform_signed',
+        via: 'mailbox:me:g1',
+        adapter: 'mailbox',
+      },
+      content: [{ type: 'text', text: 'agent notice from mailbox' }],
+      replyRoute: { channel: 'local', account: 'local', conversationId: 's:lead' },
+      channelContext: { conversationId: 'g1', senderId: 'p_peer1' },
+    });
+    const res = await c.tell({ target: 's:lead', line: 'still reachable after mailbox agent input' });
+    expect(['delivered', 'queued']).toContain(res.delivery);
+  });
+
+  it('allows tell, ask, auto-wake listeners, timers, agents listing, and session.read on shared sessions when policy.reach.allowShared is true #RF-16', async () => {
+    const w = await startWorld({ allowSharedReach: true });
+    const c = await w.connect();
+    await c.input('chat:group:team', 'hello group');
+    await c.input('s:peer', 'hello peer');
+
+    const tellRes = await c.tell({ target: 'chat:group:team', line: 'group update' });
+    expect(['delivered', 'queued']).toContain(tellRes.delivery);
+
+    const askRes = await c.ask({ target: 'chat:group:team', line: 'group question?', waiter: { person: 'me', route: 'none' } });
+    expect(['delivered', 'queued']).toContain(askRes.delivery);
+
+    const listener = await c.listenAdd({ target: 'chat:group:team', channel: { via: 'input' } });
+    expect(listener.id).toBeTruthy();
+
+    const timer = await c.listenTimerAdd({ target: 'chat:group:team', delayMs: 60_000, note: 'follow up' });
+    expect(timer.id).toBeTruthy();
+
+    // Agent RPCs from a shared session are not isolated, can list peers, tell/ask, and read peer sessions.
+    const { token: groupToken } = w.gw.sessionTokens.mint({
+      hostId: 'h_abcdefgh23456723',
+      sessionKey: 'chat:group:team',
+      agent: 'main',
+      machineId: null,
+      bid: 'b_group',
+    });
+    const { token: peerToken } = w.gw.sessionTokens.mint({
+      hostId: 'h_abcdefgh23456723',
+      sessionKey: 's:peer',
+      agent: 'main',
+      machineId: null,
+      bid: 'b_peer',
+    });
+    const groupClient = await LocalClient.connect(w.socketPath, { token: groupToken });
+    cleanups.push(() => groupClient.close());
+    const peerClient = await LocalClient.connect(w.socketPath, { token: peerToken });
+    cleanups.push(() => peerClient.close());
+
+    const whoami = await groupClient.whoami();
+    expect(whoami.isolated).toBe(false);
+
+    const listed = await peerClient.agentsList();
+    const groupRow = listed.agents.find((a) => a.session === 'chat:group:team');
+    expect(groupRow?.can).toContain('tell');
+
+    const groupTell = await groupClient.tell({ target: 's:peer', line: 'from shared group to peer' });
+    expect(['delivered', 'queued']).toContain(groupTell.delivery);
+
+    const readShared = await peerClient.sessionRead({ target: { session: 'chat:group:team' } });
+    expect(readShared.mode).toBe('brief');
+
+    const readFromShared = await groupClient.sessionRead({ target: { session: 's:peer' } });
+    expect(readFromShared.mode).toBe('brief');
   });
 
   it('supports --for session listeners, deduplicates session.ask retries, and marks listeners dead on session_ended #RF-16', async () => {

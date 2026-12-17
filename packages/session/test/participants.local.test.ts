@@ -44,6 +44,26 @@ describe('Lane.participants', () => {
     expect(again.participants()).toEqual(expected);
   });
 
+  it('marks non-human agent and system senders as bots even when senderIsBot is omitted', async () => {
+    const lane = new Lane({ sessionKey: 's1', harness: new ManualHarness(), hub: new Hub(new SqliteSessionLog()), policy: policy(), thinkingHeadline: null });
+    await lane.observe({
+      inputId: 'agent1',
+      origin: {
+        kind: 'agent',
+        principal: { id: 'mailbox:p_agent1', labels: ['agent'] },
+        evidence: 'platform_signed',
+        via: 'mailbox:me:g1',
+        adapter: 'mailbox',
+      },
+      content: [{ type: 'text', text: 'handoff ping' }],
+      replyRoute: route('g1'),
+      channelContext: { conversationId: 'g1', senderId: 'p_agent1' },
+    });
+    expect(lane.participants()).toEqual([
+      { channel: 'mailbox', userId: 'p_agent1', principal: 'mailbox:p_agent1', isBot: true, conversationId: 'g1' },
+    ]);
+  });
+
   it(`keeps the ${PARTICIPANTS_MAX} most recent`, async () => {
     const lane = new Lane({ sessionKey: 's1', harness: new ManualHarness(), hub: new Hub(new SqliteSessionLog()), policy: policy(), thinkingHeadline: null });
     for (let i = 0; i < PARTICIPANTS_MAX + 10; i++) await lane.observe(said(`c${i}`, `u${i}`));

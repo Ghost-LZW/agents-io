@@ -731,6 +731,8 @@ const KernelFile = Type.Object(
                 maxHops: Type.Optional(Type.Integer({ minimum: 1 })),
                 lineMaxChars: Type.Optional(Type.Integer({ minimum: 1, maximum: LISTEN_LIMITS.lineMaxChars })),
                 bodyMaxChars: Type.Optional(Type.Integer({ minimum: 1, maximum: LISTEN_LIMITS.bodyMaxChars })),
+                /** Allow agent reach (tell/ask/listen/timers/waits/session.read and cross-deployment relay) on shared/group sessions in single-owner deployments (default false). */
+                allowShared: Type.Optional(Type.Boolean()),
               },
               Closed,
             ),
@@ -1250,6 +1252,8 @@ export interface ReachLimits {
   maxHops: number;
   lineMaxChars: number;
   bodyMaxChars: number;
+  /** When true, shared/group sessions participate in agent reach instead of being refused `shared_session`. */
+  allowShared?: boolean;
 }
 
 /** Request waiting policy (`policy.requests`, `agents.<name>.requests`, `bindings[].requests`, `RQ-7`). */
@@ -1874,6 +1878,7 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
         maxHops: c.policy?.reach?.maxHops ?? LISTEN_LIMITS.maxHops,
         lineMaxChars: c.policy?.reach?.lineMaxChars ?? LISTEN_LIMITS.lineMaxChars,
         bodyMaxChars: c.policy?.reach?.bodyMaxChars ?? LISTEN_LIMITS.bodyMaxChars,
+        ...(c.policy?.reach?.allowShared === true ? { allowShared: true } : {}),
       },
       answerOnBehalf: c.policy?.answerOnBehalf ?? false,
       loopGuard: c.policy?.loopGuard ?? {},

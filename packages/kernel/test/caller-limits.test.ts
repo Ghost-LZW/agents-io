@@ -121,6 +121,8 @@ describe('the limits that bind a session caller (RF-16)', () => {
       bodyMaxChars: 4096,
     });
     expect(resolve({ reach: { perMinute: 12 } }).policy.reach).toMatchObject({ perMinute: 12, perHour: 60 });
+    expect(resolve({ reach: { allowShared: true } }).policy.reach.allowShared).toBe(true);
+    expect(resolve({ reach: { allowShared: false } }).policy.reach.allowShared).toBeUndefined();
     expect(() => resolve({ reach: { lineMaxChars: 241 } })).toThrow(ConfigError);
     expect(() => resolve({ reach: { bodyMaxChars: 5000 } })).toThrow(ConfigError);
     expect(() => resolve({ reach: { perSecond: 1 } })).toThrow(ConfigError);

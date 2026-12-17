@@ -1946,7 +1946,7 @@ export class Gateway {
         (self === sessionKey && this.providedOf(sessionKey) !== undefined) ||
         // An asking session of a linked deployment (RF-25): its ask's answer goes back through the link.
         (self === undefined && this.listen.isFarSession(sessionKey)),
-      isSharedSession: (key) => this.isSharedListenSession(key),
+      isSharedSession: (key) => this.reachBlocksShared(key),
       runSettled: (runId) => this.runs.settled(runId),
       // Told on a channel (docs/design/waited-on §6.1): the owner's DM by default, the child's turn
       // mirrored there, one end line through the outbox.
@@ -2019,7 +2019,7 @@ export class Gateway {
         const holder = this.roleHolder(c.role);
         return { role: c.role, ...(holder !== undefined ? { holder } : {}) };
       },
-      isSharedSession: (target) => (rl?.isSharedSession ? rl.isSharedSession(target) : this.isSharedListenSession(target)),
+      isSharedSession: (target) => (rl?.isSharedSession ? rl.isSharedSession(target) : this.reachBlocksShared(target)),
       targetInfo: (target) => (rl?.targetInfo ? rl.targetInfo(target) : this.listenTargetInfo(target)),
       canTellOwner: (sessionKey) => this.checkSessionCanTellOwner(sessionKey),
       canResumeForTimer: (target) => (rl?.canResumeForTimer ? rl.canResumeForTimer(target) : this.canResumeForTimer(target)),
@@ -2104,13 +2104,16 @@ export class Gateway {
           ...(reason !== undefined ? { nobodyReason: reason } : {}),
         });
       },
-      limits: {
-        maxTimersPerTarget: c.policy.timerLimit,
-        minTimerDelayMs: Math.round(c.policy.timerMinSeconds * 1000),
-        maxConsecutiveSelfWakes: c.policy.maxConsecutiveSelfWakes,
-        ...c.policy.reach,
-        ...rl?.limits,
-      },
+      limits: (() => {
+        const { allowShared: _allowShared, ...reachLimits } = c.policy.reach;
+        return {
+          maxTimersPerTarget: c.policy.timerLimit,
+          minTimerDelayMs: Math.round(c.policy.timerMinSeconds * 1000),
+          maxConsecutiveSelfWakes: c.policy.maxConsecutiveSelfWakes,
+          ...reachLimits,
+          ...rl?.limits,
+        };
+      })(),
       ...(rl?.now ? { now: rl.now } : {}),
       log: (level, msg, data) => this.log(level, msg, data),
     });
@@ -2644,7 +2647,7 @@ export class Gateway {
           if (!this.isOurSession(session) || !this.sessionExists(session) || this.isSessionEnded(session)) {
             throw new ToolError(`session ${session} does not exist or is closed`);
           }
-          const isolated = this.moduleSessionIsolated.get(session) === true || this.isSharedListenSession(session);
+          const isolated = this.moduleSessionIsolated.get(session) === true || this.reachBlocksShared(session);
           const caller = { session, agent: this.agentOfSession(session), isolated, machineId: null, via: 'token' as const };
           const result = await this.serveSessionRpc(caller, op, args, { machineId: null });
           if (!result.ok) throw new ToolError(`${result.code}: ${result.message}`);
@@ -13084,7 +13087,7 @@ ${a.summary}` }],
         return { code: 'delegate_ineligible', reason: `the host has no input path to session ${key} (it takes no input from here), so it cannot be sent a review item` };
       }
     } else {
-      if (this.isSharedListenSession(key)) {
+      if (this.reachBlocksShared(key)) {
         return { code: 'delegate_ineligible', reason: `shared or group conversation ${key} cannot be targeted by agent observe rule (RF-16)` };
       }
       if (this.moduleSessionIsolated.get(key) === true) {
@@ -14920,7 +14923,7 @@ ${a.summary}` }],
       if (!this.isOurSession(S) || !this.sessionExists(S) || this.isSessionEnded(S)) {
         return { ok: false, code: 'unauthorized', message: `session ${S} does not exist or is closed`, retryable: false };
       }
-      const isolated = this.moduleSessionIsolated.get(S) === true || this.isSharedListenSession(S);
+      const isolated = this.moduleSessionIsolated.get(S) === true || this.reachBlocksShared(S);
       const agent = this.agentOfSession(S) ?? (row.agent || undefined);
       return {
         ok: true,
@@ -14959,7 +14962,7 @@ ${a.summary}` }],
     if (this.isSessionEnded(S)) {
       return { ok: false, code: 'unauthorized', message: `session ${S} does not exist or is closed`, retryable: false };
     }
-    const isolated = this.moduleSessionIsolated.get(S) === true || this.isSharedListenSession(S);
+    const isolated = this.moduleSessionIsolated.get(S) === true || this.reachBlocksShared(S);
     return {
       ok: true,
       caller: {
@@ -15378,7 +15381,7 @@ ${a.summary}` }],
     // A parked session (PL-14) waits for exactly this: what is addressed to it resumes it, its agent ended or not.
     if (row?.endedAt !== undefined && !this.parkedSessions().has(target)) return false;
     if (this.moduleSessionIsolated.get(target) === true) return false;
-    return !this.isSharedListenSession(target);
+    return !this.reachBlocksShared(target);
   }
 
   /**
@@ -15402,6 +15405,15 @@ ${a.summary}` }],
 
   private sessionWakeStanding(sessionKey: string): ItemStanding {
     if (this.index.get(sessionKey) === undefined && !this.lanes.has(sessionKey)) return 'other';
+    if (
+      this.o.config.policy.reach.allowShared === true &&
+      !this.o.config.policy.agentOwner &&
+      !sessionKey.startsWith('run:') &&
+      this.moduleSessionIsolated.get(sessionKey) !== true &&
+      this.index.archivedAt(sessionKey) === undefined
+    ) {
+      return 'owner';
+    }
     return this.checkSessionOwnerStanding(sessionKey).ok ? 'owner' : 'other';
   }
 
@@ -15447,7 +15459,7 @@ ${a.summary}` }],
     if (row?.endedAt !== undefined) return { resumable: false, reason: 'session_ended' };
     if (target.startsWith('run:') && !this.lanes.has(target)) return { resumable: false, reason: 'session_ended' };
     if (this.index.archivedAt(target) !== undefined) return { resumable: false, reason: 'session_archived' };
-    if (this.isSharedListenSession(target)) return { resumable: false, reason: 'shared_session' };
+    if (this.reachBlocksShared(target)) return { resumable: false, reason: 'shared_session' };
     try {
       this.pickAgent(target, undefined);
     } catch (e) {
@@ -15502,6 +15514,14 @@ ${a.summary}` }],
       return true;
     }
     return false;
+  }
+
+  /**
+   * Whether RF-16 shared-session refusal applies to agent reach for `target`
+   * (disabled when the deployment sets `policy.reach.allowShared: true`).
+   */
+  private reachBlocksShared(target: string): boolean {
+    return this.o.config.policy.reach.allowShared !== true && this.isSharedListenSession(target);
   }
 
   /**
@@ -17871,7 +17891,7 @@ ${a.summary}` }],
       const isEnded = s.state === 'ended' || s.endedAt !== undefined || row?.endedAt !== undefined || this.isSessionEnded(key);
       const isIsolated = this.moduleSessionIsolated.get(key) === true;
       // Whether people other than the owners write in matters only to a session that can still be reached.
-      const isShared = !isRun && !isIsolated && !isEnded && this.isSharedListenSession(key);
+      const isShared = !isRun && !isIsolated && !isEnded && this.reachBlocksShared(key);
       const isObserved = this.heldByTerminal(key, row);
       const listening = listeningOf(key);
 
@@ -17937,11 +17957,11 @@ ${a.summary}` }],
         if (target.startsWith('run:') || this.isSubagentSession(target)) continue;
         if (row?.archivedAt !== undefined) continue;
         if (this.isSessionEnded(target)) continue;
-        if (this.isSharedListenSession(target)) continue;
+        if (this.reachBlocksShared(target)) continue;
         if (this.moduleSessionIsolated.get(target) === true) continue;
       }
       const isEnded = row?.endedAt !== undefined || this.isSessionEnded(target);
-      const isShared = this.isSharedListenSession(target);
+      const isShared = this.reachBlocksShared(target);
       const isIsolated = this.moduleSessionIsolated.get(target) === true;
       const listening = listeningOf(target);
       if (caller && !isSelf && listening.length === 0) continue;
@@ -19762,8 +19782,12 @@ ${a.summary}` }],
     // Every read past its shape counts, refused or not: probing costs what reading does.
     const quota = this.listen.manager.takeReadQuota(S);
     if (!quota.ok) return { ok: false, code: 'rate_limited', message: quota.message, retryable: true, detail: { reason: 'rate_limited', retryAt: quota.retryAt } };
-    if (!this.worksForOwnerOnly(S)) {
+    const allowShared = this.o.config.policy.reach.allowShared === true;
+    if (!allowShared && !this.worksForOwnerOnly(S)) {
       return refusal('not_allowed', `session ${S} has taken input from someone other than its owner (a guest, a stranger, a group, an outside agent, or an agent relaying one): it may not read other sessions`, { reason: 'not_allowed', reader: 'not_for_owner' });
+    }
+    if (allowShared && this.moduleSessionIsolated.get(S) === true) {
+      return refusal('not_allowed', `session ${S} is isolated: it may not read other sessions`, { reason: 'not_allowed', reader: 'not_for_owner' });
     }
     let key: string;
     if (q.ref !== undefined) {
@@ -19780,8 +19804,11 @@ ${a.summary}` }],
       return refusal('not_allowed', `${key} is not a session ${S} may read: only a row aio agents lists with can=tell`, { reason: 'not_allowed' });
     }
     // What a session holds that is not its owner's would enter the reader with the read: not read (never laundered).
-    if (!this.worksForOwnerOnly(key)) {
+    if (!allowShared && !this.worksForOwnerOnly(key)) {
       return refusal('not_allowed', `${key} has taken input from someone other than its owner (directly or through another session): another session's agent may not read it`, { reason: 'not_allowed', target: 'not_for_owner' });
+    }
+    if (allowShared && this.moduleSessionIsolated.get(key) === true) {
+      return refusal('not_allowed', `${key} is isolated: another session's agent may not read it`, { reason: 'not_allowed', target: 'not_for_owner' });
     }
     const r = await this.readTarget(q, { session: key }, `session:${S}`, this.ownerPrincipals(), { external: true });
     if (r.ok) {

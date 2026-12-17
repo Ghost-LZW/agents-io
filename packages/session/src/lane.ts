@@ -1226,7 +1226,12 @@ export class Lane {
     const prior = this.people.get(key);
     const name = typeof c.senderName === 'string' && c.senderName ? c.senderName : prior?.name;
     const principal = input.origin.principal?.id ?? prior?.principal;
-    const isBot = typeof c.senderIsBot === 'boolean' ? c.senderIsBot : prior?.isBot;
+    const isBot =
+      typeof c.senderIsBot === 'boolean'
+        ? c.senderIsBot
+        : input.origin.kind === 'agent' || input.origin.kind === 'system'
+          ? true
+          : prior?.isBot;
     const conversationId = typeof c.conversationId === 'string' ? c.conversationId : prior?.conversationId;
     this.people.delete(key);
     this.people.set(key, { channel, userId, ...(name ? { name } : {}), ...(principal ? { principal } : {}), ...(isBot ? { isBot } : {}), ...(conversationId ? { conversationId } : {}) });
