@@ -810,6 +810,7 @@ export class ListenManager {
       tArmedSelfByTarget: p("SELECT id FROM listen_timers WHERE target = ? AND made_by = ? AND state = 'armed'"),
       tPauseSelfByTarget: p("UPDATE listen_timers SET state = 'paused', paused_at = ?, pause_reason = ? WHERE target = ? AND made_by = ? AND state = 'armed'"),
       tResume: p("UPDATE listen_timers SET state = 'armed', paused_at = NULL, pause_reason = NULL, delivery_error = NULL WHERE id = ? AND state = 'paused'"),
+      tRetarget: p("UPDATE listen_timers SET target = ?, made_by = ? WHERE id = ? AND state IN ('armed', 'paused')"),
       tMarkDelivered: p('UPDATE listen_timers SET delivered_at = COALESCE(delivered_at, ?) WHERE id = ? AND delivery_error IS NULL'),
       tSetDeliveryError: p('UPDATE listen_timers SET delivery_error = ? WHERE id = ?'),
       tRecordStartFailure: p('UPDATE listen_timers SET delivery_error = ?, delivered_at = NULL WHERE id = ? AND delivery_error IS NULL'),
@@ -1125,19 +1126,23 @@ export class ListenManager {
 
   /**
    * Move what waits for `from` to `to` (feature `session.role.handover`, INVARIANTS SI-12): its pending items (not a
-   * timer's, which stays with the timer, nor a rule item giving `from` answer standing, whose grant is `from`'s, nor
-   * one already being delivered; one `to` sent itself, one from `dropFrom`, or one `to` already has, is dropped), and with
+   * timer's unless `timers: true`, nor a rule item giving `from` answer standing, whose grant is `from`'s, nor
+   * one already being delivered; one `to` sent itself, one from `dropFrom`, or one `to` already has, is dropped), with
    * `listeners: true` its live listeners (a listener a session made for itself is the new target's own; one for a
-   * delivery channel `to` already listens on is stopped instead). Then `to`'s delivery is kicked (unless `kick: false`). Returns the counts.
+   * delivery channel `to` already listens on is stopped instead), and with `timers: true` its armed/paused timers
+   * (a timer deduplicating against one already on `to` is cancelled instead). Then `to`'s delivery is kicked (unless
+   * `kick: false`). Returns the counts.
    */
-  retarget(from: string, to: string, o: { listeners?: boolean; dropFrom?: readonly string[]; kick?: boolean } = {}): { items: number; listeners: number; dropped: number } {
+  retarget(from: string, to: string, o: { listeners?: boolean; timers?: boolean; dropFrom?: readonly string[]; kick?: boolean } = {}): { items: number; listeners: number; timers: number; dropped: number } {
     this.sweepExpired();
-    if (!from || !to || from === to) return { items: 0, listeners: 0, dropped: 0 };
+    if (!from || !to || from === to) return { items: 0, listeners: 0, timers: 0, dropped: 0 };
     let items = 0;
     let dropped = 0;
     let listeners = 0;
+    let timers = 0;
     const now = this.now();
     const ended: Listener[] = [];
+    const timerChanges: { action: ListenTimerChangeAction; timer: ListenTimer }[] = [];
     this.tx(() => {
       // Incoming rows retain their original seq, possibly below a drained recipient's old watermark.
       try {
@@ -1146,7 +1151,7 @@ export class ListenManager {
         )`).run(`quiet-hint:${to}`, to);
       } catch { /* Optional metadata must never block a move. */ }
       for (const raw of this.pages(this.q.iMove!, [from], 256)) {
-        if (this.inFlightItems.has(raw.id) || raw.kind === 'timer') continue;
+        if (this.inFlightItems.has(raw.id) || (raw.kind === 'timer' && !o.timers)) continue;
         if (raw.kind === 'request' && parseRuleMeta(raw.meta_json)?.standing === 'answer') continue;
         const dup = raw.client_id !== null && raw.client_id !== undefined && this.q.iByDedup!.get(to, raw.from_id, raw.client_id) !== undefined;
         const drop = raw.from_id === to || dup || o.dropFrom?.includes(raw.from_id);
@@ -1161,6 +1166,25 @@ export class ListenManager {
         if (Number(this.q.iRetarget!.run(to, raw.id).changes ?? 0) > 0) {
           this.noteItem(raw.id);
           items++;
+        }
+      }
+      if (o.timers) {
+        const rows = this.q.tByTarget!.all(from) as RawTimer[];
+        for (const r of rows) {
+          if (r.state !== 'armed' && r.state !== 'paused') continue;
+          const t = toTimer(r);
+          const madeBy = t.madeBy === `session:${from}` ? `session:${to}` : t.madeBy;
+          const clash = t.clientId !== undefined && this.q.tByDedup!.get(to, madeBy, t.clientId) !== undefined;
+          if (clash) {
+            if (Number(this.q.tCancel!.run(now, t.id).changes ?? 0) > 0) {
+              timerChanges.push({ action: 'cancelled', timer: { ...t, state: 'cancelled', cancelledAt: now } });
+            }
+            continue;
+          }
+          if (Number(this.q.tRetarget!.run(to, madeBy, t.id).changes ?? 0) > 0) {
+            timers++;
+            timerChanges.push({ action: 'added', timer: { ...t, target: to, madeBy } });
+          }
         }
       }
       if (!o.listeners) return;
@@ -1178,10 +1202,12 @@ export class ListenManager {
       }
     });
     for (const l of ended) this.notifyEnded(l);
+    for (const c of timerChanges) this.emitTimerChange(c.action, c.timer, now);
+    if (timers > 0 && this.started) this.scheduleNextTimer();
     // `kick: false`: the caller sends more first (a role's card) and kicks `to` itself, so it all goes in one delivery.
     if (o.kick !== false && this.selectNextDelivery(to)) this.triggerDelivery(to);
     this.wakePullers(to);
-    return { items, listeners, dropped };
+    return { items, listeners, timers, dropped };
   }
 
   listListeners(f: { target?: string; includeEnded?: boolean } = {}): { listeners: Listener[]; pendingByTarget: Record<string, number> } {

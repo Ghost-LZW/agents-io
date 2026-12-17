@@ -10756,6 +10756,7 @@ ${a.summary}` }],
     let waits = 0;
     let listeners = 0;
     let items = 0;
+    let timers = 0;
     const candidates = new Set<string>();
     if (from !== undefined) {
       // 2. What the old holder waits on, the successor waits on (a wait on the successor itself ends: nobody waits on itself).
@@ -10771,10 +10772,11 @@ ${a.summary}` }],
         candidates.add(w.child.sessionKey);
         waits++;
       }
-      // 3. Its listeners and the items queued for it (delivered with the card, below, in one go).
-      const moved = this.listen.manager.retarget(from, to, { listeners: true, dropFrom: [roleAddress(role)], kick: false });
+      // 3. Its listeners, armed/paused timers and the items queued for it (delivered with the card, below, in one go).
+      const moved = this.listen.manager.retarget(from, to, { listeners: true, timers: true, dropFrom: [roleAddress(role)], kick: false });
       listeners = moved.listeners;
       items += moved.items;
+      timers += moved.timers;
       // 4. The sessions it dispatched answer to the successor (followed in `resolveSessionUpstream`).
       for (const { name, value } of this.records.flagsWith(UPSTREAM_FLAG)) {
         if (value === 'owner') continue;
@@ -10786,7 +10788,9 @@ ${a.summary}` }],
       for (const d of this.dispatches.list({ by: from, limit: 500 }, undefined, undefined, (x) => x.kind !== 'request')) if (d.target.sessionKey) candidates.add(d.target.sessionKey);
     }
     // What was held for the role while nobody held it.
-    items += this.listen.manager.retarget(roleAddress(role), to, { kick: false }).items;
+    const held = this.listen.manager.retarget(roleAddress(role), to, { timers: true, kick: false });
+    items += held.items;
+    timers += held.timers;
     const children = [...candidates].filter((k) => k !== to && k !== from && this.index.archivedAt(k) === undefined && (() => {
       const up = this.resolveSessionUpstream(k, { ignoreCallerWaiting: true });
       return up.kind === 'agent' && up.sessionKey === to;
@@ -10823,13 +10827,13 @@ ${a.summary}` }],
         retired = { sessionKey: from, ...r };
       }
     }
-    this.log('info', `role ${JSON.stringify(role)} handed over${from !== undefined ? ` from ${from}` : ''} to ${to} by ${by}: ${waits} waits, ${listeners} listeners, ${items} items, ${children.length} sessions follow`);
+    this.log('info', `role ${JSON.stringify(role)} handed over${from !== undefined ? ` from ${from}` : ''} to ${to} by ${by}: ${waits} waits, ${listeners} listeners, ${items} items, ${timers} timers, ${children.length} sessions follow`);
     const value: SessionRoleHandoverAnswer = {
       role,
       ...(from !== undefined ? { from } : {}),
       to,
       ...(pointer !== undefined ? { handoff: pointer } : {}),
-      moved: { waits, listeners, items, children },
+      moved: { waits, listeners, items, ...(timers ? { timers } : {}), children },
       ...((card) => (card ? { card } : {}))(this.roleCard(role)),
       notice,
       ...(retired ? { retired } : {}),

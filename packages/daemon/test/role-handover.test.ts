@@ -327,4 +327,37 @@ describe('aio role handover (session.role.handover) #SI-12', () => {
     expect(r.out).toMatch(/^role "xm lead" handed from s1 to s2 \(0 waits, 0 listeners, \d+ queued items\); card sent \((queued|delivered)\); s1 retired/);
     await expect(cli(['role', 'handover', ...sock, 'xm', 'lead'])).rejects.toBeTruthy();
   });
+
+  it('moves armed and paused timers to the successor while preserving manual owner sessions #SI-12', async () => {
+    const w = await daemon({ raw: { sessionRetention: { manualOwnerSessions: true } }, script });
+    const owner = await w.client();
+    for (const sessionKey of ['s:first', 's:next']) await owner.createSession({ sessionKey });
+    await owner.setSessionRole('s:first', 'project lead');
+
+    const now = Date.now();
+    const armed = w.gw.listen.manager.addTimer({ target: 's:first', fireAt: now + 60_000, note: 'follow up release', madeBy: 'session:s:first', clientId: 'chk-1' });
+    expect(armed.ok).toBe(true);
+    const pausedRes = w.gw.listen.manager.addTimer({ target: 's:first', fireAt: now + 120_000, note: 'paused check', madeBy: 'session:s:first', clientId: 'chk-2' });
+    expect(pausedRes.ok).toBe(true);
+    if (pausedRes.ok) w.gw.listen.manager.pauseTimer(pausedRes.timer.id, 'manual');
+    const dupOld = w.gw.listen.manager.addTimer({ target: 's:first', fireAt: now + 90_000, note: 'dup old', madeBy: 'session:s:first', clientId: 'chk-dup' });
+    const dupNew = w.gw.listen.manager.addTimer({ target: 's:next', fireAt: now + 95_000, note: 'dup new', madeBy: 'session:s:next', clientId: 'chk-dup' });
+    expect(dupOld.ok && dupNew.ok).toBe(true);
+
+    const old = await connectSession(w, 's:first');
+    const moved = await old.roleHandover({ role: 'project lead', to: 's:next' });
+    expect(errors(SessionRoleHandoverAnswer, moved)).toEqual([]);
+    expect(moved.retired).toBeUndefined();
+    expect(w.gw.index.archivedAt('s:first')).toBeUndefined();
+    expect(moved.moved).toMatchObject({ timers: 2 });
+
+    const onOld = w.gw.listen.manager.listTimers({ target: 's:first' });
+    expect(onOld.filter((t) => t.state === 'armed' || t.state === 'paused')).toEqual([]);
+    const onNew = w.gw.listen.manager.listTimers({ target: 's:next' });
+    expect(onNew.map((t) => [t.clientId, t.state, t.madeBy]).sort()).toEqual([
+      ['chk-1', 'armed', 'session:s:next'],
+      ['chk-2', 'paused', 'session:s:next'],
+      ['chk-dup', 'armed', 'session:s:next'],
+    ]);
+  });
 });
