@@ -44,8 +44,9 @@ describe('Lane.participants', () => {
     expect(again.participants()).toEqual(expected);
   });
 
-  it('marks non-human agent and system senders as bots even when senderIsBot is omitted', async () => {
-    const lane = new Lane({ sessionKey: 's1', harness: new ManualHarness(), hub: new Hub(new SqliteSessionLog()), policy: policy(), thinkingHeadline: null });
+  it('marks non-human agent and system senders as bots even when senderIsBot is omitted (including fast-hydrate rebuild)', async () => {
+    const log = new SqliteSessionLog();
+    const lane = new Lane({ sessionKey: 's1', harness: new ManualHarness(), hub: new Hub(log), policy: policy(), thinkingHeadline: null });
     await lane.observe({
       inputId: 'agent1',
       origin: {
@@ -59,9 +60,12 @@ describe('Lane.participants', () => {
       replyRoute: route('g1'),
       channelContext: { conversationId: 'g1', senderId: 'p_agent1' },
     });
-    expect(lane.participants()).toEqual([
+    const expected = [
       { channel: 'mailbox', userId: 'p_agent1', principal: 'mailbox:p_agent1', isBot: true, conversationId: 'g1' },
-    ]);
+    ];
+    expect(lane.participants()).toEqual(expected);
+    const reopened = new Lane({ sessionKey: 's1', harness: new ManualHarness(), hub: new Hub(log), policy: policy(), thinkingHeadline: null });
+    expect(reopened.participants()).toEqual(expected);
   });
 
   it(`keeps the ${PARTICIPANTS_MAX} most recent`, async () => {

@@ -245,7 +245,12 @@ function noteParticipant(people: Participant[], input: InputRecord): void {
   const prior = idx >= 0 ? people[idx] : undefined;
   const name = typeof c.senderName === 'string' && c.senderName ? c.senderName : prior?.name;
   const principal = input.origin.principal?.id ?? prior?.principal;
-  const isBot = typeof c.senderIsBot === 'boolean' ? c.senderIsBot : prior?.isBot;
+  const isBot =
+    typeof c.senderIsBot === 'boolean'
+      ? c.senderIsBot
+      : input.origin.kind === 'agent' || input.origin.kind === 'system'
+        ? true
+        : prior?.isBot;
   const conversationId = typeof c.conversationId === 'string' ? c.conversationId : prior?.conversationId;
   if (idx >= 0) people.splice(idx, 1);
   people.push({
