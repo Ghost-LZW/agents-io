@@ -558,3 +558,105 @@ it('retire reads the handoff on the executor and reports the parked outcome #PL-
   expect(res.out).toContain('parked s:a');
   expect(res.out).toContain('waits on the owner: approve release');
 });
+
+describe('aio inbox and aio reply', () => {
+  it('aio inbox automatically pages both answerDue and unread cursors and deduplicates', async () => {
+    const sock = reachSocketPathFor(makeTmpDir());
+    const { calls } = await startReachStub(sock, (type, body) => {
+      if (type === 'caller.whoami') return { ok: true, value: { session: 's:lead', scope: 'session', isolated: false } };
+      if (type === 'listen.summary') {
+        const cursor = (body as { cursor?: string }).cursor;
+        if (!cursor) {
+          return {
+            ok: true,
+            value: {
+              target: 's:lead',
+              count: 2,
+              groups: [],
+              answerDue: {
+                items: [{ requestId: 'ask_1', id: 'li_due1', replyTo: 'reply:li_due1', summary: 'Approve deploy?', createdAt: 100 }],
+                nextCursor: 'due:2',
+              },
+              subjects: [{ id: 'li_u1', from: 's:w1', summary: 'Build finished', createdAt: 200 }],
+              nextCursor: 'unread:2',
+              hasMore: true,
+            },
+          };
+        }
+        if (cursor === 'due:2') {
+          return {
+            ok: true,
+            value: {
+              target: 's:lead',
+              count: 2,
+              groups: [],
+              answerDue: {
+                items: [{ requestId: 'ask_2', id: 'li_due2', replyTo: 'reply:li_due2', summary: 'Pick tier', topic: 'task:t1', createdAt: 150 }],
+              },
+            },
+          };
+        }
+        if (cursor === 'unread:2') {
+          return {
+            ok: true,
+            value: {
+              target: 's:lead',
+              count: 2,
+              groups: [],
+              subjects: [{ id: 'li_u2', from: 'owner', summary: 'Ship now', urgent: true, createdAt: 250 }],
+              hasMore: false,
+            },
+          };
+        }
+      }
+      return { ok: true, value: {} };
+    });
+
+    const jsonRes = await runReach(['inbox', '--json'], { AIO_SOCKET: sock, AIO_SESSION_PASS: 'aios_h_tok' });
+    expect(jsonRes.code, jsonRes.err).toBe(0);
+    const parsed = JSON.parse(jsonRes.out) as { answerDue: { id: string }[]; subjects: { id: string }[]; count: number };
+    expect(parsed.count).toBe(2);
+    expect(parsed.answerDue.map((x) => x.id)).toEqual(['li_due1', 'li_due2']);
+    expect(parsed.subjects.map((x) => x.id)).toEqual(['li_u1', 'li_u2']);
+    expect(calls.filter((c) => c.type === 'listen.summary')).toHaveLength(3);
+
+    const textRes = await runReach(['inbox'], { AIO_SOCKET: sock, AIO_SESSION_PASS: 'aios_h_tok' });
+    expect(textRes.code, textRes.err).toBe(0);
+    expect(textRes.out).toContain('answer due (2):');
+    expect(textRes.out).toContain('aio reply reply:li_due1 "<answer>"');
+    expect(textRes.out).toContain('unread (2/2):');
+    expect(textRes.out).toContain('[URGENT]');
+  });
+
+  it('aio reply sends quiet reply by default and claims the item, or wakes with --wake --no-claim', async () => {
+    const sock = reachSocketPathFor(makeTmpDir());
+    const { calls } = await startReachStub(sock, (type) => {
+      if (type === 'caller.whoami') return { ok: true, value: { session: 's:lead', scope: 'session', isolated: false } };
+      if (type === 'session.tell') return { ok: true, value: { delivery: 'queued', itemId: 'li_ans1', reason: 'quiet' } };
+      if (type === 'listen.next') return { ok: true, value: { items: [{ id: 'li_q1' }] } };
+      return { ok: true, value: {} };
+    });
+
+    const r1 = await runReach(['reply', 'li_q1', 'approved'], { AIO_SOCKET: sock, AIO_SESSION_PASS: 'aios_h_tok' });
+    expect(r1.code, r1.err).toBe(0);
+    expect(r1.out).toContain('queued li_ans1 (quiet) (claimed)');
+    expect(calls.find((c) => c.type === 'session.tell')?.body).toMatchObject({
+      target: 'reply:li_q1',
+      line: 'approved',
+      expect: 'quiet',
+    });
+    expect(calls.find((c) => c.type === 'listen.next')?.body).toMatchObject({
+      target: 's:lead',
+      item: 'li_q1',
+      maxBatch: 1,
+    });
+
+    calls.length = 0;
+    const r2 = await runReach(['reply', 'reply:li_q2', 'need decision', '--wake', '--no-claim'], { AIO_SOCKET: sock, AIO_SESSION_PASS: 'aios_h_tok' });
+    expect(r2.code, r2.err).toBe(0);
+    const tellBody = calls.find((c) => c.type === 'session.tell')?.body as Record<string, unknown>;
+    expect(tellBody).toMatchObject({ target: 'reply:li_q2', line: 'need decision' });
+    expect(tellBody.expect).toBeUndefined();
+    expect(calls.some((c) => c.type === 'listen.next')).toBe(false);
+  });
+});

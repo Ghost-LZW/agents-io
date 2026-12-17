@@ -94,6 +94,8 @@ const VALID_RISK_LEVELS = new Set<RequestRiskLevel>(['low', 'medium', 'high']);
 export const REACH_CLI_COMMANDS = new Set([
   'whoami',
   'agents',
+  'inbox',
+  'reply',
   'tell',
   'ask',
   'retire',
@@ -122,6 +124,8 @@ const REACH_EXIT_CODES = `exit codes: 0 ok, 2 usage, 65 refused (the code says w
 const REACH_CLI_USAGE = `usage: aio <command> [options]      aio <command> --help: that command's options
   whoami     which session you are, on which machine, and the limits that bind you
   agents     the sessions you can reach
+  inbox      list all due requests and actionable unread items (pages cursors automatically)
+  reply      reply to a received item (quiet by default; --wake to wake) and claim it
   tell       send a quiet notice to another session (--urgent to wake it)
   ask        send a request to another session (needs a waiter)
   retire     your work is done (archived) or parked (waits on the owner or an event; resumed by the reply)
@@ -154,6 +158,13 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   of your listeners expires (times in ms since the epoch)`,
   agents: `usage: aio agents [--json]
   the sessions you can reach, one line each; \`you\` marks yours; --json: { agents, truncated? }`,
+  inbox: `usage: aio inbox [target] [--topic <id>] [--limit <pages>] [--json]
+  list every unanswered request (answerDue) and actionable unread item for your session or target,
+  automatically following both pagination cursors (bounded by --limit, default 10, max 20);
+  --json: { target, count, answerDue, subjects, truncated? }`,
+  reply: `usage: aio reply <li_ID | reply:li_ID> <line…> [--body <text>] [--wake | --urgent] [--id <clientId>] [--topic <id>] [--no-claim] [--json]
+  reply to a received question or item and claim it in one step; quiet by default (pass --wake to
+  request normal delivery or --urgent to wake immediately); --no-claim leaves the item unclaimed`,
   tell: `usage: aio tell <target> <line…> [--urgent | --quiet] [--topic <id>] [--body <text>] [--id <clientId>] [--hop <n>] [--from <session>] [--kind problem] [--json]
   send a notice (expect: none) to another session; never needs a waiter; prints delivered, queued or
   unknown_recipient (exit 65); target owner: a one-line letter (<=200 chars) delivered by the owner's rules;
@@ -760,6 +771,8 @@ export const REACH_CLI_OPTIONS = {
   latest: { type: 'boolean' },
   urgent: { type: 'boolean' },
   quiet: { type: 'boolean' },
+  wake: { type: 'boolean' },
+  'no-claim': { type: 'boolean' },
   topic: { type: 'string' },
   item: { type: 'string' },
   wait: { type: 'boolean' },
@@ -1100,6 +1113,122 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
           for (const line of formatAgentsListLines(ans)) process.stdout.write(`${line}\n`);
         }
         return 0;
+      }
+
+      case 'inbox': {
+        const target = rest[0] ?? values.target ?? values.session ?? (await selfOf());
+        const topic = values.topic;
+        const maxPages = values.limit !== undefined ? Number(values.limit) : 10;
+        if (!Number.isInteger(maxPages) || maxPages < 1 || maxPages > 20) {
+          throw new ReachCliError('usage', '--limit must be an integer between 1 and 20 (pages)', 2);
+        }
+        const answerDue: NonNullable<ListenSummaryResult['answerDue']>['items'] = [];
+        const seenDue = new Set<string>();
+        const subjects: NonNullable<ListenSummaryResult['subjects']> = [];
+        const seenSubjects = new Set<string>();
+        let totalCount = 0;
+        let truncated = false;
+
+        const first = await client.call<ListenSummaryResult>('listen.summary', {
+          target,
+          ...(topic !== undefined ? { topic } : {}),
+        });
+        totalCount = first.count;
+        for (const d of first.answerDue?.items ?? []) {
+          if (!seenDue.has(d.id)) { seenDue.add(d.id); answerDue.push(d); }
+        }
+        for (const s of first.subjects ?? []) {
+          if (!seenSubjects.has(s.id)) { seenSubjects.add(s.id); subjects.push(s); }
+        }
+
+        let dueCursor = first.answerDue?.nextCursor;
+        for (let page = 1; dueCursor && page < maxPages; page++) {
+          const next = await client.call<ListenSummaryResult>('listen.summary', {
+            target,
+            ...(topic !== undefined ? { topic } : {}),
+            cursor: dueCursor,
+          });
+          for (const d of next.answerDue?.items ?? []) {
+            if (!seenDue.has(d.id)) { seenDue.add(d.id); answerDue.push(d); }
+          }
+          dueCursor = next.answerDue?.nextCursor;
+        }
+        if (dueCursor) truncated = true;
+
+        let unreadCursor = first.hasMore ? first.nextCursor : undefined;
+        for (let page = 1; unreadCursor && page < maxPages; page++) {
+          const next = await client.call<ListenSummaryResult>('listen.summary', {
+            target,
+            ...(topic !== undefined ? { topic } : {}),
+            cursor: unreadCursor,
+          });
+          for (const s of next.subjects ?? []) {
+            if (!seenSubjects.has(s.id)) { seenSubjects.add(s.id); subjects.push(s); }
+          }
+          unreadCursor = next.hasMore ? next.nextCursor : undefined;
+        }
+        if (unreadCursor) truncated = true;
+
+        if (jsonOut) {
+          print({ target: first.target, count: totalCount, answerDue, subjects, ...(truncated ? { truncated: true } : {}) });
+        } else if (answerDue.length === 0 && subjects.length === 0) {
+          process.stdout.write('inbox empty\n');
+        } else {
+          if (answerDue.length > 0) {
+            process.stdout.write(`answer due (${answerDue.length}):\n`);
+            for (const d of answerDue) {
+              const t = d.topic ? ` [${d.topic}]` : '';
+              process.stdout.write(`  ${d.id} (ask ${d.requestId})${t}: ${d.summary}  -> aio reply ${d.replyTo} "<answer>"\n`);
+            }
+          }
+          if (subjects.length > 0) {
+            process.stdout.write(`unread (${subjects.length}/${totalCount}):\n`);
+            for (const s of subjects) {
+              const u = s.urgent ? ' [URGENT]' : '';
+              const t = s.topic ? ` [${s.topic}]` : '';
+              process.stdout.write(`  ${s.id} from ${s.from}${u}${t}: ${s.summary}\n`);
+            }
+          }
+          if (truncated) process.stderr.write(`(truncated at ${maxPages} pages; pass --limit <n> up to 20)\n`);
+        }
+        return 0;
+      }
+
+      case 'reply': {
+        const [rawTarget, ...words] = rest;
+        const line = words.join(' ').trim();
+        if (!rawTarget || !line) throw new ReachCliError('usage', 'usage: aio reply <li_ID | reply:li_ID> <line…>', 2);
+        const replyTarget = rawTarget.startsWith('reply:li_') ? rawTarget : rawTarget.startsWith('li_') ? `reply:${rawTarget}` : undefined;
+        if (!replyTarget) throw new ReachCliError('usage', 'aio reply expects an item id (li_… or reply:li_…)', 2);
+        const itemId = replyTarget.slice('reply:'.length);
+        const quiet = !values.wake && !values.urgent;
+        const r = await client.call<SessionTellResult>('session.tell', {
+          target: replyTarget,
+          line,
+          ...(values.body !== undefined ? { body: values.body } : {}),
+          ...(values.id !== undefined ? { clientId: values.id } : {}),
+          ...(values.urgent ? { urgent: true } : {}),
+          ...(quiet ? { expect: 'quiet' } : {}),
+          ...(values.topic !== undefined ? { topic: values.topic } : {}),
+        });
+        let claimed = false;
+        if (!values['no-claim'] && r.delivery !== 'unknown_recipient') {
+          try {
+            const c = await client.call<{ items?: unknown[] }>('listen.next', {
+              target: values.target ?? values.session ?? (await selfOf()),
+              item: itemId,
+              maxBatch: 1,
+            });
+            claimed = Array.isArray(c.items) && c.items.length > 0;
+          } catch {
+            // Best-effort claim: reply itself already succeeded.
+          }
+        }
+        if (jsonOut) print({ ...r, claimed });
+        else {
+          process.stdout.write(`${r.delivery}${r.itemId ? ` ${r.itemId}` : ''}${r.reason === 'quiet' ? ' (quiet)' : ''}${claimed ? ' (claimed)' : ''}\n`);
+        }
+        return r.delivery === 'unknown_recipient' ? 65 : 0;
       }
 
       case 'tell': {
