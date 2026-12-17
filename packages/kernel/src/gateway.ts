@@ -2785,6 +2785,26 @@ export class Gateway {
    */
   private static kernelBackend(ref: { gw?: Gateway }, log: LogFn, http?: KernelHttp, release?: KernelReleaseInfo): KernelBackend {
     const gw = (): Gateway => ref.gw!;
+    const sameSender = (record: InputRecord, origin: Origin) =>
+      record.origin.kind === origin.kind && record.origin.principal?.id === origin.principal?.id &&
+      record.origin.via === origin.via && record.origin.adapter === origin.adapter && isDeepStrictEqual(record.origin.by, origin.by);
+    // Only the module entry points after ID-10 can supply this live check. Neither a saved input
+    // nor a client-supplied channelContext can vouch for a person on a later request.
+    const ownerSteer = (key: string, origin: Origin, expectedTurnId?: string) => origin.kind !== 'human' ? undefined : (pane: boolean) => {
+      const host = gw();
+      if (!origin.by?.via && !expectedTurnId) return false;
+      const groups = host.ownerFeedGroups();
+      const person = groups.find(group => origin.principal && group.principals.includes(origin.principal.id));
+      // A module's ownerBy identifies the deployment owner, not a choice amongst
+      // several different people. Never give a mapped request the first one's turn.
+      if (!person || (!origin.by?.via && groups.length !== 1)) return false;
+      const creator = host.placeRecord(key)?.creator;
+      if (creator !== undefined && !person.principals.includes(creator)) return false;
+      // For a native turn the lane must already know its owner. Typing in a terminal
+      // additionally requires a positive owner placement or a terminal the host follows.
+      return (!pane || creator !== undefined || host.heldByTerminal(key)) &&
+        !host.moduleSessionIsolated.get(key) && !host.isSharedListenSession(key);
+    };
     return {
       ready: () => ref.gw !== undefined,
       log,
@@ -3129,7 +3149,8 @@ export class Gateway {
       command: (cmd, origin) => gw().command(cmd, origin),
       laneInput: async (key, input, mode, expectedTurnId) => {
         const lane = gw().lanes.get(key) ?? (await gw().laneAfterClose(key));
-        return lane.command({ type: 'input', sessionKey: key, input, mode, ...(expectedTurnId ? { expectedTurnId } : {}) });
+        return lane.command({ type: 'input', sessionKey: key, input, mode, ...(expectedTurnId ? { expectedTurnId } : {}) },
+          { ownerSteer: ownerSteer(key, input.origin, expectedTurnId) });
       },
       laneWithdraw: async (key, inputIds, principal, kind = 'peer') => {
         // No lane open: nothing is queued.
@@ -3142,16 +3163,18 @@ export class Gateway {
       laneManageQueue: async (key, request, origin, authorize) => {
         const lane = gw().lanes.get(key);
         if (!lane) return { status: 'gone' };
-        return lane.manageQueue(request, async (record, changed) => record.origin.kind === origin.kind && record.origin.principal?.id === origin.principal?.id
-          && record.origin.via === origin.via && record.origin.adapter === origin.adapter && isDeepStrictEqual(record.origin.by, origin.by)
-          && authorize(structuredClone(record), changed));
+        return lane.manageQueue(request, async (record, changed) => sameSender(record, origin) && authorize(structuredClone(record), changed));
       },
-      laneSteerQueued: async (key, inputId, origin, authorize) => {
+      laneSteerStatus: async (key, expectedTurnId, origin, matches) => {
+        const lane = gw().lanes.get(key);
+        if (!lane) return { now: false, inputIds: [] };
+        return lane.steerStatus(expectedTurnId, origin, record => sameSender(record, origin) && matches(structuredClone(record)), ownerSteer(key, origin, expectedTurnId));
+      },
+      laneSteerQueued: async (key, inputId, origin, authorize, expectedTurnId) => {
         const lane = gw().lanes.get(key);
         if (!lane) return 'not_queued';
-        return lane.steerQueued(inputId, async (record) => record.origin.kind === origin.kind && record.origin.principal?.id === origin.principal?.id
-          && record.origin.via === origin.via && record.origin.adapter === origin.adapter && isDeepStrictEqual(record.origin.by, origin.by)
-          && authorize(structuredClone(record)));
+        return lane.steerQueued(inputId, async record => sameSender(record, origin) && authorize(structuredClone(record)),
+          expectedTurnId, ownerSteer(key, origin, expectedTurnId));
       },
       laneHarness: (key, module) => gw().laneHarness(key, module),
       sessionRun: (key) => gw().sessionRun(key),

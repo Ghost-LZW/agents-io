@@ -286,6 +286,116 @@ async function resumedPane(starter: 'wake' | 'other' | 'command' | 'workspace' =
   return { ...env, lane, session, running, local, promote, send };
 }
 
+describe('Pinned owner input to a terminal-origin turn #IN-11 #ID-10', () => {
+  async function terminal(initiator: 'foreign' | 'harness', typeAhead = true, onPlan?: () => void) {
+    const harness = new PaneHarness();
+    const rules = policy();
+    const env = setup({ harness, observable: true, ownerPrincipals: () => ['local:owner'],
+      policy: { ...rules, plan: async args => { onPlan?.(); return rules.plan!(args); } },
+    });
+    const { lane, hub } = env;
+    const observe = { ...decl(typeAhead), pane: { mux: 'herdr', id: 'w1:p9' } };
+    hub.append('s1', draft({ t: 'session.bound', nativeId: 'm_x/agy', observe }));
+    await lane.open();
+    const session = harness.session!;
+    const turnId = 'manual';
+    // Exercise both the protocol's empty list and an older terminal's omitted list.
+    const start = { t: 'turn.started', turnId, initiator, replyRoute: null } as const;
+    session.push(initiator === 'foreign' ? start as BodyOf<'turn.started'> : { ...start, inputIds: [] }, { turnId });
+    await until(() => lane.activeTurn()?.turnId === turnId);
+    const sender = { ...origin('local:owner'), by: { tenant: 'destination', user: 'person', workspace: 'one' } };
+    const message = (id: string): InputRecord => ({
+      ...input(id, { id }), origin: sender, channelContext: { hubLinkOwner: true },
+      replyRoute: { channel: 'local', account: 'local', conversationId: 's1' },
+    });
+    const send = (id: string, ownerSteer?: () => boolean, expectedTurnId = turnId) =>
+      lane.command({ sessionKey: 's1', type: 'input', mode: 'steer', input: message(id), expectedTurnId }, { ownerSteer });
+    return { ...env, session, turnId, sender, send, message };
+  }
+
+  it.each(['foreign', 'harness'] as const)('rechecks a previously refused message and a fresh one on a %s turn', async initiator => {
+    const { lane, session, turnId, sender, send, events, hub } = await terminal(initiator);
+    const yes = () => true;
+    const promote = () => lane.steerQueued('saved', async () => true, turnId, yes);
+    // A recorded flag and a missing login are not a live authority.
+    await send('saved');
+    expect(bodies(events(), 'input.admitted')[0]).toMatchObject({ inputId: 'saved', queuedWhy: 'not_owner' });
+    expect(await lane.steerStatus(turnId, sender, yes)).toEqual({ now: false, inputIds: [] });
+    expect(await lane.steerStatus(turnId, sender, yes, yes)).toEqual({ now: true, inputIds: ['saved'] });
+    expect(await lane.steerQueued('saved', async () => true, 'earlier', yes)).toBe('queued');
+    expect(await lane.steerQueued('saved', async () => true, turnId, () => false)).toBe('queued');
+    expect(session.starts).toHaveLength(0);
+    expect(await Promise.all([promote(), promote()])).toEqual(['steered', 'not_queued']);
+    expect(hub.snapshot('s1').queued).toEqual([]);
+    session.complete(session.starts[0]!.turnId, ['saved']);
+    await until(() => bodies(events(), 'input.consumed').length === 1);
+    expect(await promote()).toBe('not_queued');
+    expect(await send('fresh', yes)).toMatchObject({ disposition: 'steer' });
+    expect(await send('fresh', yes)).toMatchObject({ disposition: 'duplicate' });
+    session.complete(session.starts[1]!.turnId, ['fresh']);
+    await until(() => bodies(events(), 'input.consumed').length === 2);
+    expect(session.starts.map(s => s.inputs.map(i => i.inputId))).toEqual([['saved'], ['fresh']]);
+    expect(bodies(events(), 'input.consumed')).toMatchObject([{ turnId, inputIds: ['saved'] }, { turnId, inputIds: ['fresh'] }]);
+    expect(lane.activeTurn()).toMatchObject({ owner: null, turnId });
+    expect(session.interrupts).toEqual([]);
+  });
+
+  it('holds stale, unverified and consumed ids even across another terminal ready event', async () => {
+    const { lane, session, turnId, sender, send, events } = await terminal('foreign');
+    await send('stale', () => true, 'older');
+    await send('guest', () => false);
+    const admit = bodies(events(), 'input.admitted');
+    expect(admit).toMatchObject([{ queuedWhy: 'turn_changed', input: { waitForTurn: true } }, { queuedWhy: 'not_owner', input: { waitForTurn: true } }]);
+    const yes = () => true;
+    for (const origin of [
+      { ...sender, by: { ...sender.by, via: 'link:name' } },
+      { ...sender, by: { ...sender.by, user: 'link:spoof' } },
+      { ...sender, principal: { id: 'guest', labels: ['owner'] } },
+      { ...sender, by: undefined },
+    ]) expect(await lane.steerStatus(turnId, origin, yes, yes)).toEqual({ now: false, inputIds: [] });
+    session.push({ t: 'session.bound', nativeId: 'm_x/agy', observe: { ...decl(true), pane: { mux: 'herdr', id: 'w1:p9' } } });
+    session.push({ t: 'input.consumed', turnId, inputIds: ['stale'] }, { turnId });
+    await until(() => bodies(events(), 'input.consumed').length > 0);
+    expect(await lane.steerQueued('stale', async () => true, turnId, yes)).toBe('not_queued');
+    expect(lane.queued()).toEqual(['guest']);
+    expect(session.starts).toEqual([]);
+  });
+
+  it('rechecks authority after the policy await for fresh and queued input', async () => {
+    let allowed = true;
+    const { lane, session, turnId, send } = await terminal('foreign', true, () => { allowed = false; });
+    const check = () => allowed;
+    allowed = true;
+    expect(await send('one', check)).toMatchObject({ disposition: 'queued' });
+    expect(allowed).toBe(false);
+    allowed = true;
+    expect(await lane.steerQueued('one', async () => true, turnId, check)).toBe('queued');
+    expect(allowed).toBe(false);
+    expect(session.starts).toEqual([]);
+    expect(lane.queued()).toEqual(['one']);
+  });
+
+  it.each([{ owner: 'guest' }, { inputIds: ['unknown'] }])('keeps conflicting terminal provenance closed %j', async extra => {
+    const { lane, session, sender, send } = await terminal('foreign');
+    const turnId = 'next';
+    session.push({ t: 'turn.started', turnId, initiator: 'foreign', inputIds: [], replyRoute: null, ...extra }, { turnId });
+    await until(() => lane.activeTurn()?.turnId === turnId);
+    const yes = () => true;
+    expect(await send('hold', yes, turnId)).toMatchObject({ disposition: 'queued' });
+    expect(await lane.steerStatus(turnId, sender, yes, yes)).toEqual({ now: false, inputIds: [] });
+    expect(await lane.steerQueued('hold', async () => true, turnId, yes)).toBe('queued');
+    expect(session.starts).toEqual([]);
+  });
+
+  it('does not treat a pane without type-ahead as a native harness', async () => {
+    const { lane, session, turnId, sender, send } = await terminal('foreign', false);
+    expect(await send('held', () => true)).toMatchObject({ disposition: 'queued' });
+    expect(await lane.steerStatus(turnId, sender, () => true, () => true)).toEqual({ now: false, inputIds: [] });
+    expect(await lane.steerQueued('held', async () => true, turnId, () => true)).toBe('queued');
+    expect(session.starts).toEqual([]);
+  });
+});
+
 describe('Owner input into a running terminal after a handover #IN-11', () => {
   it('types only the selected message once, even behind a wake, and keeps the active turn and its owner', async () => {
     const { lane, session, promote, events, hub, running } = await resumedPane();

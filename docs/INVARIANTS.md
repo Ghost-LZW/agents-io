@@ -255,8 +255,11 @@ See `packages/session/test/steer-queued.test.ts`.
 `InputRecord.waitForTurn: true` explicitly opts out of automatic typing. It stops an automatic batch at that
 entry even after rebind, requeue or restart. It does not prevent the idle pump from starting the next turn.
 Native promotion requires a harness `steerQueued` bound to the specified turn and a confirmed acceptance.
-On a working type-ahead pane, Send now attempts one IN-11 delivery. An authenticated local owner may
+On a working type-ahead pane, Send now attempts one IN-11 delivery. An authenticated owner may
 type during a background wake, a turn started by hand or a turn adopted after a host restart. The terminal
+owner exception also accepts a live ID-10 mapping for the sole destination owner on an owner-held,
+unshared session. Both fresh and queued requests using that mapping must name the current turn.
+Neither a saved input nor a missing turn input list conveys authority. The terminal
 retains the active run and its permissions. Recovered sender and command checks use the original admissions
 without adding them to the delivery batch. An explicit owner steer may pass waiting messages. Other fresh
 steers may pass explicit holds only. Selecting an entry overrides only its own hold. Its admission removes

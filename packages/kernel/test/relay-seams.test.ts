@@ -146,6 +146,25 @@ async function startRelayGateway(opts: {
   return { dir, config, gw, k: () => ctx };
 }
 
+it('checks raw ownerBy before any turn eligibility or promotion lookup #ID-10 #IN-11', async () => {
+  const { k } = await startRelayGateway({ rawOwnerBy: [OWNER_BY] });
+  const { steerStatus, steerQueued } = k().lanes;
+  const by = { ...OWNER_BY, workspace: 'desk' };
+  const refuses = [
+    ownerOrigin(null), ownerOrigin({ ...by, user: 'guest' }), ownerOrigin({ ...by, tenant: 'elsewhere' }),
+    ownerOrigin({ ...by, via: 'link:home' }), ownerOrigin({ ...by, user: 'link:stable' }),
+    ownerOrigin(by, { id: 'fake:guest', labels: ['owner'] }), peerOrigin('fake:alice', ['owner']),
+  ];
+  for (const actor of refuses) {
+    await expect(steerStatus!('s:closed', 'visible', actor, () => true)).rejects.toThrow('invalid steer origin');
+    await expect(steerQueued!('s:closed', 'held', actor, async () => true, 'visible')).rejects.toThrow('invalid steer origin');
+  }
+  const mapped = ownerOrigin(by);
+  expect(await steerStatus!('s:closed', 'visible', mapped, () => true)).toEqual({ now: false, inputIds: [] });
+  expect(await steerQueued!('s:closed', 'held', mapped, async () => true, 'visible')).toBe('not_queued');
+  await expect(steerQueued!('s:closed', 'held', mapped, async () => true, '')).rejects.toThrow('expectedTurnId');
+});
+
 describe('Seam B1: TimerChangeEvent & TimersChanged protocol schemas', () => {
   it('registers timers.changed in HOST_EVENT_FRAME_TYPES and validates all timer & schedule variants #PR-1', () => {
     expect(HOST_EVENT_FRAME_TYPES).toContain('timers.changed');

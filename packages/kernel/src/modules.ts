@@ -1415,7 +1415,8 @@ export interface KernelBackend {
   /** Take a caller's queued inputs out of the queue (`KernelContext.lanes.withdraw`): those of `inputIds` whose origin matches `kind` and `principal`; the ids taken. */
   laneWithdraw(sessionKey: string, inputIds: string[], principal: string, kind?: 'peer' | 'human'): Promise<string[]>;
   laneManageQueue?: ManageQueue;
-  laneSteerQueued?(sessionKey: string, inputId: string, origin: Origin, authorize: (record: InputRecord) => Promise<boolean>): Promise<'steered' | 'queued' | 'not_queued'>;
+  laneSteerStatus?: KernelContext['lanes']['steerStatus'];
+  laneSteerQueued?: KernelContext['lanes']['steerQueued'];
   /** What a module (`module`: its id, which names the ephemeral turn's session, profile and input) may run beside the lane (`KernelContext.lanes.harness`). */
   laneHarness(sessionKey: string, module: string): KernelLaneHarness | undefined;
   /** What a session's next turn runs, and what is set for it (`KernelContext.runConfig`). */
@@ -2438,7 +2439,8 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         } else {
           source = asOwner ? { kind: 'owner_device' } : { kind: 'a2a' };
         }
-        return live().laneInput(writeKey(sessionKey, 'lanes.input: sessionKey'), { ...input, source, channelContext }, mode ?? 'queue', expectedTurnId);
+        return live().laneInput(writeKey(sessionKey, 'lanes.input: sessionKey'), { ...input, origin: structuredClone(input.origin), source, channelContext }, mode ?? 'queue',
+          expectedTurnId === undefined ? undefined : writeKey(expectedTurnId, 'expectedTurnId'));
       },
       withdraw: async (sessionKey, inputIds, origin) => {
         // As lanes.input: a module takes back only its own queued inputs (CT-1), as a peer or owner matching `ownerBy` (ID-10).
@@ -2453,12 +2455,18 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         if (refused || !origin.principal?.id || typeof origin.principal.id !== 'string' || typeof authorize !== 'function') throw new Error(`module ${id}: invalid queue origin`);
         return live().laneManageQueue!(writeKey(sessionKey, 'lanes.manageQueue: sessionKey'), structuredClone(request), structuredClone(origin), authorize);
       }) satisfies ManageQueue } : {}),
-      ...(k.laneSteerQueued ? { steerQueued: async (sessionKey: string, inputId: string, origin: Origin, authorize: (record: InputRecord) => Promise<boolean>) => {
+      ...(k.laneSteerStatus && k.laneSteerQueued ? { steerStatus: async (sessionKey: string, expectedTurnId: string, origin: Origin, matches: (record: InputRecord) => boolean) => {
+        const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
+        if (refused || !origin.principal?.id || typeof matches !== 'function') throw new Error(`module ${id}: invalid steer origin`);
+        return live().laneSteerStatus!(writeKey(sessionKey, 'lanes.steerStatus: sessionKey'), writeKey(expectedTurnId, 'expectedTurnId'), structuredClone(origin), matches);
+      } } : {}),
+      ...(k.laneSteerQueued ? { steerQueued: async (sessionKey: string, inputId: string, origin: Origin, authorize: (record: InputRecord) => Promise<boolean>, expectedTurnId?: string) => {
         const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
         if (refused || !origin.principal?.id || typeof origin.principal.id !== 'string') throw new Error(`module ${id}: invalid steer origin`);
         if (typeof inputId !== 'string' || !inputId.length || inputId.length > 256 || typeof authorize !== 'function') throw new Error(`module ${id}: invalid queued input`);
         const key = writeKey(sessionKey, 'lanes.steerQueued: sessionKey');
-        return live().laneSteerQueued!(key, inputId, structuredClone(origin), authorize);
+        return live().laneSteerQueued!(key, inputId, structuredClone(origin), authorize,
+          expectedTurnId === undefined ? undefined : writeKey(expectedTurnId, 'expectedTurnId'));
       } } : {}),
       harness: (sessionKey) => {
         const lane = live().laneHarness(text(sessionKey), id);

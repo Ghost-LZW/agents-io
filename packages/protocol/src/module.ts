@@ -1740,7 +1740,10 @@ export interface KernelContext {
     withdraw(sessionKey: string, inputIds: string[], origin: Origin): Promise<string[]>;
     /** All mutations, including author checks and replacement content checks, run on the session lane. */
     manageQueue?: ManageQueue;
-    steerQueued?(sessionKey: string, inputId: string, origin: Origin, authorize: (record: InputRecord) => Promise<boolean>): Promise<'steered' | 'queued' | 'not_queued'>;
+    /** Sender-specific eligibility for the visible turn, not a reservation. Its presence also
+     * means steerQueued enforces expectedTurnId. Only the module's matching records reach matches. */
+    steerStatus?(sessionKey: string, expectedTurnId: string, origin: Origin, matches: (record: InputRecord) => boolean): Promise<{ now: boolean; inputIds: string[] }>;
+    steerQueued?(sessionKey: string, inputId: string, origin: Origin, authorize: (record: InputRecord) => Promise<boolean>, expectedTurnId?: string): Promise<'steered' | 'queued' | 'not_queued'>;
     /**
      * What the module may run beside the open lane of a configured agent's session: an ephemeral
      * turn on the harness one of its turns ran on (topic titles). Undefined when no lane is open

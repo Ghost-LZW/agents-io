@@ -571,6 +571,9 @@ export type CommandResult =
  * client's answer to a command that carries an op id (`client.opId`) with the event that decided it.
  */
 export interface CommandHooks {
+  /** A fresh ID-10 owner assertion, checked against this session again at dispatch.
+   * Never part of the command, its recorded input or the turn's own authority. */
+  ownerSteer?: (pane: boolean) => boolean;
   /**
    * Called once, inside the transaction (`Hub.batch`) of the event that decides the command, with
    * what the command then answers: an input's `input.admitted` (or its `input.rejected` when a
@@ -599,6 +602,7 @@ interface PaneSteer {
   selected?: Queued;
   preceding: Set<Queued>;
   cancelled?: boolean;
+  ownerSteer?: CommandHooks['ownerSteer'];
 }
 
 /** A context-only input recorded but not yet handed to a turn. */
@@ -1437,13 +1441,39 @@ export class Lane {
     else if (this.typesAhead()) await this.typeAheadQueued();
   }
 
-  steerQueued(inputId: string, authorize: (record: InputRecord) => Promise<boolean>): Promise<'steered' | 'queued' | 'not_queued'> {
+  /** Advisory only. A sender sees its own pending IDs, never another writer's queue. The
+   * writer must still pass the live checks, including the policy plan and terminal readiness. */
+  steerStatus(expectedTurnId: string, sender: Origin, matches: (record: InputRecord) => boolean, ownerSteer?: CommandHooks['ownerSteer']) {
+    return this.serial(async () => {
+      const t = this.turn;
+      const unavailable = { now: false, inputIds: [] as string[] };
+      if (!t || t.turnId !== expectedTurnId || this.closed || this.detached || t.starting || t.interruptRequested ||
+        t.stopBy !== undefined || t.parkReason || !this.harnessOpen() || this.readOnlyRefusal() || this.requests.size ||
+        this.blockedHold || (this.ahead && !this.ahead.consumed) || this.availabilityOf(this.adapter)?.state() === 'away') return unavailable;
+      const pane = this.observeDeclaration()?.input === 'pane';
+      if (pane) {
+        if (!this.steerablePane() || !this.sameOwner(t, sender, ownerSteer, true) || t.inputs.some(paneCommand)) return unavailable;
+      } else if (!this.caps || this.caps.steer === 'none' || !t.run || t.unstarted || t.adopted || t.inputs.some(isNativeCommand) ||
+        !t.owner || t.owner !== sender.principal?.id || (ownerSteer && !this.sameOwner(t, sender, ownerSteer, false))) return unavailable;
+      const snapshot = this.o.hub.snapshot(this.sessionKey);
+      if (snapshot.turn?.turnId !== t.turnId || snapshot.state !== 'running' || snapshot.pendingRequests.length) return unavailable;
+      const queued = new Set(snapshot.queued);
+      for (const id of snapshot.steering ?? []) queued.delete(id);
+      const inputIds = !pane && typeof this.session?.steerQueued !== 'function' ? [] : this.queue.flatMap(q =>
+        !q.edit && queued.has(q.input.inputId) && !(pane ? paneCommand(q.input) : isNativeCommand(q.input)) &&
+        matches(q.input) === true ? [q.input.inputId] : []);
+      return { now: !pane || (!this.aheadHeld && !this.queue.some(q => paneCommand(q.input))), inputIds };
+    });
+  }
+
+  steerQueued(inputId: string, authorize: (record: InputRecord) => Promise<boolean>, expectedTurnId?: string, ownerSteer?: CommandHooks['ownerSteer']): Promise<'steered' | 'queued' | 'not_queued'> {
     const turn = this.turn;
     const selected = this.queue.find((entry) => entry.input.inputId === inputId);
     return this.serial(async () => {
       if (!selected || !this.queue.includes(selected) || (await authorize(selected.input)) !== true) return 'not_queued';
-      if (!turn || this.turn !== turn || !this.canPromote(turn, selected.input, selected)) return 'queued';
-      const result = await this.trySteer(selected.input, turn.turnId, undefined, selected);
+      if (!turn || this.turn !== turn || (expectedTurnId !== undefined && turn.turnId !== expectedTurnId)) return 'queued';
+      if (!this.canPromote(turn, selected.input, selected, ownerSteer)) return 'queued';
+      const result = await this.trySteer(selected.input, turn.turnId, undefined, selected, ownerSteer);
       if (typeof result === 'object' && result.ok) return 'steered';
       return this.queue.includes(selected) ? 'queued' : 'not_queued';
     });
@@ -1470,19 +1500,46 @@ export class Lane {
     return turn.paneSources;
   }
 
-  /** An authenticated owner can already type into the local terminal. A host handover or a
-   * background notification can leave its current turn without that sender or its first receipt.
-   * This is permission to type one local message, never to take over a native turn or its route. */
-  private ownerPaneInput(turn: ActiveTurn, input: InputRecord): boolean {
-    const { kind, principal, by, self } = input.origin;
-    const route = input.replyRoute;
+  /** A link's authenticated destination identity has no local sign-in method. Only a
+   * new, kernel-checked request can use it. A terminal start alone proves nothing. */
+  private sameOwner(turn: ActiveTurn, sender: Origin, checked: CommandHooks['ownerSteer'], pane: boolean): boolean {
+    const { kind, principal, by, self } = sender;
     if (kind !== 'human' || self || !principal?.labels.includes(OWNER_LABEL) || !this.o.ownerPrincipals?.().includes(principal.id)
-      || !by?.user || !by.via || by.via === 'hub' || by.via.startsWith('link:') || by.user.startsWith('link:')
-      || route?.channel !== 'local' || route.account !== 'local' || route.conversationId !== this.sessionKey) return false;
-    const compatible = (origin: Origin) => origin.kind !== 'human' ||
-      (origin.principal?.id === principal.id && (!origin.by || isDeepStrictEqual(origin.by, by)));
-    return turn.inputs.every(entry => compatible(entry.origin))
-      && this.adoptedPaneSources(turn).every(entry => !entry.command && compatible(entry.origin));
+      || !by?.user || by.via === 'hub' || by.via?.startsWith('link:') || by.user.startsWith('link:')
+      || (!by.via && !(checked && by.tenant && by.workspace)) || (checked && !checked(pane))) return false;
+    const compatible = (origin: Origin) => {
+      if (origin.kind !== 'human') return origin.kind !== 'peer';
+      if (origin.self || origin.principal?.id !== principal.id) return false;
+      if (!origin.by || isDeepStrictEqual(origin.by, by)) return true;
+      // A local login and the same mapped person can share a turn. Promotion still
+      // requires the exact recorded sender, checked separately by the gateway.
+      return !!checked && !!by.via !== !!origin.by.via && !!by.tenant && !!by.workspace && origin.by.tenant === by.tenant &&
+        origin.by.user === by.user && origin.by.workspace === by.workspace &&
+        !origin.by.via?.startsWith('link:') && origin.by.via !== 'hub';
+    };
+    const adopted = this.adoptedPaneSources(turn);
+    if (turn.unstarted) {
+      // A foreign start can name a holder even though the lane itself owns
+      // no part of the turn. Don't disregard a conflicting holder or a handoff
+      // whose sender the lane could not recover.
+      const start = this.o.hub.snapshot(this.sessionKey).turn;
+      if (start?.turnId !== turn.turnId || (start.owner !== undefined && start.owner !== principal.id) ||
+          start.inputIds.some(id => !turn.inputs.some(input => input.inputId === id))) return false;
+    }
+    // An adopted turn may have lost its start records. A different recorded
+    // holder needs the actual background input explaining that attribution.
+    if (turn.owner && turn.owner !== principal.id &&
+        !turn.inputs.some(i => principalId(i) === turn.owner) &&
+        !adopted.some(i => i.origin.principal?.id === turn.owner)) return false;
+    return (!turn.adopted || adopted.length === turn.adopted.size) &&
+      turn.inputs.every(entry => compatible(entry.origin)) && (turn.typedAhead ?? []).every(entry => compatible(entry.origin)) &&
+      adopted.every(entry => !entry.command && compatible(entry.origin));
+  }
+
+  private ownerPaneInput(turn: ActiveTurn, input: InputRecord, checked?: CommandHooks['ownerSteer']): boolean {
+    const route = input.replyRoute;
+    return route?.channel === 'local' && route.account === 'local' && route.conversationId === this.sessionKey &&
+      this.sameOwner(turn, input.origin, checked, true);
   }
 
   private paneSteerBlock(turn: ActiveTurn, input: InputRecord, owner = this.ownerPaneInput(turn, input)): QueuedWhy | undefined {
@@ -1496,13 +1553,19 @@ export class Lane {
     return undefined;
   }
 
-  private canPromote(turn: ActiveTurn, input: InputRecord, selected?: Queued): boolean {
+  private steerablePane(): boolean {
+    const observe = this.observeDeclaration();
+    return this.typesAhead() && this.harnessOpen() && !!observe?.pane && !observe.starting &&
+      !observe.sessionKind && !observe.parent && observe.fidelity === 'transcript';
+  }
+
+  private canPromote(turn: ActiveTurn, input: InputRecord, selected?: Queued, ownerSteer?: CommandHooks['ownerSteer']): boolean {
     const snapshot = this.o.hub.snapshot(this.sessionKey);
     if (selected && (selected.edit || !this.queue.includes(selected) || !snapshot.queued.includes(input.inputId) || snapshot.steering?.includes(input.inputId))) return false;
     const observe = this.observeDeclaration();
-    const ownerTyping = observe?.input === 'pane' && this.ownerPaneInput(turn, input);
+    const ownerTyping = observe?.input === 'pane' && this.ownerPaneInput(turn, input, ownerSteer);
     if (observe?.input === 'pane') {
-      if (!this.typesAhead() || !this.harnessOpen() || !observe.pane || observe.starting || observe.sessionKind || observe.fidelity !== 'transcript') return false;
+      if (!this.steerablePane() || (ownerSteer && !ownerTyping)) return false;
       if (this.paneSteerBlock(turn, input, ownerTyping)) return false;
       if (!ownerTyping && (!turn.run || snapshot.turn?.owner !== turn.owner)) return false;
       if (!selected && !this.queue.every(entry => (ownerTyping || entry.input.waitForTurn) && !paneCommand(entry.input))) return false;
@@ -2306,7 +2369,7 @@ export class Lane {
     if (cmd.sessionKey !== this.sessionKey) return { ok: false, reason: 'wrong_session' };
     switch (cmd.type) {
       case 'input': {
-        const r = await this.input(cmd.input, cmd.mode, cmd.expectedTurnId, hooks?.decided);
+        const r = await this.input(cmd.input, cmd.mode, cmd.expectedTurnId, hooks?.decided, hooks?.ownerSteer);
         // Closed while its admission awaited a policy hook: it queued behind a lane that never runs again.
         if (this.closed) this.rejectQueue();
         return r;
@@ -2330,7 +2393,7 @@ export class Lane {
   }
 
   /** `decided` (`CommandHooks`): with its admission, or its rejection when a policy hook threw. */
-  private async input(input: InputRecord, mode: InputMode, expectedTurnId?: string, decided?: CommandHooks['decided']): Promise<CommandResult> {
+  private async input(input: InputRecord, mode: InputMode, expectedTurnId?: string, decided?: CommandHooks['decided'], ownerSteer?: CommandHooks['ownerSteer']): Promise<CommandResult> {
     if (this.isKnownInput(input.inputId)) return { ok: true, disposition: 'duplicate' };
     if (this.revokedReview(input)) return { ok: false, reason: 'grant_expired' };
     if (input.waitForTurn !== undefined && (mode !== 'queue' || input.waitForTurn !== true)) return { ok: false, reason: 'invalid_wait_for_turn' };
@@ -2352,7 +2415,7 @@ export class Lane {
     // Why it waits if it is queued behind a running turn (`input.admitted.queuedWhy`): asked for, or the steer that fell back.
     let why: QueuedWhy | undefined = mode === 'queue' ? 'asked' : undefined;
     if (mode === 'steer') {
-      const r = await this.trySteer(input, expectedTurnId, decided);
+      const r = await this.trySteer(input, expectedTurnId, decided, undefined, ownerSteer);
       if (typeof r === 'object') return r;
       why = r;
     } else if (mode === 'interrupt' && this.turn && expectedTurnId && expectedTurnId !== this.turn.turnId) {
@@ -2377,7 +2440,7 @@ export class Lane {
         return { ok: true, disposition: 'queued' };
       }
     }
-    return this.enqueue(input, decided, why);
+    return this.enqueue(input, decided, why, mode === 'steer' && !!expectedTurnId && !!ownerSteer);
   }
 
   /**
@@ -2478,7 +2541,7 @@ export class Lane {
     }
   }
 
-  private async enqueue(input: InputRecord, decided?: CommandHooks['decided'], hint?: QueuedWhy): Promise<CommandResult> {
+  private async enqueue(input: InputRecord, decided?: CommandHooks['decided'], hint?: QueuedWhy, pinnedSteer = false): Promise<CommandResult> {
     // A terminal that takes input while it works (IN-11): typed at once, into the turn that runs there.
     let typed: boolean | undefined;
     if (this.turn && this.queue.length === 0 && (hint === undefined || hint === 'asked') && this.canTypeAhead([input])) {
@@ -2490,6 +2553,11 @@ export class Lane {
     const idle = !this.turn && this.queue.length === 0 && !this.blockedHold && !this.ahead;
     const disposition = idle ? 'new_turn' : 'queued';
     const queuedWhy = idle ? undefined : this.queuedWhy(input, typed === false ? 'profile' : hint);
+    // A later readiness event must not bypass the refused steer through automatic
+    // type-ahead, including after a restart. Explicit promotion rechecks the caller.
+    if (this.typesAhead() && (pinnedSteer || hint === 'turn_changed' || hint === 'not_owner' || queuedWhy === 'not_owner')) {
+      input = { ...input, waitForTurn: true };
+    }
     // Queued once its admission is written (with `decided`, it may roll back).
     this.admitting(input, () => this.decide({ body: { t: 'input.admitted', inputId: input.inputId, disposition, ...pid(input), input, ...(queuedWhy ? { queuedWhy } : {}) } }, { ok: true, disposition }, decided));
     this.queue.push({ input, attempts: 0, at: Date.now() });
@@ -2512,6 +2580,7 @@ export class Lane {
     const t = this.turn;
     if (!t) return this.blockedHold ? 'blocked' : 'behind';
     if (this.typesAhead()) {
+      if (hint === 'turn_changed' || hint === 'not_owner') return hint;
       // A terminal typed into while it works (IN-11): what `canTypeAhead` found, in its order.
       if (this.aheadHeld || this.blockedHold) return 'blocked';
       if (this.queue.length || this.ahead) return 'behind';
@@ -2519,8 +2588,9 @@ export class Lane {
       const av = this.availabilityOf(this.adapter);
       if (!this.session || this.detached || (av && av.state() === 'away')) return 'away';
       if (t.starting || t.interruptRequested) return 'starting';
+      if (hint === 'blocked') return hint;
       if (hint === 'other') return this.paneSteerBlock(t, input) ?? (this.requests.size ? 'blocked' : 'other');
-      return hint === 'profile' || hint === 'turn_changed' ? hint : 'other';
+      return hint === 'profile' ? hint : 'other';
     }
     const o = this.observeDeclaration();
     // A pane without type-ahead or a harness that takes input only between turns.
@@ -2540,12 +2610,12 @@ export class Lane {
    * it works, the turn is under way (not starting, stopping or parked), nothing is in flight or held
    * from an earlier try, its machine is there, and they are messages (a command waits for the turn's end).
    */
-  private canTypeAhead(inputs: InputRecord[], selected?: Queued): boolean {
+  private canTypeAhead(inputs: InputRecord[], selected?: Queued, ownerSteer?: CommandHooks['ownerSteer']): boolean {
     const t = this.turn;
     if (!t || t.starting || t.interruptRequested || t.parkReason || !this.session || this.closed || this.detached) return false;
     if (this.ahead || this.blockedHold || !this.typesAhead()) return false;
     // A manual retry rechecks the live screen after a definite pre-paste refusal. Never retry automatically.
-    if (this.aheadHeld && !(selected && this.ownerPaneInput(t, selected.input))) return false;
+    if (this.aheadHeld && !(selected && this.ownerPaneInput(t, selected.input, ownerSteer))) return false;
     if (inputs.some((record) => (record.waitForTurn && record !== selected?.input) || paneCommand(record))) return false;
     const av = this.availabilityOf(this.adapter);
     return !(av && av.state() === 'away');
@@ -2563,7 +2633,7 @@ export class Lane {
     const t = this.turn!;
     const [first, ...rest] = inputs;
     const selected = steer?.selected;
-    const ownerTyping = !!steer && this.ownerPaneInput(t, first!);
+    const ownerTyping = !!steer && this.ownerPaneInput(t, first!, steer.ownerSteer);
     const previous = t.run ?? this.lastRun ?? (ownerTyping ? this.paneOpenRun : undefined);
     let run: RunSpec;
     try {
@@ -2571,12 +2641,12 @@ export class Lane {
     } catch {
       return undefined;
     }
-    // A local owner may type into a restricted wake without upgrading it. Keep the active
+    // A verified owner may type into a restricted wake without upgrading it. Keep the active
     // settings too: a pending /model command must not be injected into a working prompt.
     if (previous && run.profile !== previous.profile &&
       !(ownerTyping && previous.profile === 'restricted' && run.profile === 'bypass')) return undefined;
-    if (this.turn !== t || !this.canTypeAhead(inputs, selected)) return undefined;
-    if (steer && (run.harness !== previous?.harness || !this.canPromote(t, first!, selected))) return undefined;
+    if (this.turn !== t || !this.canTypeAhead(inputs, selected, steer?.ownerSteer)) return undefined;
+    if (steer && (run.harness !== previous?.harness || !this.canPromote(t, first!, selected, steer.ownerSteer))) return undefined;
     if (ownerTyping && previous) run = previous;
     const id = this.newId('turn');
     const admit = () => this.decide({ turnId: t.turnId, body: { t: 'input.admitted', inputId: first!.inputId, disposition: 'steer', ...(selected ? { promoted: true } : {}), ...pid(first!), input: first! } }, { ok: true, disposition: 'steer' }, decided);
@@ -2717,7 +2787,7 @@ export class Lane {
    * the queue, with why it did when it tried (`input.admitted.queuedWhy`), undefined when it did not. Only the policy hook's throw is a rejection: once the harness has the input, a
    * failure to keep its answer (`decided`) does not make it one.
    */
-  private async trySteer(input: InputRecord, expectedTurnId?: string, decided?: CommandHooks['decided'], selected?: Queued): Promise<CommandResult | QueuedWhy | undefined> {
+  private async trySteer(input: InputRecord, expectedTurnId?: string, decided?: CommandHooks['decided'], selected?: Queued, ownerSteer?: CommandHooks['ownerSteer']): Promise<CommandResult | QueuedWhy | undefined> {
     const t = this.turn;
     const degrade = (why: string): QueuedWhy => {
       if (t) this.emit({ turnId: t.turnId, level: 'detail', body: { t: 'notice', code: 'other', message: `steer degraded to queue: ${why}` } });
@@ -2726,16 +2796,22 @@ export class Lane {
     if (!t) return undefined;
     if (this.typesAhead()) {
       if (expectedTurnId !== undefined && expectedTurnId !== t.turnId) return 'turn_changed';
-      if (!selected && !this.canPromote(t, input)) return 'other';
+      if (!selected && !this.canPromote(t, input, undefined, ownerSteer)) {
+        if (!ownerSteer) return 'other';
+        return this.ownerPaneInput(t, input, ownerSteer) ? 'blocked' : 'not_owner';
+      }
       const preceding = new Set(selected ? this.queue.slice(0, this.queue.indexOf(selected)) : this.queue);
-      return (await this.typeAhead([input], decided, { selected, preceding })) ?? 'profile';
+      const sent = await this.typeAhead([input], decided, { selected, preceding, ownerSteer });
+      if (!sent && ownerSteer && !this.ownerPaneInput(t, input, ownerSteer)) return 'not_owner';
+      return sent ?? 'profile';
     }
     // Typed in the agent's terminal (IN-10): nobody here owns it.
+    if (this.observeDeclaration()?.input === 'pane') return degrade('unsupported');
     if (t.unstarted === 'foreign') return degrade('not_turn_owner');
     if (t.starting || !this.session || !t.run) return degrade('turn_starting');
     if (!this.caps || this.caps.steer === 'none') return degrade('unsupported');
     const p = principalId(input);
-    if (p === undefined || p !== t.owner) return degrade('not_turn_owner');
+    if (p === undefined || p !== t.owner || (ownerSteer && !this.sameOwner(t, input.origin, ownerSteer, false))) return degrade('not_turn_owner');
     if (expectedTurnId && expectedTurnId !== t.turnId) return degrade('stale');
     // Steering must not change the turn's profile (permissions are never borrowed).
     let replan: RunSpec;
@@ -2746,6 +2822,7 @@ export class Lane {
       return this.hookFailed(input, err, decided);
     }
     if (replan.profile !== t.run.profile) return degrade('profile_change');
+    if (ownerSteer && !this.sameOwner(t, input.origin, ownerSteer, false)) return degrade('not_turn_owner');
     if (this.session.prepareSteer && this.adapter.dispatch === 'durable') {
       // The executor may receive the message even if the host dies before a reply arrives. Persist its
       // input id with the command, just as for startTurn. The executor never starts another turn for it.
@@ -3949,6 +4026,12 @@ export class Lane {
    * the cursor in its row never says more or less than what was applied. Without `src`, as before.
    */
   private handleEvent(e: HarnessEvent, gen: number): void | Promise<void> {
+    // Some observed terminal starts omit the empty list. Normalize only the
+    // event shape, leaving owner and reply route untouched.
+    if (e.body.t === 'turn.started' && e.body.inputIds === undefined &&
+        (e.body.initiator === 'foreign' || e.body.initiator === 'harness')) {
+      e = { ...e, body: { ...e.body, inputIds: [] } };
+    }
     if (e.src === undefined) return this.onHarnessEvent(e, gen);
     let tail: void | Promise<void> = undefined;
     this.o.hub.batch(() => {
@@ -4030,6 +4113,9 @@ export class Lane {
         return;
       }
       case 'input.consumed':
+        // A late receipt (including one for a restored input) is final, just as in
+        // the durable snapshot. Do not let the next pump deliver that id again.
+        if (this.queue.length) this.queue = this.queue.filter(q => !b.inputIds.includes(q.input.inputId));
         if (t && t.turnId === b.turnId) {
           for (const id of b.inputIds) {
             if (t.promotions?.get(id) === 'pending') {
