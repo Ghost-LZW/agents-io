@@ -678,6 +678,12 @@ export interface HarnessSession {
    * while handling it so a command reacting to the event opens a fresh binding. */
   readonly finalEvent?: HarnessEvent;
   /**
+   * Optional cursor acknowledgement hook for events carrying `src` that the lane cleanly handled
+   * without writing a durable log row (for example, `session.state: idle`, duplicate `turn.started`,
+   * or stale-generation events). Never called when handling threw or a log write failed.
+   */
+  ackDropped?(src: string): void;
+  /**
    * Optional non-streamed item diff hook (feature `session.item.diff`, SI-9): registers a
    * listener invoked when a `file_change` item completes so the host or executor can persist
    * bounded hunks in its side-store without putting hunks into the event stream.

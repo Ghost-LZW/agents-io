@@ -14,6 +14,7 @@ import { ManualHarness, ManualSession, bodies, input, policy, until } from './he
 class DurableSession extends ManualSession {
   readonly prepared: { turnId: string; inTx: boolean }[] = [];
   readonly preparedResponds: { requestId: string; decision: Decision; inTx: boolean }[] = [];
+  readonly ackedDropped: string[] = [];
   failPrepare = false;
   failPrepareRespond = false;
   failStart = 0;
@@ -41,6 +42,9 @@ class DurableSession extends ManualSession {
       throw this.preSend ? Object.assign(new Error('sender gone'), { preSend: true }) : new Error('sender gone');
     }
     // Durable: the harness's own `turn.started` never reaches the lane (the proxy drops it).
+  }
+  ackDropped(src: string): void {
+    this.ackedDropped.push(src);
   }
 }
 
@@ -424,5 +428,40 @@ describe('Lane: one transaction per event that carries src', () => {
     expect(retried).toEqual({ ok: true });
     expect(bodies(r.events(), 'request.resolved').some((b) => (b as BodyOf<'request.resolved'>).requestId === 'req_fail')).toBe(true);
     expect(r.respondOutbox().some((x) => x.requestId === 'req_fail')).toBe(true);
+  });
+
+  it('calls ackDropped(src) for cleanly absorbed non-logged events (session.state idle, duplicate turn.started), but never when a log write throws #HX-7', async () => {
+    const r = rig();
+    const h = r.harness as DurableHarness;
+    const i = input('hello');
+    await r.send(i);
+    await until(() => h.session?.starts.length === 1);
+    const s = h.session!;
+    const turnId = s.starts[0]!.turnId;
+
+    // Duplicate turn.started for an already-logged turn and non-logged session.state: idle both call ackDropped.
+    s.q.push(ev({ t: 'turn.started', turnId, inputIds: [i.inputId], replyRoute: null }, { turnId, src: 'exec:j:b:1' }));
+    s.q.push(ev({ t: 'session.state', state: 'idle' }, { src: 'exec:j:b:2' }));
+    // Normal logged event does NOT call ackDropped.
+    s.q.push(ev({ t: 'notice', code: 'other', message: 'logged' }, { src: 'exec:j:b:3' }));
+    await until(() => r.events().some((e) => e.src === 'exec:j:b:3'));
+    expect(s.ackedDropped).toEqual(['exec:j:b:1', 'exec:j:b:2']);
+
+    // Failed log write throws out of handleEvent: must NOT call ackDropped.
+    const origAppend = r.hub.append.bind(r.hub);
+    let failOnce = true;
+    r.hub.append = ((key, draft) => {
+      if (failOnce && draft.src === 'exec:j:b:4') {
+        failOnce = false;
+        throw new Error('disk full');
+      }
+      return origAppend(key, draft);
+    }) as typeof r.hub.append;
+    s.q.push(ev({ t: 'notice', code: 'other', message: 'will-fail' }, { src: 'exec:j:b:4' }));
+    await until(() => r.events().some((e) => e.body.t === 'notice' && e.body.message.includes('disk full')));
+    expect(s.ackedDropped).toEqual(['exec:j:b:1', 'exec:j:b:2']);
+
+    s.complete(turnId, [i.inputId]);
+    await r.lane.whenIdle();
   });
 });

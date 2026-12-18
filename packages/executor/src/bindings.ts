@@ -4555,7 +4555,7 @@ export class HostRuntime {
       totalEv += bInflightEv;
       totalBytes += bInflightBytes;
       const hasUnsent = nextIdx < evCount && this.journal.unackedAt(b, nextIdx)!.x <= durable;
-      if (bInflightEv > 0 || hasUnsent) {
+      if (hasUnsent) {
         active.push({ b, sent, durable, bInflightEv, bInflightBytes, nextIdx, evCount });
       }
     }

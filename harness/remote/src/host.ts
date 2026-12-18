@@ -252,6 +252,8 @@ export interface Route {
   replayTargetX?: number;
   /** Byte lengths of received, not-yet-applied events keyed by `x`. */
   readonly evBytes: Map<number, number>;
+  /** True once this process's latest `open` command for the binding failed without attaching a live session. */
+  openFailed: boolean;
 }
 
 export interface ExecutorHostOptions {
@@ -262,6 +264,8 @@ export interface ExecutorHostOptions {
   head?: (sessionKey: string) => number;
   /** Optional O(1) indexed turn/request view (`HarnessKernel.turnView`). */
   turnView?: (sessionKey: string) => HarnessTurnView;
+  /** Optional check for whether a session is archived (defaults to `session_index.archived_at` when present). */
+  isArchived?: (sessionKey: string) => boolean;
   /** Builtin-only bounded range-read access to the host's blob store. */
   internalBlobs?: KernelContext['internalBlobs'];
   /** Put a blob an executor pushed (`blob.put`, HX-13) into the host's store (`KernelContext.blobs.put`). */
@@ -302,6 +306,7 @@ export class ExecutorHost {
     if (o.events && !h.events) h.events = o.events;
     if (o.head && !h.head) h.head = o.head;
     if (o.turnView && !h.turnView) h.turnView = o.turnView;
+    if (o.isArchived && !h.isArchived) h.isArchived = o.isArchived;
     if (o.internalBlobs && !h.internalBlobs) h.internalBlobs = o.internalBlobs;
     if (o.putBlob && !h.putBlob) h.putBlob = o.putBlob;
     if (o.log && h.log === noLog) h.log = o.log;
@@ -330,6 +335,8 @@ export class ExecutorHost {
   private events: ExecutorHostOptions['events'];
   private head: ExecutorHostOptions['head'];
   private turnView: ExecutorHostOptions['turnView'];
+  private isArchived: ExecutorHostOptions['isArchived'];
+  private hasSessionIndex: boolean | undefined;
   private internalBlobs: KernelContext['internalBlobs'];
   private putBlob: ExecutorHostOptions['putBlob'];
   /** Blobs executors are pushing (`blob.put`), by `<machineId>/<reqId>`: the chunks so far. */
@@ -417,6 +424,7 @@ export class ExecutorHost {
     this.events = o.events;
     this.head = o.head;
     this.turnView = o.turnView;
+    this.isArchived = o.isArchived;
     this.internalBlobs = o.internalBlobs;
     this.putBlob = o.putBlob;
     ensureTables(db);
@@ -808,6 +816,7 @@ export class ExecutorHost {
       supersededEsids: new Set(),
       nativeId: row.native_id ?? undefined,
       evBytes: new Map(),
+      openFailed: false,
     };
     this.routes.set(bid, r);
     // Cursor recovery (§6.3): the log rows carry their `src`; the checkpoint may be behind them.
@@ -818,6 +827,7 @@ export class ExecutorHost {
 
   attach(bid: string, s: BindingSession): Route {
     const r = this.route(bid)!;
+    r.openFailed = false;
     if (r.session && r.session !== s) r.session.end();
     r.session = s;
     if (r.queue.length) s.wake();
@@ -826,7 +836,31 @@ export class ExecutorHost {
 
   detach(bid: string, s: BindingSession): void {
     const r = this.routes.get(bid);
-    if (r?.session === s) r.session = undefined;
+    if (r?.session !== s) return;
+    r.session = undefined;
+    if (r.openFailed) this.dropQueuedEvents(r);
+  }
+
+  private isSessionArchived(sessionKey: string): boolean {
+    if (this.isArchived) return this.isArchived(sessionKey);
+    if (this.hasSessionIndex === undefined) {
+      this.hasSessionIndex = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_index'").get() !== undefined;
+    }
+    if (!this.hasSessionIndex) return false;
+    const row = this.q('SELECT archived_at FROM session_index WHERE session_key = ?').get(sessionKey) as { archived_at: number | null } | undefined;
+    return row !== undefined && row.archived_at !== null;
+  }
+
+  /** Drop and ack unpulled durable events queued on an unattached route whose consumer cannot run. */
+  private dropQueuedEvents(r: Route): void {
+    if (r.session) return;
+    for (let i = r.queue.length - 1; i >= 0; i--) {
+      const item = r.queue[i]!;
+      if (!('ev' in item)) continue;
+      r.queue.splice(i, 1);
+      if (item.ev.x <= (r.replayTargetX ?? 0)) r.evBytes.set(item.ev.x, JSON.stringify(item.ev.e).length);
+      this.droppedX(r.bid, item.ev.x);
+    }
   }
 
   /** The binding's compute binding changed (an `open` answer, a `session.bound`). */
@@ -979,6 +1013,10 @@ export class ExecutorHost {
    * The same `cid` again is the same command: nothing new is recorded. Sent by `pump`.
    */
   enqueue(bid: string, op: string, cid: string, body: Record<string, unknown>, turnId?: string): void {
+    if (op === 'open') {
+      const r = this.routes.get(bid);
+      if (r) r.openFailed = false;
+    }
     if (op === 'startTurn' || op === 'steer') {
       const machineId = this.routes.get(bid)?.machineId ?? this.sessionByBid(bid)?.machine_id;
       if (machineId) this.grantBlobsFromBody(machineId, body);
@@ -1637,18 +1675,24 @@ export class ExecutorHost {
     const bids = (this.db.prepare('SELECT bid FROM module_executors_sessions WHERE tenant = ? AND machine_id = ?').all(TENANT, machineId) as { bid: string }[]).map((r) => r.bid);
     const routes = bids.map((bid) => this.route(bid)!);
     for (const r of routes) this.readApplied(r);
-    // An observed terminal agent whose session already ended (or was forgotten), whose events the host
-    // has already applied, and whose command results are all settled no longer needs an executor binding:
-    // tell the executor to close and forget it.
+    // An observed terminal agent whose session already ended (or was forgotten), or an archived
+    // unattached session whose command results are all settled, no longer needs an executor binding:
+    // tell the executor to close and forget it so dead bindings never hoard send-window slots.
     for (const [bid, b] of [...listed]) {
       const row = this.sessionByBid(bid);
       if (!row) continue;
-      const obs = this.observeRow(row.session_key);
-      if (!obs) continue;
       const r = this.routes.get(bid);
       const applied = r?.appliedX ?? 0;
       const hasPendingOutbox = this.rows(bid, ['queued', 'sent', 'accepted']).length > 0;
-      if ((obs.forgotten_at !== null || (obs.ended_at !== null && r?.jid === hello.jid && b.lastX <= applied)) && b.maxN <= this.rackOf(bid) && !hasPendingOutbox) {
+      if (b.maxN > this.rackOf(bid) || hasPendingOutbox) continue;
+      const obs = this.observeRow(row.session_key);
+      if (obs && (obs.forgotten_at !== null || (obs.ended_at !== null && r?.jid === hello.jid && b.lastX <= applied))) {
+        verdicts[bid] = 'close';
+        this.revokeBindingTokens(bid);
+        listed.delete(bid);
+        continue;
+      }
+      if (!r?.session && this.isSessionArchived(row.session_key)) {
         verdicts[bid] = 'close';
         this.revokeBindingTokens(bid);
         listed.delete(bid);
@@ -1876,9 +1920,10 @@ export class ExecutorHost {
     r.recvX = ev.x;
     if (!r.session) {
       const obs = this.observeRow(r.sessionKey);
-      if (obs && (obs.ended_at !== null || obs.forgotten_at !== null)) {
-        // Trailing events arriving after an observe session ended/was forgotten (e.g. while `close` is in flight)
-        // must be dropped and acked so the executor can prune the binding and replay telemetry settles cleanly.
+      if ((obs && (obs.ended_at !== null || obs.forgotten_at !== null)) || this.isSessionArchived(r.sessionKey) || r.openFailed) {
+        // Trailing events arriving for an ended/forgotten observe session, an unattached archived
+        // session, or a binding whose latest open failed must be dropped and acked so dead routes
+        // never pin executor send-window slots or replay telemetry.
         if (ev.x <= (r.replayTargetX ?? 0)) r.evBytes.set(ev.x, JSON.stringify(ev.e).length);
         this.droppedX(r.bid, ev.x);
         return;
@@ -1938,7 +1983,11 @@ export class ExecutorHost {
           this.reopening.delete(row.cid);
           const err = res.error ?? { code: 'start_failed', message: 'refused', retryable: false };
           this.own(r, { ts: Date.now(), turnId: reopen.turnId, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'turn.completed', turnId: reopen.turnId, status: 'failed', error: { code: err.code, retryable: false, message: err.message } } });
-        } else if (row.op === 'open') r.session?.lost(`the executor refused to open the session: ${res.error?.message ?? res.error?.code ?? 'refused'}`);
+        } else if (row.op === 'open') {
+          r.openFailed = true;
+          if (r.session) r.session.lost(`the executor refused to open the session: ${res.error?.message ?? res.error?.code ?? 'refused'}`);
+          else this.dropQueuedEvents(r);
+        }
         if (row.op === 'startTurn' && row.turn_id && !(res.error?.code === 'reopen_needed' && this.reopenFor(r, row))) {
           const err = res.error ?? { code: 'start_failed', message: 'refused', retryable: false };
           this.own(r, { ts: Date.now(), turnId: row.turn_id, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'turn.completed', turnId: row.turn_id, status: 'failed', error: { code: err.code, retryable: err.retryable, message: err.message } } });

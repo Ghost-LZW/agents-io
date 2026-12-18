@@ -3,6 +3,7 @@ import {
   agyContinuations,
   backgroundRun,
   execSrc,
+  parseExecSrc,
   STEER_RESULTS,
   canonicalHarnessKind,
   EXEC_FEATURES,
@@ -476,6 +477,13 @@ export class RemoteSession implements HarnessSession, BindingSession {
   /** Detach locally without sending a remote `close` command (used when re-probing a pending pane session, RS-10). */
   detachSession(): void {
     this.end();
+  }
+
+  /** Advance the cursor past an executor event the lane cleanly absorbed without appending a log row. */
+  ackDropped(src: string): void {
+    const p = parseExecSrc(src);
+    if (!p || p.bid !== this.bid || p.jid !== this.route.jid) return;
+    this.host.droppedX(this.bid, p.x);
   }
 
   /** Record the compute binding established by this session's `open` answer (`esid` and `mode`). */
@@ -988,13 +996,19 @@ export class RemoteSession implements HarnessSession, BindingSession {
           (refreshedTurns.openRequests?.() ?? []).some(
             (req) => req.requestId === (out.event!.body as { requestId: string }).requestId && req.turnId === openedTurnId,
           );
+        // `Lane` never persists `session.state` unless it is `stalled` or `error`; mark non-logged
+        // states via `droppedX` as well so standalone consumers advance `appliedX` cleanly.
+        const nonLoggedState =
+          out.event.body.t === 'session.state' &&
+          out.event.body.state !== 'stalled' &&
+          out.event.body.state !== 'error';
         if (ev.agyWake) this.agyContinuation(ev, jid, out.event, prior);
         // A pane's final notice can trigger the next input before the lane pulls again.
         // Only the current binding's closed frame proves the exit. A conversation change
         // still has its own session_ended notice to deliver below.
         if (this.pane && ev.closed && !endsObserved && out.event.body.t === 'notice') this.finalEvent = out.event;
         yield out.event;
-        if (reofferedOpen) this.host.droppedX(this.bid, ev.x);
+        if (reofferedOpen || nonLoggedState) this.host.droppedX(this.bid, ev.x);
         else this.host.handled(this.bid);
       }
       if (endsObserved) {

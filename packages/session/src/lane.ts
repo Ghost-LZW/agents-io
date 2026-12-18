@@ -868,6 +868,9 @@ export class Lane {
   /** The adapter of the open session (or the last one, or `o.harness` before any). */
   private adapter: HarnessAdapter;
   private generation = 0;
+  /** Tracks whether the currently handled harness event's `src` was persisted to the durable log. */
+  private activeEventSrc: string | undefined;
+  private activeEventLogged = false;
   /** How many harness sessions this Lane instance has opened (`1` = the initial post-restart adoption open). */
   private sessionOpens = 0;
   private hasOpened = false;
@@ -2254,12 +2257,14 @@ export class Lane {
     }
     // A run a harness says it began under shows as the lane's own do: a setting by its key, a variable's value hidden (`shownRun`).
     if ((merged.body.t === 'turn.started' || merged.body.t === 'turn.adopted') && merged.body.run) merged = { ...merged, body: { ...merged.body, run: shownRun(merged.body.run) } };
-    return this.o.hub.append(this.sessionKey, {
+    const appended = this.o.hub.append(this.sessionKey, {
       ...merged,
       harness: this.adapter.id,
       generation: gen,
       visibility: visibilityOf(merged),
     });
+    if (merged.src !== undefined && merged.src === this.activeEventSrc) this.activeEventLogged = true;
+    return appended;
   }
 
   private setState(s: SessionState): void {
@@ -3862,6 +3867,7 @@ export class Lane {
         this.o.hub.beginSlice();
         if (gen !== this.generation || this.detached) {
           if (this.detached) break;
+          if (e.src !== undefined) s.ackDropped?.(e.src);
           const staleY = this.o.hub.maybeYield(yieldBudgetMs);
           if (staleY) await staleY;
           continue; // late event from an older binding
@@ -3870,13 +3876,21 @@ export class Lane {
           this.o.onHarnessEvent?.(e);
           // Re-checked when it runs: a switch to another harness may have started a new generation meanwhile.
           await this.serial(async () => {
-            if (gen !== this.generation) return;
-            const tail = this.handleEvent(e, gen);
-            if (s.finalEvent !== e) return tail;
-            // Retire the binding in the same serial step as its notice. The next pull
-            // still acknowledges the event, but may come after another command.
-            if (tail) await tail;
-            if (!this.detached) closedOnEvent = await this.onHarnessClosed(s, gen);
+            if (gen !== this.generation) {
+              if (e.src !== undefined) s.ackDropped?.(e.src);
+              return;
+            }
+            this.activeEventSrc = e.src;
+            this.activeEventLogged = false;
+            try {
+              const tail = this.handleEvent(e, gen);
+              if (tail) await tail;
+              if (e.src !== undefined && !this.activeEventLogged) s.ackDropped?.(e.src);
+            } finally {
+              this.activeEventSrc = undefined;
+              this.activeEventLogged = false;
+            }
+            if (s.finalEvent === e && !this.detached) closedOnEvent = await this.onHarnessClosed(s, gen);
           });
         } catch (err) {
           // One bad event (a throwing hook, a failed log write) must not end the stream: record it and go on.

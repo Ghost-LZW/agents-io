@@ -328,4 +328,26 @@ describe('HostRuntime per-binding fair send window #HX-6', () => {
     expect(sentEvs.length).toBeLessThan(12);
     expect(totalSentBytes).toBeLessThanOrEqual(1024 * 2);
   });
+
+  it('does not let idle unacked bindings with no unsent events dilute active binding fair share #HX-6', async () => {
+    const { rt, drive } = makeRuntime();
+    const link = await connect(rt, { events: 8, bytes: 1024 * 1024 });
+
+    // Create 6 idle bindings that each hold 1 unacked event and have NO further unsent events.
+    for (let i = 0; i < 6; i++) {
+      const b = `b_${String(i + 300).padStart(26, '0')}`;
+      const s = await openBinding(rt, link, b, 'drive-claude', drive);
+      s.push(noticeEv(`idle-${i}`));
+      await waitFor(() => link.evs(b).length === 1);
+    }
+
+    // Active binding opens and emits 8 events; idle bindings have no unsent events, so active
+    // binding must not be starved to floor(8 / 7) = 1 — it gets the full fair share (within 2x overshoot).
+    const bAct = bid('z');
+    const sAct = await openBinding(rt, link, bAct, 'drive-claude', drive);
+    for (let i = 0; i < 8; i++) sAct.push(noticeEv(`act-${i}`));
+
+    await waitFor(() => link.evs(bAct).length === 8);
+    expect(link.evs(bAct)).toHaveLength(8);
+  });
 });

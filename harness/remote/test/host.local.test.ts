@@ -1756,6 +1756,106 @@ describe('executor host (host-executor §4.4, §5.1, §6.3, §7.1)', () => {
     expect((await it.next()).done).toBe(true);
     expect(session.processLive()).toBe(false);
   });
+
+  it('advances appliedX and acks non-logged session.state idle events and ackDropped(src) events without stalling #HX-7', async () => {
+    const a = await machine();
+    a.host.publicUrl = 'http://127.0.0.1:1';
+    a.link.connect(hello());
+
+    const harness = new RemoteHarness({
+      name: 'claude-a',
+      launch: { machine: 'box-a', target: 'claude' },
+      kernel: { db: a.db, events: (k: string, from: number) => a.log.events(k, from), moduleOn: () => true } as never,
+      log: () => {},
+    });
+    const openP = harness.open({ sessionKey: KEY, generation: 1, run: { harness: 'claude-a', model: 'm', profile: 'default' } });
+    await Promise.resolve();
+    const openCmd = a.link.frames('cmd').find((c) => c.op === 'open')!;
+    const esid = `e_${'5'.repeat(26)}`;
+    a.host.answer(a.link, { t: 'res', cid: openCmd.cid, ok: true, value: { mode: 'opened', esid } });
+    const session = (await openP) as RemoteSession;
+    const it = session.events[Symbol.asyncIterator]();
+
+    // Emit three consecutive session.state: idle events (never logged by Lane).
+    for (const x of [1, 2, 3]) {
+      a.host.event(a.link, ev(a.bid, x, { t: 'session.state', state: 'idle' }));
+    }
+    expect((await it.next()).value).toMatchObject({ body: { t: 'session.state', state: 'idle' } });
+    expect((await it.next()).value).toMatchObject({ body: { t: 'session.state', state: 'idle' } });
+    expect((await it.next()).value).toMatchObject({ body: { t: 'session.state', state: 'idle' } });
+    // Emit an event yielded with `src` that Lane cleanly absorbs without writing to the log, acknowledged via ackDropped(src).
+    a.host.event(a.link, ev(a.bid, 4, { t: 'notice', code: 'other', message: 'absorbed-by-lane' }));
+    const absorbed = await it.next();
+    expect(absorbed.value?.src).toBe(execSrc(JID, a.bid, 4));
+    session.ackDropped(absorbed.value!.src!);
+
+    const waiting = it.next();
+    await Promise.resolve();
+    a.host.flush();
+    expect(a.link.frames('ack').at(-1)).toEqual({ t: 'ack', a: { [a.bid]: 4 } });
+    expect(a.host.route(a.bid)!.appliedX).toBe(4);
+
+    await harness.detach();
+    await waiting;
+  });
+
+  it('drops and acks unattached archived bindings and closes them on sync without disturbing live attached sessions #HX-7', async () => {
+    const a = await machine();
+    a.db.exec('CREATE TABLE session_index (session_key TEXT PRIMARY KEY, archived_at INTEGER)');
+    a.db.prepare('INSERT INTO session_index (session_key, archived_at) VALUES (?, ?)').run(KEY, Date.now());
+    a.link.connect(hello());
+
+    // Unattached archived binding: incoming events drop and ack immediately.
+    a.host.event(a.link, ev(a.bid, 1, { t: 'notice', code: 'other', message: 'stale-1' }));
+    a.host.event(a.link, ev(a.bid, 2, { t: 'notice', code: 'other', message: 'stale-2' }));
+    a.host.flush();
+    expect(a.host.route(a.bid)!.queue).toHaveLength(0);
+    expect(a.host.route(a.bid)!.appliedX).toBe(2);
+    expect(a.link.frames('ack').at(-1)).toEqual({ t: 'ack', a: { [a.bid]: 2 } });
+
+    // Reconnect sync closes the unattached archived binding so the executor can prune it.
+    a.link.close(1006, 'dropped');
+    const l2 = new FakeLink(a.host, a.machineId);
+    const resume = l2.connect(hello({ syncN: 1, bindings: [{ bid: a.bid, esid: `e_${'6'.repeat(26)}`, gen: 1, lastX: 5, ackX: 2, he: 1, floorN: 0, maxN: 0, turns: [] }] }));
+    expect(resume?.bindings[a.bid]).toBe('close');
+
+    // Unarchived binding stays kept.
+    a.db.prepare('UPDATE session_index SET archived_at = NULL WHERE session_key = ?').run(KEY);
+    l2.close(1006, 'dropped');
+    const l3 = new FakeLink(a.host, a.machineId);
+    const resume2 = l3.connect(hello({ syncN: 2, bindings: [{ bid: a.bid, esid: `e_${'6'.repeat(26)}`, gen: 1, lastX: 5, ackX: 2, he: 1, floorN: 0, maxN: 0, turns: [] }] }));
+    expect(resume2?.bindings[a.bid]).toBe('keep');
+  });
+
+  it('drops and acks queued and trailing events when open fails (e.g. input_unavailable) so exited bindings never pin send-window slots #HX-7', async () => {
+    const a = await machine();
+    a.host.publicUrl = 'http://127.0.0.1:1';
+    a.link.connect(hello());
+
+    const harness = new RemoteHarness({
+      name: 'claude-a',
+      launch: { machine: 'box-a', target: 'claude' },
+      kernel: { db: a.db, events: (k: string, from: number) => a.log.events(k, from), moduleOn: () => true } as never,
+      log: () => {},
+    });
+    const openP = harness.open({ sessionKey: KEY, generation: 1, run: { harness: 'claude-a', model: 'm', profile: 'default' } });
+    await Promise.resolve();
+    const openCmd = a.link.frames('cmd').find((c) => c.op === 'open')!;
+
+    // Event emitted right before open fails (e.g. observeExitedNow notice) queues while open is pending.
+    a.host.event(a.link, ev(a.bid, 1, { t: 'notice', code: 'other', message: 'the terminal agent exited; it cannot start again here yet' }));
+    expect(a.host.route(a.bid)!.queue).toHaveLength(1);
+
+    a.host.answer(a.link, { t: 'res', cid: openCmd.cid, ok: false, error: { code: 'input_unavailable', message: 'cannot restart', retryable: false } });
+    await expect(openP).rejects.toThrow(/cannot restart/);
+
+    // Trailing event arriving after open failed and session detached also drops and acks cleanly.
+    a.host.event(a.link, ev(a.bid, 2, { t: 'notice', code: 'other', message: 'trailing notice' }));
+    a.host.flush();
+    expect(a.host.route(a.bid)!.queue).toHaveLength(0);
+    expect(a.host.route(a.bid)!.appliedX).toBe(2);
+    expect(a.link.frames('ack').at(-1)).toEqual({ t: 'ack', a: { [a.bid]: 2 } });
+  });
 });
 
 describe('the release the host is handing over to, staged ahead (EU-7)', () => {
