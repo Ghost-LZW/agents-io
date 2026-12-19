@@ -11,6 +11,7 @@ import {
   clipCompactionSummary,
   parseModelContextWindow,
   peerMessageOf,
+  terminalCommandOf,
   type Body,
   type BodyOf,
   type ContentBlock,
@@ -300,10 +301,8 @@ export function agyInputLine(value: unknown): { k: 'prompt'; text: string } | { 
   if (!text) return undefined;
   const mediaCount = attachedImages.length + (Array.isArray(v.media) ? v.media.length : 0);
   if (isAgyCompactSummary(raw, text, mediaCount)) return undefined;
-  if (text.startsWith('/')) {
-    const name = text.split(/\s+/)[0]!;
-    return name === '/compact' ? { k: 'compact' } : { k: 'command', name };
-  }
+  const name = terminalCommandOf(text);
+  if (name) return name === '/compact' ? { k: 'compact' } : { k: 'command', name };
   return { k: 'prompt', text };
 }
 

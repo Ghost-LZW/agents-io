@@ -189,7 +189,7 @@ describe('Codex working composer #IN-11', () => {
       expect(typeableBox('codex', frame.replaceAll(rule, ''))).toBeUndefined();
     });
 
-    it.each(['check this', '> first\n> second\ncheck this'])('waits for the rollout, not the queue banner: %s', async text => {
+    it.each(['check this', '> first\n> second\ncheck this', '/compact/logs/ check this'])('waits for the rollout, not the queue banner: %s', async text => {
       const test = await submit(text);
       await vi.advanceTimersByTimeAsync(12_000);
       expect(test.events).toEqual([]);

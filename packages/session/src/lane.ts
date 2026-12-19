@@ -11,6 +11,7 @@ import {
   nextBoundDeclaration,
   mediaBlocks,
   routeKey,
+  terminalCommandOf,
   type AgyContinuation,
   type AgentResolver,
   type BodyOf,
@@ -817,7 +818,7 @@ function batchKey(i: InputRecord): string | null {
  * the next turn), so the harness reads nothing but the command.
  */
 const isNativeCommand = (i: InputRecord) => i.channelContext.nativeCommand === true;
-const paneCommand = (record: InputRecord) => isNativeCommand(record) || record.content.some(block => block.type === 'text' && block.text.trimStart().startsWith('/'));
+const paneCommand = (record: InputRecord) => isNativeCommand(record) || record.content.some(block => block.type === 'text' && terminalCommandOf(block.text) !== undefined);
 
 const sameRoute = (a: ReplyRoute | null, b: ReplyRoute | null) =>
   (a === null && b === null) || (a !== null && b !== null && routeKey(a) === routeKey(b));
@@ -1457,7 +1458,7 @@ export class Lane {
     });
   }
 
-  /** Look up the original admissions once on the first owner keystroke after adoption. Do not
+  /** Look up the original admissions once on the first type-ahead check after adoption. Do not
    * put those inputs back in the active batch, which would also make them eligible for replay. */
   private adoptedPaneSources(turn: ActiveTurn): { origin: Origin; command: boolean }[] {
     if (!turn.adopted?.size) return [];
@@ -1493,8 +1494,12 @@ export class Lane {
       && this.adoptedPaneSources(turn).every(entry => !entry.command && compatible(entry.origin));
   }
 
+  private paneCommandTurn(turn: ActiveTurn): boolean {
+    return turn.inputs.some(paneCommand) || (!!turn.adopted?.size && this.adoptedPaneSources(turn).some(entry => entry.command));
+  }
+
   private paneSteerBlock(turn: ActiveTurn, input: InputRecord, owner = this.ownerPaneInput(turn, input)): QueuedWhy | undefined {
-    if (paneCommand(input) || turn.inputs.some(paneCommand)) return 'command';
+    if (paneCommand(input) || this.paneCommandTurn(turn)) return 'command';
     if (owner) return undefined;
     const sender = input.origin;
     if (turn.foreignConsumed || !turn.owner || turn.owner !== principalId(input) || !turn.inputs.every(({ origin }) =>
@@ -2525,7 +2530,7 @@ export class Lane {
       // A terminal typed into while it works (IN-11): what `canTypeAhead` found, in its order.
       if (this.aheadHeld || this.blockedHold) return 'blocked';
       if (this.queue.length || this.ahead) return 'behind';
-      if (paneCommand(input)) return 'command';
+      if (paneCommand(input) || (hint === 'asked' && this.paneCommandTurn(t))) return 'command';
       const av = this.availabilityOf(this.adapter);
       if (!this.session || this.detached || (av && av.state() === 'away')) return 'away';
       if (t.starting || t.interruptRequested) return 'starting';
@@ -2556,7 +2561,7 @@ export class Lane {
     if (this.ahead || this.blockedHold || !this.typesAhead()) return false;
     // A manual retry rechecks the live screen after a definite pre-paste refusal. Never retry automatically.
     if (this.aheadHeld && !(selected && this.ownerPaneInput(t, selected.input))) return false;
-    if (inputs.some((record) => (record.waitForTurn && record !== selected?.input) || paneCommand(record))) return false;
+    if (this.paneCommandTurn(t) || inputs.some((record) => (record.waitForTurn && record !== selected?.input) || paneCommand(record))) return false;
     const av = this.availabilityOf(this.adapter);
     return !(av && av.state() === 'away');
   }

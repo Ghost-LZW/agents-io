@@ -501,7 +501,7 @@ export type ContextUsage = Static<typeof ContextUsage>;
  * - `blocked`: its terminal shows a menu, a permission prompt or a question; it goes in once that is answered.
  * - `away`: its machine is not connected; it goes in when it is back.
  * - `behind`: another input waits or is being typed ahead of it; it goes in after that one.
- * - `command`: a command (`/…`), which waits for the turn's end.
+ * - `command`: the input or the active turn is a command (see `terminalCommandOf`), so it must run alone.
  * - `starting`: the turn was still starting (or stopping).
  * - `not_owner`: the running turn is not the sender's (one typed in the terminal, or another principal's).
  * - `turn_changed`: the turn it was sent into ended or changed as it was sent.

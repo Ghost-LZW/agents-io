@@ -1,5 +1,5 @@
 import { createInterface } from 'node:readline';
-import type { SessionCaps, SessionEvent, Tier } from '@agents-io/protocol';
+import { terminalCommandOf, type SessionCaps, type SessionEvent, type Tier } from '@agents-io/protocol';
 import { CommandError, capsColumn, capsLine, type LocalClient } from '@agents-io/kernel';
 import { EventRenderer } from './render.js';
 import { formatNotice, formatWait } from './wait-format.js';
@@ -70,9 +70,11 @@ export function parseAttachLine(line: string): AttachAction {
   const s = line.trim();
   if (!s) return { kind: 'none' };
   if (s.startsWith('//')) return { kind: 'input', text: s.slice(1) };
-  if (!s.startsWith('/')) return { kind: 'input', text: s };
-  const [cmd = '', ...rest] = s.slice(1).split(/\s+/);
-  const arg = s.slice(1 + cmd.length).trim();
+  const token = terminalCommandOf(s);
+  if (!token) return { kind: 'input', text: s };
+  const cmd = token.slice(1);
+  const arg = s.slice(token.length).trim();
+  const rest = arg ? arg.split(/\s+/) : [];
   switch (cmd) {
     case 'steer':
       return arg ? { kind: 'steer', text: arg } : { kind: 'error', message: 'usage: /steer <text>' };

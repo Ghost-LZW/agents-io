@@ -1,6 +1,6 @@
 import { basename, dirname, join } from 'node:path';
 import { escapeOwnLines, preface as harnessPreface } from '@agents-io/harness-claude-code';
-import { safeAttachmentLabel, safeAttachmentMime, type ContentBlock, type HarnessEvent, type InputRecord, type MediaBlock, type RunSpec } from '@agents-io/protocol';
+import { safeAttachmentLabel, safeAttachmentMime, terminalCommandOf, type ContentBlock, type HarnessEvent, type InputRecord, type MediaBlock, type RunSpec } from '@agents-io/protocol';
 import { ensurePrivateDirectory } from '../blobs.js';
 import type { PaneControlCommands } from '../pane/drivers.js';
 import { nativeKind } from './native-kind.js';
@@ -480,7 +480,7 @@ export function fingerprint(s: string): string {
   return s.replace(/\s+/g, ' ').trim().slice(0, FP_CHARS);
 }
 
-/** `/x` of an input that is a slash command. */
+/** Command names that expect a slash receipt. Type-ahead also holds ambiguous tokens like a lone slash. */
 export function slashOf(text: string): string | undefined {
   const m = /^(\/[A-Za-z0-9][\w:.-]*)(\s|$)/.exec(text);
   return m?.[1];
@@ -652,7 +652,8 @@ export class PaneInput {
     // A message (never a command: it would wait in its terminal's queue as text) may go in while the agent works, where its terminal takes that (IN-11).
     const active = this.codex?.active;
     const current = this.o.nativeTurn?.();
-    const working = nativeKind(this.kind) ? !!current && !text.startsWith('/') : this.codex ? active !== undefined && !text.startsWith('/') : TYPES_WHILE_WORKING[this.kind] && slashOf(text) === undefined;
+    const command = terminalCommandOf(text) !== undefined || inputs.some(i => i.channelContext?.nativeCommand === true);
+    const working = !command && (nativeKind(this.kind) ? !!current : this.codex ? active !== undefined : TYPES_WHILE_WORKING[this.kind]);
     const check = await this.checkScreen(pane, { interactive: true, began, working });
     if (this.closed) throw coded('input_unavailable', `the session closed before the message was typed into ${pane.where()}; nothing was typed`);
     const why = check?.why ?? ((await pane.holds()) ? undefined : `${pane.where()}: it no longer holds the agent this session follows`);
@@ -881,7 +882,7 @@ export class PaneInput {
     const text = d.text!;
     await sleep(delayFor(text, this.pace));
     if (d.found || d.done || this.closed) return;
-    const tall = pasted && this.kind === 'codex' && !d.steer && !text.startsWith('/') && text.split('\n').length >= SCREEN_LINES - 4;
+    const tall = pasted && this.kind === 'codex' && !d.steer && terminalCommandOf(text) === undefined && text.split('\n').length >= SCREEN_LINES - 4;
     const status = tall ? await pane.status() : undefined;
     if (d.found || d.done || this.closed) return;
     const raw = await pane.read(tall ? CODEX_PASTE_LINES : SCREEN_LINES);

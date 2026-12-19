@@ -916,15 +916,16 @@ it('advertises and adopts OpenCode on the executor wire, confirms a steer only f
     expect(bound).toMatchObject({ nativeId: session, observe: { input: 'pane', typeAhead: true, interrupt: 'keys', answers: 'screen' } });
     await host.waitFor(() => bodies().find((e) => e.t === 'turn.started'));
     const turnId = 'turn_extra';
+    const text = '/work/file add only this';
     expect(
-      await host.cmd({ cid: execCid.startTurn(turnId), n: 2, op: 'startTurn', bid: b, gen: 1, he: 1, turnId, inputs: [input('in_2', 'add only this')] }),
+      await host.cmd({ cid: execCid.startTurn(turnId), n: 2, op: 'startTurn', bid: b, gen: 1, he: 1, turnId, inputs: [input('in_2', text)] }),
     ).toMatchObject({ ok: true, value: { state: 'accepted' } });
     await host.waitFor(() => pane.state.keys.length === 1);
-    d.msg(2, 'user', { text: 'add only this plus more' });
+    d.msg(2, 'user', { text: text + ' plus more' });
     d.msg(3, 'assistant', { model: { id: 'tiny' } }, [{ type: 'text', text: 'continued' }]);
     await host.waitFor(() => bodies().find((e) => e.t === 'text.snapshot'));
     expect(bodies().some((e) => e.t === 'input.consumed')).toBe(false);
-    d.msg(4, 'user', { text: 'add only this' });
+    d.msg(4, 'user', { text });
     d.msg(5, 'assistant', { model: { id: 'tiny' } }, [{ type: 'text', text: 'final answer' }]);
     d.msg(6, 'idle', { outcome: 'succeeded' });
     await host.waitFor(() => bodies().find((e) => e.t === 'text.snapshot' && e.final));

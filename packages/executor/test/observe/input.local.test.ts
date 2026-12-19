@@ -895,10 +895,10 @@ describe('Antigravity mid-turn delivery #IN-11', () => {
     expect(typeableBox('agy', busy() + '\n↑/↓ Navigate · enter Confirm')).toBeUndefined();
   });
 
-  it('promotes only the matching queued preview and acknowledges only a full, post-Enter transcript record', async () => {
+  it.each(['look at ', '/model/data/ '])('promotes only the matching queued preview and acknowledges only a full, post-Enter transcript record: %s', async prefix => {
     const { open, steps, keys, emitted } = setup('queue');
     const p = open();
-    const text = 'look at ' + 'a'.repeat(80);
+    const text = prefix + 'a'.repeat(80);
     await p.start('t', [msg('id', text)], 0);
     await until(() => keys.includes('alt+m'));
     expect(steps.map(s => s.step)).toEqual(['intent', 'pasted', 'entered', 'entered']);
@@ -1008,6 +1008,23 @@ describe('a terminal that takes input while it works (observe-only §5.8) #IN-11
     v.line({ type: 'queue-operation', operation: 'enqueue', content: 'when idle', sessionId: 's', timestamp: '2026-12-10T10:00:00.000Z' });
     expect(v.out).toEqual([]);
     h.input.close();
+  });
+
+  it('types a path once under the spinner and holds commands before paste #IN-11', async () => {
+    const { s, input, steps } = fake({ working: true, status: 'working' });
+    const text = '/compact/data/ check this';
+    for (const record of [msg('cmd', '/tools:review /work/file'), { ...msg('native', text), channelContext: { nativeCommand: true } }]) {
+      await expect(input.start('command', [record], 0)).rejects.toMatchObject({ code: 'agent_blocked' });
+    }
+    expect(s.log).toEqual([]);
+    await input.start('ahead', [msg('path', '  ' + text)], 1000);
+    await until(() => s.log.includes('enter'));
+    expect(steps[0]).not.toHaveProperty('slash');
+    const t = transcript(input);
+    t.line({ type: 'queue-operation', operation: 'enqueue', content: text });
+    expect(bodies(t.out)).toContainEqual({ t: 'input.consumed', inputIds: ['path'], turnId: 'ahead' });
+    expect(s.log).toEqual(['step intent', 'paste ' + text, 'step pasted', 'step entered', 'enter']);
+    input.close();
   });
 
   it('a busy pane at a prompt holds: a permission menu under the spinner, or herdr saying it asks: nothing typed, agent_blocked (retryable) #IN-11', async () => {

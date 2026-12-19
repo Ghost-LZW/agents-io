@@ -3,6 +3,15 @@ import { Origin, InputRecord } from './inbound.js';
 import { Decision } from './requests.js';
 import { Level, Tier } from './events.js';
 
+/**
+ * Only the first token matters for terminal type-ahead. Keep even an unfamiliar
+ * /name for its own turn. A second slash in that token (including a trailing
+ * slash) makes it a path, whereas /name followed by a path is still a command.
+ */
+export function terminalCommandOf(text: string): string | undefined {
+  return /^\s*(\/[^\s/]*)(?=\s|$)/.exec(text)?.[1];
+}
+
 /** `observe` records the input as context without starting a turn. */
 export const InputMode = Type.Union([
   Type.Literal('queue'),

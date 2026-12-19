@@ -220,7 +220,7 @@ class AwayPaneHarness extends PaneHarness {
   }
 }
 
-async function workingCodex() {
+async function workingPane(first = input('work', { id: 'first' })) {
   const harness = new AwayPaneHarness();
   const plan = vi.fn(async (): Promise<RunSpec> => ({ harness: 'codex', model: 'test' }));
   const env = setup({ harness, observable: true, policy: policy({ plan }) });
@@ -229,11 +229,17 @@ async function workingCodex() {
   hub.append('s1', draft({ t: 'session.bound', nativeId: 'm_x/codex', observe }));
   const send = (record: InputRecord, mode: 'queue' | 'steer' = 'queue', expectedTurnId?: string) =>
     lane.command({ type: 'input', sessionKey: 's1', input: record, mode, expectedTurnId });
-  await send(input('work', { id: 'first' }));
+  await send(first);
   const session = harness.session!;
   const running = session.starts[0]!.turnId;
-  session.push({ t: 'input.consumed', inputIds: ['first'], turnId: running }, { turnId: running });
+  session.push({ t: 'input.consumed', inputIds: [first.inputId], turnId: running }, { turnId: running });
   await until(() => bodies(env.events(), 'input.consumed').length === 1);
+  return { ...env, harness, session, running, plan, send };
+}
+
+async function workingCodex() {
+  const env = await workingPane();
+  const { lane, send } = env;
   const held = (id: string): InputRecord => ({ ...input(id, { id }), waitForTurn: true });
   const selected = held('selected');
   selected.content.push({ type: 'image', mime: 'image/png', ref: 'blob:original' });
@@ -247,11 +253,77 @@ async function workingCodex() {
     for (const event of env.events()) replay.append('s1', event);
     return new Lane({ sessionKey: 's1', harness: new PaneHarness(), hub: replay, policy: policy(), observable: true }).restoreQueued();
   };
-  return { ...env, harness, session, running, plan, send, held, selected, promote, withdraw, restore };
+  return { ...env, held, selected, promote, withdraw, restore };
 }
 
+describe('terminal paths and commands #IN-11', () => {
+  it.each(['  /work/data/file.txt explain this', '/compact/logs/', '\n/model/ compare these', '/work/', '/目录/文件'])('steers a path as either input of the turn: %j', async text => {
+    for (const [start, next] of [[text, 'also check this'], ['work', text]] as const) {
+      const { lane, session, running, send, events } = await workingPane(input(start));
+      expect(await send(input(next, { id: 'next' }), 'steer', running)).toMatchObject({ disposition: 'steer' });
+      expect(admitted(events(), 'next')).not.toHaveProperty('queuedWhy');
+      expect(lane.queued()).toEqual([]);
+      expect(session.starts[1]!.inputs[0]!.content).toEqual(input(next).content);
+      expect(session.interrupts).toEqual([]);
+    }
+  });
+
+  it('keeps the expected turn check and allows ordinary type-ahead without an explicit hold', async () => {
+    const { send, session, lane, events } = await workingPane();
+    await send(input('/work/after', { id: 'late' }), 'steer', 'previous');
+    expect(admitted(events(), 'late')).toMatchObject({ disposition: 'queued', queuedWhy: 'turn_changed' });
+    expect(session.starts).toHaveLength(1);
+    expect(lane.queued()).toEqual(['late']);
+    const another = await workingPane();
+    expect(await another.send(input('/work/file'), 'queue')).toMatchObject({ disposition: 'steer' });
+  });
+
+  it('promotes only the held path once, preserving neighbors and authorization', async () => {
+    const { lane, send, session, running, events } = await workingPane();
+    const held = { ...input(' /review/files/ compare', { id: 'path' }), waitForTurn: true as const };
+    await send({ ...input('before', { id: 'before' }), waitForTurn: true });
+    await send(held);
+    await send({ ...input('/work/after', { id: 'after' }), waitForTurn: true });
+    expect(admitted(events(), 'path')).toMatchObject({ disposition: 'queued', queuedWhy: 'asked' });
+    expect(lane.queued()).toEqual(['before', 'path', 'after']);
+    expect(await lane.steerQueued('path', async () => false)).toBe('not_queued');
+    const promote = () => lane.steerQueued('path', async () => true);
+    expect(await Promise.all([promote(), promote()])).toEqual(['steered', 'not_queued']);
+    expect(lane.queued()).toEqual(['before', 'after']);
+    expect(session.starts.slice(1).map(start => start.inputs)).toEqual([[held]]);
+    expect(admitted(events(), 'path')).toMatchObject({ disposition: 'steer', promoted: true });
+    expect(lane.activeTurn()?.turnId).toBe(running);
+    expect(session.interrupts).toEqual([]);
+  });
+
+  it.each(['/name', ' /review /work/file', '/plugin:custom-task.v2\t/work/file', '/compact\n/path/to/file', '/'])('holds %j as a separate command, including on promotion', async text => {
+    const { lane, send, session, running, events } = await workingPane();
+    expect(await send(input(text, { id: 'cmd' }), 'steer', running)).toMatchObject({ disposition: 'queued' });
+    expect(admitted(events(), 'cmd')).toMatchObject({ queuedWhy: 'command' });
+    expect(await lane.steerQueued('cmd', async () => true)).toBe('queued');
+    expect(session.starts).toHaveLength(1);
+  });
+
+  it('honors native command metadata even on a path and never types into a command turn', async () => {
+    const marked = { ...input('/work/file', { id: 'marked' }), channelContext: { nativeCommand: true } };
+    const { lane, send, events } = await workingPane();
+    await send(marked, 'steer');
+    expect(admitted(events(), 'marked')).toMatchObject({ queuedWhy: 'command' });
+    expect(await lane.steerQueued('marked', async () => true)).toBe('queued');
+    for (const opener of [marked, input('/compact /work/file')]) {
+      for (const mode of ['steer', 'queue'] as const) {
+        const pane = await workingPane(opener);
+        await pane.send(input('/work/other', { id: 'path' }), mode);
+        expect(admitted(pane.events(), 'path')).toMatchObject({ disposition: 'queued', queuedWhy: 'command' });
+        expect(await pane.lane.steerQueued('path', async () => true)).toBe('queued');
+        expect(pane.session.starts).toHaveLength(1);
+      }
+    }
+  });
+});
+
 /** A host can reattach in the middle of a turn started by a wake. Its queued inputs survive. */
-async function resumedPane(starter: 'wake' | 'other' | 'command' | 'workspace' = 'wake') {
+async function resumedPane(starter: 'wake' | 'other' | 'command' | 'workspace' | 'path' = 'wake') {
   const harness = new PaneHarness();
   const ownerPrincipals = () => ['local:owner'];
   const env = setup({ harness, ownerPrincipals, observable: true });
@@ -267,6 +339,7 @@ async function resumedPane(starter: 'wake' | 'other' | 'command' | 'workspace' =
     lane.command({ type: 'input', sessionKey: 's1', input: record, mode, expectedTurnId });
   const first = starter === 'workspace' ? { ...local('wake'), origin: { ...owner, by: { ...owner.by, workspace: 'different' } } }
     : starter === 'command' ? { ...local('wake'), content: input('/compact').content }
+    : starter === 'path' ? { ...local('wake'), content: input('  /compact/data/ check this').content }
     : starter === 'other' ? input('other', { id: 'wake', principal: 'someone-else' }) : wake;
   await send(env.lane, first);
   const running = harness.session!.starts[0]!.turnId;
@@ -287,6 +360,15 @@ async function resumedPane(starter: 'wake' | 'other' | 'command' | 'workspace' =
 }
 
 describe('Owner input into a running terminal after a handover #IN-11', () => {
+  it('reads the path opener from the original admission without replaying it', async () => {
+    const { lane, session, promote, running } = await resumedPane('path');
+    expect(await promote('second')).toBe('steered');
+    expect(session.starts.map(start => start.inputs.map(i => i.inputId))).toEqual([['second']]);
+    expect(lane.activeTurn()?.turnId).toBe(running);
+    expect(lane.queued()).toEqual(['notice', 'first']);
+    expect(session.interrupts).toEqual([]);
+  });
+
   it('types only the selected message once, even behind a wake, and keeps the active turn and its owner', async () => {
     const { lane, session, promote, events, hub, running } = await resumedPane();
     expect(lane.queued()).toEqual(['notice', 'first', 'second']);

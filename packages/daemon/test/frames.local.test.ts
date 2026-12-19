@@ -8,6 +8,8 @@ describe('attach command parsing', () => {
     ['', { kind: 'none' }],
     ['  hello there ', { kind: 'input', text: 'hello there' }],
     ['//etc/hosts is a path', { kind: 'input', text: '/etc/hosts is a path' }],
+    ['  /interrupt/logs/ check this', { kind: 'input', text: '/interrupt/logs/ check this' }],
+    ['/steer /work/file', { kind: 'steer', text: '/work/file' }],
     ['/steer also do X', { kind: 'steer', text: 'also do X' }],
     ['/steer', { kind: 'error', message: 'usage: /steer <text>' }],
     ['/interrupt', { kind: 'interrupt', cancelQueue: false }],
