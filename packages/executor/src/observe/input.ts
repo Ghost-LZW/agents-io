@@ -200,6 +200,8 @@ export interface PaneInputOptions {
   kind?: ScreenKind;
   /** The observed turn accepting a native addition (OpenCode v2 or Gemini with model steering). */
   nativeTurn?: () => string | undefined;
+  /** Whether the transcript parser currently has an open native turn (catches transient idle screens mid-turn). */
+  turnOpen?: () => boolean;
   /** How a transcript line is read as a receipt (default `claudeInputLine`). */
   inputLine?: (value: unknown) => ClaudeInputLine | undefined;
   /** The pane now; undefined: no way to type now. */
@@ -342,7 +344,7 @@ export async function checkPaneIdleEmpty(
     const stale = opts.staleFp !== undefined && (isCollapsed(box.box) || fingerprint(box.box).startsWith(opts.staleFp.slice(0, 16)));
     return { why: `${pane.where()}: ${stale ? 'our earlier message is still in its input box; press Enter there or clear it' : 'someone is typing in the terminal'}` };
   }
-  return sc.kind === 'working' ? { busy: true } : undefined;
+  return sc.kind === 'working' || (st === 'working' && opts.working) ? { busy: true } : undefined;
 }
 
 function renderNonMediaBlock(c: Exclude<ContentBlock, { type: 'image' | 'file' | 'audio' }>): string {
@@ -694,7 +696,8 @@ export class PaneInput {
     // Step 3: on disk before any byte reaches the pane (OV-4).
     this.o.step({ step: 'intent', turnId, fp, offset, inputIds, ...(steer ? { steer } : {}), ...(agy ? { agy } : {}), ...(nativeDelivery ? { nativeDelivery } : {}), ...(nativeId !== undefined ? { nativeId } : {}), ...(slash !== undefined ? { slash } : {}) });
     late();
-    const d: Delivery = { turnId, inputIds, text, fp, ...(slash !== undefined ? { slash } : {}), offset, found: false, done: false, ...(check?.busy ? { busy: true } : {}) };
+    const busy = Boolean(check?.busy || (working && this.o.turnOpen?.()));
+    const d: Delivery = { turnId, inputIds, text, fp, ...(slash !== undefined ? { slash } : {}), offset, found: false, done: false, ...(busy ? { busy: true } : {}) };
     if (steer) d.steer = steer;
     if (agy) d.agy = agy;
     if (nativeDelivery) d.nativeDelivery = nativeDelivery;
@@ -1094,7 +1097,7 @@ export class PaneInput {
     let after: HarnessEvent[] = [];
     if (watching && il) {
       // Typed while it worked (IN-11): its terminal putting the message in its own queue is a receipt too, the first of the lines it writes.
-      const text = il.k === 'prompt' || il.k === 'queued' || (il.k === 'enqueued' && d.busy === true) ? il.text : undefined;
+      const text = il.k === 'prompt' || il.k === 'queued' || (il.k === 'enqueued' && (d.busy === true || this.o.turnOpen?.() === true)) ? il.text : undefined;
       const hit = d.nativeDelivery
         ? text !== undefined && il.k === 'prompt' && messageDigest(text) === d.nativeDelivery.digest &&
           (this.kind !== 'gemini' || (value as { steering?: true }).steering === true) &&

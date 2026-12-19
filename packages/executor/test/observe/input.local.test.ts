@@ -43,7 +43,7 @@ interface Pane {
   onEnter: () => void;
 }
 
-function fake(over: Partial<Pane> = {}, kind?: ScreenKind) {
+function fake(over: Partial<Pane> = {}, kind?: ScreenKind, extra?: { turnOpen?: () => boolean }) {
   const s: Pane = { box: '', dialog: false, working: false, status: 'idle', holds: true, log: [], onPaste: (t) => (s.box += t), onEnter: () => undefined, ...over };
   const pane: InputPane = {
     where: () => 'herdr w1:p2',
@@ -66,6 +66,7 @@ function fake(over: Partial<Pane> = {}, kind?: ScreenKind) {
   const steps: InputStep[] = [];
   const input = new PaneInput({
     ...(kind ? { kind } : {}),
+    ...(extra?.turnOpen ? { turnOpen: extra.turnOpen } : {}),
     pane: () => pane,
     step: (st) => {
       steps.push(st);
@@ -1008,6 +1009,34 @@ describe('a terminal that takes input while it works (observe-only §5.8) #IN-11
     v.line({ type: 'queue-operation', operation: 'enqueue', content: 'when idle', sessionId: 's', timestamp: '2026-12-10T10:00:00.000Z' });
     expect(v.out).toEqual([]);
     h.input.close();
+  });
+
+  it('accepts queue-operation enqueue as a receipt when herdr reports working or a native turn is already open despite a transient idle screen #IN-11', async () => {
+    // Case A: herdr status is working while the screen has not rendered a spinner yet.
+    const a = fake({ working: false, status: 'working', onEnter: () => (a.s.box = '') });
+    await a.input.start('turn_a', [msg('in_a', 'is CUA running yet?')], 1000);
+    await until(() => a.s.log.includes('enter'));
+    const ta = transcript(a.input);
+    ta.line({ type: 'queue-operation', operation: 'enqueue', content: 'is CUA running yet?', sessionId: 's', timestamp: '2026-12-19T12:33:48.732Z' });
+    expect(bodies(ta.out)).toEqual([
+      { t: 'input.consumed', inputIds: ['in_a'], turnId: 'turn_a' },
+      { t: 'notice', code: 'other', terminalHandoff: 'queued', message: 'queued in the terminal while it worked: the agent takes it at its next step; its answer is there' },
+      { t: 'turn.completed', turnId: 'turn_a', status: 'completed' },
+    ]);
+    a.input.close();
+
+    // Case B: both screen and herdr briefly read idle right after the previous prompt started, while the transcript parser knows a turn is open.
+    const b = fake({ working: false, status: 'idle', onEnter: () => (b.s.box = '') }, undefined, { turnOpen: () => true });
+    await b.input.start('turn_b', [msg('in_b', 'follow up mid-turn')], 1000);
+    await until(() => b.s.log.includes('enter'));
+    const tb = transcript(b.input);
+    tb.line({ type: 'queue-operation', operation: 'enqueue', content: 'follow up mid-turn', sessionId: 's', timestamp: '2026-12-19T12:33:48.732Z' });
+    expect(bodies(tb.out)).toEqual([
+      { t: 'input.consumed', inputIds: ['in_b'], turnId: 'turn_b' },
+      { t: 'notice', code: 'other', terminalHandoff: 'queued', message: 'queued in the terminal while it worked: the agent takes it at its next step; its answer is there' },
+      { t: 'turn.completed', turnId: 'turn_b', status: 'completed' },
+    ]);
+    b.input.close();
   });
 
   it('types a path once under the spinner and holds commands before paste #IN-11', async () => {

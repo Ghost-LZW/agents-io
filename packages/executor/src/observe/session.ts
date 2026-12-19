@@ -689,6 +689,7 @@ export class ObserveSession implements HarnessSession {
       this.input = new PaneInput({
         kind: interactiveKind,
         ...(interactiveKind === 'opencode' || interactiveKind === 'gemini' ? { nativeTurn: () => this.target?.nativeSteer ? this.parser.turnId : undefined } : {}),
+        turnOpen: () => this.parser.turnOpen,
         inputLine: nativeKind(interactiveKind) ? nativeInputLine : interactiveKind === 'agy' ? agyInputLine : interactiveKind === 'codex' ? codexInputLine : claudeInputLine,
         rolloutOffset: () => this.tail?.receiptOffset(),
         pane: () => this.inputPane(),
