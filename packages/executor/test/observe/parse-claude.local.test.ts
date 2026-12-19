@@ -1,6 +1,9 @@
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import type { HarnessEvent } from '@agents-io/protocol';
+import { backgroundRun, type HarnessEvent } from '@agents-io/protocol';
+import { claudeTaskOutcome } from '@agents-io/harness-claude-code';
 import { ClaudeTranscriptParser, claudeOpensTurn, modelSetBy, onceKey } from '../../src/observe/parse-claude.js';
 import { fixture } from './helpers.js';
 
@@ -714,5 +717,121 @@ describe('a model set with /model in its terminal is read back from its answer',
     const q = new ClaudeTranscriptParser({ fileKey: 'fkfkfkfk', cwd: '/home/dev', now: () => 0 });
     q.prime(line('<local-command-stdout>Set model to `\u001b[1mglm-5.1\u001b[22m`</local-command-stdout>', 'u5'));
     expect(q.modelId).toBe('glm-5.1');
+  });
+});
+
+describe('background command completion via in-turn attachment and TaskStop', () => {
+  const launchEvents = (p: ClaudeTranscriptParser, callId: string, jobId: string) => [
+    ...p.line({ type: 'user', uuid: 'u1', promptId: 'p1', message: { role: 'user', content: 'run check' } }),
+    ...p.line({
+      type: 'assistant',
+      uuid: 'a1',
+      message: { id: 'm1', role: 'assistant', content: [{ type: 'tool_use', id: callId, name: 'Bash', input: { command: 'sleep 30' } }], stop_reason: 'tool_use' },
+    }),
+    ...p.line({
+      type: 'user',
+      uuid: 'u2',
+      promptId: 'p1',
+      toolUseResult: { backgroundTaskId: jobId },
+      message: {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: callId, content: `Command did not complete within its 20s timeout and was moved to the background (ID: ${jobId}).` }],
+      },
+    }),
+  ];
+
+  it('closes a background command when task-notification arrives as an in-turn queued_command attachment', () => {
+    const p = new ClaudeTranscriptParser({ fileKey: 'fkbgatt1', cwd: '/home/dev', now: () => 100 });
+    const launched = launchEvents(p, 'call_bg_1', 'b5pmtmr3q');
+    expect(launched.some((e) => backgroundRun(e)?.run === 'running' && backgroundRun(e)?.agentId === 'b5pmtmr3q')).toBe(true);
+    expect(p.runningSubagents.size).toBe(1);
+
+    const ended = p.line({
+      type: 'attachment',
+      uuid: 'att1',
+      attachment: {
+        type: 'queued_command',
+        commandMode: 'task-notification',
+        origin: { kind: 'task-notification', producer: 'session-task' },
+        prompt: '<task-notification>\n<task-id>b5pmtmr3q</task-id>\n<tool-use-id>call_bg_1</tool-use-id>\n<status>completed</status>\n<summary>Background command completed (exit code 0)</summary>\n</task-notification>',
+      },
+    });
+    expect(ended).toHaveLength(1);
+    expect(ended[0]!.body.t).toBe('item.completed');
+    expect(backgroundRun(ended[0]!)).toEqual({
+      itemId: 'call_bg_1',
+      turnId: 'o:p1',
+      agentId: 'b5pmtmr3q',
+      run: 'completed',
+      kind: 'command',
+    });
+    expect(p.runningSubagents.size).toBe(0);
+  });
+
+  it('closes a background command as killed when TaskStop succeeds and ignores failed TaskStop', () => {
+    const p = new ClaudeTranscriptParser({ fileKey: 'fkbgstp1', cwd: '/home/dev', now: () => 200 });
+    launchEvents(p, 'call_bg_2', 'bgvb011ty');
+    expect(p.runningSubagents.size).toBe(1);
+
+    // Failed TaskStop leaves the background job running.
+    p.line({
+      type: 'assistant',
+      uuid: 'a2',
+      message: { id: 'm2', role: 'assistant', content: [{ type: 'tool_use', id: 'call_stop_err', name: 'TaskStop', input: { task_id: 'bgvb011ty' } }], stop_reason: 'tool_use' },
+    });
+    const failedStop = p.line({
+      type: 'user',
+      uuid: 'u3',
+      promptId: 'p1',
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_stop_err', is_error: true, content: 'error stopping task' }] },
+    });
+    expect(failedStop.some((e) => backgroundRun(e)?.run === 'killed')).toBe(false);
+    expect(p.runningSubagents.size).toBe(1);
+
+    // Successful TaskStop closes the background job as killed in its original turn.
+    p.line({
+      type: 'assistant',
+      uuid: 'a3',
+      message: { id: 'm3', role: 'assistant', content: [{ type: 'tool_use', id: 'call_stop_ok', name: 'TaskStop', input: { task_id: 'bgvb011ty' } }], stop_reason: 'tool_use' },
+    });
+    const stopped = p.line({
+      type: 'user',
+      uuid: 'u4',
+      promptId: 'p1',
+      toolUseResult: { task_id: 'bgvb011ty', task_type: 'local_bash', message: 'Successfully stopped task: bgvb011ty' },
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_stop_ok', content: '{"message":"Successfully stopped task: bgvb011ty"}' }] },
+    });
+    const bgEnd = stopped.find((e) => e.itemId === 'call_bg_2');
+    expect(bgEnd).toBeDefined();
+    expect(backgroundRun(bgEnd!)).toEqual({
+      itemId: 'call_bg_2',
+      turnId: 'o:p1',
+      agentId: 'bgvb011ty',
+      run: 'killed',
+      kind: 'command',
+    });
+    expect(p.runningSubagents.size).toBe(0);
+  });
+
+  it('recovers task outcome from in-turn queued_command task-notification attachments in claudeTaskOutcome', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'claude-task-outcome-'));
+    try {
+      const file = join(dir, 'session.jsonl');
+      writeFileSync(
+        file,
+        JSON.stringify({
+          type: 'attachment',
+          attachment: {
+            type: 'queued_command',
+            commandMode: 'task-notification',
+            origin: { kind: 'task-notification' },
+            prompt: '<task-notification><task-id>b5pmtmr3q</task-id><tool-use-id>call_att_1</tool-use-id><status>completed</status></task-notification>',
+          },
+        }) + '\n',
+      );
+      expect(await claudeTaskOutcome(file, 'call_att_1')).toBe('completed');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

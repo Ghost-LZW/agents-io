@@ -80,11 +80,20 @@ async function* linesWith(path: string, needles: () => string[]): AsyncGenerator
   }
 }
 
-// A task notification is a typed user record. A quoted tag, tool output or
-// request replay in the same file is never the outcome of a background job.
+// A task notification is a typed user record or an in-turn queued_command attachment. A quoted tag,
+// tool output or request replay in the same file is never the outcome of a background job.
 function receipt(v: Line) {
-  if (v.type !== 'user' || v.origin?.kind !== 'task-notification') return;
-  return claudeTaskNotification(textOf(v.message?.content) ?? '');
+  if (v.type === 'user' && v.origin?.kind === 'task-notification') {
+    return claudeTaskNotification(textOf(v.message?.content) ?? '');
+  }
+  if (
+    v.type === 'attachment' &&
+    v.attachment?.type === 'queued_command' &&
+    (v.attachment.origin?.kind === 'task-notification' || v.attachment.commandMode === 'task-notification')
+  ) {
+    return claudeTaskNotification(textOf(v.attachment.prompt) ?? '');
+  }
+  return undefined;
 }
 
 type TaskEnds = Map<string, ReturnType<typeof notificationRun>>;

@@ -381,20 +381,45 @@ export class ClaudeTranscriptParser {
   }
 
   /**
-   * A `<task-notification>` that ends a background subagent or workflow this parser saw launched: the
-   * call's item again, its run ended, with the report (`item.completed` of the same item, in the turn
-   * it was made in).
+   * A `<task-notification>` that ends a background command, subagent, or workflow this parser saw
+   * launched: the call's item again, its run ended, with the report (`item.completed` of the same
+   * item, in the turn it was made in).
    */
-  private subagentEnded(v: Line): void {
-    const text = textOf(v.message?.content).text ?? '';
+  private subagentEnded(content: unknown): void {
+    const text = textOf(content).text ?? '';
     const n = claudeTaskNotification(text);
     if (!n) return;
     const id = taskItemId(n.toolUseId);
     const known = this.subagents.get(id);
     if (!known || (known.item.execution?.jobId && n.taskId && known.item.execution.jobId !== n.taskId)) return;
+    this.emitBackgroundEnd(id, known, notificationRun(n.status), (n.result ?? n.summary ?? '').trim());
+  }
+
+  /**
+   * A successful `TaskStop` / `KillShell` tool result ends the tracked background command or
+   * subagent whose job/agent id matches, emitting `run: 'killed'` in its original turn.
+   */
+  private backgroundStopped(input: unknown, toolUseResult: unknown, reportText: string): void {
+    const resObj = toolUseResult && typeof toolUseResult === 'object' && !Array.isArray(toolUseResult) ? (toolUseResult as Record<string, unknown>) : undefined;
+    const inObj = input && typeof input === 'object' && !Array.isArray(input) ? (input as Record<string, unknown>) : undefined;
+    const pickId = (val: unknown): string | undefined => (typeof val === 'string' && val.trim() ? val.trim() : undefined);
+    const taskId = pickId(resObj?.task_id) ?? pickId(resObj?.shell_id) ?? pickId(inObj?.task_id) ?? pickId(inObj?.shell_id);
+    if (!taskId) return;
+    let match: [string, { item: ItemSummary; turnId?: string }] | undefined;
+    for (const entry of this.subagents) {
+      const [, known] = entry;
+      const d = known.item.detail?.kind === 'subagent' ? known.item.detail : undefined;
+      if (known.item.execution?.jobId !== taskId && d?.agentId !== taskId) continue;
+      if (match) return;
+      match = entry;
+    }
+    if (!match) return;
+    const msg = pickId(resObj?.message) ?? reportText.trim();
+    this.emitBackgroundEnd(match[0], match[1], 'killed', msg);
+  }
+
+  private emitBackgroundEnd(id: string, known: { item: ItemSummary; turnId?: string }, run: 'completed' | 'failed' | 'killed', report: string): void {
     this.subagents.delete(id);
-    const run = notificationRun(n.status);
-    const report = (n.result ?? n.summary ?? '').trim();
     const d = known.item.detail as Record<string, unknown> | undefined;
     const p = report ? preview(report, this.o.previewChars ?? 400) : undefined;
     const item: ItemSummary = {
@@ -584,7 +609,7 @@ export class ClaudeTranscriptParser {
       case 'open': {
         this.compacted = false;
         this.lastCompaction = undefined;
-        if (v.origin?.kind === 'task-notification') this.subagentEnded(v);
+        if (v.origin?.kind === 'task-notification') this.subagentEnded(v.message?.content);
         const base = typeof v.turnPromptId === 'string' ? v.turnPromptId : typeof v.promptId === 'string' ? v.promptId : undefined;
         this.open(v, u.initiator, base);
         if (u.notice !== undefined) {
@@ -633,6 +658,11 @@ export class ClaudeTranscriptParser {
     const a = v.attachment as Line | undefined;
     if (a?.type !== 'queued_command') return;
     const origin = a.origin?.kind;
+    // A background task completion delivered into an active turn arrives as a queued_command attachment.
+    if (origin === 'task-notification' || a.commandMode === 'task-notification') {
+      this.subagentEnded(a.prompt);
+      return;
+    }
     // A peer agent's message that came while a turn ran (written as meta): taken by that turn, shown as the message it is.
     const peer = origin === 'peer' ? peerOf(a.origin, textOf(a.prompt).text) : undefined;
     if (!peer && (a.isMeta === true || !(origin === 'human' || (origin === undefined && a.commandMode === 'prompt')))) return;
@@ -890,6 +920,9 @@ export class ClaudeTranscriptParser {
     this.emit({ t: 'item.completed', item }, id);
     if (block) this.emit(blockedNotice({ ...block, what: 'tool', itemId: id, title: item.title }), id);
     if ((execution?.background || (detail?.kind === 'subagent' && detail.background)) && !isError) this.rememberSubagent(id, item);
+    if (!isError && (known?.name === 'TaskStop' || known?.name === 'KillShell')) {
+      this.backgroundStopped(known.input, v.toolUseResult, text);
+    }
     if (!isError && known?.name === 'AskUserQuestion') {
       this.emitClaudeQuestionAnswer(id, known.input, b.content, v.toolUseResult);
     }

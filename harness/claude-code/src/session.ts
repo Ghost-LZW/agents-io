@@ -1679,6 +1679,16 @@ export class ClaudeCodeSession implements HarnessSession {
         native: structured,
       },
     );
+    if (!isError && (name === 'TaskStop' || name === 'KillShell')) {
+      const resObj = structured && typeof structured === 'object' && !Array.isArray(structured) ? (structured as Record<string, unknown>) : undefined;
+      const inObj = known?.input && typeof known.input === 'object' && !Array.isArray(known.input) ? (known.input as Record<string, unknown>) : undefined;
+      const pickId = (val: unknown): string | undefined => (typeof val === 'string' && val.trim() ? val.trim() : undefined);
+      const stoppedId = pickId(resObj?.task_id) ?? pickId(resObj?.shell_id) ?? pickId(inObj?.task_id) ?? pickId(inObj?.shell_id);
+      const stoppedCallId = stoppedId ? this.taskCall(stoppedId) : undefined;
+      if (stoppedCallId && this.backgroundRuns.has(stoppedCallId)) {
+        this.backgroundEnded(stoppedCallId, 'killed', pickId(resObj?.message) ?? text, m);
+      }
+    }
     if (block && !known?.parentItemId) this.emit(blockedNotice({ ...block, what: 'tool', itemId: item.itemId, title: item.title }), { itemId: id, ...(sameTurn || turnId === undefined ? {} : { turnId: undefined }) });
     // The turn's files and their +/- lines, as Codex reports them (counts only: never the file).
     if (!isError && item.type === 'file_change' && this.itemDiffListeners.size > 0) {
