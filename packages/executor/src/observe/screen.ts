@@ -154,6 +154,26 @@ function unmuted(raw: string, gray256 = false, ignoreInverse = false): string {
   return out;
 }
 
+/** Only a dim placeholder is empty. A manual draft can spell the placeholder
+ * verbatim. Claude paints the first letter in inverse video under its cursor.
+ * Require the focused editor hint and the same visible screen except for the
+ * exact field text. A wrapped or abbreviated paste cannot be confirmed. */
+export function claudeDraftCheck(screen: string, target: number, text: string): ((after: string) => boolean) | undefined {
+  const rows = visibleTail(screen, SCREEN_LINES);
+  const lines = rows.map(line => plain(line).trimEnd());
+  const prefix = `❯ ${target}. `;
+  const row = lines.findLastIndex(line => line.trim() === prefix + 'Type something.');
+  if (row < 0 || ![prefix.trim(), prefix + 'T'].includes(unmuted(rows[row]!).trim()) ||
+      lines[row + 2]?.trim() !== `${target + 1}. Chat about this` ||
+      !lines.at(-1)?.includes('ctrl+g to edit in Vim')) return;
+  lines[row] = lines[row]!.replace(/Type something\.$/, () => text);
+  return after => {
+    const next = visibleTail(after, SCREEN_LINES);
+    return next.length === lines.length && next.every((line, i) => plain(line).trimEnd() === lines[i]) &&
+      unmuted(next[row]!).trim() === prefix + text;
+  };
+}
+
 /** Codex onboarding starts at the top of the viewport. Drop blank (also ANSI-painted)
  * rows before taking the tail, or a tall terminal hides the entire prompt. */
 export function visibleTail(text: string, count: number): string[] {
@@ -601,6 +621,7 @@ export interface PaneMenu {
   form?: PaneForm;
   kind: 'permission' | 'question';
   codexWriteIn?: number;
+  claudeWriteIn?: number;
   target?: 'file' | 'command' | 'url' | 'tool';
   trust?: boolean;
   /** Directory path named on an `add_dir` trust screen (extracted from the prompt body, never `cwd`). */
@@ -782,10 +803,10 @@ const GRAMMARS: Record<Exclude<ScreenKind, NativeKind>, ScreenGrammar> = {
 
 const inner = (l: string): string => SIDE.exec(l)?.[1]?.replace(/\s+$/, '') ?? l;
 
-function menuFingerprint(kind: PaneMenu['kind'], header: string | undefined, title: string, preview: string | undefined, options: readonly MenuOption[], claudeChat = false): string {
+function menuFingerprint(kind: PaneMenu['kind'], header: string | undefined, title: string, preview: string | undefined, options: readonly MenuOption[], claudeChat = false, writable = false): string {
   return createHash('sha256')
     .update(JSON.stringify([kind, header ?? '', title, preview ?? '', options.map((o) => [o.n, o.label, o.description ?? ''])]))
-    .update(claudeChat ? 'claude-chat' : '')
+    .update(writable ? 'claude-write' : claudeChat ? 'claude-chat' : '')
     .digest('hex')
     .slice(0, 16);
 }
@@ -1133,7 +1154,16 @@ function readNumberedMenu(raw: string[], lines: string[], grammar: ScreenGrammar
     action.label === 'Chat about this' && !action.description && RULE.test(raw[last - 1]!) &&
     options.at(-2)?.label === 'Type something.' && hasFooter;
   if (claudeChat) delete action.held;
-  const fp = menuFingerprint(kind, header, title, preview, options, claudeChat);
+  // A filled field replaces the placeholder in-place. Never advertise a draft as a choice.
+  const field = options.at(-2)!;
+  const single = grammar.kind === 'claude-code' && kind === 'question' && !trust && !special.promptClass &&
+    /^☐ [^☐☑]+$/.test(header ?? '') && options.length >= 4 && action.label === 'Chat about this' &&
+    RULE.test(raw[last - 1]!) && rest.length === 1 &&
+    /^Enter to select · ↑\/↓ to navigate · (?:ctrl\+g to edit in Vim · )?Esc to cancel$/.test(rest[0]!.trim());
+  if (single && field.label !== 'Type something.') return undefined;
+  const writable = single && claudeChat && !field.description && field.held === 'free_text' &&
+    optsList.at(-2)!.i === last - 2 && options.slice(0, -2).every(o => !o.held);
+  const fp = menuFingerprint(kind, header, title, preview, options, claudeChat, writable);
 
   return {
     kind,
@@ -1143,6 +1173,7 @@ function readNumberedMenu(raw: string[], lines: string[], grammar: ScreenGrammar
     ...(special.promptClass ? { promptClass: special.promptClass } : {}),
     ...(elevated ? { elevated: true } : {}),
     ...(network ? { network: true } : {}),
+    ...(writable ? { claudeWriteIn: field.n } : {}),
     ...(grammar.kind !== 'claude-code' ? { denyKey } : {}),
     ...(header ? { header } : {}),
     title,

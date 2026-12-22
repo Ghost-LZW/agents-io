@@ -130,12 +130,74 @@ describe('menus as cards and stop in a pane (observe-only increment 5) #OV-5', (
     expect(f.s.chosen.at(-1)).toBe('escape');
   });
 
+  it('a custom value cannot drive an approval even if it names an option', async () => {
+    const f = fake({ menu: 'bash' });
+    const q = await f.until(() => f.opened()[0]);
+    f.s.log.length = 0;
+    await expect(f.cards.respond(q.requestId, { kind: 'answer', answers: { claudeSingleSelect: ['Yes'] } }))
+      .rejects.toMatchObject({ code: 'decision_unavailable' });
+    expect(f.s.log).toEqual(['read']);
+  });
+
+  function writable() {
+    const f = fake({ menu: 'question' }, { pace: { ...pace, keySettleMs: 25, keyPollMs: 2 } });
+    let draft = '';
+    f.pane.read = async () => {
+      const screen = menuScreen('question', f.s.cursor).replace('Type something.', draft || '\x1b[7mT\x1b[0;2mype something.\x1b[0m');
+      return f.s.cursor === 3 ? screen.replace('Esc to cancel', 'ctrl+g to edit in Vim · Esc to cancel') : screen;
+    };
+    f.pane.paste = async text => {
+      f.s.log.push('paste ' + text);
+      draft += text;
+      return true;
+    };
+    return f;
+  }
+
+  it.each(['松石绿 1', '1', 'Blue', 'Chat about this', 'Type something.'])('writes literal %s only in the verified editor', async text => {
+    const f = writable();
+    const q = await f.until(() => f.opened()[0]);
+    const id = q.questions![0]!.id;
+    const answer = { kind: 'answer' as const, answers: { [id]: [text] } };
+    await f.cards.respond(q.requestId, answer);
+    expect(f.s.chosen).toEqual([3]);
+    expect(f.s.log.slice(-4)).toEqual([`journal r:${q.requestId} paste`, 'paste ' + text, `journal r:${q.requestId} enter`, 'key enter']);
+    await expect(f.cards.respond(q.requestId, answer)).rejects.toThrow();
+    expect(f.s.chosen).toEqual([3]);
+  });
+
+  it.each(['', ' ', 'x\ny', 'x\ty', 'x\x1by', 'x\x85y'])('refuses invalid or unverifiable %j before navigation', async text => {
+    const f = writable();
+    const q = await f.until(() => f.opened()[0]);
+    await expect(f.cards.respond(q.requestId, { kind: 'answer', answers: { claudeSingleSelect: [text] } })).rejects.toMatchObject({ code: 'decision_unavailable' });
+    expect(f.s.log).toEqual([]);
+  });
+
+  it.each(['draft', 'missing hint', 'wrong text', 'changed title', 'moved cursor', 'identity'])('stops before Enter on %s', async problem => {
+    const f = writable();
+    const q = await f.until(() => f.opened()[0]);
+    const read = f.pane.read;
+    f.pane.read = async n => {
+      const screen = (await read(n))!;
+      if (problem === 'draft') return screen.replace(/\x1b\[[0-9;]+m/g, '');
+      if (problem === 'missing hint') return screen.replace('ctrl+g to edit in Vim · ', '');
+      if (problem === 'wrong text') return screen.replace('松石绿', '松石');
+      if (problem === 'changed title' && screen.includes('松石绿')) return screen.replace('button', 'wall');
+      if (problem === 'moved cursor' && screen.includes('松石绿')) return screen.replace('❯ 3.', '  3.').replace('  2.', '❯ 2.');
+      return screen;
+    };
+    if (problem === 'identity') f.pane.holds = async () => !f.s.log.includes('paste 松石绿');
+    await expect(f.cards.respond(q.requestId, { kind: 'answer', answers: { claudeSingleSelect: ['松石绿'] } })).rejects.toMatchObject({ code: 'stale_request' });
+    expect(f.s.chosen).toEqual([]);
+    expect(f.s.log.includes('paste 松石绿')).toBe(!['draft', 'missing hint'].includes(problem));
+  });
+
   it('Chat about this crosses the held write-in and confirms only the separated action', async () => {
     const f = fake({ menu: 'question' });
     const q = await f.until(() => f.opened()[0]);
     const option = q.questions![0]!.options!.find(o => o.label === 'Chat about this')!;
     f.s.log.length = 0;
-    await f.cards.respond(q.requestId, { kind: 'answer', answers: { menu: option.label } });
+    await f.cards.respond(q.requestId, { kind: 'answer', answers: { [q.questions![0]!.id]: option.label } });
     expect(f.s.log).toEqual(['down', 'down', 'down', 'enter'].flatMap(k => ['read', `journal r:${q.requestId} ${k}`, `key ${k}`]));
     expect(f.s.chosen).toEqual([4]);
   });

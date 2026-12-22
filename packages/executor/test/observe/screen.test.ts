@@ -108,6 +108,12 @@ describe('menus as cards: reading the screen (observe-only §6) #OV-5', () => {
     expect(similar.options.at(-1)?.held).toBe('free_text');
     const approval = readClaudeMenu(screen.replace('Red', 'Yes').replace('Blue', 'No'))!;
     expect(approval.kind).toBe('permission');
+    expect(approval.claudeWriteIn).toBeUndefined();
+    expect(joined.claudeWriteIn).toBeUndefined();
+    expect(similar.claudeWriteIn).toBeUndefined();
+    expect(readClaudeMenu(screen.replace('☐ Color', '☐ Color ☐ Size'))?.claudeWriteIn).toBeUndefined();
+    expect(readClaudeMenu(screen.replace('Enter to select', 'Space to toggle'))?.claudeWriteIn).toBeUndefined();
+    expect(readClaudeMenu(screen.replace('Type something.', 'manual draft'))).toBeUndefined();
     expect(approval.options.at(-1)?.held).toBe('free_text');
     expect(() => optionOf(approval, { kind: 'answer', answers: { menu: '4' } })).toThrow();
   });
@@ -148,7 +154,8 @@ describe('menus as cards: reading the screen (observe-only §6) #OV-5', () => {
     const qc = cardBody('m:k:4', q, 'w');
     expect(qc).toMatchObject({ kind: 'question', allowedDecisions: ['answer', 'deny'], allowAlways: false });
     expect(qc.questions![0]!.options!.map((o) => o.label)).toEqual(['Red', 'Blue', 'Chat about this']);
-    expect(qc.heldOptions).toEqual([{ label: 'Type something.', why: 'free_text' }]);
+    expect(qc.heldOptions).toBeUndefined();
+    expect(qc.questions![0]!.id).toBe('claudeSingleSelect');
     expect(qc.inputPreview ?? '').not.toContain('Type something.');
     expect(optionOf(q, { kind: 'answer', answers: { menu: 'blue' } })).toBe(2);
     expect(optionOf(q, { kind: 'answer', answers: { menu: '2' } })).toBe(2);

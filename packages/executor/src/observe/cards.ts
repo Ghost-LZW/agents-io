@@ -8,6 +8,7 @@ import type { Decision, HarnessEvent } from '@agents-io/protocol';
 import { shortenHome } from '../query.js';
 import type { InputPane, PaneKey } from './pane.js';
 import {
+  claudeDraftCheck,
   extractUnrecognizedPrompt,
   isFeedbackPrompt,
   openCodeInterruptArmed,
@@ -140,7 +141,7 @@ export function cardBody(
   const offered = menu.options.filter((o) => !o.held);
   const roles = permission ? ORDER.filter((r) => offered.some((o) => o.role === r)) : [];
   // Options only the terminal takes go as data (`heldOptions`, a display words `why`), not as text in the preview.
-  const held = menu.options.filter((o) => o.held && o.n !== menu.codexWriteIn).map((o) => ({ label: o.label.slice(0, 200), why: HELD_WHY[o.held!] }));
+  const held = menu.options.filter((o) => o.held && o.n !== menu.codexWriteIn && o.n !== menu.claudeWriteIn).map((o) => ({ label: o.label.slice(0, 200), why: HELD_WHY[o.held!] }));
   const baseAbout = [menu.header, menu.preview]
     .filter((x): x is string => !!x)
     .join('\n');
@@ -199,7 +200,8 @@ export function cardBody(
     ...(held.length ? { heldOptions: held } : {}),
     questions: [
       {
-        id: 'menu',
+        // XM uses a singleton list for literal text and a string for a selected label.
+        id: menu.claudeWriteIn ? 'claudeSingleSelect' : 'menu',
         text: menu.title,
         ...(menu.header ? { header: menu.header.slice(0, 200) } : {}),
         options: offered.map((o) => {
@@ -809,7 +811,22 @@ export class PaneCards {
         if (target === undefined) {
           try {
             const value = decision.kind === 'answer' ? decision.answers.menu : undefined;
-            if (menu.codexWriteIn !== undefined && typeof value === 'string' && value.trim() && !menu.options.some(option => !option.held && option.label === value)) {
+            const custom = decision.kind === 'answer' ? decision.answers.claudeSingleSelect : undefined;
+            if (custom !== undefined) {
+              if (!menu.claudeWriteIn || decision.kind !== 'answer' || Object.keys(decision.answers).length !== 1)
+                throw new Error('not a writable Claude question');
+              if (Array.isArray(custom)) {
+                const text = custom[0];
+                if (custom.length !== 1 || !text?.trim() || text !== text.trim() || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(text))
+                  throw new Error('invalid or unverifiable answer text');
+                note = text;
+                target = menu.claudeWriteIn;
+              } else {
+                const matches = menu.options.filter(o => !o.held && o.label === custom);
+                if (matches.length !== 1) throw new Error('unknown or ambiguous choice');
+                target = matches[0]!.n;
+              }
+            } else if (menu.codexWriteIn !== undefined && typeof value === 'string' && value.trim() && !menu.options.some(option => !option.held && option.label === value)) {
               if (/[\x00-\x08\x0b-\x1f\x7f]/.test(value)) throw new Error('invalid answer text');
               note = value;
               target = menu.codexWriteIn;
@@ -821,6 +838,10 @@ export class PaneCards {
         const key: PaneKey = target === 'escape' ? 'escape' : menu.cursor === target ? 'enter' :
           menu.horizontal ? ((target - menu.cursor + menu.options.length) % menu.options.length === 1 ? 'right' : 'left') : menu.cursor < target ? 'down' : 'up';
         if (key === 'enter' && note) {
+          const verify = menu.claudeWriteIn
+            ? claudeDraftCheck(raw!, menu.claudeWriteIn, note)
+            : (screen: string) => confirmsNote(screen, menu, note!);
+          if (!verify) throw this.stale(c, where, pressed, 'cannot verify an empty Claude editor');
           this.o.key(cid, 'paste');
           pressed += 1;
           if (!(await pane.paste(note))) throw this.stale(c, where, pressed, 'herdr did not confirm the paste');
@@ -829,7 +850,7 @@ export class PaneCards {
             if (this.closed || !(await pane.holds())) throw this.stale(c, where, pressed, 'the pane changed');
             const screen = await pane.read(SCREEN_LINES);
             if (this.closed || c.turnId !== this.o.turn() || mark !== this.o.mark?.()) throw this.stale(c, where, pressed, 'the question changed');
-            if (screen && confirmsNote(screen, menu, note)) break;
+            if (screen && verify(screen)) break;
             if (Date.now() >= deadline) throw this.stale(c, where, pressed, 'could not verify the answer draft');
             await new Promise(resolve => setTimeout(resolve, pollMs));
           }
