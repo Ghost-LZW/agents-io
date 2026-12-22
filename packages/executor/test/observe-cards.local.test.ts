@@ -227,7 +227,7 @@ describe('an adopted terminal agent in a herdr pane: menus as cards and Stop (ob
     const q = await m.host.waitFor(() => cards(m.host.evs(B))[3]);
     expect(q).toMatchObject({ kind: 'question', allowedDecisions: ['answer', 'deny'] });
     // Its free-text choice is left to the terminal.
-    expect(q.questions![0]!.options!.map((o) => o.label)).toEqual(['Red', 'Blue']);
+    expect(q.questions![0]!.options!.map((o) => o.label)).toEqual(['Red', 'Blue', 'Chat about this']);
     expect(await m.host.cmd(respond(5, q.requestId, { kind: 'answer', answers: { menu: 'Blue' } }))).toMatchObject({ ok: true });
     expect(m.sc.chosen).toEqual(['escape', 2, 2]);
 
