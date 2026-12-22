@@ -782,9 +782,10 @@ const GRAMMARS: Record<Exclude<ScreenKind, NativeKind>, ScreenGrammar> = {
 
 const inner = (l: string): string => SIDE.exec(l)?.[1]?.replace(/\s+$/, '') ?? l;
 
-function menuFingerprint(kind: PaneMenu['kind'], header: string | undefined, title: string, preview: string | undefined, options: readonly MenuOption[]): string {
+function menuFingerprint(kind: PaneMenu['kind'], header: string | undefined, title: string, preview: string | undefined, options: readonly MenuOption[], claudeChat = false): string {
   return createHash('sha256')
     .update(JSON.stringify([kind, header ?? '', title, preview ?? '', options.map((o) => [o.n, o.label, o.description ?? ''])]))
+    .update(claudeChat ? 'claude-chat' : '')
     .digest('hex')
     .slice(0, 16);
 }
@@ -1125,7 +1126,14 @@ function readNumberedMenu(raw: string[], lines: string[], grammar: ScreenGrammar
   const outsidePath = permission ? extractCandidatePaths(target, preview).some((p) => isPathOutsideCwd(p, opts?.cwd)) : false;
   const elevated = special.elevated || (permission && ((grammar.elevatedCue?.test(fullText) ?? false) || outsidePath)) ? true : undefined;
   const denyKey = grammar.computeDenyKey({ permission, trust, explicitDenyFallback, rest, options });
-  const fp = menuFingerprint(kind, header, title, preview, options);
+  // AskUserQuestion's separated final action declines the question and asks for clarification.
+  // Keep lookalikes held, and invalidate the card if the action disappears during navigation.
+  const action = options.at(-1)!;
+  const claudeChat = grammar.kind === 'claude-code' && !permission && !trust && !special.promptClass &&
+    action.label === 'Chat about this' && !action.description && RULE.test(raw[last - 1]!) &&
+    options.at(-2)?.label === 'Type something.' && hasFooter;
+  if (claudeChat) delete action.held;
+  const fp = menuFingerprint(kind, header, title, preview, options, claudeChat);
 
   return {
     kind,

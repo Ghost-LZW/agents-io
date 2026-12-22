@@ -18,7 +18,7 @@ export const MENU_OPTIONS: Record<MenuName, string[]> = {
   bash: ['Yes', "Yes, and don't ask again for ls commands in /work", 'No, and tell Claude what to do differently (esc)'],
   'bash-rm': ['Yes', "Yes, and don't ask again for rm commands in /work", 'No, and tell Claude what to do differently (esc)'],
   edit: ['Yes', 'Yes, allow all edits during this session (shift+tab)', 'No, and tell Claude what to do differently (esc)'],
-  question: ['Red', 'Blue', 'Type something.'],
+  question: ['Red', 'Blue', 'Type something.', 'Chat about this'],
   'yes-no': ['Yes', 'No'],
   plan: ['Yes, and auto-accept edits (shift+tab)', 'Yes, and manually approve edits', 'No, keep planning'],
 };
@@ -49,6 +49,8 @@ export function menuScreen(name: MenuName, cursor = 1): string {
         ` ${opts[1]}`,
         '      Calm',
         ` ${opts[2]}`,
+        RULE,
+        ` ${opts[3]}`,
         '',
         ' Enter to select · ↑/↓ to navigate · Esc to cancel',
       ].join('\n');

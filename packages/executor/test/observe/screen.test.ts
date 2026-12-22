@@ -55,6 +55,7 @@ describe('menus as cards: reading the screen (observe-only §6) #OV-5', () => {
       { n: 1, label: 'Red', description: 'Warm and loud' },
       { n: 2, label: 'Blue', description: 'Calm' },
       { n: 3, label: 'Type something.', held: 'free_text' },
+      { n: 4, label: 'Chat about this' },
     ]);
     // A plan's approval: a question; its mode-changing choice is left to the terminal.
     const plan = readClaudeMenu(menuScreen('plan'))!;
@@ -96,6 +97,21 @@ describe('menus as cards: reading the screen (observe-only §6) #OV-5', () => {
     expect(one.title).toBe('Which should I do next?');
   });
 
+  it('offers only Claude’s separated chat action and invalidates it when the separator vanishes', () => {
+    const screen = menuScreen('question');
+    const menu = readClaudeMenu(screen)!;
+    expect(optionOf(menu, { kind: 'answer', answers: { menu: 'Chat about this' } })).toBe(4);
+    const joined = readClaudeMenu(screen.replace(/─+\n   4\./, '   4.'))!;
+    expect(joined.fp).not.toBe(menu.fp);
+    expect(joined.options.at(-1)?.held).toBe('free_text');
+    const similar = readClaudeMenu(screen.replace('Chat about this', 'Chat about this instead'))!;
+    expect(similar.options.at(-1)?.held).toBe('free_text');
+    const approval = readClaudeMenu(screen.replace('Red', 'Yes').replace('Blue', 'No'))!;
+    expect(approval.kind).toBe('permission');
+    expect(approval.options.at(-1)?.held).toBe('free_text');
+    expect(() => optionOf(approval, { kind: 'answer', answers: { menu: '4' } })).toThrow();
+  });
+
   it('never a menu: an answer’s numbered list above the idle box, a box holding a list, a working screen, no cursor, a multi-select #OV-5', () => {
     const list = ['⏺ Steps:', '  1. Build', '  2. Test', '  3. Ship', ''].join('\n');
     expect(readClaudeMenu(`${list}\n${idleScreen()}`)).toBeUndefined();
@@ -131,7 +147,7 @@ describe('menus as cards: reading the screen (observe-only §6) #OV-5', () => {
     const q = readClaudeMenu(menuScreen('question'))!;
     const qc = cardBody('m:k:4', q, 'w');
     expect(qc).toMatchObject({ kind: 'question', allowedDecisions: ['answer', 'deny'], allowAlways: false });
-    expect(qc.questions![0]!.options!.map((o) => o.label)).toEqual(['Red', 'Blue']);
+    expect(qc.questions![0]!.options!.map((o) => o.label)).toEqual(['Red', 'Blue', 'Chat about this']);
     expect(qc.heldOptions).toEqual([{ label: 'Type something.', why: 'free_text' }]);
     expect(qc.inputPreview ?? '').not.toContain('Type something.');
     expect(optionOf(q, { kind: 'answer', answers: { menu: 'blue' } })).toBe(2);
@@ -864,7 +880,7 @@ describe('menus as cards: reading the screen (observe-only §6) #OV-5', () => {
       [1, 'Red', undefined],
       [2, 'Blue', undefined],
       [3, 'Type something.', 'free_text'],
-      [4, 'Chat about this', 'free_text'],
+      [4, 'Chat about this', undefined],
     ]);
 
     // 3. Claude bash command -> permission, command, high risk.

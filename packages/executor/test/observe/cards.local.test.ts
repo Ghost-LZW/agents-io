@@ -74,7 +74,7 @@ function fake(over: Partial<Screen> = {}, extra: Partial<PaneCardsOptions> = {})
   };
   const opened = () => emitted.filter((e) => e.body.t === 'request.opened').map((e) => e.body as Extract<HarnessEvent['body'], { t: 'request.opened' }>);
   const resolved = () => emitted.filter((e) => e.body.t === 'request.resolved').map((e) => (e.body as { requestId: string }).requestId);
-  return { s, cards, emitted, opened, resolved, until, choiceless: () => choiceless };
+  return { s, pane, cards, emitted, opened, resolved, until, choiceless: () => choiceless };
 }
 
 describe('menus as cards and stop in a pane (observe-only increment 5) #OV-5', () => {
@@ -128,6 +128,26 @@ describe('menus as cards and stop in a pane (observe-only increment 5) #OV-5', (
     await f.cards.respond(b.requestId, { kind: 'deny' });
     expect(f.s.log).toEqual(['read', `journal r:${b.requestId} escape`, 'key escape']);
     expect(f.s.chosen.at(-1)).toBe('escape');
+  });
+
+  it('Chat about this crosses the held write-in and confirms only the separated action', async () => {
+    const f = fake({ menu: 'question' });
+    const q = await f.until(() => f.opened()[0]);
+    const option = q.questions![0]!.options!.find(o => o.label === 'Chat about this')!;
+    f.s.log.length = 0;
+    await f.cards.respond(q.requestId, { kind: 'answer', answers: { menu: option.label } });
+    expect(f.s.log).toEqual(['down', 'down', 'down', 'enter'].flatMap(k => ['read', `journal r:${q.requestId} ${k}`, `key ${k}`]));
+    expect(f.s.chosen).toEqual([4]);
+  });
+
+  it('does not press Enter if the chat action loses its separator at the last read', async () => {
+    const f = fake({ menu: 'question' });
+    const q = await f.until(() => f.opened()[0]);
+    const read = f.pane.read;
+    f.pane.read = async lines => (await read(lines))?.replace(/─+\n ❯ 4\./, ' ❯ 4.');
+    await expect(f.cards.respond(q.requestId, { kind: 'answer', answers: { menu: 'Chat about this' } })).rejects.toMatchObject({ code: 'stale_request' });
+    expect(f.s.log.filter(l => l.startsWith('key'))).toEqual(['key down', 'key down', 'key down']);
+    expect(f.s.chosen).toEqual([]);
   });
 
   it('a stale card: the menu changed before the answer, or after its first arrow: nothing (more) pressed, stale_request, the card closed with a notice and a fresh one opened', async () => {
