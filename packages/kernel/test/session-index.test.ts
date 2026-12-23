@@ -1016,4 +1016,34 @@ describe('standalone question selection', () => {
     expect(idx.get('direct')).toMatchObject({ firstLine: 'From the owner', autoTitleSeq: 2 });
     db.close();
   });
+
+  it('within({ preload: true }) matches uncached get() and archivedAt() and invalidates on fold', () => {
+    const db = new DatabaseSync(':memory:');
+    const log = new MemorySessionLog();
+    const idx = new SessionIndex(db, sources(log));
+    const add = (key: string, ts: number, body: HarnessEvent['body']) =>
+      idx.fold(log.append(key, { ...ev(ts, body), harness: 'cc' }));
+    add('live', 100, { t: 'session.placed', machine: 'local', cwd: '/work/a' });
+    add('arch', 200, { t: 'session.placed', machine: 'local', cwd: '/work/b' });
+    add('arch', 300, { t: 'session.archived', archived: true });
+
+    const directLive = idx.get('live');
+    const directArch = idx.get('arch');
+    idx.within(
+      () => {
+        expect(idx.get('live')).toEqual(directLive);
+        expect(idx.get('arch')).toEqual(directArch);
+        expect(idx.get('missing')).toBeUndefined();
+        expect(idx.archivedAt('live')).toBeUndefined();
+        expect(idx.archivedAt('arch')).toBe(300);
+        expect(idx.archivedAt('missing')).toBeUndefined();
+        // A write during preloaded within() clears memo and exposes the updated state.
+        add('live', 400, { t: 'session.archived', archived: true });
+        expect(idx.archivedAt('live')).toBe(400);
+        expect(idx.get('live')?.archivedAt).toBe(400);
+      },
+      { preload: true },
+    );
+    db.close();
+  });
 });

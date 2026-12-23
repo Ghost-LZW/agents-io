@@ -2794,6 +2794,21 @@ export class Gateway {
       reportRestoreFailure: (f) => gw().recordRestoreFailure(f),
       events: (key, fromSeq) => gw().hub.log.read(key, fromSeq),
       head: (key) => gw().hub.log.head(key),
+      inputStatus: (key, inputId) => {
+        const log = gw().hub.log;
+        if (log.hasInput) {
+          const m = log.hasInput(key, inputId);
+          if (!m) return undefined;
+          return m.hasDispatched ? 'admitted' : m.hasObserve ? 'observe_only' : 'admitted';
+        }
+        const found = log.read(key, 0).findLast(
+          (e) =>
+            (e.body.t === 'input.admitted' && e.body.inputId === inputId) ||
+            ((e.body.t === 'input.rejected' || e.body.t === 'input.cancelled') && e.body.inputIds.includes(inputId)),
+        );
+        if (!found) return undefined;
+        return found.body.t === 'input.admitted' && found.body.disposition === 'observe_only' ? 'observe_only' : 'admitted';
+      },
       hasChecked: (key) => gw().hub.log.hasChecked?.(key) ?? true,
       readBefore: (key, beforeSeq, limit) => {
         const log = gw().hub.log;
@@ -2834,7 +2849,7 @@ export class Gateway {
         if (!r.ok) throw Object.assign(new Error(r.message), { code: r.code });
         return r.value as DispatchedAnswer;
       },
-      sessions: (includeChildren?: boolean) => gw().adminSessions(includeChildren).sessions,
+      sessions: (includeChildren?: boolean, archived?: ArchivedFilter) => gw().adminSessions(includeChildren, archived).sessions,
       sessionTasks: (key) => taskSnapshot(gw().hub.snapshot(key)),
       knownSession: (key) => gw().isOurSession(key),
       agentOf: (key) => gw().agentOfSession(key),
@@ -4171,26 +4186,29 @@ export class Gateway {
   }
 
   /** `GET /api/sessions`: `SessionInfo` plus agent, conversation (the latest reply route), topic, run id, last event time — all from the index and in-memory tables (SI-1: no whole-log read). */
-  adminSessions(includeChildren = false): AdminSessions {
+  adminSessions(includeChildren = false, archived: ArchivedFilter = 'include'): AdminSessions {
     const c = this.o.config;
-    return {
-      sessions: this.sessions('include', includeChildren).map((info): AdminSession => {
-        const row = this.index.get(info.sessionKey);
-        const topic = this.topics.bySession(info.sessionKey);
-        const agent =
-          info.sessionKind === 'subagent'
-            ? (info.parent !== undefined ? this.records.agentOf(info.parent) : undefined)
-            : (this.agentOfSession(info.sessionKey) ?? this.providedOf(info.sessionKey)?.agent.name ?? (info.sessionKey.startsWith('run:') ? undefined : c.defaultAgent));
-        return {
-          ...info,
-          ...(agent !== undefined ? { agent } : {}),
-          ...(row?.lastRoute !== undefined ? { conversation: row.lastRoute } : {}),
-          ...(topic ? { topic: this.topicViewOf(topic) } : {}),
-          ...(info.sessionKey.startsWith('run:') ? { runId: info.sessionKey.slice(4) } : {}),
-          ...(row?.lastAt !== undefined ? { lastEventAt: row.lastAt } : {}),
-        };
+    return this.index.within(
+      () => ({
+        sessions: this.sessions(archived, includeChildren).map((info): AdminSession => {
+          const row = this.index.get(info.sessionKey);
+          const topic = this.topics.bySession(info.sessionKey);
+          const agent =
+            info.sessionKind === 'subagent'
+              ? (info.parent !== undefined ? this.records.agentOf(info.parent) : undefined)
+              : (this.agentOfSession(info.sessionKey) ?? this.providedOf(info.sessionKey)?.agent.name ?? (info.sessionKey.startsWith('run:') ? undefined : c.defaultAgent));
+          return {
+            ...info,
+            ...(agent !== undefined ? { agent } : {}),
+            ...(row?.lastRoute !== undefined ? { conversation: row.lastRoute } : {}),
+            ...(topic ? { topic: this.topicViewOf(topic) } : {}),
+            ...(info.sessionKey.startsWith('run:') ? { runId: info.sessionKey.slice(4) } : {}),
+            ...(row?.lastAt !== undefined ? { lastEventAt: row.lastAt } : {}),
+          };
+        }),
       }),
-    };
+      { preload: true },
+    );
   }
 
   /** Topic frames on the local socket (LocalHost). */
@@ -12332,7 +12350,18 @@ ${a.summary}` }],
    *    resolve the same way (decision 68): nobody dispatched or waits on it, so whoever started it is upstream,
    *    and for a terminal that is the person at it. Isolated, shared and non-owner-held sessions -> `none`.
    */
-  resolveSessionUpstream(sessionKey: string, opts?: { ignoreCallerWaiting?: boolean; liveOnly?: boolean; listing?: { observedChildIds: ReadonlySet<string> } }): IoNoticeUpstream {
+  resolveSessionUpstream(
+    sessionKey: string,
+    opts?: {
+      ignoreCallerWaiting?: boolean;
+      liveOnly?: boolean;
+      listing?: {
+        observedChildIds: ReadonlySet<string>;
+        dispatchesByTarget?: ReadonlyMap<string, DispatchRecord[]>;
+        owners?: ReadonlySet<string>;
+      };
+    },
+  ): IoNoticeUpstream {
     const up = this.resolveDirectUpstream(sessionKey, opts);
     if (up.kind !== 'agent') return up;
     // An upstream that handed its role over (`session.role.handover`, SI-12): its successor, followed to the live one.
@@ -12365,8 +12394,20 @@ ${a.summary}` }],
   }
 
   /** `resolveSessionUpstream` before a handover is followed: who waits on it, its parent, who dispatched it, who started it. */
-  private resolveDirectUpstream(sessionKey: string, opts?: { ignoreCallerWaiting?: boolean; liveOnly?: boolean; ownership?: boolean; listing?: { observedChildIds: ReadonlySet<string> } }): IoNoticeUpstream {
-    const owners = new Set(this.ownerPrincipals());
+  private resolveDirectUpstream(
+    sessionKey: string,
+    opts?: {
+      ignoreCallerWaiting?: boolean;
+      liveOnly?: boolean;
+      ownership?: boolean;
+      listing?: {
+        observedChildIds: ReadonlySet<string>;
+        dispatchesByTarget?: ReadonlyMap<string, DispatchRecord[]>;
+        owners?: ReadonlySet<string>;
+      };
+    },
+  ): IoNoticeUpstream {
+    const owners = opts?.listing?.owners ?? new Set(this.ownerPrincipals());
 
     // 1. Active waits
     const activeWaits = opts?.ownership ? [] : this.sessionWaits(sessionKey);
@@ -12401,18 +12442,23 @@ ${a.summary}` }],
     if (assigned?.startsWith('session:')) return { kind: 'agent', sessionKey: assigned.slice(8), basis: 'dispatch' };
 
     // 3. Durable dispatch records (excluding `kind === 'request'`, which is an ask/review turn)
-    const isWaitAlive = (waitId: string) => {
-      const w = this.waits.dispatcher.registry.get(waitId);
-      return w !== undefined && w.state === 'active';
-    };
-    const isSessionEnded = (key: string) =>
-      this.index.get(key)?.endedAt !== undefined || (key.startsWith('run:') && !this.lanes.has(key));
-    const dispatches = this.dispatches.list(
-      { of: sessionKey, limit: 20 },
-      isWaitAlive,
-      isSessionEnded,
-      (d) => d.kind !== 'request',
-    );
+    let dispatches: DispatchRecord[];
+    if (opts?.listing?.dispatchesByTarget) {
+      dispatches = opts.listing.dispatchesByTarget.get(sessionKey) ?? [];
+    } else {
+      const isWaitAlive = (waitId: string) => {
+        const w = this.waits.dispatcher.registry.get(waitId);
+        return w !== undefined && w.state === 'active';
+      };
+      const isSessionEnded = (key: string) =>
+        this.index.get(key)?.endedAt !== undefined || (key.startsWith('run:') && !this.lanes.has(key));
+      dispatches = this.dispatches.list(
+        { of: sessionKey, limit: 20 },
+        isWaitAlive,
+        isSessionEnded,
+        (d) => d.kind !== 'request',
+      );
+    }
     // `liveOnly` (who may answer a request now): a dispatch still active, never one that settled.
     const chosen = dispatches.find((d) => d.state === 'active' || d.state === 'orphaned') ?? (opts?.liveOnly ? undefined : dispatches[0]);
     if (chosen) {
@@ -12481,10 +12527,20 @@ ${a.summary}` }],
   }
 
   /** `SessionInfo.upstream` (feature `session.upstream`): the direct upstream without a principal id, never a live CLI caller. */
-  private listedUpstream(sessionKey: string, observedChildIds: ReadonlySet<string>): SessionUpstream | undefined {
+  private listedUpstream(
+    sessionKey: string,
+    ctx: { observedChildIds: ReadonlySet<string>; dispatchesByTarget?: ReadonlyMap<string, DispatchRecord[]>; owners?: ReadonlySet<string> },
+  ): SessionUpstream | undefined {
     let up: IoNoticeUpstream;
     try {
-      up = this.resolveSessionUpstream(sessionKey, { ignoreCallerWaiting: true, listing: { observedChildIds } });
+      up = this.resolveSessionUpstream(sessionKey, {
+        ignoreCallerWaiting: true,
+        listing: {
+          observedChildIds: ctx.observedChildIds,
+          ...(ctx.dispatchesByTarget ? { dispatchesByTarget: ctx.dispatchesByTarget } : {}),
+          ...(ctx.owners ? { owners: ctx.owners } : {}),
+        },
+      });
     } catch {
       return undefined;
     }
@@ -17104,7 +17160,7 @@ ${a.summary}` }],
     if (this.listing) return this.listSessions(archived, includeChildren);
     this.listing = { machines: this.machineList(), places: new Map(), observations: new Map() };
     try {
-      return this.index.within(() => this.listSessions(archived, includeChildren));
+      return this.index.within(() => this.listSessions(archived, includeChildren), { preload: true });
     } finally {
       this.listing = undefined;
     }
@@ -17123,8 +17179,15 @@ ${a.summary}` }],
     const keys = new Set(
       [...this.hub.log.sessions(), ...this.lanes.keys(), ...this.records.launchedSessions()].filter((key) => !key.startsWith('executors:')),
     );
-    const all = [...keys].sort().map((sessionKey) => this.sessionInfo(sessionKey, ctx));
-    const filtered = archived === 'include' ? all : all.filter((s) => (s.archivedAt !== undefined) === (archived === 'only'));
+    const wantedKeys = [...keys].sort().filter((sessionKey) => {
+      if (archived !== 'include') {
+        const isArchived = this.index.archivedAt(sessionKey) !== undefined;
+        if (isArchived !== (archived === 'only')) return false;
+      }
+      if (!includeChildren && ctx.subagentParents.has(sessionKey)) return false;
+      return true;
+    });
+    const filtered = wantedKeys.map((sessionKey) => this.sessionInfo(sessionKey, ctx));
     if (!includeChildren) {
       return filtered.filter((s) => s.sessionKind !== 'subagent' && s.parent === undefined);
     }
@@ -17169,6 +17232,8 @@ ${a.summary}` }],
     obsBySession: Map<string, PlacementObserved>;
     obsByMachineNative: Map<string, PlacementObserved>;
     observedChildIds: Set<string>;
+    dispatchesByTarget: Map<string, DispatchRecord[]>;
+    owners: Set<string>;
   } {
     this.dispatches.settleDoneRequests((id) => this.waits.dispatcher.registry.get(id)?.state === 'done');
     const obsBySession = new Map<string, PlacementObserved>();
@@ -17182,12 +17247,20 @@ ${a.summary}` }],
         if (obs.nativeId) obsByMachineNative.set(`${m.name}\n${obs.nativeId}`, obs);
       }
     }
+    const isWaitAlive = (waitId: string) => {
+      const w = this.waits.dispatcher.registry.get(waitId);
+      return w !== undefined && w.state === 'active';
+    };
+    const isSessionEnded = (key: string) =>
+      this.index.get(key)?.endedAt !== undefined || (key.startsWith('run:') && !this.lanes.has(key));
     return {
       subagentParents: this.dispatches.subagentParents(),
       activeCounts: this.dispatches.activeCountsByParent(),
       obsBySession,
       obsByMachineNative,
       observedChildIds,
+      dispatchesByTarget: this.dispatches.nonRequestByTarget(isWaitAlive, isSessionEnded),
+      owners: new Set(this.ownerPrincipals()),
     };
   }
 
@@ -17326,7 +17399,7 @@ ${a.summary}` }],
       // Feature `session.role` (SI-11): the owner's label on it.
       ...(row?.role !== undefined ? ((card) => ({ role: row.role!, ...(card ? { roleCard: card } : {}) }))(this.roleCard(row.role)) : {}),
       // Feature `session.upstream`: who it reports to (a subagent row says it by `parent`).
-      ...((up) => (up ? { upstream: up } : {}))(parent === undefined ? this.listedUpstream(sessionKey, ctx.observedChildIds) : undefined),
+      ...((up) => (up ? { upstream: up } : {}))(parent === undefined ? this.listedUpstream(sessionKey, ctx) : undefined),
     };
   }
 

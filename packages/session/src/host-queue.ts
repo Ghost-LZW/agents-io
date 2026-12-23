@@ -122,7 +122,15 @@ export class HostQueue {
       const cols = (this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((c) => c.name);
       if (!cols.includes('target')) this.db.exec(`ALTER TABLE ${table} ADD COLUMN target TEXT`);
     }
-    this.db.exec('CREATE INDEX IF NOT EXISTS host_inbound_target ON host_inbound (target, cursor)');
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS host_inbound_target ON host_inbound (target, cursor);
+      CREATE INDEX IF NOT EXISTS host_inbound_target_at ON host_inbound (target, at, cursor);
+      CREATE INDEX IF NOT EXISTS host_inbound_refs_at ON host_inbound_refs (at);
+      CREATE INDEX IF NOT EXISTS host_inbound_trefs_at ON host_inbound_trefs (at);
+      CREATE INDEX IF NOT EXISTS host_route_msgs_at ON host_route_msgs (at);
+      CREATE INDEX IF NOT EXISTS host_blob_grants_at ON host_blob_grants (at);
+      CREATE INDEX IF NOT EXISTS host_redispatch_at ON host_redispatch (at);
+    `);
     const p = (sql: string) => this.db.prepare(sql);
     this.q = {
       anyTarget: p('SELECT 1 FROM host_inbound_trefs WHERE channel_ref = ? LIMIT 1'),

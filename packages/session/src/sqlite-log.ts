@@ -862,7 +862,11 @@ export class SqliteSessionLog extends BaseSessionLog {
       `);
 
       if (dbPath !== ':memory:') {
-        this.db.exec('PRAGMA wal_autocheckpoint = 0;');
+        this.db.exec(`
+          PRAGMA wal_autocheckpoint = 0;
+          PRAGMA cache_size = -65536;
+          PRAGMA temp_store = MEMORY;
+        `);
       }
 
       // Monotonic schema metadata update (TS-7): never downgrade schema_version, min_reader_version, or user_version on step-back.

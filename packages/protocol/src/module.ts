@@ -1142,6 +1142,12 @@ export interface KernelContext {
   /** The seq of a session's last logged event (0: none yet). */
   head(sessionKey: string): number;
   /**
+   * O(1) lookup of whether `inputId` was already recorded on `sessionKey` (`'admitted'` for any
+   * dispatched/rejected/cancelled input, `'observe_only'` for loop-guard context-only admission,
+   * `undefined` if not seen). Avoids reading the whole event log on every `session.input`.
+   */
+  inputStatus?(sessionKey: string, inputId: string): 'admitted' | 'observe_only' | undefined;
+  /**
    * A session's events as they come (the hub, tier `full`, default visibility: never `internal`):
    * without `fromSeq`, a `session.snapshot` event first (`snapshot`: the folded `SessionSnapshot`,
    * its seq the last one folded in) and everything after it; with it, the durable events after `fromSeq` from the log, then live ones (a `fromSeq`
@@ -1217,10 +1223,11 @@ export interface KernelContext {
   /** The daemon's sessions. */
   readonly sessions: {
     /**
-     * Interactive sessions (omits subagents by default; pass `{ includeChildren: true }` to include them).
+     * Interactive sessions (omits subagents by default; pass `{ includeChildren: true }` to include them,
+     * and `{ archived: 'exclude' | 'only' | 'include' }` to filter before building per-session snapshots).
      * Never returns internal daemon streams (`run:`, `host:`, `external:`, `executors:`; feature `sessions.filtered`).
      */
-    list(opts?: { includeChildren?: boolean }): AdminSession[];
+    list(opts?: { includeChildren?: boolean; archived?: 'exclude' | 'only' | 'include' }): AdminSession[];
     /** Bounded participant task metadata from the same fold as the listing. */
     tasks?(sessionKey: string): import('./task-runs.js').SessionTaskSnapshot | undefined;
     /** One interactive session this daemon has run or registered (excludes internal streams `run:`, `host:`, `external:`, `executors:`). */

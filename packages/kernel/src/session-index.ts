@@ -751,7 +751,9 @@ export class SessionIndex {
     | 'upsertLearnedWindow'
     | 'getLearnedWindow'
     | 'listLearnedWindows'
-    | 'contextRows',
+    | 'contextRows'
+    | 'getRow'
+    | 'getAllRows',
     StatementSync
   >;
   private readonly setters = new Map<string, StatementSync>();
@@ -821,8 +823,12 @@ export class SessionIndex {
     this.db.exec('CREATE INDEX IF NOT EXISTS session_index_listing ON session_index (last_at DESC, session_key ASC)');
     // Who holds a role (`roleHolders`, SI-12): a role address is resolved on every delivery to it.
     this.db.exec('CREATE INDEX IF NOT EXISTS session_index_role ON session_index (role) WHERE role IS NOT NULL');
+    const INDEX_ROW_COLUMNS =
+      'session_key, natives_json, seq, placed, cwd, observe_json, observe_native, pane_json, model_id, model_harness, agent, machine, kind, title, first_line, native_title, auto_title_seq, created_at, last_at, archived_at, ended_at, renamed_title, renamed_seq, renamed_by, self_title, role, role_by, last_route, launch_json, origin_json, start_json, perm_mode, counts_json, context_json';
     this.q = {
       get: this.db.prepare('SELECT * FROM session_index WHERE session_key = ?'),
+      getRow: this.db.prepare(`SELECT ${INDEX_ROW_COLUMNS} FROM session_index WHERE session_key = ?`),
+      getAllRows: this.db.prepare(`SELECT ${INDEX_ROW_COLUMNS} FROM session_index`),
       // Every durable event: the row exists and its seq moves on (so does how far archiving, routes, info, end, context, extended counts, and files are folded: `foldOne` folds them too).
       touch: this.db.prepare(
         'INSERT INTO session_index (session_key, seq, archived_seq, route_seq, info_seq, ended_seq, context_seq, counts_ext_seq, files_seq, files_outside_seq, first_line_seq) VALUES (?1, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2) ON CONFLICT(session_key) DO UPDATE SET seq = MAX(seq, excluded.seq), archived_seq = MAX(COALESCE(archived_seq, 0), excluded.seq), route_seq = MAX(COALESCE(route_seq, 0), excluded.seq), info_seq = MAX(COALESCE(info_seq, 0), excluded.seq), ended_seq = MAX(COALESCE(ended_seq, 0), excluded.seq), context_seq = MAX(COALESCE(context_seq, 0), excluded.seq), counts_ext_seq = MAX(COALESCE(counts_ext_seq, 0), excluded.seq), files_seq = MAX(COALESCE(files_seq, 0), excluded.seq), files_outside_seq = MAX(COALESCE(files_outside_seq, 0), excluded.seq), first_line_seq = CASE WHEN session_index.first_line IS NULL THEN MAX(COALESCE(session_index.first_line_seq, 0), excluded.seq) ELSE NULL END',
@@ -1314,6 +1320,7 @@ export class SessionIndex {
    */
   fold(e: SessionEvent): void {
     this.memo?.clear();
+    this.memoPreloaded = false;
     if (e.durability === 'ephemeral') return;
     try {
       this.foldOne(e);
@@ -2115,6 +2122,10 @@ export class SessionIndex {
 
   /** Feature `session.archive`: when the session was put away, undefined when it is not (one column, not the whole row). */
   archivedAt(key: string): number | undefined {
+    if (this.memo) {
+      if (this.memo.has(key)) return this.memo.get(key)?.archivedAt;
+      if (this.memoPreloaded) return undefined;
+    }
     const v = (this.q.archivedAt.get(key) as { archived_at: number | null } | undefined)?.archived_at;
     return typeof v === 'number' ? v : undefined;
   }
@@ -2160,30 +2171,46 @@ export class SessionIndex {
   /**
    * Run `f` with each session's row read once (`get`): a listing reads every session's row several times and writes
    * none. A write in between (`fold`, `update`) forgets what was read.
+   * With `{ preload: true }`, loads all rows in a single narrow-column scan (avoiding per-session SQLite lookups
+   * and large unused JSON columns).
    */
-  within<T>(f: () => T): T {
+  within<T>(f: () => T, opts?: { preload?: boolean }): T {
     if (this.memo) return f();
     this.memo = new Map();
+    if (opts?.preload) {
+      for (const r of this.q.getAllRows.all() as Raw[]) {
+        const key = r.session_key as string;
+        this.memo.set(key, this.parseRow(key, r));
+      }
+      this.memoPreloaded = true;
+    }
     try {
       return f();
     } finally {
       this.memo = undefined;
+      this.memoPreloaded = false;
     }
   }
 
   private memo: Map<string, IndexRow | undefined> | undefined;
+  private memoPreloaded = false;
 
   get(key: string): IndexRow | undefined {
     if (!this.memo) return this.readRow(key);
     if (this.memo.has(key)) return this.memo.get(key);
+    if (this.memoPreloaded) return undefined;
     const row = this.readRow(key);
     this.memo.set(key, row);
     return row;
   }
 
   private readRow(key: string): IndexRow | undefined {
-    const r = this.raw(key);
+    const r = this.q.getRow.get(key) as Raw | undefined;
     if (!r) return undefined;
+    return this.parseRow(key, r);
+  }
+
+  private parseRow(key: string, r: Raw): IndexRow {
     const s = (c: string) => (typeof r[c] === 'string' && r[c] !== '' ? (r[c] as string) : undefined);
     const out: IndexRow = { sessionKey: key, natives: parse<Record<string, string>>(r.natives_json) ?? {}, seq: typeof r.seq === 'number' ? r.seq : 0, placed: r.placed === 1 };
     const put = <K extends keyof IndexRow>(k: K, v: IndexRow[K] | undefined) => {
@@ -2228,6 +2255,7 @@ export class SessionIndex {
 
   private update(key: string, sets: Record<string, string | number | null>): void {
     this.memo?.clear();
+    this.memoPreloaded = false;
     const cols = Object.keys(sets);
     if (!cols.length) return;
     const sql = `UPDATE session_index SET ${cols.map((c) => `${c} = ?`).join(', ')} WHERE session_key = ?`;

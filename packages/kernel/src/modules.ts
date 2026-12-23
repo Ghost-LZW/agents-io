@@ -1214,6 +1214,8 @@ export interface KernelBackend {
   reportRestoreFailure?(failure: RestoreFailure): void;
   events(sessionKey: string, fromSeq: number): SessionEvent[];
   head(sessionKey: string): number;
+  /** Optional O(1) lookup of whether `inputId` was recorded on `sessionKey` (`KernelContext.inputStatus`). */
+  inputStatus?(sessionKey: string, inputId: string): 'admitted' | 'observe_only' | undefined;
   /** Optional O(1) U20 exit-check hint (`SessionLog.hasChecked`). */
   hasChecked?(sessionKey: string): boolean;
   /** Optional bounded backward log read (`SessionLog.readBefore`) for O(tail) replay on unchecked sessions. */
@@ -1233,7 +1235,7 @@ export interface KernelBackend {
   appendNative(logKey: string, e: Parameters<KernelContext['appendNative']>[1]): void;
   /** `KernelContext.dispatches.list` (feature `dispatches`, EX-9): list durable dispatch records visible to `origin`. */
   dispatchedList(q: DispatchedQuery, origin: Origin): DispatchedAnswer;
-  sessions(includeChildren?: boolean): AdminSession[];
+  sessions(includeChildren?: boolean, archived?: 'exclude' | 'only' | 'include'): AdminSession[];
   sessionTasks?: NonNullable<KernelContext['sessions']['tasks']>;
   knownSession(sessionKey: string): boolean;
   agentOf(sessionKey: string): string | undefined;
@@ -1497,6 +1499,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
     ...(k.reportRestoreFailure ? { reportRestoreFailure: (f: RestoreFailure) => live().reportRestoreFailure?.(f) } : {}),
     events: (sessionKey, fromSeq) => live().events(text(sessionKey), fromSeq ?? 0),
     head: (sessionKey) => live().head(text(sessionKey)),
+    ...(k.inputStatus ? { inputStatus: (sessionKey: string, inputId: string) => live().inputStatus!(text(sessionKey), text(inputId, 'inputStatus: inputId')) } : {}),
     subscribe: (sessionKey, o) => {
       const fromSeq = o?.fromSeq;
       if (fromSeq !== undefined && (typeof fromSeq !== 'number' || !Number.isInteger(fromSeq) || fromSeq < 0)) throw new Error(`module ${id}: subscribe: fromSeq must be a seq (an integer, 0 or more)`);
@@ -1606,9 +1609,9 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
       },
     },
     sessions: {
-      list: (opts?: { includeChildren?: boolean }) =>
+      list: (opts?: { includeChildren?: boolean; archived?: 'exclude' | 'only' | 'include' }) =>
         live()
-          .sessions(opts?.includeChildren === true)
+          .sessions(opts?.includeChildren === true, opts?.archived)
           .filter((s) => !isInternalStreamKey(s.sessionKey)),
       tasks: (sessionKey) => !isInternalStreamKey(sessionKey) && live().knownSession(text(sessionKey)) ? live().sessionTasks?.(sessionKey) : undefined,
       known: (sessionKey) => !isInternalStreamKey(sessionKey) && live().knownSession(text(sessionKey)),

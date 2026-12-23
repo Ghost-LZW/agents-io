@@ -123,9 +123,13 @@ export class DispatchStore {
     | 'findActiveForEnded'
     | 'findListenerRequests'
     | 'markOrphanedById'
-    | 'findActiveRequests',
+    | 'findActiveRequests'
+    | 'nonRequestAll'
+    | 'subagentParents'
+    | 'activeCountsByParent',
     StatementSync
   >;
+  private readonly listStmts = new Map<string, StatementSync>();
 
   constructor(
     readonly db: DatabaseSync,
@@ -231,6 +235,15 @@ export class DispatchStore {
       findActiveRequests: this.db.prepare(
         `SELECT id, wait_id FROM dispatches
          WHERE kind = 'request' AND wait_id IS NOT NULL AND state IN ('active', 'orphaned')`,
+      ),
+      nonRequestAll: this.db.prepare(
+        `SELECT * FROM ${this.view} WHERE kind != 'request' ORDER BY created_at DESC, dispatch_order DESC`,
+      ),
+      subagentParents: this.db.prepare(
+        "SELECT target_session, COALESCE(parent, by_session) AS parent FROM dispatches WHERE kind = 'subagent' ORDER BY created_at DESC, rowid DESC",
+      ),
+      activeCountsByParent: this.db.prepare(
+        `SELECT kind, COALESCE(parent, by_session) AS parent FROM ${this.view} WHERE ${activeDispatch}`,
       ),
     };
   }
@@ -483,7 +496,9 @@ export class DispatchStore {
     }
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
     const sql = `SELECT * FROM ${this.view} ${where} ORDER BY created_at DESC, dispatch_order DESC`;
-    const rows = this.db.prepare(sql).all(...(params as never[])) as unknown as DispatchRow[];
+    let st = this.listStmts.get(sql);
+    if (!st) this.listStmts.set(sql, (st = this.db.prepare(sql)));
+    const rows = st.all(...(params as never[])) as unknown as DispatchRow[];
     const limit = Math.max(1, Math.min(query.limit ?? DISPATCH_LIMIT_DEFAULT, DISPATCH_LIMIT_MAX));
     const out: DispatchRecord[] = [];
     for (const row of rows) {
@@ -496,11 +511,28 @@ export class DispatchStore {
     return out;
   }
 
+  /**
+   * Batch-load all non-request dispatch records grouped by `target_session` (newest-first),
+   * avoiding per-session queries during `listSessions` upstream resolution.
+   */
+  nonRequestByTarget(
+    isWaitAlive?: (waitId: string) => boolean,
+    isSessionEnded?: (sessionKey: string) => boolean,
+  ): Map<string, DispatchRecord[]> {
+    const rows = this.q.nonRequestAll.all() as unknown as DispatchRow[];
+    const out = new Map<string, DispatchRecord[]>();
+    for (const row of rows) {
+      const rec = toRecord(row, isWaitAlive, isSessionEnded);
+      let list = out.get(row.target_session);
+      if (!list) out.set(row.target_session, (list = []));
+      if (list.length < 20) list.push(rec);
+    }
+    return out;
+  }
+
   /** Map of `target_session -> parent` for durable `kind = 'subagent'` dispatch rows. */
   subagentParents(): Map<string, string> {
-    const rows = this.db
-      .prepare("SELECT target_session, COALESCE(parent, by_session) AS parent FROM dispatches WHERE kind = 'subagent' ORDER BY created_at DESC, rowid DESC")
-      .all() as Array<{ target_session: string; parent: string | null }>;
+    const rows = this.q.subagentParents.all() as Array<{ target_session: string; parent: string | null }>;
     const out = new Map<string, string>();
     for (const r of rows) {
       if (r.parent && !out.has(r.target_session)) out.set(r.target_session, r.parent);
@@ -510,9 +542,7 @@ export class DispatchStore {
 
   /** Count active/orphaned dispatches per parent session (split into explicit dispatches vs harness subagents). */
   activeCountsByParent(): Map<string, { explicit: number; subagent: number }> {
-    const rows = this.db
-      .prepare(`SELECT kind, COALESCE(parent, by_session) AS parent FROM ${this.view} WHERE ${activeDispatch}`)
-      .all() as Array<{ kind: DispatchKind; parent: string | null }>;
+    const rows = this.q.activeCountsByParent.all() as Array<{ kind: DispatchKind; parent: string | null }>;
     const out = new Map<string, { explicit: number; subagent: number }>();
     for (const r of rows) {
       if (!r.parent) continue;
