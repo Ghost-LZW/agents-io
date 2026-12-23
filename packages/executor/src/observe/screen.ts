@@ -40,6 +40,14 @@ export const SCREEN_LINES = 40;
 export const CODEX_PASTE_LINES = 80;
 
 const RULE = /^\s*─{8,}\s*$/;
+/** A horizontal divider rule with a title embedded between box-drawing dashes (e.g. Claude Code's named-session input box top border `───…─ title ─`). */
+const LABELED_RULE = /^\s*(─+)\s+\S(?:.*\S)?\s+(─+)\s*$/;
+const isTopRule = (l: string): boolean => {
+  if (RULE.test(l)) return true;
+  if (/[│╭╮╰╯]/.test(l)) return false;
+  const m = LABELED_RULE.exec(l);
+  return m !== null && m[1]!.length + m[2]!.length >= 8;
+};
 const FENCE = /^\s*[╌─]{8,}\s*$/;
 const TOP = /^\s*╭─+╮\s*$/;
 const BOTTOM = /^\s*╰─+╯\s*$/;
@@ -543,7 +551,7 @@ function findBox(lines: string[]): { start: number; end: number; text: string } 
     const l = lines[end]!;
     if (RULE.test(l)) {
       let start = end - 1;
-      while (start >= 0 && !RULE.test(lines[start]!)) start -= 1;
+      while (start >= 0 && !isTopRule(lines[start]!)) start -= 1;
       if (start < 0 || end - start < 2) continue;
       const body = lines.slice(start + 1, end);
       if (!PROMPT.test(body[0]!)) continue;
@@ -869,8 +877,8 @@ function collectAbove(raw: string[], lines: string[], endIdx: number, kind: Scre
   const above: string[] = [];
   let ruleAt = -1;
   for (let i = endIdx - 1; i >= Math.max(0, endIdx - limit); i -= 1) {
-    if (RULE.test(raw[i]!) || BORDER.test(raw[i]!) || (kind === 'codex' && CODEX_HISTORY_STOP.test(lines[i]!))) {
-      if (RULE.test(raw[i]!) || BORDER.test(raw[i]!)) ruleAt = i;
+    if (isTopRule(raw[i]!) || BORDER.test(raw[i]!) || (kind === 'codex' && CODEX_HISTORY_STOP.test(lines[i]!))) {
+      if (isTopRule(raw[i]!) || BORDER.test(raw[i]!)) ruleAt = i;
       break;
     }
     const trimmed = lines[i]!.trim();
@@ -1079,13 +1087,13 @@ function readNumberedMenu(raw: string[], lines: string[], grammar: ScreenGrammar
   }
   const rest = below.slice(k).filter((l, j) => l.trim() !== '' && !BORDER.test(raw[last + 1 + k + j]!));
   if (rest.length > 4) return undefined;
-  if (below.some((l, j) => RULE.test(raw[last + 1 + j]!) || grammar.promptLine.test(l) || FOOTER.test(l) || (grammar.statusLine?.test(l) ?? false))) return undefined;
+  if (below.some((l, j) => isTopRule(raw[last + 1 + j]!) || grammar.promptLine.test(l) || FOOTER.test(l) || (grammar.statusLine?.test(l) ?? false))) return undefined;
   optsList[optsList.length - 1]!.desc = lastDesc;
 
   const firstOpt = optsList[0]!.i;
   let t = firstOpt - 1;
   while (t >= 0 && lines[t]!.trim() === '') t -= 1;
-  if (t < 0 || RULE.test(raw[t]!) || BORDER.test(raw[t]!)) return undefined;
+  if (t < 0 || isTopRule(raw[t]!) || BORDER.test(raw[t]!)) return undefined;
   if (grammar.working?.(lines.slice(t).filter(line => !grammar.dialogFooter?.test(line)))) return undefined;
 
   const { above, ruleAt } = collectAbove(raw, lines, firstOpt, grammar.kind, 20);
@@ -1096,7 +1104,7 @@ function readNumberedMenu(raw: string[], lines: string[], grammar: ScreenGrammar
     let h = ruleAt - 1;
     while (h >= Math.max(0, ruleAt - 2) && lines[h]!.trim() === '') h -= 1;
     const candidate = h >= 0 ? lines[h]!.trim() : '';
-    if (candidate && candidate.length <= 60 && !/^[●○▸>…?│─]/.test(candidate) && !RULE.test(raw[h]!) && !isArtLine(candidate)) aboveRuleHeader = candidate;
+    if (candidate && candidate.length <= 60 && !/^[●○▸>…?│─]/.test(candidate) && !isTopRule(raw[h]!) && !isArtLine(candidate)) aboveRuleHeader = candidate;
   }
   if (grammar.overlayLine && (above.some((l) => grammar.pickerTitle?.test(l) || grammar.overlayLine!.test(l)) || rest.some((l) => grammar.overlayLine!.test(l)))) return undefined;
 
@@ -1412,7 +1420,7 @@ export function extractUnrecognizedPrompt(kind: ScreenKind, text: string): strin
   const floor = Math.max(0, lines.length - 24);
   for (let i = floor; i < lines.length; i += 1) {
     const l = lines[i]!;
-    if ((RULE.test(l) || (/^\s*[╭┌]/.test(l) && BORDER.test(l))) && lines.slice(i + 1).some((x) => { const t = inner(x).trim(); return t !== '' && !RULE.test(x) && !BORDER.test(x); })) {
+    if ((isTopRule(l) || (/^\s*[╭┌]/.test(l) && BORDER.test(l))) && lines.slice(i + 1).some((x) => { const t = inner(x).trim(); return t !== '' && !isTopRule(x) && !BORDER.test(x); })) {
       start = i;
       foundRule = true;
       break;
@@ -1426,11 +1434,11 @@ export function extractUnrecognizedPrompt(kind: ScreenKind, text: string): strin
       }
     }
   }
-  if (start > 0 && RULE.test(lines[start]!)) {
+  if (start > 0 && isTopRule(lines[start]!)) {
     const above = lines[start - 1]?.trim() ?? '';
     if (above && above.length <= 60 && !/^[●○▸>…?│─]/.test(above) && !isArtLine(above)) start -= 1;
   }
-  const chunk = lines.slice(start).map((l) => inner(l).trim()).filter((l) => l !== '' && !RULE.test(l) && !BORDER.test(l) && !isArtLine(l));
+  const chunk = lines.slice(start).map((l) => inner(l).trim()).filter((l) => l !== '' && !isTopRule(l) && !BORDER.test(l) && !isArtLine(l));
   return chunk.length ? chunk.slice(-20).join('\n').slice(0, 2000).trim() || undefined : undefined;
 }
 

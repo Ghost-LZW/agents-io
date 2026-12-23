@@ -15,6 +15,7 @@ import {
   readCodexScreen,
   readMenu,
   readTrustMenu,
+  typeableBox,
 } from '../../src/observe/screen.js';
 import { cardBody, optionOf } from '../../src/observe/cards.js';
 import { idleScreen, menuScreen, workingScreen } from './menus.js';
@@ -1193,5 +1194,49 @@ describe('menus as cards: reading the screen (observe-only §6) #OV-5', () => {
       ' Detected a custom\n API key in env.\n Security guide',
     );
     expect(readMenu('claude-code', wrappedApiKeyAddDir)?.promptClass).toBeUndefined();
+  });
+
+  it('Claude Code named/bg-parked session input box with title embedded in top divider rule #OV-4', () => {
+    const bottomRule = '─'.repeat(120);
+    const namedTopRule = `${'─'.repeat(92)} enable-vtp-model-feedback ─`;
+    const screen = [
+      '✻ Worked for 15m 37s · done 8:59 AM',
+      '',
+      `\x1b[0m\x1b[38;2;136;136;136m${namedTopRule}\x1b[0m`,
+      '❯ \x1b[0m\x1b[7m \x1b[0m',
+      `\x1b[0m\x1b[38;2;136;136;136m${bottomRule}\x1b[0m`,
+      '  \x1b[0m\x1b[38;2;255;107;128m⏵⏵ bypass permissions on\x1b[0m\x1b[38;2;153;153;153m (shift+tab to cycle)\x1b[0m',
+    ].join('\n');
+    expect(readClaudeScreen(screen)).toEqual({ kind: 'idle', box: '' });
+
+    // Typed text inside the named-session box is extracted cleanly.
+    const withText = screen.replace('❯ \x1b[0m\x1b[7m \x1b[0m', '❯ hello from agents-io');
+    expect(readClaudeScreen(withText)).toEqual({ kind: 'idle', box: 'hello from agents-io' });
+
+    // Working screen with a labeled top rule still exposes a typeable box.
+    const working = [
+      '· Thinking… (3s · esc to interrupt)',
+      '',
+      namedTopRule,
+      '❯ ',
+      bottomRule,
+      '  ⏵⏵ bypass permissions on · esc to interrupt',
+    ].join('\n');
+    expect(readClaudeScreen(working)).toEqual({ kind: 'working' });
+    expect(typeableBox('claude-code', working)).toEqual({ kind: 'idle', box: '' });
+
+    // Box-drawing table or short dashes must NOT be mistaken for a top rule.
+    const fakeRule = [
+      '─ text ─',
+      '❯ hello',
+      bottomRule,
+    ].join('\n');
+    expect(readClaudeScreen(fakeRule)).toEqual({ kind: 'unknown' });
+    const tableBorder = [
+      '──────── │ col │ ────────',
+      '❯ hello',
+      bottomRule,
+    ].join('\n');
+    expect(readClaudeScreen(tableBorder)).toEqual({ kind: 'unknown' });
   });
 });
