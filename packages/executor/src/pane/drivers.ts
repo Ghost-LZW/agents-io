@@ -16,6 +16,7 @@ import {
   procStartMatches,
   procStartOf,
   readProcOpenCodexFilesBatchWithStatus,
+  resolveParkedClaudeRegistry,
 } from '../observe/discover.js';
 import { AgyTranscriptParser, agyInputLine, agyKey, agyOpensTurn } from '../observe/parse-agy.js';
 import { ClaudeTranscriptParser, claudeInputLine, claudeOpensTurn, type ClaudeInputLine } from '../observe/parse-claude.js';
@@ -46,6 +47,8 @@ export interface PaneProcessProof {
   nativeId?: string;
   status?: 'busy' | 'idle';
   transcriptPath?: string;
+  /** Ancestor session IDs when this proof followed Claude Code's `parkedJobId` chain. */
+  continuedFrom?: readonly string[];
 }
 
 export interface PaneTerminalCaps {
@@ -108,6 +111,7 @@ export interface PaneDriver {
     herdr?: PaneHerdr;
     server?: PaneServer;
     paneId?: string;
+    alive?: (pid: number) => boolean;
   }): Promise<PaneProcessProof | undefined>;
   matchesLaunched(command: string, pid: number, startSec: number, dirs: readonly string[], inst?: Instance): boolean;
   exitedCleanly(ctx: { pid: number; dirs: readonly string[]; transcriptPath?: string; hadOpenTurn: boolean }): boolean;
@@ -209,7 +213,7 @@ const claudeDriver: PaneDriver = {
     const configured = (inst.launch as { claudePath?: string } | undefined)?.claudePath ?? 'claude';
     return checkConfiguredExecutable(configured, inst.name, merged.PATH, cwd);
   },
-  async proveProcess({ pid, startSec, dirs }) {
+  async proveProcess({ pid, startSec, dirs, alive }) {
     for (const dir of dirs) {
       let raw: Record<string, unknown>;
       try {
@@ -220,11 +224,25 @@ const claudeDriver: PaneDriver = {
       if (raw.procStart != null && startSec !== undefined && !procStartMatches(raw.procStart, pid, startSec)) {
         continue;
       }
-      const sessionId = typeof raw.sessionId === 'string' && raw.sessionId ? raw.sessionId : undefined;
-      if (!sessionId) continue;
+      const rawSessionId = typeof raw.sessionId === 'string' && raw.sessionId ? raw.sessionId : undefined;
+      if (!rawSessionId) continue;
+      const rawStatus = raw.status === 'busy' || raw.status === 'idle' ? raw.status : undefined;
+      const parkedJobId = typeof raw.parkedJobId === 'string' && raw.parkedJobId ? raw.parkedJobId : undefined;
+      const resolved = parkedJobId
+        ? resolveParkedClaudeRegistry(
+            dir,
+            { sessionId: rawSessionId, ...(rawStatus ? { status: rawStatus } : {}), parkedJobId },
+            { ...(alive ? { alive } : {}) },
+          )
+        : { sessionId: rawSessionId, ...(rawStatus ? { status: rawStatus } : {}) };
+      const sessionId = resolved.sessionId ?? rawSessionId;
       // The id it holds now, whatever the session follows (a `/clear`, a `/resume`: the caller's switch rule decides).
-      const status = raw.status === 'busy' || raw.status === 'idle' ? raw.status : undefined;
-      return { nativeId: sessionId, ...(status ? { status } : {}) };
+      const status = resolved.status === 'busy' || resolved.status === 'idle' ? resolved.status : undefined;
+      return {
+        nativeId: sessionId,
+        ...(status ? { status } : {}),
+        ...(resolved.continuedFrom?.length ? { continuedFrom: resolved.continuedFrom } : {}),
+      };
     }
     return undefined;
   },

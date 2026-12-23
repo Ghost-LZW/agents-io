@@ -32,9 +32,9 @@ import { ScreenWatch } from './watch.js';
 import type { PutBlob } from './prompt-images.js';
 import { ConversationCheck, endConversation, type ConversationLook } from './conversation.js';
 import { AGY_PLAN_HINT, AgyTranscriptParser, agyInputLine, agyIsPlan, agyKey, agyOpensTurn } from './parse-agy.js';
-import { CLAUDE_PLAN_HINT, ClaudeTranscriptParser, claudeInputLine, claudeIsPlan, claudeOpensTurn, onceKey } from './parse-claude.js';
+import { CLAUDE_PLAN_HINT, ClaudeTranscriptParser, claudeContinuedIn, claudeInputLine, claudeIsPlan, claudeOpensTurn, onceKey } from './parse-claude.js';
 import { CodexTranscriptParser, codexInputLine, codexKey, codexOpensTurn } from './parse-codex.js';
-import { CLAUDE_SKIP_PREFIXES, claudeKey, findOpening, JsonlTail, type TailLine } from './tail.js';
+import { CLAUDE_SKIP_PREFIXES, claudeKey, findOpening, JsonlTail, scanContinuationFile, type TailLine } from './tail.js';
 import { SubagentWatch } from './subagents.js';
 
 /*
@@ -344,7 +344,10 @@ export class ObserveHarness implements HarnessAdapter {
     this.o.observer.adopted.add(id);
     s.ended.then(() => {
       this.sessions.delete(s);
-      if (![...this.sessions].some((x) => x.nativeId() === id)) this.o.observer.adopted.delete(id);
+      const cur = s.nativeId();
+      for (const candidate of new Set([id, ...(cur ? [cur] : [])])) {
+        if (![...this.sessions].some((x) => x.nativeId() === candidate)) this.o.observer.adopted.delete(candidate);
+      }
     });
     s.start();
     return s;
@@ -634,6 +637,10 @@ export class ObserveSession implements HarnessSession {
    */
   private sent = new Set<string>();
   private replaying = false;
+  /** Key of the last transcript line processed, used to seek cleanly across Claude Code `continued-in` files. */
+  private lastLineKey: string | undefined;
+  /** Deferred Claude Code `continued-in` continuation while waiting for the new transcript file to materialize. */
+  private pendingContinuation: { nextId: string; seekKey: string | undefined; lastSize: number; misses: number } | undefined;
   /** Typed input (increment 4), when this executor types into herdr panes. */
   private readonly input: PaneInput | undefined;
   private readonly stage: StageAttachmentFn | undefined;
@@ -939,14 +946,22 @@ export class ObserveSession implements HarnessSession {
       throw this.exitedNow();
     }
     if (now.entry.nativeId && now.entry.nativeId !== this.native && (now.entry.bound || now.entry.note?.startsWith('starting:'))) {
-      this.target = now;
-      this.awaiting = undefined;
-      this.forceScan = true;
-      this.wake?.();
-      throw coded(
-        'input_unavailable',
-        `the terminal started a new conversation (${now.entry.nativeId}) and this session ended; nothing was typed — open the pane's new conversation or type in its terminal`,
-      );
+      if (this.o.kind === 'claude-code' && (now.continuedFrom?.includes(this.native) === true || this.pendingContinuation?.nextId === now.entry.nativeId)) {
+        this.drain();
+        if (this.native !== now.entry.nativeId) {
+          this.tryContinue(now.entry.nativeId, this.lastLineKey, now.path);
+        }
+        if (this.native !== now.entry.nativeId) throw this.notNow('continuing into parked Claude session');
+      } else {
+        this.target = now;
+        this.awaiting = undefined;
+        this.forceScan = true;
+        this.wake?.();
+        throw coded(
+          'input_unavailable',
+          `the terminal started a new conversation (${now.entry.nativeId}) and this session ended; nothing was typed — open the pane's new conversation or type in its terminal`,
+        );
+      }
     }
     if (!now.entry.bound) {
       this.target = { ...now };
@@ -1135,12 +1150,20 @@ export class ObserveSession implements HarnessSession {
     return { ...(cwd !== undefined ? { cwd } : {}), ...(pane ? { pane } : {}) };
   }
 
-  /** Events of one transcript line: the cursor restarts at a line read between turns and at the line that opens a turn. */
-  private line(l: TailLine): void {
+  /** Events of one transcript line: the cursor restarts at a line read between turns and at the line that opens a turn. Returns true when a Claude `continued-in` switched (or armed) the tail. */
+  private line(l: TailLine): boolean {
+    if (this.o.kind === 'claude-code') {
+      const nextId = claudeContinuedIn(l.value);
+      if (nextId !== undefined && nextId !== this.native) {
+        this.tryContinue(nextId, this.lastLineKey);
+        return true;
+      }
+    }
     if (this.tail instanceof NativeTail) this.rowSkip = this.tail.begin(l.value as NativeRecord, l.offset);
     const prevOpen = this.parser.turnOpen;
     const prevTurnId = this.parser.turnId;
     const lineKey = this.keyOf(l.value);
+    if (lineKey !== undefined) this.lastLineKey = lineKey;
     if (!prevOpen) {
       this.turnStart = l.offset;
       this.turnKey = lineKey;
@@ -1189,6 +1212,72 @@ export class ObserveSession implements HarnessSession {
     }
     emitModelIfChanged();
     this.rowSkip = undefined;
+    return false;
+  }
+
+  /**
+   * Seamlessly continue this observed Claude Code session into `nextId` after a `continued-in`
+   * marker or a `parkedJobId`-resolved registry continuation.
+   */
+  private tryContinue(nextId: string, seekKey: string | undefined, knownPath?: string): boolean {
+    const nextPath = knownPath ?? this.o.observer.discovery.findTranscript(nextId, 'claude-code');
+    if (!nextPath) {
+      this.pendingContinuation = { nextId, seekKey, lastSize: -1, misses: 0 };
+      return false;
+    }
+    const scan = scanContinuationFile(
+      nextPath,
+      seekKey,
+      this.parser.turnOpen ? this.turnKey : undefined,
+      (v) => this.keyOf(v),
+      CLAUDE_SKIP_PREFIXES,
+    );
+    if (!scan) {
+      this.pendingContinuation = { nextId, seekKey, lastSize: -1, misses: 0 };
+      return false;
+    }
+    let resumeOffset = scan.resumeOffset;
+    if (seekKey !== undefined && !scan.found) {
+      const prev = this.pendingContinuation?.nextId === nextId ? this.pendingContinuation : undefined;
+      const misses = prev && prev.lastSize === scan.size ? prev.misses + 1 : 0;
+      if (misses < 3) {
+        this.pendingContinuation = { nextId, seekKey, lastSize: scan.size, misses };
+        return false;
+      }
+      this.o.log?.('debug', `observe ${this.native}: continuation ${nextId} missing seekKey ${seekKey}; reading from start`);
+      resumeOffset = 0;
+    }
+    const oldId = this.native;
+    const newFileKey = fileKeyOf(nextId, nextPath);
+    this.native = nextId;
+    this.path = nextPath;
+    this.fileKey = newFileKey;
+    this.pendingContinuation = undefined;
+    if (this.parser instanceof ClaudeTranscriptParser) this.parser.setFileKey(newFileKey);
+    if (this.parser.turnOpen) {
+      if (scan.turnStart !== undefined) {
+        this.turnStart = scan.turnStart;
+      } else {
+        this.turnStart = resumeOffset;
+        this.turnKey = undefined;
+      }
+    } else {
+      this.turnStart = resumeOffset;
+      this.turnKey = undefined;
+      this.n = 0;
+      this.pendingTurnStart = undefined;
+    }
+    this.skipTo = undefined;
+    const nextTail = this.newTail(resumeOffset);
+    if (seekKey !== undefined) nextTail.lastKey = seekKey;
+    this.tail = nextTail;
+    this.input?.transcriptContinued(resumeOffset);
+    this.o.observer.adopted.delete(oldId);
+    this.o.observer.adopted.add(nextId);
+    this.rewatch();
+    this.o.log?.('info', `observe ${oldId}: conversation continued -> ${nextId}`);
+    this.signal([this.bound()]);
+    return true;
   }
 
   /**
@@ -1347,7 +1436,11 @@ export class ObserveSession implements HarnessSession {
 
   private drain(): void {
     if (this.awaitingReceipt) return;
-    for (;;) {
+    outer: for (;;) {
+      if (this.pendingContinuation) {
+        if (!this.tryContinue(this.pendingContinuation.nextId, this.pendingContinuation.seekKey)) return;
+        continue;
+      }
       const r = this.tail!.poll();
       if (r.rewritten) this.input?.rolloutRewritten(r.rewritten === 'lost');
       if (r.rewritten === 'lost') {
@@ -1375,7 +1468,12 @@ export class ObserveSession implements HarnessSession {
         this.tail!.reset(start);
         continue;
       }
-      for (const l of r.lines) this.line(l);
+      for (const l of r.lines) {
+        if (this.line(l)) {
+          if (this.pendingContinuation) return;
+          continue outer;
+        }
+      }
       if (!r.lines.length) {
         this.replaying = false;
         const missing = this.parser instanceof CodexTranscriptParser ? this.parser.finishQuestionReplay() : undefined;
@@ -1443,8 +1541,26 @@ export class ObserveSession implements HarnessSession {
           if (this.o.attachments) this.o.attachments.store.cleanupSessionAttachments(this.o.attachments.dir);
           break;
         }
+        // Handle seamless Claude Code `parkedJobId` / `continued-in` continuation before switch check.
+        let continuationPending = false;
+        if (
+          this.o.kind === 'claude-code' &&
+          now.entry.nativeId !== undefined &&
+          now.entry.nativeId !== this.native &&
+          (now.continuedFrom?.includes(this.native) === true || this.pendingContinuation?.nextId === now.entry.nativeId)
+        ) {
+          this.drain();
+          if (this.native !== now.entry.nativeId) {
+            this.tryContinue(now.entry.nativeId, this.lastLineKey, now.path);
+          }
+          if (this.native === now.entry.nativeId) {
+            this.drain();
+          } else {
+            continuationPending = true;
+          }
+        }
         // Which conversation the terminal holds (one rule for every followed terminal, decision 68).
-        const held = this.conversation.look(this.native, this.lookOf(now));
+        const held = continuationPending ? 'wait' : this.conversation.look(this.native, this.lookOf(now));
         if (held === 'wait') {
           this.target = { ...now };
           this.awaiting = undefined;

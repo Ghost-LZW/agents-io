@@ -482,7 +482,7 @@ export function argvSessionId(command: string, kind: ObservedKind = 'claude-code
 
 // ---------- the Claude registry and transcripts ----------
 
-/** What discovery keeps of a registry file: never its name, socket or job fields. */
+/** What discovery keeps of a registry file: never its name, socket or job fields (except parkedJobId to follow Claude Code's background PTY continuation). */
 export interface ClaudeRegistry {
   sessionId?: string;
   cwd?: string;
@@ -492,6 +492,127 @@ export interface ClaudeRegistry {
   kind?: string;
   entrypoint?: string;
   version?: string;
+  parkedJobId?: string;
+  /** Ancestor session IDs when this registry followed Claude Code's `parkedJobId` chain. */
+  continuedFrom?: readonly string[];
+}
+
+export interface ParkedClaudeResolution {
+  sessionId?: string;
+  status?: string;
+  continuedFrom?: readonly string[];
+  parkedPid?: number;
+}
+
+function defaultPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/**
+ * Follow Claude Code's `parkedJobId` chain (`sessions/<pid>.json` -> live `kind: "bg"` session
+ * whose `jobId` matches) so interactive sessions parked into a background daemon PTY resolve to
+ * the live continuation's `sessionId` and `status` while keeping ancestor IDs in `continuedFrom`.
+ */
+export function resolveParkedClaudeRegistry(
+  dir: string,
+  initial: { sessionId?: string; status?: string; parkedJobId?: string },
+  opts: {
+    alive?: (pid: number) => boolean;
+    startSecOfPid?: (pid: number) => number | undefined;
+    procStartTicks?: (pid: number) => string | undefined;
+  } = {},
+): ParkedClaudeResolution {
+  let sessionId = initial.sessionId;
+  let status = initial.status;
+  let jobId = initial.parkedJobId;
+  if (!jobId) return { ...(sessionId ? { sessionId } : {}), ...(status ? { status } : {}) };
+
+  const alive = opts.alive ?? defaultPidAlive;
+  const readTicks = opts.procStartTicks ?? readLinuxProcStartTicks;
+  const sessionsDir = join(dir, 'sessions');
+  let names: string[];
+  try {
+    names = readdirSync(sessionsDir);
+  } catch {
+    return { ...(sessionId ? { sessionId } : {}), ...(status ? { status } : {}) };
+  }
+
+  interface BgEntry {
+    pid: number;
+    sessionId: string;
+    status?: string;
+    parkedJobId?: string;
+    updatedAt: number;
+  }
+  const byJob = new Map<string, BgEntry>();
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue;
+    let raw: Record<string, unknown>;
+    try {
+      raw = JSON.parse(readFileSync(join(sessionsDir, name), 'utf8')) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    if (raw.kind !== 'bg' || typeof raw.jobId !== 'string' || !raw.jobId) continue;
+    const bgPid = typeof raw.pid === 'number' && Number.isInteger(raw.pid) && raw.pid > 0 ? raw.pid : undefined;
+    const bgSessionId = typeof raw.sessionId === 'string' && SESSION_ID.test(raw.sessionId) ? raw.sessionId : undefined;
+    if (bgPid === undefined || bgSessionId === undefined) continue;
+    if (!alive(bgPid)) continue;
+    if (raw.procStart != null) {
+      const startSec = opts.startSecOfPid?.(bgPid);
+      if (startSec !== undefined) {
+        if (!procStartMatches(raw.procStart, bgPid, startSec, readTicks)) continue;
+      } else if (typeof raw.procStart === 'string' && /^\d+$/.test(raw.procStart)) {
+        const ticks = readTicks(bgPid);
+        if (ticks !== undefined && ticks.length > 0 && raw.procStart !== ticks) continue;
+      }
+    }
+    const updatedAt =
+      typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt)
+        ? raw.updatedAt
+        : typeof raw.startedAt === 'number' && Number.isFinite(raw.startedAt)
+          ? raw.startedAt
+          : 0;
+    const prev = byJob.get(raw.jobId);
+    if (!prev || updatedAt >= prev.updatedAt) {
+      byJob.set(raw.jobId, {
+        pid: bgPid,
+        sessionId: bgSessionId,
+        ...(typeof raw.status === 'string' ? { status: raw.status } : {}),
+        ...(typeof raw.parkedJobId === 'string' && raw.parkedJobId ? { parkedJobId: raw.parkedJobId } : {}),
+        updatedAt,
+      });
+    }
+  }
+
+  const visited = new Set<string>();
+  const continuedFrom: string[] = [];
+  let parkedPid: number | undefined;
+  while (jobId && !visited.has(jobId) && visited.size < 16) {
+    visited.add(jobId);
+    const next = byJob.get(jobId);
+    if (!next) break;
+    if (sessionId && sessionId !== next.sessionId && !continuedFrom.includes(sessionId)) {
+      continuedFrom.push(sessionId);
+    }
+    sessionId = next.sessionId;
+    status = next.status ?? status;
+    parkedPid = next.pid;
+    jobId = next.parkedJobId;
+  }
+
+  return {
+    ...(sessionId ? { sessionId } : {}),
+    ...(status ? { status } : {}),
+    ...(continuedFrom.length ? { continuedFrom } : {}),
+    ...(parkedPid !== undefined ? { parkedPid } : {}),
+  };
 }
 
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/;
@@ -678,6 +799,8 @@ export interface ObservedLocal {
   /** Its herdr pane, when herdr answered and one matched (its status only when herdr detected the agent there). */
   nativeSteer?: true;
   herdr?: HerdrMatch;
+  /** Ancestor session IDs when this Claude session continued via `parkedJobId`. */
+  continuedFrom?: readonly string[];
 }
 
 /** Read-only summary of an observed scan entry used by process-proof attribution (RF-18). */
@@ -1209,15 +1332,15 @@ export class Discovery {
       const ownHooks = hooks.byOwner.get(owner) ?? [];
       const hookId = (k: ObservedKind): string | undefined =>
         ownHooks.find((r) => r.harness === k && (k !== 'agy' || !this.detectAgySubagent({ kind: 'id', value: r.session }, now)))?.session;
-      let found = kind === 'claude-code' ? this.registry(row.pid, row.startSec) : undefined;
+      let found = kind === 'claude-code' ? this.registry(row.pid, row.startSec, this.dirs, byPid) : undefined;
       // A hand resume can use the driven pane's own CLAUDE_CONFIG_DIR outside the
       // observer's search path. Argv only selects a lookup, never proves a binding.
       if (kind === 'claude-code' && !found?.live && hint && pane && !anc.agentsIo && this.o.claudePaneHomes &&
           (herdrId ?? hint) === hint && (hookId(kind) ?? hint) === hint) {
         const scope = (paneHomes ??= this.o.claudePaneHomes()).get(hint);
         if (scope?.server === pane.server && !this.dirs.includes(scope.home)) {
-          const own = this.registry(row.pid, row.startSec, [scope.home]);
-          if (own?.live && own.reg.sessionId === hint) found = own;
+          const own = this.registry(row.pid, row.startSec, [scope.home], byPid);
+          if (own?.live && (own.reg.sessionId === hint || own.reg.continuedFrom?.includes(hint))) found = own;
         }
       }
       const live = found?.live === true;
@@ -1587,7 +1710,7 @@ export class Discovery {
       const anc = lineage(row);
       if (anc.parentSame) continue;
       const kind = harnessOf(row.command)!;
-      const found = kind === 'claude-code' ? this.registry(row.pid, row.startSec) : undefined;
+      const found = kind === 'claude-code' ? this.registry(row.pid, row.startSec, this.dirs, byPid) : undefined;
       const ids = new Set([argvSessionId(row.command, kind), found?.live && found.reg.sessionId && SESSION_ID.test(found.reg.sessionId) ? found.reg.sessionId : undefined].filter((i): i is string => i !== undefined));
       const held: HeldBy = { owner: `pid:${row.pid}:${row.startSec}`, pid: row.pid, startSec: row.startSec, agentsIo: anc.agentsIo, where: anc.where };
       for (const id of ids) {
@@ -1725,7 +1848,7 @@ export class Discovery {
         ...(!b.bound && b.candidates?.length ? { candidates: b.candidates.map((c) => ({ ...c })) } : {}),
       };
       const origin = m.dir && entry.bound && m.reg?.sessionId === entry.nativeId ? claudeOrigin(m.dir, m.row.command) : undefined;
-      list.push({ entry, ...(native?.steer ? { nativeSteer: true as const } : {}), pid: m.row.pid, startSec: p.startSec, owner: p.owner, ...(origin ? { claudeOrigin: origin } : {}), ...(p.blocked !== undefined ? { blocked: true } : {}), ...(p.evidenceUnavailable === true ? { evidenceUnavailable: true } : {}), ...(b.bound && b.path ? { path: b.path } : {}), ...(p.cwd ? { cwd: p.cwd } : {}), ...(m.herdr ? { herdr: m.herdr } : {}) });
+      list.push({ entry, ...(native?.steer ? { nativeSteer: true as const } : {}), pid: m.row.pid, startSec: p.startSec, owner: p.owner, ...(origin ? { claudeOrigin: origin } : {}), ...(p.blocked !== undefined ? { blocked: true } : {}), ...(p.evidenceUnavailable === true ? { evidenceUnavailable: true } : {}), ...(b.bound && b.path ? { path: b.path } : {}), ...(p.cwd ? { cwd: p.cwd } : {}), ...(m.herdr ? { herdr: m.herdr } : {}), ...(m.reg?.continuedFrom?.length ? { continuedFrom: m.reg.continuedFrom } : {}) });
     }
     // A recorded server must match this listener in the same process snapshot (addDesktop).
     // Avoid probing Codex home directories and sockets on every scan of a terminal-only machine.
@@ -2372,7 +2495,12 @@ export class Discovery {
    * process's start (live) wins, wherever it is; else the first one found (stale). Read again only
    * when it changed.
    */
-  private registry(pid: number, startSec: number, dirs: readonly string[] = this.dirs): { dir: string; reg: ClaudeRegistry; live: boolean; ambiguous?: boolean } | undefined {
+  private registry(
+    pid: number,
+    startSec: number,
+    dirs: readonly string[] = this.dirs,
+    byPid?: ReadonlyMap<number, PsRow>,
+  ): { dir: string; reg: ClaudeRegistry; live: boolean; ambiguous?: boolean } | undefined {
     let stale: { dir: string; reg: ClaudeRegistry; live: boolean } | undefined;
     let matched: typeof stale;
     const consider = (dir: string, reg: ClaudeRegistry) => {
@@ -2410,6 +2538,7 @@ export class Discovery {
           ...(str('kind') ? { kind: str('kind') } : {}),
           ...(str('entrypoint') ? { entrypoint: str('entrypoint') } : {}),
           ...(str('version') ? { version: str('version') } : {}),
+          ...(str('parkedJobId') ? { parkedJobId: str('parkedJobId') } : {}),
         };
       } catch {
         reg = undefined; // half written: next round
@@ -2418,6 +2547,25 @@ export class Discovery {
       if (!reg) continue;
       const conflict = consider(dir, reg);
       if (conflict) return conflict;
+    }
+    if (matched?.reg.parkedJobId) {
+      const resolved = resolveParkedClaudeRegistry(
+        matched.dir,
+        matched.reg,
+        {
+          ...(byPid ? { alive: (bgPid) => byPid.has(bgPid), startSecOfPid: (bgPid) => byPid.get(bgPid)?.startSec } : {}),
+          ...(this.o.procStartTicks ? { procStartTicks: this.o.procStartTicks } : {}),
+        },
+      );
+      matched = {
+        ...matched,
+        reg: {
+          ...matched.reg,
+          ...(resolved.sessionId ? { sessionId: resolved.sessionId } : {}),
+          ...(resolved.status ? { status: resolved.status } : {}),
+          ...(resolved.continuedFrom?.length ? { continuedFrom: resolved.continuedFrom } : {}),
+        },
+      };
     }
     return matched ?? stale;
   }

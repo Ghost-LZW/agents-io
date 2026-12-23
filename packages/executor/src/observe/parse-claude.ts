@@ -271,6 +271,22 @@ export function claudeIsPlan(value: unknown): boolean {
   return v.message.content.some((b: Line) => b?.type === 'tool_use' && planSteps(String(b.name), b.input) !== undefined);
 }
 
+const CLAUDE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/;
+
+/**
+ * Claude Code's `continued-in` marker written at the end of an interactive transcript when the
+ * session is parked into a background daemon PTY (`parkedJobId`). Returns the continuation's
+ * session id when valid and distinct from the current line's `sessionId`.
+ */
+export function claudeContinuedIn(value: unknown): string | undefined {
+  const v = value as Line | null;
+  if (!v || typeof v !== 'object' || v.type !== 'continued-in') return undefined;
+  const next = v.continuedInSessionId;
+  if (typeof next !== 'string' || !CLAUDE_SESSION_ID_RE.test(next)) return undefined;
+  if (typeof v.sessionId === 'string' && v.sessionId === next) return undefined;
+  return next;
+}
+
 export const CLAUDE_PLAN_HINT = '"TodoWrite"';
 
 function levelOf(b: Body): HarnessEvent['level'] {
@@ -364,6 +380,11 @@ export class ClaudeTranscriptParser {
   private readonly subagents = new Map<string, { item: ItemSummary; turnId?: string }>();
 
   constructor(private readonly o: ClaudeParserOptions) {}
+
+  /** Update the fallback `fileKey` after a seamless transcript continuation (`continued-in`). */
+  setFileKey(fileKey: string): void {
+    this.o.fileKey = fileKey;
+  }
 
   /** The background subagent and workflow calls still running (call id → the turn they were made in). */
   get runningSubagents(): ReadonlyMap<string, { item: ItemSummary; turnId?: string }> {

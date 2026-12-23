@@ -584,6 +584,13 @@ export class PaneInput {
     if (delivery?.steer && !delivery.done) this.settle(delivery, 'unconfirmed', 'ambiguous', 'delivery_unconfirmed', 'the rollout changed while delivering the message; it is not sent again');
   }
 
+  /** Rebase an in-flight delivery offset after a seamless transcript continuation (`continued-in`). */
+  transcriptContinued(resumeOffset: number): void {
+    if (this.delivery && !this.delivery.done && !this.delivery.found) {
+      this.delivery.offset = Math.min(this.delivery.offset, resumeOffset);
+    }
+  }
+
   /** The host turn a native turn became, if it did. */
   hostOf(nativeTurn: string | undefined): string | undefined {
     return nativeTurn !== undefined ? this.map.get(nativeTurn)?.host : undefined;

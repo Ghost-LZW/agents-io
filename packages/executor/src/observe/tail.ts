@@ -344,3 +344,50 @@ export function findOpening(path: string, o: OpeningOptions): { start: number; p
     if (from === 0 || back >= cap) return { start };
   }
 }
+
+export interface ContinuationScan {
+  /** Byte offset in the continued transcript immediately after `seekKey` (or `0` when `seekKey` is absent). */
+  resumeOffset: number;
+  /** True when `seekKey` was found (or no `seekKey` was needed). */
+  found: boolean;
+  /** Byte offset of `turnKey` in the continued transcript when seen before `resumeOffset`. */
+  turnStart?: number;
+  /** File size observed during this scan. */
+  size: number;
+}
+
+/**
+ * Scan a continued Claude Code transcript (`continued-in`) to resume right after `seekKey` without
+ * re-emitting copied history, while also locating `turnKey` for an in-progress turn's reopen cursor.
+ */
+export function scanContinuationFile(
+  path: string,
+  seekKey: string | undefined,
+  turnKey: string | undefined,
+  keyOf: (value: unknown) => string | undefined,
+  skipPrefixes: readonly string[] = CLAUDE_SKIP_PREFIXES,
+): ContinuationScan | undefined {
+  let size: number;
+  try {
+    size = statSync(path).size;
+  } catch {
+    return undefined;
+  }
+  if (seekKey === undefined) return { resumeOffset: 0, found: true, size };
+  let turnStart: number | undefined;
+  const tail = new JsonlTail(path, { skipPrefixes }, 0);
+  for (;;) {
+    const r = tail.poll();
+    for (let i = 0; i < r.lines.length; i++) {
+      const l = r.lines[i]!;
+      const k = keyOf(l.value);
+      if (turnKey !== undefined && turnStart === undefined && k === turnKey) turnStart = l.offset;
+      if (k === seekKey) {
+        const resumeOffset = i + 1 < r.lines.length ? r.lines[i + 1]!.offset : tail.offset;
+        return { resumeOffset, found: true, ...(turnStart !== undefined ? { turnStart } : {}), size };
+      }
+    }
+    if (!r.lines.length) break;
+  }
+  return { resumeOffset: 0, found: false, ...(turnStart !== undefined ? { turnStart } : {}), size };
+}

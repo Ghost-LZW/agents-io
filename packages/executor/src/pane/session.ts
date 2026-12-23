@@ -46,11 +46,11 @@ import { herdrPane, type InputPane } from '../observe/pane.js';
 import { SubagentWatch } from '../observe/subagents.js';
 import { ScreenWatch } from '../observe/watch.js';
 import { ConversationCheck, endConversation, type ConversationEnd } from '../observe/conversation.js';
-import { claudeInputLine, ClaudeTranscriptParser, onceKey } from '../observe/parse-claude.js';
+import { claudeContinuedIn, claudeInputLine, ClaudeTranscriptParser, onceKey } from '../observe/parse-claude.js';
 import { OBSERVE_CAPS, primeClaude, resolveReopenStart, restoreCodexQuestions, type InputOption, type ObsCursor } from '../observe/session.js';
-import { findOpening, JsonlTail, type TailLine } from '../observe/tail.js';
+import { findOpening, JsonlTail, scanContinuationFile, type TailLine } from '../observe/tail.js';
 import { PANE_PROMPT_MAX, type PaneCommand } from './command.js';
-import { declaredPaneCaps, paneDriverFor, type PaneDriver, type TranscriptParser } from './drivers.js';
+import { declaredPaneCaps, paneDriverFor, type PaneDriver, type PaneProcessProof, type TranscriptParser } from './drivers.js';
 import { holdsPid, shellReady, type NewTab, type PaneHerdr, type PaneServer } from './herdr.js';
 import { launchLine, type LaunchOutcome, type LaunchServer } from './launch.js';
 import { claudeTitle, codexTitle } from './native-title.js';
@@ -718,6 +718,10 @@ export class PaneSession implements HarnessSession {
   private replaying = false;
   /** True only during `openTail()`'s initial restart replay of a followed session. */
   private followReplaying = false;
+  /** Key of the last transcript line processed, used to seek cleanly across Claude Code `continued-in` files. */
+  private lastLineKey: string | undefined;
+  /** Deferred Claude Code `continued-in` continuation while waiting for the new transcript file to materialize. */
+  private pendingContinuation: { nextId: string; seekKey: string | undefined; lastSize: number; misses: number } | undefined;
   /** Step 1c: the pane is asked whether it shows the process at the next move check (a follow's first; typed input found it without). */
   private recheck = false;
   /** Where the transcript is read from once found: its start for a first launch, its end at a start again. */
@@ -859,7 +863,7 @@ export class PaneSession implements HarnessSession {
       : undefined;
   }
 
-  private async refreshProof(): Promise<{ nativeId?: string; status?: 'busy' | 'idle'; transcriptPath?: string } | undefined> {
+  private async refreshProof(): Promise<PaneProcessProof | undefined> {
     // A gone process with no recorded id can no longer prove what a reused pane now advertises.
     if (this.pid === undefined || (this.followed?.gone && !this.uuid && this.kind === 'codex')) return undefined;
     const proof = await this.driver.proveProcess({
@@ -871,6 +875,7 @@ export class PaneSession implements HarnessSession {
       herdr: this.o.deps.herdr,
       server: this.server,
       paneId: this.paneId,
+      ...(this.o.deps.alive ? { alive: this.o.deps.alive } : {}),
     });
     if (this.uuid === undefined && proof?.nativeId !== undefined) {
       this.uuid = proof.nativeId;
@@ -1351,8 +1356,15 @@ export class PaneSession implements HarnessSession {
     for (const e of events) this.out(this.input.rewrite(e));
   }
 
-  /** Events of one transcript line: the cursor restarts at a line read between turns and at the line that opens a turn. */
-  private line(l: TailLine): void {
+  /** Events of one transcript line: the cursor restarts at a line read between turns and at the line that opens a turn. Returns true when a Claude `continued-in` switched (or armed) the tail. */
+  private line(l: TailLine): boolean {
+    if (this.kind === 'claude-code') {
+      const nextId = claudeContinuedIn(l.value);
+      if (nextId !== undefined && nextId !== this.uuid) {
+        this.tryContinue(nextId, this.lastLineKey);
+        return true;
+      }
+    }
     if (this.kind === 'claude-code' && !this.titleChecked && !this.replaying && this.uuid && this.managedLabelId()) {
       const candidate = claudeTitle(l.value, this.uuid);
       if (candidate && (!this.titleCandidate?.custom || candidate.custom)) {
@@ -1365,6 +1377,7 @@ export class PaneSession implements HarnessSession {
     const prevOpen = parser.turnOpen;
     const prevTurnId = parser.turnId;
     const lineKey = reader.keyOf(l.value);
+    if (lineKey !== undefined) this.lastLineKey = lineKey;
     if (!prevOpen) {
       this.turnStart = l.offset;
       this.turnKey = lineKey;
@@ -1404,6 +1417,89 @@ export class PaneSession implements HarnessSession {
       this.pendingTurnStart = { offset: l.offset, ...(lineKey ? { key: lineKey } : {}) };
     }
     this.reportModel();
+    return false;
+  }
+
+  /**
+   * Seamlessly continue this Claude Code session into `nextId` after a `continued-in` marker or a
+   * `parkedJobId`-resolved registry continuation. Preserves the live parser so an in-progress turn
+   * completes without duplicates and persists the updated native id to the journal and host.
+   */
+  private tryContinue(nextId: string, seekKey: string | undefined, knownPath?: string): boolean {
+    const nextPath = knownPath ?? this.driver.findTranscript(this.configDirs, nextId, this.realCwd);
+    if (!nextPath) {
+      this.pendingContinuation = { nextId, seekKey, lastSize: -1, misses: 0 };
+      return false;
+    }
+    if (!this.tail || !this.reader || !this.parser) {
+      const oldId = this.uuid;
+      this.uuid = nextId;
+      this.provedTranscriptPath = nextPath;
+      this.pendingContinuation = undefined;
+      this.o.deps.log?.('info', `pane ${this.where}: conversation continued ${oldId ?? 'pending'} -> ${nextId}`);
+      this.o.opt.hooks.nativeId?.(nextId);
+      this.bound();
+      return this.openTail();
+    }
+    const scan = scanContinuationFile(
+      nextPath,
+      seekKey,
+      this.parser.turnOpen ? this.turnKey : undefined,
+      this.reader.keyOf,
+      this.reader.skipPrefixes,
+    );
+    if (!scan) {
+      this.pendingContinuation = { nextId, seekKey, lastSize: -1, misses: 0 };
+      return false;
+    }
+    let resumeOffset = scan.resumeOffset;
+    if (seekKey !== undefined && !scan.found) {
+      const prev = this.pendingContinuation?.nextId === nextId ? this.pendingContinuation : undefined;
+      const misses = prev && prev.lastSize === scan.size ? prev.misses + 1 : 0;
+      if (misses < 3) {
+        this.pendingContinuation = { nextId, seekKey, lastSize: scan.size, misses };
+        return false;
+      }
+      this.o.deps.log?.('debug', `pane ${this.where}: continuation ${nextId} missing seekKey ${seekKey}; reading from start`);
+      resumeOffset = 0;
+    }
+    const oldId = this.uuid;
+    const newFileKey = fileKeyOf(nextId, nextPath);
+    this.uuid = nextId;
+    this.fileKey = newFileKey;
+    this.provedTranscriptPath = nextPath;
+    this.pendingContinuation = undefined;
+    if (this.parser instanceof ClaudeTranscriptParser) this.parser.setFileKey(newFileKey);
+    if (this.parser.turnOpen) {
+      if (scan.turnStart !== undefined) {
+        this.turnStart = scan.turnStart;
+      } else {
+        this.turnStart = resumeOffset;
+        this.turnKey = undefined;
+      }
+    } else {
+      this.turnStart = resumeOffset;
+      this.turnKey = undefined;
+      this.n = 0;
+      this.pendingTurnStart = undefined;
+    }
+    this.skipTo = undefined;
+    this.tail = new JsonlTail(
+      nextPath,
+      {
+        skipPrefixes: this.reader.skipPrefixes,
+        keyOf: this.reader.keyOf,
+        ...(this.reader.verifyTail ? { verifyTail: true } : {}),
+        log: (m) => this.o.deps.log?.('debug', `pane ${this.where}: ${m}`),
+      },
+      resumeOffset,
+    );
+    if (seekKey !== undefined) this.tail.lastKey = seekKey;
+    this.input.transcriptContinued(resumeOffset);
+    this.o.deps.log?.('info', `pane ${this.where}: conversation continued ${oldId ?? 'pending'} -> ${nextId}`);
+    this.o.opt.hooks.nativeId?.(nextId);
+    this.bound();
+    return true;
   }
 
   // ---- declaration ----
@@ -1746,10 +1842,33 @@ export class PaneSession implements HarnessSession {
       if (this.uuid === undefined || this.driver.preassignsId || dueHerdr) {
         const candidate = this.parser instanceof ClaudeTranscriptParser ? this.parser.idleFailureId : undefined;
         const proof = await this.refreshProof().catch(() => undefined);
-        if (proof?.status === 'idle' && proof.nativeId === this.uuid) idleFailureId = candidate;
         if (this.closing || this.done) break;
+        let continuationPending = false;
+        if (
+          this.kind === 'claude-code' &&
+          proof?.nativeId !== undefined &&
+          this.uuid !== undefined &&
+          proof.nativeId !== this.uuid &&
+          (proof.continuedFrom?.includes(this.uuid) === true || this.pendingContinuation?.nextId === proof.nativeId)
+        ) {
+          this.drain();
+          if (this.uuid !== proof.nativeId) {
+            this.tryContinue(proof.nativeId, this.lastLineKey, proof.transcriptPath);
+          }
+          if (this.uuid === proof.nativeId) {
+            if (proof.status) this.lastStatus = proof.status;
+            if (proof.transcriptPath) this.provedTranscriptPath = proof.transcriptPath;
+            this.drain();
+          } else {
+            continuationPending = true;
+          }
+        }
+        if (proof?.status === 'idle' && proof.nativeId === this.uuid) idleFailureId = candidate;
         // Which conversation it holds (decision 68: the rule a followed terminal's session follows): a proved other one ends this session.
-        const held = this.uuid === undefined ? 'wait' : this.conversation.look(this.uuid, { ...(proof?.nativeId !== undefined ? { nativeId: proof.nativeId } : {}), bound: proof?.nativeId !== undefined, transient: proof?.nativeId === undefined });
+        const held =
+          this.uuid === undefined || continuationPending
+            ? 'wait'
+            : this.conversation.look(this.uuid, { ...(proof?.nativeId !== undefined ? { nativeId: proof.nativeId } : {}), bound: proof?.nativeId !== undefined, transient: proof?.nativeId === undefined });
         if (held !== 'held' && held !== 'wait') {
           this.conversationEnded(held);
           break;
@@ -1845,7 +1964,11 @@ export class PaneSession implements HarnessSession {
 
   private drain(): void {
     if (!this.tail || !this.parser || !this.reader) return;
-    for (;;) {
+    outer: for (;;) {
+      if (this.pendingContinuation) {
+        if (!this.tryContinue(this.pendingContinuation.nextId, this.pendingContinuation.seekKey)) return;
+        continue;
+      }
       const r = this.tail.poll();
       if (r.rewritten) {
         this.input.rolloutRewritten(r.rewritten === 'lost');
@@ -1884,7 +2007,12 @@ export class PaneSession implements HarnessSession {
         this.n = 0;
         continue;
       }
-      for (const l of r.lines) this.line(l);
+      for (const l of r.lines) {
+        if (this.line(l)) {
+          if (this.pendingContinuation) return;
+          continue outer;
+        }
+      }
       if (!r.lines.length) {
         this.replaying = false;
         const missing = this.parser instanceof CodexTranscriptParser ? this.parser.finishQuestionReplay() : undefined;
