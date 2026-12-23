@@ -1232,6 +1232,10 @@ export class Gateway {
   readonly sessionRetention: SessionRetention;
   /** SR-1: sessions seen to complete a turn (rule 1 never applies to them again), so their logs are read once. */
   private readonly retentionCompleted = new Set<string>();
+  /** SR-1: per-session retention log summary cached by `(head, floor)` so 60s sweeps never rescan unchanged logs. */
+  private readonly retentionLogCache = new Map<string, { head: number; floor: number; value: { started: number; completedOk: number; putBackAt?: number } }>();
+  /** Incremental per-session blob-ref cache keyed by `(head, floor)` so `blobRefsHeld()` only scans new events. */
+  private readonly blobRefsCache = new Map<string, { head: number; floor: number; refs: Set<string> }>();
   /** CK-1: scoped client keys (`aioc_<id>_<secret>`, digests only) in the log's database. */
   readonly clientKeys: ClientKeys;
   /** CK-4: per-key and total connection and frame-rate limits for scoped client keys. */
@@ -4188,26 +4192,28 @@ export class Gateway {
   /** `GET /api/sessions`: `SessionInfo` plus agent, conversation (the latest reply route), topic, run id, last event time — all from the index and in-memory tables (SI-1: no whole-log read). */
   adminSessions(includeChildren = false, archived: ArchivedFilter = 'include'): AdminSessions {
     const c = this.o.config;
-    return this.index.within(
-      () => ({
-        sessions: this.sessions(archived, includeChildren).map((info): AdminSession => {
-          const row = this.index.get(info.sessionKey);
-          const topic = this.topics.bySession(info.sessionKey);
-          const agent =
-            info.sessionKind === 'subagent'
-              ? (info.parent !== undefined ? this.records.agentOf(info.parent) : undefined)
-              : (this.agentOfSession(info.sessionKey) ?? this.providedOf(info.sessionKey)?.agent.name ?? (info.sessionKey.startsWith('run:') ? undefined : c.defaultAgent));
-          return {
-            ...info,
-            ...(agent !== undefined ? { agent } : {}),
-            ...(row?.lastRoute !== undefined ? { conversation: row.lastRoute } : {}),
-            ...(topic ? { topic: this.topicViewOf(topic) } : {}),
-            ...(info.sessionKey.startsWith('run:') ? { runId: info.sessionKey.slice(4) } : {}),
-            ...(row?.lastAt !== undefined ? { lastEventAt: row.lastAt } : {}),
-          };
+    return this.records.within(() =>
+      this.index.within(
+        () => ({
+          sessions: this.sessions(archived, includeChildren).map((info): AdminSession => {
+            const row = this.index.get(info.sessionKey);
+            const topic = this.topics.bySession(info.sessionKey);
+            const agent =
+              info.sessionKind === 'subagent'
+                ? (info.parent !== undefined ? this.records.agentOf(info.parent) : undefined)
+                : (this.agentOfSession(info.sessionKey) ?? this.providedOf(info.sessionKey)?.agent.name ?? (info.sessionKey.startsWith('run:') ? undefined : c.defaultAgent));
+            return {
+              ...info,
+              ...(agent !== undefined ? { agent } : {}),
+              ...(row?.lastRoute !== undefined ? { conversation: row.lastRoute } : {}),
+              ...(topic ? { topic: this.topicViewOf(topic) } : {}),
+              ...(info.sessionKey.startsWith('run:') ? { runId: info.sessionKey.slice(4) } : {}),
+              ...(row?.lastAt !== undefined ? { lastEventAt: row.lastAt } : {}),
+            };
+          }),
         }),
-      }),
-      { preload: true },
+        { preload: true },
+      ),
     );
   }
 
@@ -9812,12 +9818,17 @@ ${a.summary}` }],
    * was last put back by hand (a `session.archived { archived: false }` no input wrote).
    */
   private retentionLog(key: string): { started: number; completedOk: number; putBackAt?: number } {
+    const head = this.hub.log.head(key);
+    const floor = this.hub.log.floor(key);
+    const cached = this.retentionLogCache.get(key);
+    if (cached && cached.head === head && cached.floor === floor) return cached.value;
     let started = 0;
     let completedOk = 0;
     let putBackAt: number | undefined;
     // Only a turn's first `turn.completed` says how it ended (a late or repeated one changes nothing, as for attention).
     const ended = new Set<string>();
-    for (const e of this.hub.log.read(key, 0)) {
+    const events = this.hub.log.readRetentionEvents ? this.hub.log.readRetentionEvents(key, 0) : this.hub.log.read(key, 0);
+    for (const e of events) {
       const b = e.body;
       if (b.t === 'turn.started' || b.t === 'turn.adopted') started += 1;
       else if (b.t === 'turn.completed') {
@@ -9827,7 +9838,9 @@ ${a.summary}` }],
       }
       else if (b.t === 'session.archived') putBackAt = !b.archived && b.inputId === undefined ? e.ts : undefined;
     }
-    return { started, completedOk, ...(putBackAt !== undefined ? { putBackAt } : {}) };
+    const value = { started, completedOk, ...(putBackAt !== undefined ? { putBackAt } : {}) };
+    this.retentionLogCache.set(key, { head, floor, value });
+    return value;
   }
 
   /**
@@ -9842,14 +9855,16 @@ ${a.summary}` }],
     if (!windows.length || this.stopped) return out;
     const shortest = Math.min(...windows);
     const named = this.retentionNamed();
+    let checked = 0;
     for (const key of this.index.unarchivedKeys()) {
       if (this.stopped) break;
+      if (++checked % 50 === 0) await new Promise((r) => setImmediate(r));
       if (key.startsWith('run:') || !this.isOurSession(key) || !this.sessionExists(key)) continue;
       const row = this.index.get(key);
       const last = row ? Math.max(row.lastAt ?? row.createdAt ?? 0, row.endedAt ?? 0) : 0;
       if (!row || last <= 0 || now - last < shortest) continue;
       // Rule 1 only for a session whose last turn failed and that was not seen to complete one; rule 2 only past its window.
-      const maybeDead = limits.deadAfterMs > 0 && now - last >= limits.deadAfterMs && !this.retentionCompleted.has(key) && this.hub.snapshot(key).attention?.state === 'failed';
+      const maybeDead = limits.deadAfterMs > 0 && now - last >= limits.deadAfterMs && !this.retentionCompleted.has(key) && this.hub.peekSnapshot(key).attention?.state === 'failed';
       const maybeEnded = limits.endedAfterMs > 0 && now - last >= limits.endedAfterMs;
       if (!maybeDead && !maybeEnded) continue;
       const keep = this.retentionKeep(key, row, named);
@@ -9871,7 +9886,10 @@ ${a.summary}` }],
       };
       const v = retentionVerdict(facts, limits, now);
       if (v.archive) {
-        if (this.retentionArchive(key, v.rule, v.why)) out[v.rule === 'dead_at_start' ? 'deadAtStart' : 'ended'] += 1;
+        if (this.retentionArchive(key, v.rule, v.why)) {
+          this.retentionLogCache.delete(key);
+          out[v.rule === 'dead_at_start' ? 'deadAtStart' : 'ended'] += 1;
+        }
       }
       await new Promise((r) => setImmediate(r));
     }
@@ -9963,24 +9981,44 @@ ${a.summary}` }],
    */
   private async blobRefsHeld(): Promise<Set<string>> {
     const out = new Set<string>();
-    const add = (text: string) => {
-      if (text.includes('sha256:')) for (const m of text.matchAll(BLOB_REF_RE)) out.add(m[0]);
+    const addTo = (target: Set<string>, text: string) => {
+      if (text.includes('sha256:')) for (const m of text.matchAll(BLOB_REF_RE)) target.add(m[0]);
     };
     const going = () => {
       if (this.stopped) throw new Error('the daemon is stopping');
     };
-    for (const text of this.hostQueue.heldBlobText()) add(text);
-    for (const d of this.records.allInFlight()) add(JSON.stringify(d));
+    for (const text of this.hostQueue.heldBlobText()) addTo(out, text);
+    for (const d of this.records.allInFlight()) addTo(out, JSON.stringify(d));
     const read = new Set<string>();
+    let cachedSteps = 0;
     for (;;) {
       const keys = this.index.unarchivedKeys().filter((k) => !read.has(k));
       if (keys.length === 0) break;
       for (const key of keys) {
         going();
         read.add(key);
-        for (const e of this.hub.log.read(key, 0)) add(JSON.stringify(e.body));
+        const head = this.hub.log.head(key);
+        const floor = this.hub.log.floor(key);
+        const cached = this.blobRefsCache.get(key);
+        if (cached && cached.head === head && cached.floor === floor) {
+          for (const ref of cached.refs) out.add(ref);
+          if (++cachedSteps % 50 === 0) await new Promise((r) => setImmediate(r));
+          continue;
+        }
+        const incremental = cached && cached.floor === floor && head > cached.head;
+        const fromSeq = incremental ? cached.head : 0;
+        const refs = incremental ? cached.refs : new Set<string>();
+        const events = this.hub.log.readMatching
+          ? this.hub.log.readMatching(key, fromSeq, 'sha256:')
+          : this.hub.log.read(key, fromSeq);
+        for (const e of events) addTo(refs, JSON.stringify(e.body));
+        this.blobRefsCache.set(key, { head, floor, refs });
+        for (const ref of refs) out.add(ref);
         await new Promise((r) => setImmediate(r));
       }
+    }
+    for (const key of this.blobRefsCache.keys()) {
+      if (!read.has(key)) this.blobRefsCache.delete(key);
     }
     going();
     return out;
@@ -17160,7 +17198,7 @@ ${a.summary}` }],
     if (this.listing) return this.listSessions(archived, includeChildren);
     this.listing = { machines: this.machineList(), places: new Map(), observations: new Map() };
     try {
-      return this.index.within(() => this.listSessions(archived, includeChildren), { preload: true });
+      return this.records.within(() => this.index.within(() => this.listSessions(archived, includeChildren), { preload: true }));
     } finally {
       this.listing = undefined;
     }
@@ -17204,7 +17242,7 @@ ${a.summary}` }],
           out.push(this.subagentSessionInfo(parent, child));
         }
       }
-      const snap = this.hub.snapshot(parent.sessionKey);
+      const snap = this.hub.peekSnapshot(parent.sessionKey);
       for (const item of snap.activeItems) {
         if (item.type !== 'subagent' || present.has(item.itemId)) continue;
         present.add(item.itemId);
@@ -17314,10 +17352,10 @@ ${a.summary}` }],
 
   /** One `SessionInfo` of `sessions()`: from the snapshot, the tables and the index, never a read of the whole log. */
   private sessionInfo(sessionKey: string, ctx: ReturnType<Gateway['childrenContext']> = this.childrenContext()): SessionInfo {
-    let s: ReturnType<Hub['snapshot']>;
+    let s: ReturnType<Hub['peekSnapshot']>;
     let snapshotFailure: RestoreFailure | undefined;
     try {
-      s = this.hub.snapshot(sessionKey);
+      s = this.hub.peekSnapshot(sessionKey);
     } catch (e) {
       snapshotFailure = this.restoreFailures.get(sessionKey) ?? {
         kind: 'session',
@@ -17377,7 +17415,14 @@ ${a.summary}` }],
       pendingRequests: s.pendingRequests.map((r) => r.requestId),
       live,
       ...(launch ? { launch: launchView(launch) } : {}),
-      ...(s.attention ? { attention: s.attention } : {}),
+      ...(s.attention
+        ? {
+            attention: {
+              ...s.attention,
+              reasons: s.attention.reasons.map((r) => ({ ...r })),
+            },
+          }
+        : {}),
       ...this.observedInfo(observed),
       ...(caps ? { caps } : {}),
       // SI-1: every listed session has one (its machine and hosting always said).

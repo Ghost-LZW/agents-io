@@ -487,6 +487,11 @@ export class Hub {
     return this.log.snapshot(sessionKey);
   }
 
+  /** Read-only snapshot view without deep cloning; callers must not mutate the returned object. */
+  peekSnapshot(sessionKey: string): Readonly<SessionSnapshot> {
+    return this.log.peekSnapshot ? this.log.peekSnapshot(sessionKey) : this.log.snapshot(sessionKey);
+  }
+
   subscribe(o: SubscribeOptions): Subscription {
     const sub = new Sub(this.log, o, o.bufferSize ?? this.opts.bufferSize ?? 1024, () => {
       this.subs.get(o.sessionKey)?.delete(sub);

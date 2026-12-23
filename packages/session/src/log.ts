@@ -496,6 +496,10 @@ export interface SessionLog {
   append(sessionKey: string, draft: EventDraft): SessionEvent;
   /** Durable events with `seq > fromSeq`, oldest first. */
   read(sessionKey: string, fromSeq: number, limit?: number): SessionEvent[];
+  /** Optional fast path: durable events with `seq > fromSeq` whose stored JSON contains `needle`, oldest first. */
+  readMatching?(sessionKey: string, fromSeq: number, needle: string): SessionEvent[];
+  /** Optional fast path: durable events with `seq > fromSeq` relevant to session retention (`turn.started`/`turn.adopted`/`turn.completed`/`session.archived`). */
+  readRetentionEvents?(sessionKey: string, fromSeq?: number): SessionEvent[];
   /**
    * Durable events with `seq < beforeSeq`, oldest first, bounded to the newest `limit`.
    * `more` is true when retained durable events exist before the returned slice.
@@ -509,6 +513,11 @@ export interface SessionLog {
   floor(sessionKey: string): number;
   /** Fold of every event so far, including ephemeral ones and trimmed history. */
   snapshot(sessionKey: string): SessionSnapshot;
+  /**
+   * Read-only view of the current fold without `structuredClone()`. Callers MUST NOT mutate the
+   * returned object or nested arrays/maps. Optional: `Hub.peekSnapshot` falls back to `snapshot()`.
+   */
+  peekSnapshot?(sessionKey: string): Readonly<SessionSnapshot>;
   /**
    * The snapshot's `attention` alone (LN-11), without copying the rest. Optional for logs written
    * elsewhere: `Hub` falls back to `snapshot(sessionKey).attention`.
@@ -690,6 +699,10 @@ export abstract class BaseSessionLog implements SessionLog {
     const snapshot = structuredClone(this.metaOf(sessionKey).fold);
     delete snapshot.panePromotion;
     return snapshot;
+  }
+
+  peekSnapshot(sessionKey: string): Readonly<SessionSnapshot> {
+    return this.metaOf(sessionKey).fold;
   }
 
   attention(sessionKey: string): Attention {

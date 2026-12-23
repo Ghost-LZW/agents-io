@@ -752,6 +752,8 @@ export class SqliteSessionLog extends BaseSessionLog {
   private q: {
     insert: StatementSync;
     range: StatementSync;
+    rangeMatching: StatementSync;
+    rangeRetention: StatementSync;
     before: StatementSync;
     blockNotices: StatementSync;
     anyChecked: StatementSync;
@@ -890,6 +892,12 @@ export class SqliteSessionLog extends BaseSessionLog {
       this.q = {
         insert: this.db.prepare('INSERT INTO events (session_key, seq, json) VALUES (?, ?, ?)'),
         range: this.db.prepare('SELECT json FROM events WHERE session_key = ? AND seq > ? ORDER BY seq LIMIT ?'),
+        rangeMatching: this.db.prepare('SELECT json FROM events WHERE session_key = ? AND seq > ? AND instr(json, ?) > 0 ORDER BY seq'),
+        rangeRetention: this.db.prepare(
+          `SELECT json FROM events WHERE session_key = ? AND seq > ?
+           AND (instr(json, '"turn.started"') > 0 OR instr(json, '"turn.adopted"') > 0 OR instr(json, '"turn.completed"') > 0 OR instr(json, '"session.archived"') > 0)
+           ORDER BY seq`,
+        ),
         before: this.db.prepare('SELECT json FROM events WHERE session_key = ? AND seq < ? ORDER BY seq DESC LIMIT ?'),
         blockNotices: this.db.prepare(`SELECT json FROM events WHERE session_key = ? AND seq <= ?
           AND instr(json, '"blocked"') > 0 ORDER BY seq DESC`),
@@ -1861,6 +1869,16 @@ export class SqliteSessionLog extends BaseSessionLog {
 
   protected load(sessionKey: string, fromSeq: number, limit: number): SessionEvent[] {
     const rows = this.q.range.all(sessionKey, fromSeq, Math.min(limit, 2 ** 31 - 1)) as { json: string }[];
+    return rows.map((r) => JSON.parse(r.json) as SessionEvent);
+  }
+
+  readMatching(sessionKey: string, fromSeq: number, needle: string): SessionEvent[] {
+    const rows = this.q.rangeMatching.all(sessionKey, fromSeq, needle) as { json: string }[];
+    return rows.map((r) => JSON.parse(r.json) as SessionEvent);
+  }
+
+  readRetentionEvents(sessionKey: string, fromSeq = 0): SessionEvent[] {
+    const rows = this.q.rangeRetention.all(sessionKey, fromSeq) as { json: string }[];
     return rows.map((r) => JSON.parse(r.json) as SessionEvent);
   }
 

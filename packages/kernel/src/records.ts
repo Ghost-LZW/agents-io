@@ -65,14 +65,20 @@ export class DaemonRecords implements OutboxStore, OpStore {
   readonly db: DatabaseSync;
   private readonly ownsDb: boolean;
   private q: Record<
-    | 'inPut' | 'inGet' | 'inConversation' | 'inConv' | 'inPrune' | 'outGet' | 'outPut' | 'outPrune' | 'flyPut' | 'flyGet' | 'flyAll' | 'flyDel' | 'agentGet' | 'agentPut' | 'agentDel' | 'launchGet' | 'launchPut' | 'launchKeys' | 'agentKeys'
-    | 'flagGet' | 'flagPut' | 'flagDel' | 'flagRange'
+    | 'inPut' | 'inGet' | 'inConversation' | 'inConv' | 'inPrune' | 'outGet' | 'outPut' | 'outPrune' | 'flyPut' | 'flyGet' | 'flyAll' | 'flyDel' | 'agentGet' | 'agentAll' | 'agentPut' | 'agentDel' | 'launchGet' | 'launchAll' | 'launchPut' | 'launchKeys' | 'agentKeys'
+    | 'flagGet' | 'flagAll' | 'flagPut' | 'flagDel' | 'flagRange'
     | 'obPut' | 'obByOp' | 'obByMsg' | 'obAnyMsg' | 'obAnyPart' | 'obBackendMsg' | 'obBackendPart' | 'obPrune' | 'obPartPut' | 'obByPart' | 'obPartPrune' | 'causePut' | 'causeGet' | 'causeAll' | 'causePrune'
     | 'opGet' | 'opPut' | 'opDelPrincipal'
     | 'bkAll' | 'bkPut' | 'bkDel' | 'bkaPut' | 'bkaDel' | 'bkaDelAll'
     | 'ckAll' | 'ckPut' | 'ckDel',
     StatementSync
   >;
+  private memo: {
+    agents: Map<string, string>;
+    launches: Map<string, SessionLaunch>;
+    flags: Map<string, string>;
+  } | undefined;
+  private memoDepth = 0;
   /** Tests: called between the agent row and the launch row of `pin` (a throw rolls both back). */
   betweenPinWrites?: () => void;
   private readonly logFn?: RestoreLog;
@@ -155,13 +161,16 @@ export class DaemonRecords implements OutboxStore, OpStore {
       flyAll: p('SELECT operation_id, json FROM daemon_outbox_inflight WHERE operation_id NOT IN (SELECT operation_id FROM daemon_outbox) ORDER BY at'),
       flyDel: p('DELETE FROM daemon_outbox_inflight WHERE operation_id = ?'),
       agentGet: p('SELECT agent FROM daemon_session_agents WHERE session_key = ?'),
+      agentAll: p('SELECT session_key, agent FROM daemon_session_agents'),
       agentPut: p('INSERT INTO daemon_session_agents (session_key, agent) VALUES (?, ?) ON CONFLICT DO NOTHING'),
       agentDel: p('DELETE FROM daemon_session_agents WHERE session_key = ?'),
       launchGet: p('SELECT cwd, env_json FROM daemon_session_launch WHERE session_key = ?'),
+      launchAll: p('SELECT session_key, cwd, env_json FROM daemon_session_launch'),
       launchKeys: p('SELECT session_key FROM daemon_session_launch'),
       agentKeys: p('SELECT session_key FROM daemon_session_agents'),
       launchPut: p('INSERT INTO daemon_session_launch (session_key, cwd, env_json, at) VALUES (?, ?, ?, ?)'),
       flagGet: p('SELECT value FROM daemon_flags WHERE name = ?'),
+      flagAll: p('SELECT name, value FROM daemon_flags'),
       flagPut: p('INSERT INTO daemon_flags (name, value) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value'),
       flagDel: p('DELETE FROM daemon_flags WHERE name = ?'),
       flagRange: p('SELECT name, value FROM daemon_flags WHERE name >= ? AND name < ?'),
@@ -385,31 +394,68 @@ export class DaemonRecords implements OutboxStore, OpStore {
     this.q.opPut.run(r.principal, r.opId, r.frameType, r.sessionKey, r.status, r.result !== undefined ? JSON.stringify(r.result) : null, r.seq ?? null, r.turnId ?? null, r.at);
   }
 
+  /**
+   * Run synchronous read-heavy listing work (`listSessions`) with `daemon_session_agents`,
+   * `daemon_session_launch`, and `daemon_flags` preloaded once in memory (nestable).
+   */
+  within<T>(fn: () => T): T {
+    if (this.memoDepth > 0) {
+      this.memoDepth++;
+      try {
+        return fn();
+      } finally {
+        this.memoDepth--;
+      }
+    }
+    const agents = new Map<string, string>();
+    for (const r of this.q.agentAll.all() as { session_key: string; agent: string }[]) agents.set(r.session_key, r.agent);
+    const launches = new Map<string, SessionLaunch>();
+    for (const r of this.q.launchAll.all() as { session_key: string; cwd: string | null; env_json: string }[]) {
+      const env = JSON.parse(r.env_json) as Record<string, string>;
+      launches.set(r.session_key, { ...(r.cwd !== null ? { cwd: r.cwd } : {}), ...(Object.keys(env).length ? { env } : {}) });
+    }
+    const flags = new Map<string, string>();
+    for (const r of this.q.flagAll.all() as { name: string; value: string }[]) flags.set(r.name, r.value);
+    this.memo = { agents, launches, flags };
+    this.memoDepth = 1;
+    try {
+      return fn();
+    } finally {
+      this.memoDepth = 0;
+      this.memo = undefined;
+    }
+  }
+
   // ---- session → agent ----------------------------------------------------
 
   agentOf(sessionKey: string): string | undefined {
+    if (this.memo) return this.memo.agents.get(sessionKey);
     return (this.q.agentGet.get(sessionKey) as { agent: string } | undefined)?.agent;
   }
 
   /** The first agent recorded for a session stays its agent. */
   setAgent(sessionKey: string, agent: string): void {
     this.q.agentPut.run(sessionKey, agent);
+    if (this.memo && !this.memo.agents.has(sessionKey)) this.memo.agents.set(sessionKey, agent);
   }
 
   /** Sessions with an agent pin. */
   pinnedSessions(): string[] {
+    if (this.memo) return [...this.memo.agents.keys()];
     return (this.q.agentKeys.all() as { session_key: string }[]).map((r) => r.session_key);
   }
 
   /** Remove a stale agent pin (e.g. a configured agent mistakenly pinned to an observed session). */
   deleteAgent(sessionKey: string): void {
     this.q.agentDel.run(sessionKey);
+    this.memo?.agents.delete(sessionKey);
   }
 
   // ---- flags ----------------------------------------------------------------
 
   /** A small named fact that must survive a restart (e.g. the host that declared `outbound`). */
   flag(name: string): string | undefined {
+    if (this.memo) return this.memo.flags.get(name);
     return (this.q.flagGet.get(name) as { value: string } | undefined)?.value;
   }
 
@@ -419,8 +465,13 @@ export class DaemonRecords implements OutboxStore, OpStore {
   }
 
   setFlag(name: string, value: string | undefined): void {
-    if (value === undefined) this.q.flagDel.run(name);
-    else this.q.flagPut.run(name, value);
+    if (value === undefined) {
+      this.q.flagDel.run(name);
+      this.memo?.flags.delete(name);
+    } else {
+      this.q.flagPut.run(name, value);
+      this.memo?.flags.set(name, value);
+    }
   }
 
   /** PB-3: the stored backend key digests (SHA-256, hex), by backend id and level. Never a key itself. */
@@ -529,6 +580,7 @@ export class DaemonRecords implements OutboxStore, OpStore {
 
   /** The launch pinned to a session, if any. */
   launchOf(sessionKey: string): SessionLaunch | undefined {
+    if (this.memo) return this.memo.launches.get(sessionKey);
     const r = this.q.launchGet.get(sessionKey) as { cwd: string | null; env_json: string } | undefined;
     if (!r) return undefined;
     const env = JSON.parse(r.env_json) as Record<string, string>;
@@ -537,6 +589,7 @@ export class DaemonRecords implements OutboxStore, OpStore {
 
   /** Sessions with a pinned launch (prepared ones too, before any input opened them). */
   launchedSessions(): string[] {
+    if (this.memo) return [...this.memo.launches.keys()];
     return (this.q.launchKeys.all() as { session_key: string }[]).map((r) => r.session_key);
   }
 
@@ -550,6 +603,13 @@ export class DaemonRecords implements OutboxStore, OpStore {
       this.q.agentPut.run(sessionKey, agent);
       this.betweenPinWrites?.();
       this.q.launchPut.run(sessionKey, launch.cwd ?? null, JSON.stringify(launch.env ?? {}), Date.now());
+      if (this.memo) {
+        if (!this.memo.agents.has(sessionKey)) this.memo.agents.set(sessionKey, agent);
+        this.memo.launches.set(sessionKey, {
+          ...(launch.cwd !== undefined ? { cwd: launch.cwd } : {}),
+          ...(launch.env && Object.keys(launch.env).length ? { env: { ...launch.env } } : {}),
+        });
+      }
     };
     // Inside a transaction already (a new topic made by a client's topic.switch with an op id, in the
     // batch that commits its receipt): a savepoint of it.
