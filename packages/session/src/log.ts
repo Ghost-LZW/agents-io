@@ -500,6 +500,8 @@ export interface SessionLog {
   readMatching?(sessionKey: string, fromSeq: number, needle: string): SessionEvent[];
   /** Optional fast path: durable events with `seq > fromSeq` relevant to session retention (`turn.started`/`turn.adopted`/`turn.completed`/`session.archived`). */
   readRetentionEvents?(sessionKey: string, fromSeq?: number): SessionEvent[];
+  /** Optional fast path: durable `input.admitted` events with `seq > fromSeq`, oldest first. */
+  readInputAdmitted?(sessionKey: string, fromSeq?: number): SessionEvent[];
   /**
    * Durable events with `seq < beforeSeq`, oldest first, bounded to the newest `limit`.
    * `more` is true when retained durable events exist before the returned slice.

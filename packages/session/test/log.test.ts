@@ -179,4 +179,53 @@ describe('sqlite log persistence', () => {
     expect(reopened.hasChecked('s')).toBe(true);
     reopened.close();
   });
+
+  it('readInputAdmitted returns exact parity via session_inputs fast path and fallback paths #TS-7', () => {
+    const path = join(dir, 'admitted.db');
+    const log = new SqliteSessionLog({ path });
+    const origin = { kind: 'human' as const, principal: { id: 'local:me', labels: ['owner'] }, evidence: 'daemon' as const, via: 'local' };
+    // Empty session and non-input events
+    log.append('empty', draft({ t: 'headline', text: 'hello' }));
+    expect(log.readInputAdmitted('empty', 0)).toEqual([]);
+
+    // Standard queued + observe_only dispositions (indexed fast path)
+    log.append('fast', draft({ t: 'headline', text: 'h1' }));
+    const e1 = log.append(
+      'fast',
+      draft({
+        t: 'input.admitted',
+        inputId: 'in1',
+        mode: 'queue',
+        disposition: 'queued',
+        input: { inputId: 'in1', origin, content: [{ type: 'text', text: 'a' }], mode: 'queue', channelContext: {} },
+      }),
+    );
+    log.append('fast', draft({ t: 'headline', text: 'h2' }));
+    const e2 = log.append(
+      'fast',
+      draft({
+        t: 'input.admitted',
+        inputId: 'in2',
+        mode: 'queue',
+        disposition: 'observe_only',
+        input: { inputId: 'in2', origin, content: [{ type: 'text', text: 'b' }], mode: 'queue', channelContext: {} },
+      }),
+    );
+    expect(log.readInputAdmitted('fast', 0).map((e) => e.seq)).toEqual([e1.seq, e2.seq]);
+    expect(log.readInputAdmitted('fast', e1.seq).map((e) => e.seq)).toEqual([e2.seq]);
+    expect(log.readInputAdmitted('fast', e2.seq)).toEqual([]);
+
+    // Missing disposition (legacy/test event -> fallback scan path)
+    const legacy = log.append(
+      'legacy',
+      draft({
+        t: 'input.admitted',
+        inputId: 'in_legacy',
+        mode: 'queue',
+        input: { inputId: 'in_legacy', origin, content: [{ type: 'text', text: 'c' }], mode: 'queue', channelContext: {} },
+      }),
+    );
+    expect(log.readInputAdmitted('legacy', 0).map((e) => e.seq)).toEqual([legacy.seq]);
+    log.close();
+  });
 });

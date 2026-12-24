@@ -357,6 +357,7 @@ interface V4Statements {
   inputFlags: StatementSync;
   inputWasHanded: StatementSync;
   inputMarkHanded: StatementSync;
+  inputSeqs: StatementSync;
   inputUpsertWithRec: StatementSync;
   inputUpsertNoRec: StatementSync;
   inputObserved: StatementSync;
@@ -751,6 +752,7 @@ export class SqliteSessionLog extends BaseSessionLog {
   private readonly onRestoreFailure: SqliteLogOptions['onRestoreFailure'];
   private q: {
     insert: StatementSync;
+    eventBySeq: StatementSync;
     range: StatementSync;
     rangeMatching: StatementSync;
     rangeRetention: StatementSync;
@@ -891,6 +893,7 @@ export class SqliteSessionLog extends BaseSessionLog {
 
       this.q = {
         insert: this.db.prepare('INSERT INTO events (session_key, seq, json) VALUES (?, ?, ?)'),
+        eventBySeq: this.db.prepare('SELECT json FROM events WHERE session_key = ? AND seq = ?'),
         range: this.db.prepare('SELECT json FROM events WHERE session_key = ? AND seq > ? ORDER BY seq LIMIT ?'),
         rangeMatching: this.db.prepare('SELECT json FROM events WHERE session_key = ? AND seq > ? AND instr(json, ?) > 0 ORDER BY seq'),
         rangeRetention: this.db.prepare(
@@ -986,6 +989,7 @@ export class SqliteSessionLog extends BaseSessionLog {
       inputFlags: p('SELECT is_watched, is_external, is_group FROM session_inputs WHERE session_key = ? AND input_id = ?'),
       inputWasHanded: p('SELECT was_handed FROM session_inputs WHERE session_key = ? AND input_id = ?'),
       inputMarkHanded: p('UPDATE session_inputs SET was_handed = 1 WHERE session_key = ? AND input_id = ?'),
+      inputSeqs: p('SELECT queue_first_seq, queue_record_seq, queue_admissions, observe_first_seq, observe_last_seq FROM session_inputs WHERE session_key = ?'),
       inputUpsertWithRec: p(`
         INSERT INTO session_inputs (
           session_key, input_id,
@@ -1880,6 +1884,55 @@ export class SqliteSessionLog extends BaseSessionLog {
   readRetentionEvents(sessionKey: string, fromSeq = 0): SessionEvent[] {
     const rows = this.q.rangeRetention.all(sessionKey, fromSeq) as { json: string }[];
     return rows.map((r) => JSON.parse(r.json) as SessionEvent);
+  }
+
+  readInputAdmitted(sessionKey: string, fromSeq = 0): SessionEvent[] {
+    const effectiveFrom = Math.max(fromSeq, this.floor(sessionKey));
+    if (this.q4) {
+      const rows = this.q4.inputSeqs.all(sessionKey) as Array<{
+        queue_first_seq: number | null;
+        queue_record_seq: number | null;
+        queue_admissions: number;
+        observe_first_seq: number | null;
+        observe_last_seq: number | null;
+      }>;
+      if (rows.length === 0) return [];
+      const seqSet = new Set<number>();
+      let needsScan = false;
+      for (const r of rows) {
+        const hasAnySeq =
+          r.queue_first_seq !== null ||
+          r.queue_record_seq !== null ||
+          r.observe_first_seq !== null ||
+          r.observe_last_seq !== null;
+        if (
+          !hasAnySeq ||
+          r.queue_admissions > 1 ||
+          (r.queue_first_seq !== null && r.queue_record_seq !== null && r.queue_record_seq > r.queue_first_seq) ||
+          (r.observe_first_seq !== null && r.observe_last_seq !== null && r.observe_last_seq > r.observe_first_seq)
+        ) {
+          needsScan = true;
+          break;
+        }
+        if (r.queue_first_seq !== null && r.queue_first_seq > effectiveFrom) seqSet.add(r.queue_first_seq);
+        if (r.queue_record_seq !== null && r.queue_record_seq > effectiveFrom) seqSet.add(r.queue_record_seq);
+        if (r.observe_first_seq !== null && r.observe_first_seq > effectiveFrom) seqSet.add(r.observe_first_seq);
+        if (r.observe_last_seq !== null && r.observe_last_seq > effectiveFrom) seqSet.add(r.observe_last_seq);
+      }
+      if (!needsScan) {
+        if (seqSet.size === 0) return [];
+        const seqs = [...seqSet].sort((a, b) => a - b);
+        const out: SessionEvent[] = [];
+        for (const seq of seqs) {
+          const row = this.q.eventBySeq.get(sessionKey, seq) as { json: string } | undefined;
+          if (!row) continue;
+          const ev = JSON.parse(row.json) as SessionEvent;
+          if (ev.body.t === 'input.admitted') out.push(ev);
+        }
+        return out;
+      }
+    }
+    return this.readMatching(sessionKey, effectiveFrom, '"input.admitted"').filter((e) => e.body.t === 'input.admitted');
   }
 
   protected override loadBefore(sessionKey: string, beforeSeq: number, limit: number): { events: SessionEvent[]; more: boolean } {

@@ -78,7 +78,6 @@ export class DaemonRecords implements OutboxStore, OpStore {
     launches: Map<string, SessionLaunch>;
     flags: Map<string, string>;
   } | undefined;
-  private memoDepth = 0;
   /** Tests: called between the agent row and the launch row of `pin` (a throw rolls both back). */
   betweenPinWrites?: () => void;
   private readonly logFn?: RestoreLog;
@@ -396,17 +395,15 @@ export class DaemonRecords implements OutboxStore, OpStore {
 
   /**
    * Run synchronous read-heavy listing work (`listSessions`) with `daemon_session_agents`,
-   * `daemon_session_launch`, and `daemon_flags` preloaded once in memory (nestable).
+   * `daemon_session_launch`, and `daemon_flags` cached in memory across calls.
    */
   within<T>(fn: () => T): T {
-    if (this.memoDepth > 0) {
-      this.memoDepth++;
-      try {
-        return fn();
-      } finally {
-        this.memoDepth--;
-      }
-    }
+    this.ensureMemo();
+    return fn();
+  }
+
+  private ensureMemo(): NonNullable<DaemonRecords['memo']> {
+    if (this.memo) return this.memo;
     const agents = new Map<string, string>();
     for (const r of this.q.agentAll.all() as { session_key: string; agent: string }[]) agents.set(r.session_key, r.agent);
     const launches = new Map<string, SessionLaunch>();
@@ -417,13 +414,7 @@ export class DaemonRecords implements OutboxStore, OpStore {
     const flags = new Map<string, string>();
     for (const r of this.q.flagAll.all() as { name: string; value: string }[]) flags.set(r.name, r.value);
     this.memo = { agents, launches, flags };
-    this.memoDepth = 1;
-    try {
-      return fn();
-    } finally {
-      this.memoDepth = 0;
-      this.memo = undefined;
-    }
+    return this.memo;
   }
 
   // ---- session → agent ----------------------------------------------------
@@ -436,7 +427,11 @@ export class DaemonRecords implements OutboxStore, OpStore {
   /** The first agent recorded for a session stays its agent. */
   setAgent(sessionKey: string, agent: string): void {
     this.q.agentPut.run(sessionKey, agent);
-    if (this.memo && !this.memo.agents.has(sessionKey)) this.memo.agents.set(sessionKey, agent);
+    if (this.db.isTransaction) {
+      this.memo = undefined;
+    } else if (this.memo && !this.memo.agents.has(sessionKey)) {
+      this.memo.agents.set(sessionKey, agent);
+    }
   }
 
   /** Sessions with an agent pin. */
@@ -448,7 +443,8 @@ export class DaemonRecords implements OutboxStore, OpStore {
   /** Remove a stale agent pin (e.g. a configured agent mistakenly pinned to an observed session). */
   deleteAgent(sessionKey: string): void {
     this.q.agentDel.run(sessionKey);
-    this.memo?.agents.delete(sessionKey);
+    if (this.db.isTransaction) this.memo = undefined;
+    else this.memo?.agents.delete(sessionKey);
   }
 
   // ---- flags ----------------------------------------------------------------
@@ -461,16 +457,25 @@ export class DaemonRecords implements OutboxStore, OpStore {
 
   /** Every flag whose name starts with `prefix` (`run:` for the sessions' own runs). */
   flagsWith(prefix: string): { name: string; value: string }[] {
+    if (this.memo) {
+      const out: { name: string; value: string }[] = [];
+      for (const [name, value] of this.memo.flags) {
+        if (name.startsWith(prefix)) out.push({ name, value });
+      }
+      return out;
+    }
     return this.q.flagRange.all(prefix, `${prefix}\uffff`) as { name: string; value: string }[];
   }
 
   setFlag(name: string, value: string | undefined): void {
     if (value === undefined) {
       this.q.flagDel.run(name);
-      this.memo?.flags.delete(name);
+      if (this.db.isTransaction) this.memo = undefined;
+      else this.memo?.flags.delete(name);
     } else {
       this.q.flagPut.run(name, value);
-      this.memo?.flags.set(name, value);
+      if (this.db.isTransaction) this.memo = undefined;
+      else this.memo?.flags.set(name, value);
     }
   }
 
@@ -603,13 +608,6 @@ export class DaemonRecords implements OutboxStore, OpStore {
       this.q.agentPut.run(sessionKey, agent);
       this.betweenPinWrites?.();
       this.q.launchPut.run(sessionKey, launch.cwd ?? null, JSON.stringify(launch.env ?? {}), Date.now());
-      if (this.memo) {
-        if (!this.memo.agents.has(sessionKey)) this.memo.agents.set(sessionKey, agent);
-        this.memo.launches.set(sessionKey, {
-          ...(launch.cwd !== undefined ? { cwd: launch.cwd } : {}),
-          ...(launch.env && Object.keys(launch.env).length ? { env: { ...launch.env } } : {}),
-        });
-      }
     };
     // Inside a transaction already (a new topic made by a client's topic.switch with an op id, in the
     // batch that commits its receipt): a savepoint of it.
@@ -618,6 +616,7 @@ export class DaemonRecords implements OutboxStore, OpStore {
       try {
         write();
         this.db.exec('RELEASE session_pin');
+        this.memo = undefined;
       } catch (e) {
         rollbackTo(this.db, 'session_pin');
         throw e;
@@ -628,6 +627,13 @@ export class DaemonRecords implements OutboxStore, OpStore {
     try {
       write();
       this.db.exec('COMMIT');
+      if (this.memo) {
+        if (!this.memo.agents.has(sessionKey)) this.memo.agents.set(sessionKey, agent);
+        this.memo.launches.set(sessionKey, {
+          ...(launch.cwd !== undefined ? { cwd: launch.cwd } : {}),
+          ...(launch.env && Object.keys(launch.env).length ? { env: { ...launch.env } } : {}),
+        });
+      }
     } catch (e) {
       this.db.exec('ROLLBACK');
       throw e;

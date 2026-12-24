@@ -753,7 +753,8 @@ export class SessionIndex {
     | 'listLearnedWindows'
     | 'contextRows'
     | 'getRow'
-    | 'getAllRows',
+    | 'getAllRows'
+    | 'getRev',
     StatementSync
   >;
   private readonly setters = new Map<string, StatementSync>();
@@ -823,12 +824,22 @@ export class SessionIndex {
     this.db.exec('CREATE INDEX IF NOT EXISTS session_index_listing ON session_index (last_at DESC, session_key ASC)');
     // Who holds a role (`roleHolders`, SI-12): a role address is resolved on every delivery to it.
     this.db.exec('CREATE INDEX IF NOT EXISTS session_index_role ON session_index (role) WHERE role IS NOT NULL');
+    // Connection-local TEMP revision counter so raw SQL writes outside `SessionIndex` (e.g. tests or recovery)
+    // automatically invalidate the in-memory row cache with zero schema or disk impact.
+    this.db.exec(`
+      CREATE TEMP TABLE IF NOT EXISTS _aio_session_index_rev (id INTEGER PRIMARY KEY, rev INTEGER NOT NULL);
+      INSERT OR IGNORE INTO _aio_session_index_rev (id, rev) VALUES (1, 0);
+      CREATE TEMP TRIGGER IF NOT EXISTS _aio_session_index_rev_ins AFTER INSERT ON session_index BEGIN UPDATE _aio_session_index_rev SET rev = rev + 1 WHERE id = 1; END;
+      CREATE TEMP TRIGGER IF NOT EXISTS _aio_session_index_rev_upd AFTER UPDATE ON session_index BEGIN UPDATE _aio_session_index_rev SET rev = rev + 1 WHERE id = 1; END;
+      CREATE TEMP TRIGGER IF NOT EXISTS _aio_session_index_rev_del AFTER DELETE ON session_index BEGIN UPDATE _aio_session_index_rev SET rev = rev + 1 WHERE id = 1; END;
+    `);
     const INDEX_ROW_COLUMNS =
       'session_key, natives_json, seq, placed, cwd, observe_json, observe_native, pane_json, model_id, model_harness, agent, machine, kind, title, first_line, native_title, auto_title_seq, created_at, last_at, archived_at, ended_at, renamed_title, renamed_seq, renamed_by, self_title, role, role_by, last_route, launch_json, origin_json, start_json, perm_mode, counts_json, context_json';
     this.q = {
       get: this.db.prepare('SELECT * FROM session_index WHERE session_key = ?'),
       getRow: this.db.prepare(`SELECT ${INDEX_ROW_COLUMNS} FROM session_index WHERE session_key = ?`),
       getAllRows: this.db.prepare(`SELECT ${INDEX_ROW_COLUMNS} FROM session_index`),
+      getRev: this.db.prepare('SELECT rev FROM temp._aio_session_index_rev WHERE id = 1'),
       // Every durable event: the row exists and its seq moves on (so does how far archiving, routes, info, end, context, extended counts, and files are folded: `foldOne` folds them too).
       touch: this.db.prepare(
         'INSERT INTO session_index (session_key, seq, archived_seq, route_seq, info_seq, ended_seq, context_seq, counts_ext_seq, files_seq, files_outside_seq, first_line_seq) VALUES (?1, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2) ON CONFLICT(session_key) DO UPDATE SET seq = MAX(seq, excluded.seq), archived_seq = MAX(COALESCE(archived_seq, 0), excluded.seq), route_seq = MAX(COALESCE(route_seq, 0), excluded.seq), info_seq = MAX(COALESCE(info_seq, 0), excluded.seq), ended_seq = MAX(COALESCE(ended_seq, 0), excluded.seq), context_seq = MAX(COALESCE(context_seq, 0), excluded.seq), counts_ext_seq = MAX(COALESCE(counts_ext_seq, 0), excluded.seq), files_seq = MAX(COALESCE(files_seq, 0), excluded.seq), files_outside_seq = MAX(COALESCE(files_outside_seq, 0), excluded.seq), first_line_seq = CASE WHEN session_index.first_line IS NULL THEN MAX(COALESCE(session_index.first_line_seq, 0), excluded.seq) ELSE NULL END',
@@ -1171,6 +1182,7 @@ export class SessionIndex {
     const retained = this.src.read(key, 0).filter((e) => e.durability !== 'ephemeral');
     const trimmed = retained.length === 0 || retained[0]!.seq > 1;
     this.q.drop.run(key);
+    this.invalidateRow(key);
     if (!trimmed) {
       this.q.dropFiles.run(key);
       this.q.dropOutside.run(key);
@@ -1306,6 +1318,7 @@ export class SessionIndex {
   private fill(key: string, ran: boolean): void {
     const t = this.src.tables(key);
     this.q.ensure.run(key);
+    this.invalidateRow(key);
     const row = this.get(key)!;
     const sets: Record<string, string | number> = {};
     if (row.cwd === undefined && t.cwd !== undefined) sets.cwd = t.cwd;
@@ -1319,17 +1332,18 @@ export class SessionIndex {
    * past this one must not hide it) and throws.
    */
   fold(e: SessionEvent): void {
-    this.memo?.clear();
-    this.memoPreloaded = false;
     if (e.durability === 'ephemeral') return;
+    this.checkExternalRev();
     try {
       this.foldOne(e);
+      this.invalidateRow(e.sessionKey);
     } catch (err) {
       try {
         this.q.dirty.run(e.sessionKey);
       } catch {
         // the database itself fails: the next open finds the row behind or missing, or this event's transaction rolled back
       }
+      this.invalidateRow(e.sessionKey);
       throw err;
     }
   }
@@ -1337,6 +1351,7 @@ export class SessionIndex {
   private foldOne(e: SessionEvent, skipFiles = false): void {
     const key = e.sessionKey;
     this.q.touch.run(key, e.seq);
+    this.invalidateRow(key);
     this.foldListing(e);
     this.foldArchive(e, false);
     this.foldRoute(e, false);
@@ -1466,6 +1481,7 @@ export class SessionIndex {
     const bookkeeping = b.t === 'session.archived' || b.t === 'session.titled' || b.t === 'session.role' || b.t === 'session.started' || (b.t === 'session.ready' && b.nativeTitle && !b.model && !b.version) || archiveRelease;
     const ts = !bookkeeping && typeof e.ts === 'number' && Number.isFinite(e.ts) ? Math.floor(e.ts) : null;
     this.q.times.run(ts, key, e.seq);
+    this.invalidateRow(key);
     if (b.t === 'session.placed') {
       const sets: Record<string, string | number | null> = { machine: b.machine };
       if (b.autoTitle && b.title === undefined) {
@@ -1783,23 +1799,30 @@ export class SessionIndex {
     if (!Number.isFinite(entry.reportedAt) || entry.reportedAt < 0) return;
     const ver = cleanHarnessVersion(entry.harnessVersion);
     this.q.upsertLearnedWindow.run(machine, kind, modelId, entry.window, Math.floor(entry.reportedAt), ver ?? null);
+    this.learnedWindowCache.delete(`${machine}\n${kind}\n${modelId}`);
   }
 
   /** Look up a durably learned harness context window for the exact `(machine, kind, modelId)` triple. */
   learnedContextWindow(machine: string, kind: string, modelId: string): LearnedContextWindow | undefined {
     if (!machine || !kind || !modelId) return undefined;
+    const ck = `${machine}\n${kind}\n${modelId}`;
+    if (this.learnedWindowCache.has(ck)) return this.learnedWindowCache.get(ck);
     const r = this.q.getLearnedWindow.get(machine, kind, modelId) as
       | { machine: string; kind: string; model_id: string; context_window: number; reported_at: number; harness_version: string | null }
       | undefined;
-    if (!r || !Number.isInteger(r.context_window) || r.context_window < 1) return undefined;
-    return {
-      machine: r.machine,
-      kind: r.kind,
-      modelId: r.model_id,
-      window: r.context_window,
-      reportedAt: r.reported_at,
-      ...(r.harness_version ? { harnessVersion: r.harness_version } : {}),
-    };
+    const out: LearnedContextWindow | undefined =
+      !r || !Number.isInteger(r.context_window) || r.context_window < 1
+        ? undefined
+        : {
+            machine: r.machine,
+            kind: r.kind,
+            modelId: r.model_id,
+            window: r.context_window,
+            reportedAt: r.reported_at,
+            ...(r.harness_version ? { harnessVersion: r.harness_version } : {}),
+          };
+    this.learnedWindowCache.set(ck, out);
+    return out;
   }
 
   /** List all durably learned harness context windows. */
@@ -2122,10 +2145,9 @@ export class SessionIndex {
 
   /** Feature `session.archive`: when the session was put away, undefined when it is not (one column, not the whole row). */
   archivedAt(key: string): number | undefined {
-    if (this.memo) {
-      if (this.memo.has(key)) return this.memo.get(key)?.archivedAt;
-      if (this.memoPreloaded) return undefined;
-    }
+    if (this.withinDepth === 0) this.checkExternalRev();
+    if (this.rowCache.has(key)) return this.rowCache.get(key)?.archivedAt;
+    if (this.rowCacheComplete && !this.dirtyKeys.has(key)) return undefined;
     const v = (this.q.archivedAt.get(key) as { archived_at: number | null } | undefined)?.archived_at;
     return typeof v === 'number' ? v : undefined;
   }
@@ -2169,38 +2191,67 @@ export class SessionIndex {
   }
 
   /**
-   * Run `f` with each session's row read once (`get`): a listing reads every session's row several times and writes
-   * none. A write in between (`fold`, `update`) forgets what was read.
-   * With `{ preload: true }`, loads all rows in a single narrow-column scan (avoiding per-session SQLite lookups
-   * and large unused JSON columns).
+   * Run `f` with the persistent in-memory row cache warmed (`get` / `archivedAt`).
+   * With `{ preload: true }`, loads all rows once in a single narrow-column scan if not yet
+   * warmed; subsequent writes invalidate only the affected session key.
    */
   within<T>(f: () => T, opts?: { preload?: boolean }): T {
-    if (this.memo) return f();
-    this.memo = new Map();
-    if (opts?.preload) {
-      for (const r of this.q.getAllRows.all() as Raw[]) {
-        const key = r.session_key as string;
-        this.memo.set(key, this.parseRow(key, r));
-      }
-      this.memoPreloaded = true;
+    if (this.withinDepth === 0) this.checkExternalRev();
+    if (opts?.preload && !this.rowCacheComplete) {
+      this.preloadRows();
     }
+    this.withinDepth++;
     try {
       return f();
     } finally {
-      this.memo = undefined;
-      this.memoPreloaded = false;
+      this.withinDepth--;
     }
   }
 
-  private memo: Map<string, IndexRow | undefined> | undefined;
-  private memoPreloaded = false;
+  private readonly rowCache = new Map<string, IndexRow | undefined>();
+  private readonly dirtyKeys = new Set<string>();
+  private rowCacheComplete = false;
+  private withinDepth = 0;
+  private seenRev = -1;
+  private readonly learnedWindowCache = new Map<string, LearnedContextWindow | undefined>();
+
+  private readRev(): number {
+    return (this.q.getRev.get() as { rev: number } | undefined)?.rev ?? 0;
+  }
+
+  private checkExternalRev(): void {
+    const rev = this.readRev();
+    if (rev === this.seenRev) return;
+    this.rowCache.clear();
+    this.dirtyKeys.clear();
+    this.rowCacheComplete = false;
+    this.seenRev = rev;
+  }
+
+  private preloadRows(): void {
+    this.rowCache.clear();
+    this.dirtyKeys.clear();
+    for (const r of this.q.getAllRows.all() as Raw[]) {
+      const key = r.session_key as string;
+      this.rowCache.set(key, this.parseRow(key, r));
+    }
+    this.rowCacheComplete = true;
+    this.seenRev = this.readRev();
+  }
+
+  private invalidateRow(key: string): void {
+    this.rowCache.delete(key);
+    if (this.rowCacheComplete) this.dirtyKeys.add(key);
+    this.seenRev = this.readRev();
+  }
 
   get(key: string): IndexRow | undefined {
-    if (!this.memo) return this.readRow(key);
-    if (this.memo.has(key)) return this.memo.get(key);
-    if (this.memoPreloaded) return undefined;
+    if (this.withinDepth === 0) this.checkExternalRev();
+    if (this.rowCache.has(key)) return this.rowCache.get(key);
+    if (this.rowCacheComplete && !this.dirtyKeys.has(key)) return undefined;
     const row = this.readRow(key);
-    this.memo.set(key, row);
+    this.rowCache.set(key, row);
+    this.dirtyKeys.delete(key);
     return row;
   }
 
@@ -2254,14 +2305,14 @@ export class SessionIndex {
   }
 
   private update(key: string, sets: Record<string, string | number | null>): void {
-    this.memo?.clear();
-    this.memoPreloaded = false;
     const cols = Object.keys(sets);
     if (!cols.length) return;
+    this.checkExternalRev();
     const sql = `UPDATE session_index SET ${cols.map((c) => `${c} = ?`).join(', ')} WHERE session_key = ?`;
     let st = this.setters.get(sql);
     if (!st) this.setters.set(sql, (st = this.db.prepare(sql)));
     st.run(...cols.map((c) => sets[c]!), key);
+    this.invalidateRow(key);
   }
 }
 

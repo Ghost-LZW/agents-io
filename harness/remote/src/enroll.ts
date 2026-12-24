@@ -238,10 +238,15 @@ export class Enrollment {
   /** Every machine, by name, with the join that waits for the owner (any of its open invites), else its newest invite. */
   list(): MachineView[] {
     if (this.listCache && this.now() - this.listCacheAt < Enrollment.LIST_TTL_MS) return this.listCache;
-    const rows = this.db.prepare('SELECT * FROM module_executors_machines WHERE tenant = ? ORDER BY name').all(TENANT) as unknown as MachineRow[];
+    const rows = this.q(
+      'SELECT machine_id, name, state, hostname, last_seen FROM module_executors_machines WHERE tenant = ? ORDER BY name',
+    ).all(TENANT) as unknown as Pick<MachineRow, 'machine_id' | 'name' | 'state' | 'hostname' | 'last_seen'>[];
+    const latestInvite = this.q(
+      'SELECT hostname, address, joined_at, used_at, expires_at FROM module_executors_invites WHERE tenant = ? AND machine_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1',
+    );
     const out = rows.map((m) => {
       const pending = this.waitingInvite(m.machine_id);
-      const inv = pending ?? (this.db.prepare('SELECT * FROM module_executors_invites WHERE tenant = ? AND machine_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1').get(TENANT, m.machine_id) as InviteRow | undefined);
+      const inv = pending ?? (latestInvite.get(TENANT, m.machine_id) as Pick<InviteRow, 'hostname' | 'address' | 'joined_at' | 'used_at' | 'expires_at'> | undefined);
       return {
         name: m.name,
         machineId: m.machine_id,

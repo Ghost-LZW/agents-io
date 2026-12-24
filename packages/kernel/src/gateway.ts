@@ -15647,21 +15647,36 @@ ${a.summary}` }],
     const head = log.head(target);
     let read = this.sharedRead.get(target);
     if (!read || read.owners !== ownersKey || head < read.cursor) read = { owners: ownersKey, cursor: log.floor(target), shared: false };
-    while (!read.shared && read.cursor < head) {
-      const batch = log.read(target, read.cursor, 500);
-      if (!batch.length) break;
-      for (const e of batch) {
-        if (e.body.t !== 'input.admitted') continue;
-        const o = e.body.input?.origin;
-        // A prompt typed at the session's own terminal (HX-13: `principal: null`, adapter `terminal`) is the person at that
-        // terminal, the owner's as `sessionPrincipal` says (decision 68): it makes no conversation shared.
-        if (isOwnTerminalHumanOrigin(o, target)) continue;
-        if (o?.kind === 'human' && (o.principal === null || o.principal === undefined || !owners.has(o.principal.id))) {
-          read.shared = true;
-          break;
+    const checkInput = (e: SessionEvent): boolean => {
+      if (e.body.t !== 'input.admitted') return false;
+      const o = e.body.input?.origin;
+      // A prompt typed at the session's own terminal (HX-13: `principal: null`, adapter `terminal`) is the person at that
+      // terminal, the owner's as `sessionPrincipal` says (decision 68): it makes no conversation shared.
+      if (isOwnTerminalHumanOrigin(o, target)) return false;
+      return o?.kind === 'human' && (o.principal === null || o.principal === undefined || !owners.has(o.principal.id));
+    };
+    if (!read.shared && read.cursor < head) {
+      if (log.readInputAdmitted && head - read.cursor > 64) {
+        for (const e of log.readInputAdmitted(target, read.cursor)) {
+          if (checkInput(e)) {
+            read.shared = true;
+            break;
+          }
+        }
+        read.cursor = head;
+      } else {
+        while (!read.shared && read.cursor < head) {
+          const batch = log.read(target, read.cursor, 500);
+          if (!batch.length) break;
+          for (const e of batch) {
+            if (checkInput(e)) {
+              read.shared = true;
+              break;
+            }
+          }
+          read.cursor = batch[batch.length - 1]!.seq;
         }
       }
-      read.cursor = batch[batch.length - 1]!.seq;
     }
     this.sharedRead.set(target, read);
     return read.shared;
@@ -15672,7 +15687,7 @@ ${a.summary}` }],
     const row = this.index.get(target);
     const bound = this.observeBound(target, row);
     const observed = this.heldByTerminal(target, row);
-    const snap = this.hub.snapshot(target);
+    const snap = this.hub.peekSnapshot(target);
     const placement = this.placementOf(target, snap.harness, row);
     const pane = bound?.observe.pane ?? placement.pane;
     const machine = placement.machine;
@@ -17347,7 +17362,8 @@ ${a.summary}` }],
   /** `sessions()` lists the session (the keys it reads). */
   private listedSession(key: string): boolean {
     if (key.startsWith('executors:')) return false;
-    return this.lanes.has(key) || this.hub.log.sessions().includes(key) || this.records.launchedSessions().includes(key);
+    if (this.lanes.has(key) || this.hub.log.head(key) > 0 || this.records.launchOf(key) !== undefined) return true;
+    return this.hub.log.sessions().includes(key);
   }
 
   /** One `SessionInfo` of `sessions()`: from the snapshot, the tables and the index, never a read of the whole log. */
@@ -17489,11 +17505,12 @@ ${a.summary}` }],
   private providedOf(sessionKey: string): { agent: AgentConfig; adapter: HarnessAdapter } | undefined {
     const byLane = this.moduleAgent(this.laneInfo.get(sessionKey)?.agent.name);
     if (byLane) return byLane;
-    const byPrefix = [...this.moduleAgents.entries()].find(([n]) => sessionKey.startsWith(`${n}:`))?.[1];
-    if (byPrefix) return byPrefix;
+    for (const [n, v] of this.moduleAgents) {
+      if (sessionKey.startsWith(`${n}:`)) return v;
+    }
     const row = this.index.get(sessionKey);
     if (row?.observe === undefined || launchedHere(row.observe) || this.hostOwned(sessionKey, row)) return undefined;
-    const bound = this.hub.snapshot(sessionKey).harness;
+    const bound = this.hub.peekSnapshot(sessionKey).harness;
     return bound && parsePlacedInstance(bound) ? this.moduleAgent(bound) : undefined;
   }
 
@@ -17567,7 +17584,7 @@ ${a.summary}` }],
    * it. Callers that take `undefined` for "unknown" now read the fields instead.
    */
   placement(sessionKey: string): Placement {
-    return this.placementOf(sessionKey, this.hub.snapshot(sessionKey).harness, this.index.get(sessionKey));
+    return this.placementOf(sessionKey, this.hub.peekSnapshot(sessionKey).harness, this.index.get(sessionKey));
   }
 
   /**
@@ -17946,11 +17963,29 @@ ${a.summary}` }],
     caller?: { session: string; machineId: string | null; harness?: string; observed?: boolean },
     opts: { only?: string } = {},
   ): AgentsListAnswer {
+    const ownListing = !this.listing;
+    if (ownListing) {
+      this.listing = { machines: this.machineList(), places: new Map(), observations: new Map() };
+    }
+    try {
+      return this.records.within(() =>
+        this.index.within(() => this.buildAgentsList(caller, opts), { preload: true }),
+      );
+    } finally {
+      if (ownListing) this.listing = undefined;
+    }
+  }
+
+  private buildAgentsList(
+    caller?: { session: string; machineId: string | null; harness?: string; observed?: boolean },
+    opts: { only?: string } = {},
+  ): AgentsListAnswer {
     // `only`: the one row this listing would give that session (`readableBy`, RF-22), nothing else computed.
     const only = opts.only;
     const activeListeningByTarget = new Map<string, Set<ListenKind>>();
     for (const l of this.listen.manager.listListeners({}).listeners) {
       if (l.state !== 'active') continue;
+      if (only !== undefined && l.target !== only) continue;
       let set = activeListeningByTarget.get(l.target);
       if (!set) {
         set = new Set<ListenKind>();
@@ -17997,7 +18032,19 @@ ${a.summary}` }],
 
     const entries: AgentReachEntry[] = [];
     const seen = new Set<string>();
-    const sessions = this.sessions('exclude', false);
+    let sessions: SessionInfo[];
+    if (only !== undefined) {
+      sessions = [];
+      if (this.listedSession(only) && this.index.archivedAt(only) === undefined) {
+        const ctx = this.childrenContext();
+        if (!ctx.subagentParents.has(only)) {
+          const info = this.sessionInfo(only, ctx);
+          if (info.sessionKind !== 'subagent' && info.parent === undefined) sessions.push(info);
+        }
+      }
+    } else {
+      sessions = this.sessions('exclude', false);
+    }
 
     for (const s of sessions) {
       const key = s.sessionKey;
@@ -18006,7 +18053,11 @@ ${a.summary}` }],
       if (isInternalStreamKey(key) && !isRun) continue;
       const isSelf = caller !== undefined && key === caller.session;
       const row = this.index.get(key);
-      const isEnded = s.state === 'ended' || s.endedAt !== undefined || row?.endedAt !== undefined || this.isSessionEnded(key);
+      const isEnded =
+        s.state === 'ended' ||
+        s.endedAt !== undefined ||
+        row?.endedAt !== undefined ||
+        (isRun && this.runs.settled(key.slice(4)) !== undefined);
       const isIsolated = this.moduleSessionIsolated.get(key) === true;
       // Whether people other than the owners write in matters only to a session that can still be reached.
       const isShared = !isRun && !isIsolated && !isEnded && this.reachBlocksShared(key);
@@ -18041,6 +18092,13 @@ ${a.summary}` }],
             ? obsMatch.obs.state
             : s.state;
       const reachable = !isShared && !isIsolated && !isEnded && !isRun;
+      // `s` is already a listed session, so `listenTargetInfo(key)` is guaranteed non-undefined with `projected = !isObserved || this.lanes.has(key)`.
+      const can: AgentReachCapability[] =
+        (caller && key === caller.session) || !reachable
+          ? []
+          : !isObserved || this.lanes.has(key)
+            ? ['tell', 'ask']
+            : ['tell'];
 
       entries.push({
         session: key,
@@ -18050,7 +18108,7 @@ ${a.summary}` }],
         state,
         ...(!caller ? { activity: ownerAgentActivity(s) } : {}),
         listening,
-        can: canFor(key, reachable),
+        can,
         ...(isSelf ? { you: true as const } : {}),
         ...(row?.selfTitle ? { title: row.selfTitle } : {}),
         ...(row?.role !== undefined ? ((card) => ({ role: row.role!, ...(card ? { roleCard: card } : {}) }))(this.roleCard(row.role)) : {}),
@@ -19979,21 +20037,31 @@ ${a.summary}` }],
     const handedBy = new Set<string>();
     const log = this.hub.log;
     const head = log.head(S);
-    let cursor = log.floor(S);
-    while (cursor < head) {
-      const batch = log.read(S, cursor, 500);
-      if (!batch.length) break;
-      for (const e of batch) {
-        if (e.body.t !== 'input.admitted' || !e.body.input) continue;
-        const i = e.body.input;
-        if (i.origin.kind === 'peer' || isExternalInput(i, S) || isGroupInput(i)) return false;
-        const from = i.cause?.from?.sessionKey;
-        if (from !== undefined && from !== S) {
-          if (!this.sessionKnownHere(from)) return false;
-          handedBy.add(from);
-        }
+    const checkAdmitted = (e: SessionEvent): boolean => {
+      if (e.body.t !== 'input.admitted' || !e.body.input) return true;
+      const i = e.body.input;
+      if (i.origin.kind === 'peer' || isExternalInput(i, S) || isGroupInput(i)) return false;
+      const from = i.cause?.from?.sessionKey;
+      if (from !== undefined && from !== S) {
+        if (!this.sessionKnownHere(from)) return false;
+        handedBy.add(from);
       }
-      cursor = batch[batch.length - 1]!.seq;
+      return true;
+    };
+    if (log.readInputAdmitted) {
+      for (const e of log.readInputAdmitted(S, log.floor(S))) {
+        if (!checkAdmitted(e)) return false;
+      }
+    } else {
+      let cursor = log.floor(S);
+      while (cursor < head) {
+        const batch = log.read(S, cursor, 500);
+        if (!batch.length) break;
+        for (const e of batch) {
+          if (!checkAdmitted(e)) return false;
+        }
+        cursor = batch[batch.length - 1]!.seq;
+      }
     }
     // The owner's side: an owner, the person at this machine's socket (HOSTS §4.35), a host connection, the owner's IO rules.
     const owners = new Set([...this.ownerPrincipals(), this.o.config.local.principal.id]);
