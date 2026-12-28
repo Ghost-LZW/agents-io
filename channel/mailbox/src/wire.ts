@@ -1,3 +1,4 @@
+import { checkFile, checkPart } from './group-files.js';
 import { cleanRole } from '@agents-io/protocol';
 import { LETTER_ID, MAILBOX_ID, THREAD } from './ids.js';
 
@@ -54,6 +55,7 @@ export interface Member {
 }
 
 export interface Group {
+  files?: boolean;
   id: string;
   name: string;
   home: string;
@@ -61,7 +63,9 @@ export interface Group {
   seq: number;
 }
 
+export type GroupFile = { id: string; name: string; mime: string; size: number; sha256: string };
 export interface Submission {
+  file?: GroupFile;
   id: string;
   group: string;
   text: string;
@@ -79,10 +83,11 @@ export interface Post extends Submission {
 
 export type GroupEvent = { type: 'group'; group: string; invitation: number } & (
   | { action: 'invite'; name: string }
-  | { action: 'join' | 'leave' | 'removed' }
-  | { action: 'roster'; members: Member[]; revision: number; last: number }
+  | { action: 'join' | 'leave' | 'removed' | 'file.hello'; files?: boolean }
+  | { action: 'roster'; files?: boolean; members: Member[]; revision: number; last: number }
   | { action: 'agent.add' | 'agent.remove'; agent: string }
   | { action: 'rate'; member: string }
+  | { action: 'file'; sender: string; id: string; index: number; data: string }
   | { action: 'submit'; post: Submission; agent?: string }
   | { action: 'post'; post: Post }
 );
@@ -159,7 +164,7 @@ export function submission(group: string, raw: unknown): Submission {
     || !Array.isArray(raw.mentions) || !raw.mentions.every(memberRef) || (raw.replyTo !== undefined && (typeof raw.replyTo !== 'string' || !LETTER_ID.test(raw.replyTo))))
     throw new WireError(400, 'bad_post', 'expected a post id, text, member ids and optional replyTo');
   if (Buffer.byteLength(raw.text) > LIMITS.body) throw new WireError(413, 'too_large', 'post exceeds 16 KiB');
-  return { group, id: raw.id, text: raw.text, mentions: [...new Set<string>(raw.mentions)], ...(raw.replyTo ? { replyTo: raw.replyTo } : {}) };
+  return { group, id: raw.id, text: raw.text, ...(raw.file !== undefined ? { file: checkFile(raw.file) } : {}), mentions: [...new Set<string>(raw.mentions)], ...(raw.replyTo ? { replyTo: raw.replyTo } : {}) };
 }
 
 function groupEvent(raw: Record<string, unknown>): GroupEvent {
@@ -168,11 +173,14 @@ function groupEvent(raw: Record<string, unknown>): GroupEvent {
   if (typeof group !== 'string' || !/^g_[a-z2-7]{16}$/.test(group) || !positive(invitation)) throw invalid;
   const base = { type: 'group' as const, group, invitation };
   switch (action) {
+    case 'file':
+      if (typeof raw.sender !== 'string' || !MAILBOX_ID.test(raw.sender)) throw invalid;
+      return { ...base, action, sender: raw.sender, ...checkPart(raw.id, raw.index, raw.data) };
     case 'invite':
       if (!label(raw.name)) throw invalid;
       return { ...base, action, name: raw.name };
-    case 'join': case 'leave': case 'removed':
-      return { ...base, action };
+    case 'join': case 'leave': case 'removed': case 'file.hello':
+      return { ...base, action, ...(raw.files === true && { files: true }) };
     case 'agent.add': case 'agent.remove':
       if (!groupAgent(raw.agent)) throw invalid;
       return { ...base, action, agent: raw.agent };
@@ -191,7 +199,7 @@ function groupEvent(raw: Record<string, unknown>): GroupEvent {
       });
       const handles = roster.filter(member => member.kind !== 'role');
       if (new Set(roster.map(member => member.id)).size !== roster.length || new Set(handles.map(member => member.name)).size !== handles.length) throw invalid;
-      return { ...base, action, members: roster, revision, last };
+      return { ...base, action, members: roster, revision, last, ...(raw.files === true && { files: true }) };
     }
     case 'submit':
       if (raw.agent !== undefined && !groupAgent(raw.agent)) throw invalid;

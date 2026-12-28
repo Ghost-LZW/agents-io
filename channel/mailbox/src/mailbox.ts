@@ -174,7 +174,10 @@ export class Mailbox implements MailboxCore {
       this.discardOrphans(pal);
       if (pal.state === 'request') this.announcePair(pal);
     }
-    if (this.isOn()) await this.on();
+    if (this.isOn()) {
+      await this.on();
+      this.groups.advertiseFiles();
+    }
     restoreEach(
       this.store.lettersInPhase('received'),
       (l) => {

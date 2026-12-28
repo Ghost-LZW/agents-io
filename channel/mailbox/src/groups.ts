@@ -1,3 +1,4 @@
+import { GroupFiles, PART } from './group-files.js';
 import { randomBytes } from 'node:crypto';
 import type { KernelDatabase } from '@agents-io/protocol';
 import type { MailboxSettings } from './channel.js';
@@ -12,6 +13,7 @@ export type Setting = Rule & { agent: string; listen: Listen; senders: Record<st
 interface RecordState {
   group: Group;
   revision: number;
+  filePeers?: string[];
   settings?: Setting[];
   invitations: Record<string, number>;
   state: 'invited' | 'joining' | 'active' | 'left';
@@ -37,6 +39,28 @@ function denied(): never {
 
 export class Groups {
   private readonly queries;
+  private readonly files: GroupFiles;
+
+  putFile(id: string, file: string, index: number, data: string) {
+    if (!this.active(id).group.files) denied();
+    this.files.put(id, this.me().id, file, index, data);
+    return {};
+  }
+
+  discardFile(id: string, file: string) {
+    this.active(id);
+    this.files.drop(id, this.me().id, file);
+    return {};
+  }
+
+  readFile(id: string, post: string, index: number) {
+    this.active(id);
+    const entry = this.find({ group: id, id: post });
+    if (!entry?.file || !Number.isSafeInteger(index) || index < 0 || index * PART >= entry.file.size) denied();
+    const data = this.files.read(id, entry.author.person, entry.file.id, index);
+    if (!data) denied();
+    return { data };
+  }
 
   constructor(
     private readonly db: KernelDatabase,
@@ -49,6 +73,7 @@ export class Groups {
     private readonly agents: () => string[],
     readonly roles: () => { label: string; machine: string }[],
   ) {
+    this.files = new GroupFiles(db, now);
     db.exec(`
       CREATE TABLE IF NOT EXISTS module_mailbox_groups (id TEXT PRIMARY KEY, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS module_mailbox_posts (
@@ -72,6 +97,7 @@ export class Groups {
 
   prune(before: number): void {
     this.queries.prune.run(before);
+    this.files.prune(before);
   }
 
   private records(): RecordState[] {
@@ -108,9 +134,23 @@ export class Groups {
     this.db.exec('SAVEPOINT mailbox_group');
     try {
       if (purge) this.queries.purge.run(purge, group.id);
+      const postedParts = post?.file && this.files.parts(group.id, post.author.person, post.file);
+      if (post?.file) {
+        this.files.bind(group.id, post.author.person, post.file.id);
+      }
       if (post) this.queries.append.run(`group:${group.id}`, post.id, post.seq, JSON.stringify(post), at);
       this.queries.save.run(group.id, JSON.stringify(record));
       for (const [pal, event] of deliveries) {
+        if ((event.action === 'submit' || event.action === 'post') && event.post.file) {
+          const sender = event.action === 'submit' ? this.me().id : event.post.author.person;
+          if (event.action === 'submit') this.files.bind(group.id, sender, event.post.file.id);
+          // The original sender already has the bytes when its stamped post comes back.
+          if (event.action === 'submit' || sender === group.home || this.pal(sender).id !== pal) {
+            for (const part of postedParts ?? this.files.parts(group.id, sender, event.post.file)) {
+              this.store.enqueue(pal, { type: 'group', action: 'file', group: group.id, invitation: event.invitation, sender, ...part }, at);
+            }
+          }
+        }
         if (Buffer.byteLength(JSON.stringify(event)) > LIMITS.event - 64) throw new WireError(413, 'too_large', 'group event too large');
         this.store.enqueue(pal, event, at);
         if (event.action === 'post' || event.action === 'submit' || event.action === 'invite' || event.action === 'rate') {
@@ -147,7 +187,7 @@ export class Groups {
   create(name: string): { group: Group } {
     const home = this.me();
     if (!home.id || !name.trim() || name.length > LIMITS.name) throw new WireError(400, 'invalid', `group name: 1–${LIMITS.name} characters`);
-    const group = { id: `g_${base32(randomBytes(10))}`, name: name.trim(), home: home.id, members: [member(home, home.id, [])], seq: 0 };
+    const group = { files: true, id: `g_${base32(randomBytes(10))}`, name: name.trim(), home: home.id, members: [member(home, home.id, [])], seq: 0 };
     this.commit({ group, revision: 0, invitations: {}, state: 'active' }, []);
     return { group };
   }
@@ -170,7 +210,7 @@ export class Groups {
     const record = this.get(id);
     if (record?.state !== 'invited') denied();
     record.state = 'joining';
-    this.commit(record, [[this.pal(record.group.home).id, { type: 'group', action: 'join', group: id, invitation: record.invitations[this.me().id]! }]]);
+    this.commit(record, [[this.pal(record.group.home).id, { type: 'group', action: 'join', files: true, group: id, invitation: record.invitations[this.me().id]! }]]);
     return { joining: true };
   }
 
@@ -185,6 +225,30 @@ export class Groups {
     return { left: true };
   }
 
+  // Re-negotiate existing rooms after either side upgrades. Legacy peers never
+  // advertise file support, so their groups continue to send text only.
+  advertiseFiles() {
+    const mine = this.me().id;
+    for (const record of this.records()) {
+      const { group, invitations } = record;
+      if (record.state !== 'active' || group.files) continue;
+      if (group.home === mine && group.members.every(m => m.kind !== 'person' || m.id === mine)) {
+        this.roster(record);
+        continue;
+      }
+      const deliveries: [string, GroupEvent][] = [];
+      for (const m of group.members) {
+        if (m.kind !== 'person' || m.id === mine || (mine !== group.home && m.id !== group.home)) continue;
+        const peer = this.store.palsByMailbox(m.id).find(p => p.state === 'approved');
+        if (peer && this.store.outboxSize(peer.id).events < this.bounds.perPal.events) {
+          deliveries.push([peer.id, { type: 'group', action: 'file.hello', group: group.id,
+            invitation: invitations[mine === group.home ? m.id : mine]!, files: true }]);
+        }
+      }
+      if (deliveries.length) this.commit(record, deliveries);
+    }
+  }
+
   private roster(record: RecordState, removed?: PalRow): void {
     const { group, invitations } = record;
     const revision = ++record.revision;
@@ -193,10 +257,12 @@ export class Groups {
       group.members = group.members.filter(entry => entry.daemon !== removed.mailboxId);
       if (removed.state === 'approved') deliveries.push([removed.id, { type: 'group', action: 'removed', group: group.id, invitation: invitations[removed.mailboxId]! }]);
       delete invitations[removed.mailboxId];
+      record.filePeers = record.filePeers?.filter(id => id !== removed.mailboxId);
     }
+    group.files = group.members.every(m => m.kind !== 'person' || m.id === group.home || record.filePeers?.includes(m.id));
     for (const entry of group.members) {
       if (entry.kind !== 'person' || entry.id === group.home) continue;
-      deliveries.push([this.pal(entry.id).id, { type: 'group', action: 'roster', group: group.id, invitation: invitations[entry.id]!, revision, members: group.members, last: group.seq }]);
+      deliveries.push([this.pal(entry.id).id, { type: 'group', action: 'roster', files: group.files, group: group.id, invitation: invitations[entry.id]!, revision, members: group.members, last: group.seq }]);
     }
     this.commit(record, deliveries, undefined, removed?.id);
   }
@@ -319,6 +385,7 @@ export class Groups {
     const record = this.active(id);
     const { group } = record;
     const draft = submission(id, { ...input, id: input.id ?? mintLetterId(), mentions: input.mentions ?? [] });
+    if (draft.file && !group.files) denied();
     const mine = this.me().id;
     if (group.home === mine) return this.stamp(record, mine, draft, agent);
     const prior = this.find(draft);
@@ -329,6 +396,7 @@ export class Groups {
 
   private stamp(record: RecordState, sender: string, draft: Submission, agent?: string): { post: Post } {
     const { group, invitations } = record;
+    if (draft.file && !group.files) denied();
     const members = new Set(group.members.map(entry => entry.id));
     const authorId = memberId(sender, agent);
     if (!members.has(sender) || !members.has(authorId)) denied();
@@ -339,6 +407,7 @@ export class Groups {
     }
     if (!draft.mentions.every(person => members.has(person))) throw new WireError(400, 'bad_post', 'mention group members only');
     const parent = agent && draft.replyTo ? this.find({ group: group.id, id: draft.replyTo }) : undefined;
+    if (agent && draft.file) denied();
     if (agent && !parent) throw new WireError(400, 'bad_post', 'agent replies require a group post');
     const rate = this.queries.rate.get(`group:${group.id}`, this.now() - 60_000, sender, agent ?? null) as { total: number };
     if (rate.total >= 6) {
@@ -381,6 +450,28 @@ export class Groups {
     }
     if (!record) denied();
     const { group, invitations } = record;
+    if (action === 'file.hello') {
+      if (record.state !== 'active' || !group.members.some(m => m.id === sender) || !event.files) denied();
+      if (mine === group.home) {
+        if (invitation !== invitations[sender]) denied();
+        if (!record.filePeers?.includes(sender)) {
+          (record.filePeers ??= []).push(sender);
+          this.roster(record);
+        }
+      } else {
+        if (sender !== group.home || invitation !== invitations[mine]) denied();
+        this.commit(record, [[pal.id, event]]);
+      }
+      return { ok: true };
+    }
+    if (action === 'file') {
+      if (record.state !== 'active' || !group.files || !group.members.some(m => m.kind === 'person' && m.id === event.sender)) denied();
+      if (group.home === mine) {
+        if (sender !== event.sender || invitation !== invitations[sender]) denied();
+      } else if (sender !== group.home || invitation !== invitations[mine] || event.sender === mine) denied();
+      this.files.put(group.id, event.sender, event.id, event.index, event.data);
+      return { ok: true };
+    }
     if (group.home === mine) {
       if (invitations[sender] !== invitation) denied();
       if (action === 'submit') return this.stamp(record, sender, event.post, event.agent);
@@ -391,6 +482,7 @@ export class Groups {
       if (action === 'leave') this.roster(record, pal);
       else if (action === 'join') {
         if (!group.members.some(entry => entry.id === sender)) {
+          if (event.files) (record.filePeers ??= []).push(sender);
           group.members.push(member({ ...pal, id: sender }, mine, group.members));
           this.roster(record);
         }
@@ -408,11 +500,13 @@ export class Groups {
           record.state = 'active';
           record.revision = event.revision;
           group.members = event.members;
+          group.files = event.files === true;
           group.seq = Math.max(group.seq, event.last);
           this.commit(record, []);
         }
       } else if (action === 'post' && record.state === 'active') {
         if (!group.members.some(entry => entry.id === memberId(event.post.author.person, event.post.author.agent))) denied();
+        if (event.post.file && event.post.author.agent) denied();
         if (!this.find(event.post)) {
           group.seq = Math.max(group.seq, event.post.seq);
           this.commit(record, [], event.post);
