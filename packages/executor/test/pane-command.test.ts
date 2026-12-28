@@ -289,11 +289,13 @@ describe('pane: Codex and ACP/agy command lines & drivers', () => {
     expect(subLike.argv.slice(-2)).toEqual(['--', 'review']);
     expect(subLike.argv[subLike.argv.indexOf('-a') + 1]).toBe('on-request');
 
-    // Resume puts `resume` before options and `-- <nativeId> [prompt]` at the end
-    const res = codexPaneCommand(codexInst, { resume: true, uuid: 'th_123', run: run({ profile: 'bypass' }), prompt: 'continue' }, {});
+    // Resume puts `resume` before options, omits `--add-dir` (Codex 0.180+ refuses it on resume), and puts `-- <nativeId> [prompt]` at the end
+    const res = codexPaneCommand(codexInst, { resume: true, uuid: 'th_123', run: run({ profile: 'bypass' }), attachmentsDir: '/tmp/attach/b_1', prompt: 'continue' }, {});
     expect(res.argv.slice(0, 2)).toEqual(['/opt/stub/codex', 'resume']);
     expect(res.argv).toContain('--dangerously-bypass-approvals-and-sandbox');
     expect(res.argv).not.toContain('-a');
+    expect(res.argv).not.toContain('--add-dir');
+    expect(res.addDirs).toBeUndefined();
     expect(res.argv.slice(-3)).toEqual(['--', 'th_123', 'continue']);
 
     // The built-in bypass (an instance that configures no profiles) is YOLO too: no sandbox, never ask.

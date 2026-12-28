@@ -305,7 +305,10 @@ export function codexPaneCommand(inst: Instance, a: PaneCommandArgs, base: Reado
   }
   for (const feat of launch.enable ?? []) opts.push('--enable', feat);
   for (const feat of launch.disable ?? []) opts.push('--disable', feat);
-  if (a.attachmentsDir) opts.push('--add-dir', a.attachmentsDir);
+  // Codex 0.180+ refuses `--add-dir` on `codex resume` ("Cannot confirm --add-dir in the current workspace before resuming")
+  // and exits immediately; staged attachments are read-only inputs and do not require a writable root on resume.
+  const passAttachDir = Boolean(a.attachmentsDir && !a.resume);
+  if (passAttachDir) opts.push('--add-dir', a.attachmentsDir!);
   if (a.instructions) opts.push('-c', `developer_instructions=${JSON.stringify(a.instructions)}`);
   for (const imgPath of a.imagePaths ?? []) opts.push('-i', imgPath);
   if (a.modelLaunchArgs?.length) opts.push(...a.modelLaunchArgs);
@@ -330,7 +333,7 @@ export function codexPaneCommand(inst: Instance, a: PaneCommandArgs, base: Reado
       ? 'bypass'
       : ownApproval ? String(mine.approval_policy) : clampedApproval,
     ...(notes.length ? { note: notes.join('; ') } : {}),
-    ...(a.attachmentsDir ? { addDirs: [a.attachmentsDir] } : {}),
+    ...(passAttachDir ? { addDirs: [a.attachmentsDir!] } : {}),
   };
 }
 
