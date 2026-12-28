@@ -9755,9 +9755,30 @@ ${a.summary}` }],
     return this.o.config.sessionRetention ?? resolveSessionRetention(undefined);
   }
 
+  private static readonly MUSTER_WORKER_DIR_RE = /(?:^|\/)\.muster\/(?:runs|wt)(?:\/|$)/;
+  private static readonly MUSTER_WORKER_PROMPT_RE = /^Read the file [^\s]+\/\.muster\/runs\//;
+  private static readonly MUSTER_WORKSPACE_RE = /\(muster\s*[›>]\s*/;
+
+  /**
+   * Observed/external orchestrator worker sessions (e.g. muster runs in `.muster/(runs|wt)` or a `muster`
+   * pane/workspace) are disposable background workers rather than direct owner conversations, unless given a role.
+   */
+  private isDisposableWorkerSession(key: string): boolean {
+    const row = this.index.get(key);
+    if (row?.role !== undefined) return false;
+    if (/^s:muster:/i.test(key)) return true;
+    if (!row) return false;
+    if (row.pane?.server === 'muster' || row.observe?.pane?.server === 'muster') return true;
+    if (row.cwd !== undefined && Gateway.MUSTER_WORKER_DIR_RE.test(row.cwd)) return true;
+    if (row.observe?.where !== undefined && Gateway.MUSTER_WORKSPACE_RE.test(row.observe.where)) return true;
+    if (row.firstLine !== undefined && Gateway.MUSTER_WORKER_PROMPT_RE.test(row.firstLine.trim())) return true;
+    return false;
+  }
+
   /** A waiter or a notice route can change without turning an owner's conversation into a worker. */
   private manualOwnerSession(key: string): boolean {
     if (!this.o.config.sessionRetention?.manualOwnerSessions) return false;
+    if (this.isDisposableWorkerSession(key)) return false;
     const up = this.resolveDirectUpstream(key, { ownership: true, ignoreCallerWaiting: true });
     return up.kind === 'owner' && up.basis === 'starter';
   }

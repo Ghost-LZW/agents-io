@@ -107,6 +107,45 @@ describe('the host archives by itself #SR-1', () => {
     const status = w.gw.hostStatusValue();
     expect(status.sessionRetention).toMatchObject({ manualOwnerSessions: true, enabled: true });
     expect(hostStatusLines(status).join('\n')).toContain('manual');
+    await w.stop();
+  });
+
+  it('manualOwnerSessions still lets exited disposable muster worker sessions age out while protecting role holders and normal owner chats #SR-1', async () => {
+    const { w, clock } = await world({ sessionRetention: { manualOwnerSessions: true } });
+    await session(w, 'owner-chat', 'hello');
+    await session(w, 'worker-by-prompt', 'Read the file /home/u/.muster/runs/abc123-def456/task.md and finish');
+    await session(w, 'worker-by-dir', 'do work');
+    w.gw.hub.append('worker-by-dir', {
+      ts: clock.at,
+      level: 'detail',
+      audience: 'status',
+      durability: 'durable',
+      body: { t: 'session.placed', machine: 'local', cwd: '/home/u/.muster/wt/task-1' },
+    });
+    await session(w, 's:muster:ephemeral-1', 'do work');
+    await session(w, 'worker-with-role', 'Read the file /home/u/.muster/runs/role-1/task.md');
+    w.gw.hub.append('worker-with-role', {
+      ts: clock.at,
+      level: 'detail',
+      audience: 'status',
+      durability: 'durable',
+      body: { t: 'session.role', role: 'lead', by: 'owner' },
+    });
+
+    expect(w.gw.sessionConfig('owner-chat').caps.manualClose).toBe(true);
+    expect(w.gw.sessionConfig('worker-by-prompt').caps.manualClose).toBeUndefined();
+    expect(w.gw.sessionConfig('worker-by-dir').caps.manualClose).toBeUndefined();
+    expect(w.gw.sessionConfig('s:muster:ephemeral-1').caps.manualClose).toBeUndefined();
+    expect(w.gw.sessionConfig('worker-with-role').caps.manualClose).toBe(true);
+
+    clock.at = Date.now() + 4 * DAY;
+    expect(await w.gw.sessionRetention.sweep()).toEqual({ deadAtStart: 0, ended: 3 });
+    expect(info(w, 'owner-chat')?.archivedAt).toBeUndefined();
+    expect(info(w, 'worker-with-role')?.archivedAt).toBeUndefined();
+    expect(info(w, 'worker-by-prompt')?.archivedAt).toEqual(expect.any(Number));
+    expect(info(w, 'worker-by-dir')?.archivedAt).toEqual(expect.any(Number));
+    expect(info(w, 's:muster:ephemeral-1')?.archivedAt).toEqual(expect.any(Number));
+    await w.stop();
   });
 
   it('dead at start: archived after the grace with why, its upstream told once, in items and explain; a second sweep does nothing #SR-1', async () => {
