@@ -92,8 +92,15 @@ type Q =
   | 'meGet' | 'meSet'
   | 'palGet' | 'palByToken' | 'palByMailbox' | 'palByRequest' | 'palAll' | 'palPut'
   | 'letterGet' | 'letterById' | 'letterPut' | 'letterByPhase' | 'letterBySession' | 'letterAll' | 'letterByInput' | 'letterPrune' | 'draftsFor'
-  | 'outAdd' | 'outFor' | 'outDel' | 'outDelPal' | 'outCount' | 'outTotal' | 'outOld'
+  | 'outAdd' | 'outFor' | 'outOne' | 'outDel' | 'outDelPal' | 'outCount' | 'outTotal' | 'outOld'
   | 'apAdd' | 'apAll' | 'apDel';
+
+// Eight compact part references cost one event slot. Count all bytes and
+// charge ordinary events at their original rate, including the group post.
+const outboxBudget = `SELECT COUNT(*) - (COALESCE(SUM(CASE WHEN
+  json_extract(event,'$.type')='group' AND json_extract(event,'$.action')='file'
+  AND json_extract(event,'$.data')='' THEN 1 ELSE 0 END),0) * 7 / 8) AS n,
+  COALESCE(SUM(bytes),0) AS b FROM module_mailbox_outbox`;
 
 export class MailboxStore {
   private readonly q: Record<Q, KernelStatement>;
@@ -152,11 +159,12 @@ export class MailboxStore {
       draftsFor: p("SELECT * FROM module_mailbox_letters WHERE pal = ? AND dir = 'in' AND state IN ('draft', 'failed') AND draft IS NOT NULL"),
       letterPrune: p("DELETE FROM module_mailbox_letters WHERE at < ? AND draft IS NULL AND state NOT IN ('draft', 'held', 'answering')"),
       outAdd: p('INSERT INTO module_mailbox_outbox (pal, event, bytes, at) VALUES (?, ?, ?, ?)'),
+      outOne: p('SELECT * FROM module_mailbox_outbox WHERE pal = ? AND seq = ?'),
       outFor: p('SELECT * FROM module_mailbox_outbox WHERE pal = ? ORDER BY seq LIMIT ?'),
       outDel: p('DELETE FROM module_mailbox_outbox WHERE pal = ? AND seq = ?'),
       outDelPal: p('DELETE FROM module_mailbox_outbox WHERE pal = ?'),
-      outCount: p('SELECT COUNT(*) AS n, COALESCE(SUM(bytes), 0) AS b FROM module_mailbox_outbox WHERE pal = ?'),
-      outTotal: p('SELECT COUNT(*) AS n, COALESCE(SUM(bytes), 0) AS b FROM module_mailbox_outbox'),
+      outCount: p(outboxBudget + ' WHERE pal = ?'),
+      outTotal: p(outboxBudget),
       outOld: p('SELECT * FROM module_mailbox_outbox WHERE at < ? ORDER BY seq'),
       apAdd: p('INSERT INTO module_mailbox_approvals (request_id, session, pal, letter, summary, at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(request_id) DO NOTHING'),
       apAll: p('SELECT * FROM module_mailbox_approvals ORDER BY at'),
@@ -247,6 +255,11 @@ export class MailboxStore {
   enqueue(pal: string, event: MailEvent, at: number): number {
     const json = JSON.stringify(event);
     return Number((this.q.outAdd.run(pal, json, Buffer.byteLength(json), at) as { lastInsertRowid: number | bigint }).lastInsertRowid);
+  }
+
+  outboxRow(pal: string, seq: number): OutboxRow | undefined {
+    const row = this.q.outOne.get(pal, seq) as (Omit<OutboxRow, 'event'> & { event: string }) | undefined;
+    return row && { ...row, event: JSON.parse(row.event) as MailEvent };
   }
 
   outbox(pal: string, limit: number): OutboxRow[] {

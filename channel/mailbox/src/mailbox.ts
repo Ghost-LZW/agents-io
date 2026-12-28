@@ -973,12 +973,12 @@ export class Mailbox implements MailboxCore {
   /** What a pal's poll may take now: a pending pal only `pal` events (§5.4). */
   private pollable(pal: PalRow): { events: unknown[]; more: boolean } {
     const rows = this.store.outbox(pal.id, 200).filter((r) => pal.state === 'approved' || r.event.type === 'pal');
-    return { events: rows.slice(0, LIMITS.pollBatch).map((r) => ({ seq: `ev_${r.seq}`, ...r.event })), more: rows.length > LIMITS.pollBatch };
+    return { events: rows.slice(0, LIMITS.pollBatch).map((r) => ({ seq: `ev_${r.seq}`, ...this.groups.outbound(r.event) })), more: rows.length > LIMITS.pollBatch };
   }
 
   /** An event of `pal`'s outbox reached it (an ack, a push answered): gone from the outbox; a letter is `delivered`. */
   private acked(pal: string, seq: number, failed = false): void {
-    const row = this.store.outbox(pal, 1000).find((r) => r.seq === seq);
+    const row = this.store.outboxRow(pal, seq);
     if (!row || !this.store.dequeue(pal, seq)) return;
     if (row.event.type !== 'letter') return;
     const l = this.store.letter(pal, row.event.letter.id, 'out');
@@ -1236,7 +1236,7 @@ export class Mailbox implements MailboxCore {
       if (!rows.length) return;
       let results: unknown[];
       try {
-        results = (await httpClient.push(base, token, rows.map((r) => r.event))).results ?? [];
+        results = (await httpClient.push(base, token, rows.map((r) => this.groups.outbound(r.event)))).results ?? [];
         if (this.tokens.get(palId) !== token) return;
         if (!pal.reachable) this.store.putPal({ ...this.store.pal(palId)!, reachable: true });
         s.delay = this.backoff.firstMs;

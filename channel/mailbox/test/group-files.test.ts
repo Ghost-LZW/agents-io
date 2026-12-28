@@ -21,6 +21,7 @@ it('relays a full-size file peer to home to peer without putting bytes in histor
     peer.box.groups.join(id);
     await until(() => peer.box.groups.list().groups[0]);
   }
+  expect(MAX_FILE).toBe(10 * 1024 * 1024);
   const bytes = randomBytes(MAX_FILE);
   const file = {
     id: randomBytes(16).toString('hex'),
@@ -40,6 +41,9 @@ it('relays a full-size file peer to home to peer without putting bytes in histor
   expect(() => groups.putFile(id, file.id, 0, 'YQ==')).toThrow();
   expect(() => groups.post(id, { text: 'bad', file: { ...file, sha256: '0'.repeat(64) } })).toThrow();
   groups.post(id, { id: post, text: 'test', file });
+  const queued = a.box.store.outboxSize();
+  expect(queued.bytes).toBeLessThan(128 * 1024);
+  expect(queued.events).toBeLessThan(64);
   for (const peer of [home, a, b]) {
     const local = peer.box.groups;
     const seen = await until(() => local.history(id).posts[0], 15000);
@@ -73,7 +77,7 @@ it('rejects discarded, invalid, cross-room and non-member file parts', async () 
     sha256: createHash('sha256').update('a').digest('hex'),
   };
   expect(() => room.putFile(id, file.id, 0, 'bad')).toThrow();
-  expect(() => room.putFile(id, file.id, 50, 'YQ==')).toThrow();
+  expect(() => room.putFile(id, file.id, Math.ceil(MAX_FILE / PART), 'YQ==')).toThrow();
   room.putFile(id, file.id, 0, 'YQ==');
   expect(() => room.post(second, { text: 'wrong room', file })).toThrow();
   expect(() => room.post(id, { text: 'bad name', file: { ...file, name: '../bad' } })).toThrow();

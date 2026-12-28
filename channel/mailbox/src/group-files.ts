@@ -3,7 +3,7 @@ import type { KernelDatabase } from '@agents-io/protocol';
 import { WireError, type GroupFile } from './wire.js';
 
 export const PART = 42 * 1024;
-export const MAX_FILE = 2 * 1024 * 1024;
+export const MAX_FILE = 10 * 1024 * 1024;
 const bad = () => new WireError(400, 'bad_file', 'invalid or incomplete group file');
 
 export function checkPart(id: unknown, index: unknown, data: unknown): { id: string; index: number; data: string } {
@@ -63,7 +63,9 @@ export class GroupFiles {
       count: db.prepare('SELECT count(*) AS n FROM module_mailbox_parts'),
       bind: db.prepare('UPDATE module_mailbox_parts SET linked=1, at=? WHERE room=? AND sender=? AND file=?'),
       drop: db.prepare('DELETE FROM module_mailbox_parts WHERE room=? AND sender=? AND file=? AND linked=0'),
-      prune: db.prepare('DELETE FROM module_mailbox_parts WHERE at < ? OR (linked=0 AND at < ?)'),
+      prune: db.prepare(`DELETE FROM module_mailbox_parts WHERE (at < ? OR (linked=0 AND at < ?))
+        AND (room,sender,file) NOT IN (SELECT json_extract(event,'$.group'),json_extract(event,'$.sender'),json_extract(event,'$.id')
+          FROM module_mailbox_outbox WHERE json_extract(event,'$.action')='file')`),
     };
   }
   prune(before: number) {
@@ -85,7 +87,7 @@ export class GroupFiles {
     if (prior !== undefined) throw bad();
     // Keep abandoned uploads bounded even when the daemon runs for months.
     if (!index) this.q.prune.run(0, this.now() - 86400000);
-    if ((this.q.staged.get(sender) as { n: number }).n >= 150) throw new WireError(413, 'quota', 'too many staged file parts');
+    if ((this.q.staged.get(sender) as { n: number }).n >= 3 * Math.ceil(MAX_FILE / PART)) throw new WireError(413, 'quota', 'too many staged file parts');
     if ((this.q.count.get() as { n: number }).n >= 8192) throw new WireError(413, 'quota', 'group file storage full');
     this.q.put.run(room, sender, id, index, data, this.now());
   }
@@ -98,7 +100,8 @@ export class GroupFiles {
       const bytes = Buffer.from(data, 'base64');
       if (bytes.length !== Math.min(PART, file.size - index * PART)) throw bad();
       hash.update(bytes);
-      parts.push({ id: file.id, index, data });
+      // Keep one immutable copy. Outbox references are materialized only for the current transport batch.
+      parts.push({ id: file.id, index, data: '' });
     }
     if (hash.digest('hex') !== file.sha256) throw bad();
     return parts;

@@ -4,7 +4,7 @@ import type { KernelDatabase } from '@agents-io/protocol';
 import type { MailboxSettings } from './channel.js';
 import { base32, mintChain, mintLetterId } from './ids.js';
 import type { MailboxStore, PalRow } from './store.js';
-import { agentName, memberId, roleLabel, LIMITS, submission, WireError, type Card, type Group, type GroupEvent, type Member, type Post, type Submission } from './wire.js';
+import { agentName, memberId, roleLabel, LIMITS, submission, WireError, type Card, type Group, type GroupEvent, type MailEvent, type Member, type Post, type Submission } from './wire.js';
 
 export type Listen = 'all' | 'mention' | 'off';
 export type Rule = { profile: 'restricted' | 'bypass'; mode: 'answer' | 'draft' | 'context' };
@@ -40,6 +40,13 @@ function denied(): never {
 export class Groups {
   private readonly queries;
   private readonly files: GroupFiles;
+
+  outbound(event: MailEvent): MailEvent {
+    if (event.type !== 'group' || event.action !== 'file' || event.data) return event;
+    const data = this.files.read(event.group, event.sender, event.id, event.index);
+    if (!data) throw new WireError(400, 'bad_file', 'missing queued file part');
+    return { ...event, data };
+  }
 
   putFile(id: string, file: string, index: number, data: string) {
     if (!this.active(id).group.files) denied();
