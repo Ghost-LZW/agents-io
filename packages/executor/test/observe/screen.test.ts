@@ -4,9 +4,11 @@ import { classifyRequestRisk } from '@agents-io/protocol';
 import {
   agyModelCompletion,
   boxHolds,
+  claudeDraftCheck,
   extractUnrecognizedPrompt,
   isCollapsed,
   isFeedbackPrompt,
+  promptQuestion,
   readAgyMenu,
   readAgyScreen,
   readClaudeMenu,
@@ -1238,5 +1240,155 @@ describe('menus as cards: reading the screen (observe-only §6) #OV-5', () => {
       bottomRule,
     ].join('\n');
     expect(readClaudeScreen(tableBorder)).toEqual({ kind: 'unknown' });
+  });
+
+  it('Claude Code right-hand diff sidebar: strips side pane across idle, working, permission, write-in, and unrecognized prompts, and stabilizes auto-block countdown fingerprint #OV-4 #OV-5', () => {
+    const col = 90;
+    const wideWidth = (s: string) => {
+      let w = 0;
+      for (const ch of s.replace(/\x1b\[[0-9;]*m/g, '')) {
+        w += /[⺀-㏿一-鿿＀-｠]/.test(ch) ? 2 : 1;
+      }
+      return w;
+    };
+    const joinSplit = (pairs: readonly [string, string][]) =>
+      pairs.map(([left, right]) => `${left}${' '.repeat(Math.max(0, col - wideWidth(left)))}\x1b[0m\x1b[2m\x1b[48;2;38;38;38m│\x1b[0m\x1b[48;2;38;38;38m${right}\x1b[0m`);
+
+    // 1. Permission prompt in left column beside right-hand DiffPanel (with left-gutter │, CJK, and ticking countdown).
+    const makePermissionWithDiff = (countdownLine1: string, countdownLine2: string) =>
+      joinSplit([
+        ['  Bash command', '                                                          ✕'],
+        ['│ echo "=== AUDIT MACOS ZIP ARTIFACTS ==="', '23 files changed +400 -29                 source: Current ▾'],
+        ['│ ZIP="/tmp/check.zip"', ''],
+        ['│ rm -f "$ZIP"', '…-fetch-resources/FHHadaw70opWnWx34UGcjI4xn6e/html5_1.html'],
+        ['│ echo "中文验证通过"', '↓ 15 more below (opt+↓ to scroll)'],
+        ['╌'.repeat(col), '──────────────────────────────────────────────────────────'],
+        ['This shell -c script runs rm and could not be checked', 'baselines/skydive-baseline-20261222.md (untracked)'],
+        [countdownLine1, '──────────────────────────────────────────────────────────'],
+        [countdownLine2, 'New file not yet staged.'],
+        ['', 'Run `git add :/baselines/skydive-baseline-20261222.md`'],
+        ['Do you want to proceed?', '──────────────────────────────────────────────────────────'],
+        ['❯ 1. Yes', 'New file not yet staged.'],
+        ['  2. No', 'Run `git add'],
+        ['', ':/doc-fetch-resources/FHHadaw70opWnWx34UGcjI4xn6e/html5_2.html`'],
+        ['Esc to cancel · Tab to amend · ctrl+e to explain', 'line counts.'],
+        ['', '──────────────────────────────────────────────────────────'],
+        ['', '…-fetch-resources/FHHadaw70opWnWx34UGcjI4xn6e/html5_3.html'],
+      ]).join('\n');
+
+    const perm159 = makePermissionWithDiff(
+      '⚠ Claude Code will automatically block this request in 1:59, to avoid holding up an',
+      'unattended session',
+    );
+    const perm003 = makePermissionWithDiff(
+      '⚠ Claude Code will automatically block this request in 0:03, to avoid holding up an',
+      'unattended session',
+    );
+    const permAbout = makePermissionWithDiff(
+      '⚠ Claude Code will automatically block this request in about 45 seconds, to avoid',
+      'holding up an unattended session',
+    );
+
+    expect(readClaudeScreen(perm159)).toEqual({ kind: 'dialog' });
+    const m159 = readClaudeMenu(perm159);
+    const m003 = readClaudeMenu(perm003);
+    const mAbout = readClaudeMenu(permAbout);
+    expect(m159).toBeDefined();
+    expect(m159!.kind).toBe('permission');
+    expect(m159!.title).toBe('Do you want to proceed?');
+    expect(m159!.options).toEqual([
+      { n: 1, label: 'Yes', role: 'allow_once' },
+      { n: 2, label: 'No', role: 'deny' },
+    ]);
+    expect(m159!.preview).not.toContain('New file not yet staged');
+    expect(m159!.preview).not.toContain('source: Current');
+    expect(m003!.fp).toBe(m159!.fp);
+    expect(mAbout!.fp).toBe(m159!.fp);
+
+    // 2. AskUserQuestion single-select write-in beside right-hand DiffPanel (+ claudeDraftCheck).
+    const makeWriteInWithDiff = (fieldLine: string) =>
+      joinSplit([
+        ['', '                                                          ✕'],
+        ['☐ Mode', '23 files changed +400 -29                 source: Current ▾'],
+        ['Which rollout mode should we use?', '──────────────────────────────────────────────────────────'],
+        ['  1. Fast', 'New file not yet staged.'],
+        ['  2. Careful', 'Run `git add`'],
+        [fieldLine, '──────────────────────────────────────────────────────────'],
+        ['─'.repeat(col), 'line counts.'],
+        ['  4. Chat about this', ''],
+        ['Enter to select · ↑/↓ to navigate · ctrl+g to edit in Vim · Esc to cancel', '↓ 15 more below (opt+↓ to scroll)'],
+        ['', 'New file not yet staged.'],
+      ]).join('\n');
+
+    const writeInBefore = makeWriteInWithDiff('❯ 3. \x1b[2mType something.\x1b[0m');
+    const writeInAfter = makeWriteInWithDiff('❯ 3. canary first');
+    const qMenu = readClaudeMenu(writeInBefore);
+    expect(qMenu?.kind).toBe('question');
+    expect(qMenu?.claudeWriteIn).toBe(3);
+    expect(qMenu?.options.map((o) => ({ n: o.n, label: o.label, held: o.held }))).toEqual([
+      { n: 1, label: 'Fast', held: undefined },
+      { n: 2, label: 'Careful', held: undefined },
+      { n: 3, label: 'Type something.', held: 'free_text' },
+      { n: 4, label: 'Chat about this', held: undefined },
+    ]);
+    const verifyDraft = claudeDraftCheck(writeInBefore, 3, 'canary first');
+    expect(verifyDraft).toBeTypeOf('function');
+    expect(verifyDraft!(writeInAfter)).toBe(true);
+
+    // 3. Idle & working screens with full-width bottom composer below DiffPanel whose right side contains dialog/working cues and CJK flush against │.
+    const bottomRule = '─'.repeat(162);
+    const namedTopRule = `${'─'.repeat(134)} enable-vtp-model-feedback ─`;
+    const splitHeader = joinSplit([
+      ['● 1. seed/rta-station !544 CI 已通过，准备发布。', '                                                          ✕'],
+      ['     服务端推荐配置（skydiveBackend=rust、fcProtocol、skipTtsWait/s', '23 files changed +400 -29                 source: Current ▾'],
+      ['     按需覆盖的 3 个常用参数（--cot、--skydive-dsl-mode）。', '──────────────────────────────────────────────────────────'],
+      ['', 'Esc to cancel · Enter to confirm'],
+      ['  Thought for 19s, ran 1 shell command', 'Do you want to proceed?'],
+      ['● 已完成修复并上线。', '❯ 1. Yes, and don\'t ask again'],
+      ['✻ Baked for 2m 26s · done 4:47 AM', 'esc to interrupt'],
+      ['', 'New file not yet staged.'],
+    ]);
+    const idleWithDiff = [
+      ...splitHeader,
+      `\x1b[0m\x1b[38;2;136;136;136m${namedTopRule}\x1b[0m`,
+      '❯ \x1b[0m\x1b[7m \x1b[0m',
+      `\x1b[0m\x1b[38;2;136;136;136m${bottomRule}\x1b[0m`,
+      '  \x1b[0m\x1b[38;2;255;107;128m⏵⏵ bypass permissions on\x1b[0m · 1 shell · ↓ to manage',
+    ].join('\n');
+    expect(readClaudeScreen(idleWithDiff)).toEqual({ kind: 'idle', box: '' });
+
+    const workingWithDiff = [
+      ...splitHeader,
+      namedTopRule,
+      '❯ ',
+      bottomRule,
+      '  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt',
+    ].join('\n');
+    expect(readClaudeScreen(workingWithDiff)).toEqual({ kind: 'working' });
+    expect(typeableBox('claude-code', workingWithDiff)).toEqual({ kind: 'idle', box: '' });
+
+    // 4. Split-all-the-way-down composer inside the left column beside DiffPanel.
+    const splitFullHeightComposer = joinSplit([
+      ['● Ready for next task.', '                                                          ✕'],
+      ['', '23 files changed +400 -29                 source: Current ▾'],
+      ['', '──────────────────────────────────────────────────────────'],
+      ['─'.repeat(col), 'New file not yet staged.'],
+      ['❯ hello split', 'Run `git add`'],
+      ['─'.repeat(col), 'line counts.'],
+      ['  ⏵⏵ bypass permissions on (shift+tab to cycle)', '↓ 15 more below (opt+↓ to scroll)'],
+    ]).join('\n');
+    expect(readClaudeScreen(splitFullHeightComposer)).toEqual({ kind: 'idle', box: 'hello split' });
+
+    // 5. Unrecognized prompt beside DiffPanel strips sidebar noise and ignores "?" inside the diff.
+    const unrecWithDiff = joinSplit([
+      ['', '                                                          ✕'],
+      ['', '23 files changed +400 -29                 source: Current ▾'],
+      ['─'.repeat(col), '──────────────────────────────────────────────────────────'],
+      ['Custom confirmation modal', 'Should this diff line ask a fake question?'],
+      ['Proceed with custom action?', 'New file not yet staged.'],
+      ['[a] Accept  [r] Reject', 'Run `git add`'],
+    ]).join('\n');
+    expect(extractUnrecognizedPrompt('claude-code', unrecWithDiff)).not.toContain('New file not yet staged');
+    expect(promptQuestion('claude-code', unrecWithDiff)).toBe('Proceed with custom action?');
   });
 });

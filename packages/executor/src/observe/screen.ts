@@ -167,7 +167,7 @@ function unmuted(raw: string, gray256 = false, ignoreInverse = false): string {
  * Require the focused editor hint and the same visible screen except for the
  * exact field text. A wrapped or abbreviated paste cannot be confirmed. */
 export function claudeDraftCheck(screen: string, target: number, text: string): ((after: string) => boolean) | undefined {
-  const rows = visibleTail(screen, SCREEN_LINES);
+  const rows = visibleTail(claudeMainText(screen), SCREEN_LINES);
   const lines = rows.map(line => plain(line).trimEnd());
   const prefix = `❯ ${target}. `;
   const row = lines.findLastIndex(line => line.trim() === prefix + 'Type something.');
@@ -176,7 +176,7 @@ export function claudeDraftCheck(screen: string, target: number, text: string): 
       !lines.at(-1)?.includes('ctrl+g to edit in Vim')) return;
   lines[row] = lines[row]!.replace(/Type something\.$/, () => text);
   return after => {
-    const next = visibleTail(after, SCREEN_LINES);
+    const next = visibleTail(claudeMainText(after), SCREEN_LINES);
     return next.length === lines.length && next.every((line, i) => plain(line).trimEnd() === lines[i]) &&
       unmuted(next[row]!).trim() === prefix + text;
   };
@@ -245,11 +245,12 @@ function idleVerdict(bodyRaw: string[], boxTextValue: string, promptRe: RegExp, 
 
 /** The screen's verdict (Claude Code). */
 export function readClaudeScreen(text: string): ClaudeScreen {
-  const { raw, lines } = tailLines(text);
+  const main = claudeMainText(text);
+  const { raw, lines } = tailLines(main);
   if (!lines.length) return { kind: 'unknown' };
   const tail = lines.slice(Math.max(0, lines.length - FOOTER_MAX - 9));
   if (tail.some((l) => CLAUDE_WORKING.test(l))) return { kind: 'working' };
-  if (readClaudeMenu(text) !== undefined) return { kind: 'dialog' };
+  if (readClaudeMenu(main) !== undefined) return { kind: 'dialog' };
   const box = findBox(lines);
   const below = box ? lines.slice(box.end + 1) : tail;
   if (below.some((l) => CLAUDE_DIALOG.some((d) => d.test(l)))) return { kind: 'dialog' };
@@ -319,13 +320,15 @@ export function typeableBox(kind: ScreenKind, text: string): Extract<PaneScreen,
     return verdict.kind === 'idle' ? verdict : undefined;
   }
   if (kind !== 'claude-code') return undefined;
-  if (readClaudeMenu(text) !== undefined) return undefined;
-  const box = findBox(lines);
+  const main = claudeMainText(text);
+  const { raw: claudeRaw, lines: claudeLines } = tailLines(main);
+  if (readClaudeMenu(main) !== undefined) return undefined;
+  const box = findBox(claudeLines);
   if (!box) return undefined;
   // A dialog's words in or around the box (below it, or in the dozen lines above it) mean it is asking.
-  const near = lines.slice(Math.max(0, box.start - 12));
+  const near = claudeLines.slice(Math.max(0, box.start - 12));
   if (near.some((l) => CLAUDE_DIALOG.some((d) => d.test(l)))) return undefined;
-  const v = idleVerdict(raw.slice(box.start + 1, box.end), box.text, PROMPT, '❯', CLAUDE_SUGGESTION, false);
+  const v = idleVerdict(claudeRaw.slice(box.start + 1, box.end), box.text, PROMPT, '❯', CLAUDE_SUGGESTION, false);
   return v.kind === 'idle' ? v : undefined;
 }
 
@@ -486,6 +489,91 @@ function sideMain(raw: string[], lines: string[]): { main: string; mainFocused: 
   const mainFocused = /^⌃x s focus sidebar$/i.test(right) ||
     (right === '' && /(?:^|\s)⌃\/ for side(?:\s|$)/i.test(foot.slice(0, at)));
   return { main: raw.map((r) => cutColumns(r, col)).join('\n'), mainFocused };
+}
+
+/** Minimum terminal column and consecutive rows for Claude Code's right-hand split side panel (e.g. DiffPanel). */
+const CLAUDE_SIDE_MIN_COL = 24;
+const CLAUDE_SIDE_MIN_ROWS = 6;
+
+/**
+ * Find the display column of a contiguous right-hand side-panel divider (`│`) ending at `splitEnd`
+ * and running up to the top of the visible screen (within 2 rows of row 0, to allow a top tab bar).
+ * Requires interior placement (`col >= 24`), non-empty content strictly right of `│` on at least 2
+ * rows, and no box-drawing right corners (`╮`/`┐` above or `╯`/`┘` below) at `col`.
+ */
+function findClaudeSideCol(lines: string[], splitEnd: number): { col: number; runStart: number } | undefined {
+  const endLine = lines[splitEnd];
+  if (!endLine) return undefined;
+  const candidates: number[] = [];
+  let w = 0;
+  for (const ch of endLine) {
+    if (ch === '│' && w >= CLAUDE_SIDE_MIN_COL) candidates.push(w);
+    w += cells(ch);
+  }
+  for (const col of candidates) {
+    let i = splitEnd;
+    while (i >= 0) {
+      const idx = atColumn(lines[i]!, col);
+      if (idx < 0 || lines[i]![idx] !== '│') break;
+      i -= 1;
+    }
+    const runStart = i + 1;
+    if (splitEnd - runStart + 1 < CLAUDE_SIDE_MIN_ROWS || runStart > 2) continue;
+    if (runStart > 0) {
+      const aboveIdx = atColumn(lines[runStart - 1]!, col);
+      if (aboveIdx >= 0 && /[╮┐]/.test(lines[runStart - 1]![aboveIdx]!)) continue;
+    }
+    if (splitEnd + 1 < lines.length) {
+      const belowIdx = atColumn(lines[splitEnd + 1]!, col);
+      if (belowIdx >= 0 && /[╯┘]/.test(lines[splitEnd + 1]![belowIdx]!)) continue;
+    }
+    let rightNonEmpty = 0;
+    for (let r = runStart; r <= splitEnd; r += 1) {
+      const idx = atColumn(lines[r]!, col);
+      if (idx >= 0 && lines[r]!.slice(idx + 1).trim() !== '') {
+        rightNonEmpty += 1;
+        if (rightNonEmpty >= 2) break;
+      }
+    }
+    if (rightNonEmpty >= 2) return { col, runStart };
+  }
+  return undefined;
+}
+
+/**
+ * Strip Claude Code's right-hand split panel (e.g. `DiffPanel`: `│ 23 files changed ...`,
+ * `source: Current ▾`) when present, keeping either the full-height left column (dialogs / prompts
+ * rendered beside the panel) or the split region above a full-width bottom composer intact.
+ * Returns `text` unchanged when no side panel is detected.
+ */
+function claudeMainText(text: string): string {
+  const { raw, lines } = tailLines(text);
+  if (lines.length < CLAUDE_SIDE_MIN_ROWS) return text;
+  let splitEnd = lines.length - 1;
+  let found = findClaudeSideCol(lines, splitEnd);
+  if (!found) {
+    const floor = Math.max(CLAUDE_SIDE_MIN_ROWS - 1, lines.length - 1 - FOOTER_MAX - 12);
+    for (let end = lines.length - 2; end >= floor; end -= 1) {
+      const next = lines[end + 1]!;
+      const next2 = lines[end + 2];
+      const startsFullBottom =
+        isTopRule(next) ||
+        BORDER.test(next) ||
+        (next.trim() === '' && next2 !== undefined && (isTopRule(next2) || BORDER.test(next2)));
+      if (!startsFullBottom) continue;
+      const candidate = findClaudeSideCol(lines, end);
+      if (candidate) {
+        splitEnd = end;
+        found = candidate;
+        break;
+      }
+    }
+  }
+  if (!found) return text;
+  const { col, runStart } = found;
+  return raw
+    .map((r, i) => (i >= runStart && i <= splitEnd ? cutColumns(r, col) : r))
+    .join('\n');
 }
 
 /** Codex's bottom-most `› ` (or `> `) input box with its status/shortcut footer below (`end` is the closing boundary). */
@@ -811,9 +899,13 @@ const GRAMMARS: Record<Exclude<ScreenKind, NativeKind>, ScreenGrammar> = {
 
 const inner = (l: string): string => SIDE.exec(l)?.[1]?.replace(/\s+$/, '') ?? l;
 
+const CLAUDE_AUTOBLOCK_COUNTDOWN =
+  /(Claude Code will automatically block this request in)\s+(?:\d+:\d{2}|about\s+\d+\s+(?:minute|second)s?)(?:,\s*to\s+avoid\s+holding\s+up\s+an\s+unattended\s+session)?/gi;
+
 function menuFingerprint(kind: PaneMenu['kind'], header: string | undefined, title: string, preview: string | undefined, options: readonly MenuOption[], claudeChat = false, writable = false): string {
+  const stablePreview = preview ? preview.replace(CLAUDE_AUTOBLOCK_COUNTDOWN, '$1<countdown>') : '';
   return createHash('sha256')
-    .update(JSON.stringify([kind, header ?? '', title, preview ?? '', options.map((o) => [o.n, o.label, o.description ?? ''])]))
+    .update(JSON.stringify([kind, header ?? '', title, stablePreview, options.map((o) => [o.n, o.label, o.description ?? ''])]))
     .update(writable ? 'claude-write' : claudeChat ? 'claude-chat' : '')
     .digest('hex')
     .slice(0, 16);
@@ -948,7 +1040,7 @@ export function readMenu(kind: ScreenKind, text: string, opts?: ReadMenuOptions)
   return readClaudeMenu(text, opts);
 }
 
-export const readClaudeMenu = (text: string, opts?: ReadMenuOptions): ClaudeMenu | undefined => readHarnessMenu(GRAMMARS['claude-code'], text, opts);
+export const readClaudeMenu = (text: string, opts?: ReadMenuOptions): ClaudeMenu | undefined => readHarnessMenu(GRAMMARS['claude-code'], claudeMainText(text), opts);
 export const readAgyMenu = (text: string, opts?: ReadMenuOptions): PaneMenu | undefined => (isFeedbackPrompt('agy', text) ? undefined : readHarnessMenu(GRAMMARS.agy, text, opts));
 export function readCodexMenu(text: string, opts?: ReadMenuOptions): PaneMenu | undefined {
   const lines = tailLines(text).lines.map(line => line.trim()).filter(Boolean);
@@ -1413,7 +1505,7 @@ export function readTrustMenu(kind: ScreenKind, text: string): { menu: PaneMenu;
  */
 export function extractUnrecognizedPrompt(kind: ScreenKind, text: string): string | undefined {
   if (isFeedbackPrompt(kind, text)) return undefined;
-  const { lines } = tailLines(text);
+  const { lines } = tailLines(kind === 'claude-code' ? claudeMainText(text) : text);
   if (!lines.length) return undefined;
   let start = Math.max(0, lines.length - 16);
   let foundRule = false;
