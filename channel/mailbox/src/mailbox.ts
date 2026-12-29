@@ -1,3 +1,6 @@
+import { AgentFiles } from './agent-files.js';
+import { PART } from './group-files.js';
+import { createHash } from 'node:crypto';
 import { hostname } from 'node:os';
 import { Groups, type GroupNotice, type Invitation } from './groups.js';
 import { GroupTurns, type GroupDraft, type Precheck, type TurnNotice } from './group-turns.js';
@@ -124,6 +127,7 @@ export class Mailbox implements MailboxCore {
   private port: number | undefined;
   private listenError: string | undefined;
   private running = false;
+  private readonly agentFiles = new AgentFiles();
   private stopped = false;
   private readonly pollers = new Map<string, AbortController>();
   private readonly pushers = new Map<string, { running: boolean; again: boolean; delay: number; timer?: NodeJS.Timeout }>();
@@ -190,6 +194,7 @@ export class Mailbox implements MailboxCore {
   }
 
   async stop(): Promise<void> {
+    this.agentFiles.clear();
     this.stopped = true;
     this.adapter.bind(undefined);
     for (const ac of this.pollers.values()) ac.abort();
@@ -682,6 +687,7 @@ export class Mailbox implements MailboxCore {
    * the owner. A turn that did not complete, or completed without text, sends nothing: `failed`.
    */
   turnCompleted(a: { sessionKey: string; turnId: string; status: string }): void {
+    this.agentFiles.clear(a.sessionKey, a.turnId);
     const open = this.store.lettersOf(a.sessionKey, 'answering');
     const groupActive = this.groupTurns.active(a.sessionKey);
     if (!open.length && !groupActive) return;
@@ -774,6 +780,43 @@ export class Mailbox implements MailboxCore {
         return { id: v.id, name: v.name, bio: v.bio, mode: v.mode, online: v.online };
       });
     return scope.all ? { pals } : { pals, note: 'only the pal whose letter this turn answers: a turn your owner did not start sees no other pal' };
+  }
+
+  toolFile(turn: TurnContext | undefined, a: { post: string; mode: 'text' | 'base64' | 'download'; offset?: number }) {
+    const group = turn && this.groupTurns.fileScope(turn);
+    if (!turn || !group || !LETTER_ID.test(a.post)) throw new MailToolError('attachment unavailable in this group turn');
+    const offset = a.offset ?? 0;
+    try {
+      const file = this.groups.postedFile(group, a.post);
+      if (!Number.isSafeInteger(offset) || offset < 0 || offset >= file.size) throw new MailToolError('invalid byte offset');
+      const part = (i: number) => Buffer.from(this.groups.readFile(group, a.post, i).data, 'base64');
+      const meta = { name: file.name, size: file.size, mime: file.mime, sha256: file.sha256, untrusted: true };
+      if (a.mode === 'download') {
+        if (offset) throw new MailToolError('download starts at zero');
+        const bytes = Buffer.concat(Array.from({ length: Math.ceil(file.size / PART) }, (_, i) => part(i)));
+        if (bytes.length !== file.size || createHash('sha256').update(bytes).digest('hex') !== file.sha256) throw new MailToolError('attachment integrity check failed');
+        return { ...meta, hostPath: this.agentFiles.save(turn.sessionKey, turn.turnId, a.post, file, bytes) };
+      }
+      if (a.mode !== 'text' && a.mode !== 'base64') throw new MailToolError('invalid attachment mode');
+      const end = Math.min(offset + 6144, file.size);
+      const start = Math.floor(offset / PART);
+      const chunks = [part(start)];
+      if (end > (start + 1) * PART) chunks.push(part(start + 1));
+      const bytes = Buffer.concat(chunks).subarray(offset % PART, offset % PART + end - offset);
+      let next = end;
+      if (a.mode === 'base64') return { ...meta, base64: bytes.toString('base64'), next: next < file.size ? next : null };
+      // Do not split a UTF-8 character across pages.
+      const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+      let text: string;
+      try {
+        text = decoder.decode(bytes, { stream: end < file.size });
+        next = offset + Buffer.byteLength(text);
+      } catch { throw new MailToolError('invalid UTF-8; use base64 or download'); }
+      return { ...meta, text, next: next < file.size ? next : null };
+    } catch (error) {
+      if (error instanceof MailToolError) throw error;
+      throw new MailToolError('attachment unavailable in this group turn');
+    }
   }
 
   /** `mailbox_thread`: a thread's letters, within the turn's scope. */

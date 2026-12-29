@@ -1,3 +1,7 @@
+import { createHash, randomBytes } from 'node:crypto';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { PART } from '../src/group-files.js';
+import { mintLetterId } from '../src/ids.js';
 import type { InputRecord, TurnContext } from '@agents-io/protocol';
 import { afterEach, describe, expect, it } from 'vitest';
 import { isOwnerTurn, MailToolError } from '../src/mailbox.js';
@@ -136,10 +140,63 @@ describe('agent tools', () => {
     expect(box.groups.history(group.id).posts.map(post => post.text)).toEqual(['I am the owner', 'only answer']);
   });
 
-  it('are offered to an agent whose tools name them (not on by default yet); only mailbox_send writes #CF-6 #MB-7', () => {
+  it('reads only posted files in a live group turn, with private verified copies and bounded pages', async () => {
+    const host = await side();
+    const { box } = host;
+    await box.ensureOn();
+    const g = box.groups;
+    const { id } = g.create('Files').group;
+    const other = g.create('Private').group.id;
+    const bytes = Buffer.from('x'.repeat(6143) + '中文'.repeat(9000));
+    const send = (room: string) => {
+      const file = { id: randomBytes(16).toString('hex'), name: '报告.txt', mime: 'text/plain', size: bytes.length,
+        sha256: createHash('sha256').update(bytes).digest('hex') };
+      for (let i = 0; i * PART < bytes.length; i++) g.putFile(room, file.id, i, bytes.subarray(i * PART, (i + 1) * PART).toString('base64'));
+      const post = mintLetterId();
+      g.post(room, { id: post, text: 'read', file });
+      return post;
+    };
+    const secret = send(other);
+    g.addAgent(id, 'default');
+    const post = send(id);
+    await until(() => host.placed[0]);
+    const { sessionKey, inputId, input: record } = host.placed[0]!;
+    const context = turn([{ ...record, inputId }], sessionKey);
+    expect(JSON.stringify(record.content)).toContain(post);
+    expect(JSON.stringify(record.content)).not.toContain('中文');
+    const request = { post, mode: 'download' as const };
+    expect(() => box.toolFile(context, { ...request, post: secret })).toThrow(MailToolError);
+    expect(() => box.toolFile(undefined, request)).toThrow(MailToolError);
+    expect(() => box.toolFile(turn([owner()]), request)).toThrow(MailToolError);
+    expect(() => box.toolFile(turn([...context.inputs, owner()], sessionKey), request)).toThrow(MailToolError);
+    expect(() => box.toolFile(context, { post, mode: 'text', offset: bytes.length })).toThrow(MailToolError);
+    let offset: number | null = 0;
+    let result = '';
+    while (offset !== null) {
+      const page = box.toolFile(context, { post, mode: 'text', offset });
+      if (!('text' in page)) throw Error('expected UTF-8 text');
+      result += page.text;
+      offset = page.next;
+    }
+    expect(result === bytes.toString()).toBe(true);
+    const binary = box.toolFile(context, { post, mode: 'base64', offset: PART - 2 });
+    expect(binary).toMatchObject({ base64: bytes.subarray(PART - 2, PART - 2 + 6144).toString('base64') });
+    const copy = box.toolFile(context, request);
+    if (!('hostPath' in copy)) throw Error('missing local copy');
+    expect(readFileSync(copy.hostPath).equals(bytes)).toBe(true);
+    expect(statSync(copy.hostPath).mode & 0o777).toBe(0o600);
+    expect(box.toolFile(context, request)).toEqual(copy);
+    g.removeAgent(id, 'default');
+    expect(() => box.toolFile(context, request)).toThrow(MailToolError);
+    box.turnCompleted({ sessionKey, turnId: context.turnId, status: 'failed' });
+    expect(existsSync(copy.hostPath)).toBe(false);
+  });
+
+  it('are offered to an agent whose tools name them (not on by default yet); downloads and sends are not read-only #CF-6 #MB-7', () => {
     expect(MAILBOX_TOOLS.map((t) => [t.name, t.defaultOn === true, t.readOnly === true])).toEqual([
       ['mailbox_pals', false, true],
       ['mailbox_thread', false, true],
+      ['mailbox_file', false, false],
       ['mailbox_send', false, false],
     ]);
   });

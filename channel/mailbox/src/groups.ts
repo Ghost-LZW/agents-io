@@ -60,6 +60,13 @@ export class Groups {
     return {};
   }
 
+  postedFile(id: string, post: string) {
+    this.active(id);
+    const file = this.find({ group: id, id: post })?.file;
+    if (!file) denied();
+    return file;
+  }
+
   readFile(id: string, post: string, index: number) {
     this.active(id);
     const entry = this.find({ group: id, id: post });

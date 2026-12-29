@@ -1,8 +1,9 @@
 import { join } from 'node:path';
-import { globSync, readFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { existsSync, globSync, readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
-import { mailAsk, mailStream, MailboxStore, type Group, type Post, type WatchEvent } from '@agents-io/channel-mailbox';
+import { type Mailbox, mailAsk, mailStream, MailboxStore, type Group, type Post, type WatchEvent } from '@agents-io/channel-mailbox';
 import { ModuleRegistry } from '@agents-io/kernel';
 import type { KernelContext, ModuleManifest } from '@agents-io/protocol';
 import { builtinModules } from '../src/bundle.js';
@@ -214,6 +215,45 @@ it('a group role answers in its holder and follows handover #SI-12 #MB-1 #MB-2 #
   expect(log('first').filter(({ body }) => body.t === 'input.admitted' && body.input?.channelContext.group === id)).toHaveLength(1);
   expect(log(`group:${agent}:${id}`)).toEqual([]);
 }, 30_000);
+
+it('downloads a group attachment only on explicit in-scope MCP calls #MB-7', async () => {
+  let kernel!: KernelContext;
+  const probe: ModuleManifest<undefined> = { id: 'probe', kind: 'feature', setup: context => ((kernel = context), {}) };
+  const calls: Record<string, Awaited<ReturnType<typeof mcpCall>>> = {};
+  let contents = '';
+  const host: World = await daemon({
+    raw: { ...listen().raw, agents: { chat: { harness: 'claude-code', tools: ['mailbox_file'] } }, defaultAgent: 'chat' },
+    moduleRegistry: new ModuleRegistry([...builtinModules.modules, probe]),
+    script: async () => {
+      const mcp = host.harness.sessions.at(-1)!.args.mcp;
+      calls.other = await mcpCall(mcp, 'mailbox_file', { post: secret, mode: 'text' }, 'other');
+      calls.preview = await mcpCall(mcp, 'mailbox_file', { post, mode: 'text' }, 'preview');
+      calls.copy = await mcpCall(mcp, 'mailbox_file', { post, mode: 'download' }, 'copy');
+      if (!calls.copy.isError) contents = readFileSync(JSON.parse(calls.copy.text).hostPath, 'utf8');
+    },
+  });
+  const { group } = await json<{ group: Group }>(host, 'group', 'create', 'Team');
+  const { group: other } = await json<{ group: Group }>(host, 'group', 'create', 'Private');
+  await json(host, 'group', 'add-agent', group.id, 'chat');
+  const { core } = kernel.channelFor({ channel: 'mailbox', account: 'me' }) as unknown as { core: Mailbox };
+  const attach = (room: string, text: string) => {
+    const bytes = Buffer.from(text);
+    const id = randomBytes(16).toString('hex');
+    core.groups.putFile(room, id, 0, bytes.toString('base64'));
+    const result = core.groups.post(room, { text: '@chat read', file: {
+      id, name: 'note.txt', mime: 'text/plain', size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'),
+    } });
+    if (!('post' in result)) throw new Error('expected a local post');
+    return result.post.id;
+  };
+  const secret = attach(other.id, 'not shared');
+  const post = attach(group.id, '共享内容');
+  await until(() => host.gw.hub.log.read(`group:chat:${group.id}`, 0).some(event => event.body.t === 'turn.completed'));
+  expect(calls.other?.isError).toBe(true);
+  expect(JSON.parse(calls.preview!.text)).toMatchObject({ text: '共享内容', untrusted: true });
+  expect(contents).toBe('共享内容');
+  await until(() => !existsSync(JSON.parse(calls.copy!.text).hostPath));
+});
 
 it('group MCP tools stay in the group; a silent turn posts nothing #MB-1 #MB-2 #MB-7', async () => {
   const calls: Record<string, Awaited<ReturnType<typeof mcpCall>>> = {};
